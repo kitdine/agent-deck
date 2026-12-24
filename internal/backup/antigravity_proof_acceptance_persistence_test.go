@@ -44,7 +44,7 @@ type persistenceFixture struct {
 
 // For historical acceptance, supply private offline CLI builds via
 // AGENTDECK_TEST_SCHEMA40_CLI (2c78cfb3) and AGENTDECK_TEST_READER5_CLI
-// (2a5e98b1). Ordinary tests exercise both missing-P outcomes on 41.
+// (2a5e98b1). Ordinary tests exercise both missing-P outcomes on the current core schema.
 func newPersistenceFixture(t *testing.T, oldCLI string) *persistenceFixture {
 	t.Helper()
 	ctx := t.Context()
@@ -99,8 +99,8 @@ func newPersistenceFixture(t *testing.T, oldCLI string) *persistenceFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.index.Close() })
-	if v, err := f.core.SchemaVersion(ctx); err != nil || v != 41 {
-		t.Fatalf("core schema %d, want 41: %v", v, err)
+	if v, err := f.core.SchemaVersion(ctx); err != nil || v != store.CurrentSchemaVersion {
+		t.Fatalf("core schema %d, want %d: %v", v, store.CurrentSchemaVersion, err)
 	}
 	if oldCLI != "" {
 		if prior[0] != f.row(t, persistUsage) || prior[1] != f.row(t, persistSession) {
@@ -613,7 +613,7 @@ func TestAntigravityProofAcceptancePersistenceBackup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if manifest.DatabaseSchemas[coreName] != 41 || tc.both && manifest.DatabaseSchemas[sessionsName] != 1 {
+			if manifest.DatabaseSchemas[coreName] != store.CurrentSchemaVersion || tc.both && manifest.DatabaseSchemas[sessionsName] != store.ServingStorageVersion {
 				t.Fatalf("unexpected schemas: %v", manifest.DatabaseSchemas)
 			}
 			export := t.TempDir()
@@ -648,7 +648,7 @@ func TestAntigravityProofAcceptancePersistenceBackup(t *testing.T) {
 					t.Fatalf("missing scanned proof in independent %s input", name)
 				}
 			}
-			f.checkPortable(t, restoreInto(t, proofArchive(t, unscrubbed, 41)), tc.both, true)
+			f.checkPortable(t, restoreInto(t, proofArchive(t, unscrubbed, store.CurrentSchemaVersion)), tc.both, true)
 			for path, original := range before {
 				if !bytes.Equal(original, proofFile(t, path)) {
 					t.Fatalf("changed live %s", filepath.Base(path))

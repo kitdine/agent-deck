@@ -384,6 +384,22 @@ func (s Service) RefreshQuotaCycle(ctx context.Context, root *quota.RefreshCore,
 	return outcome, c, g, err
 }
 
+// IdleQuotaRefresh answers a refresh from a core that is open for reading.
+// idle reports that every client is gated, so that RefreshQuotaCycle would run
+// and write nothing.
+func (s Service) IdleQuotaRefresh(ctx context.Context, core *store.Store, home string, settings quota.Settings) (outcome quota.RefreshOutcome, idle bool) {
+	gates := s.refreshGates(ctx, core, home, settings.ProbeEnabled, settings.ProbeClients)
+	for _, reason := range gates {
+		// A gate that could not be read may read well after an upgrade.
+		if reason == "" || reason == quota.ReasonProbeFailed {
+			return outcome, false
+		}
+	}
+	gates[quota.ClientAntigravity] = quota.ReasonProbeDisabled
+	outcome.GateReasons = gates
+	return outcome, !settings.ClientEnabled(quota.ClientAntigravity)
+}
+
 func (s Service) refreshGates(ctx context.Context, core *store.Store, home string, probeEnabled bool, probeClients []quota.Client) map[quota.Client]quota.Reason {
 	// Codex PR #5 tenth review, P2: a provider.Service.Current read failure
 	// used to fall through as an empty selection set, which

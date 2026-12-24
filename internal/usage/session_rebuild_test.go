@@ -15,7 +15,10 @@ func TestSessionRebuildPreservesUnchangedRowsAndRemovesEmptySessions(t *testing.
 	}
 	defer db.Close()
 	for _, q := range []string{
-		`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,session_started_at) VALUES('/source','identity',0,0,'','s','2026-10-20T00:00:00Z')`,
+		`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,session_started_at,client,source_kind)
+		  VALUES('/source','identity',0,0,'','s','2026-10-20T00:00:00Z','codex','transcript'),
+				('/earliest-claude','other',0,0,'','s','2026-10-19T00:00:00Z','claude','transcript'),
+				('/unknown','unknown',0,0,'','s','2026-10-18T00:00:00Z',NULL,'')`,
 		`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,source_path,source_offset) VALUES('first','codex','s','first','2026-10-21T00:00:00Z','m','/source',0)`,
 	} {
 		if _, err = db.DB.ExecContext(ctx, q); err != nil {

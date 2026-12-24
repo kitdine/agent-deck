@@ -282,7 +282,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 
 	func testServingAcceptsKnownSchemasAndRejectsUnknownFutureSchema() throws {
 		let supportedSchema = DesktopServingGenerationV2.maximumSupportedCoreSchema
-		XCTAssertEqual(supportedSchema, 41)
+		XCTAssertEqual(supportedSchema, 43)
 		for schema in 35 ... supportedSchema {
 			let snapshot = try servingCoordinatorFixture(id: "schema-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
@@ -330,7 +330,15 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		}
 		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 42, current: 41))
 		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 41, current: 42))
-		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 42, current: 42))
+		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 42, current: 42))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 40, current: 42))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 43, current: 42))
+		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 43, current: 43))
+		for oldSchema in 31...42 {
+			XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: oldSchema, current: 43))
+		}
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 44, current: 43))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 44, current: 44))
 	}
 
 	func testServingSchemaUpgradeRetainsOldFullUntilSuccessfulRetry() async throws {
@@ -1970,7 +1978,7 @@ func servingCoordinatorFixture(id: String, full: Bool, generationChanges: [Strin
 		payload["data"] = data
 	}
 	let coverage: [String: Any] = ["state": full ? "complete" : "partial", "inventory_id": "fixture", "observed_at": generatedAt, "sources": 2, "committed": full ? 2 : 1]
-	var generation: [String: Any] = ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2, "core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4]
+	var generation: [String: Any] = ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2, "core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4]
 	generation.merge(generationChanges) { _, new in new }
 	// A valid serving fixture carries the generation of its actual header.
 	if var data = payload["data"] as? [String: Any], var sub = data["subscription"] as? [String: Any], var p = sub["projection"] as? [String: Any] {
@@ -2368,8 +2376,8 @@ extension DesktopRefreshCoordinatorTests {
 	func testServingSchemaLateRestorePreservesFailureUntilRetry() async throws {
 		let saved = try servingCoordinatorFixture(id: "late-40", full: true,
 			generationChanges: ["core_schema": 40], time: "09:00:00")
-		let next = try servingCoordinatorFixture(id: "retry-41", full: true,
-			generationChanges: ["core_schema": 41], freshness: "current")
+		let next = try servingCoordinatorFixture(id: "retry-42", full: true,
+			generationChanges: ["core_schema": 42], freshness: "current")
 		let host = HeldRestoreRefresher(restore: saved)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: next.header.generatedAt))
 		let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil, wallNow: { now },
@@ -3038,8 +3046,8 @@ extension DesktopRefreshCoordinatorTests {
 	func testUsageRoundStartupRestoresDataWithoutReplayingThePreviousCount() async throws {
 		let saved = try servingCoordinatorFixture(id: "saved-40", full: true,
 			generationChanges: ["core_schema": 40], time: "09:00:00")
-		let current = try servingCoordinatorFixture(id: "current-41", full: true,
-			generationChanges: ["core_schema": 41])
+		let current = try servingCoordinatorFixture(id: "current-42", full: true,
+			generationChanges: ["core_schema": 42])
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: current.header.generatedAt))
 		let publication = try usageRoundPublication(current)
 		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -3098,7 +3106,7 @@ extension DesktopRefreshCoordinatorTests {
 	func testUsageRoundFailureDoesNotCreateOrRedateSnapshots() async throws {
 		let saved = try servingCoordinatorFixture(id: "restored", full: true,
 			generationChanges: ["core_schema": 40], time: "09:00:00")
-		let fresh = try servingCoordinatorFixture(id: "fresh", full: true, generationChanges: ["core_schema": 41],
+		let fresh = try servingCoordinatorFixture(id: "fresh", full: true, generationChanges: ["core_schema": 42],
 			freshness: "current")
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: fresh.header.generatedAt))
 		for scenario in ["empty", "old", "new"] {
@@ -3195,7 +3203,7 @@ extension DesktopRefreshCoordinatorTests {
 	}
 
 	func testUsageRoundClearsAtActualStartAndNeverReplays() async throws {
-		let snapshot = try servingCoordinatorFixture(id: "current", full: true, generationChanges: ["core_schema": 41])
+		let snapshot = try servingCoordinatorFixture(id: "current", full: true, generationChanges: ["core_schema": 42])
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 		let prefix = try usageRoundPublication(snapshot)
 		func success(_ count: String, _ round: String) -> TestHelperBehavior {

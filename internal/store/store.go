@@ -33,7 +33,9 @@ const (
 	ClaudeLocalQuotaSchemaVersion    = QuotaSessionSamplesSchemaVersion + 1
 	AntigravitySchemaVersion         = ClaudeLocalQuotaSchemaVersion + 1
 	AntigravityProofSchemaVersion    = AntigravitySchemaVersion + 1
-	CurrentSchemaVersion             = AntigravityProofSchemaVersion
+	SourceRowIdentitySchemaVersion   = AntigravityProofSchemaVersion + 1
+	IncrementalIngestSchemaVersion   = SourceRowIdentitySchemaVersion + 1
+	CurrentSchemaVersion             = IncrementalIngestSchemaVersion
 	CodeProviderNotFound             = "provider_not_found"
 	CodeCredentialNotFound           = "credential_not_found"
 )
@@ -68,6 +70,11 @@ func OpenSessions(ctx context.Context, stateRoot string) (*Store, error) {
 	}
 	db, err := openWritableSQL(sqliteFileURI(path, "mode=rw&"+writablePragmas), "session")
 	if err != nil {
+		return nil, err
+	}
+	// Check the stored version before any statement could change the file.
+	if err = admitSessionStorage(ctx, db, stateRoot); err != nil {
+		db.Close()
 		return nil, err
 	}
 	proof, proofErr := acquireProofLease(ctx, db, path, db)
@@ -155,6 +162,12 @@ func OpenSessionsReadOnly(ctx context.Context, stateRoot string) (*Store, error)
 		_ = release()
 		return nil, err
 	}
+	// Version 1 stays readable for inspection and backup. Only a newer version
+	// is refused here; an upgrade never starts from a read.
+	if err = refuseNewerSessionStorage(ctx, conn); err != nil {
+		_ = release()
+		return nil, err
+	}
 	return &Store{DB: db, path: path, readOnly: true, releaseReadPool: release, missingProofColumn: !present, proof: newProofLease(ctx, db, path, conn)}, nil
 }
 
@@ -180,7 +193,13 @@ func sessionProofColumn(ctx context.Context, db sqliteRowQueryer) (bool, error) 
 func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 	var version, count int
 	var valid sql.NullBool
-	err := db.QueryRowContext(ctx, "SELECT version, (SELECT count(*) FROM schema_metadata), ("+proofColumnSQL+") FROM schema_metadata", "usage_source_files").Scan(&version, &count, &valid)
+	var sourceIdentityReady bool
+	err := db.QueryRowContext(ctx, `SELECT version, (SELECT count(*) FROM schema_metadata), (`+proofColumnSQL+`),
+	  (SELECT count(*)=4 FROM pragma_table_xinfo('usage_source_files')
+	    WHERE hidden=0 AND type='TEXT' COLLATE NOCASE AND name IN ('client','source_kind','format_id','adapter_cursor'))
+	  AND (SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('usage_correction_evidence','usage_replay_pending'))
+	  AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='telemetry_jsonl_retracts_otel')
+	  FROM schema_metadata`, "usage_source_files").Scan(&version, &count, &valid, &sourceIdentityReady)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && count != 1) {
 		return 0, ErrUnknownSchema
 	}
@@ -192,6 +211,20 @@ func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 	}
 	if valid.Valid != (version >= AntigravityProofSchemaVersion) || (valid.Valid && !valid.Bool) {
 		return 0, ErrUnknownSchema
+	}
+	if version >= SourceRowIdentitySchemaVersion && !sourceIdentityReady {
+		return 0, ErrUnknownSchema
+	}
+	if version >= IncrementalIngestSchemaVersion {
+		var ready bool
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT schema_version FROM serving_generation WHERE singleton=1) IS ?
+		  AND (SELECT count(*)=3 FROM sqlite_master WHERE type='table' AND name IN ('inventory_containers','logical_container_registrations','logical_container_lineages'))
+		  AND (SELECT count(*)=2 FROM pragma_table_xinfo('source_domain_checkpoints') WHERE name IN ('bound_kind','captured_token'))`, ServingStorageVersion).Scan(&ready); err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrUnknownSchema, err)
+		}
+		if !ready {
+			return 0, ErrUnknownSchema
+		}
 	}
 	return version, nil
 }
@@ -440,14 +473,35 @@ type lockAcquirer func(context.Context, string, time.Duration) (stateLock, error
 // Open creates or opens a private core database and applies explicit ordered
 // migrations before returning it.
 func Open(ctx context.Context, stateRoot string) (*Store, error) {
-	return open(ctx, stateRoot, func(ctx context.Context, stateRoot string, timeout time.Duration) (stateLock, error) {
+	return OpenBefore(ctx, stateRoot, time.Time{})
+}
+
+// OpenBefore is Open with a deadline for the wait for other programs: for the
+// state lock and, on the returned connection, for SQLite's own locks. It ends
+// no work that has started, and after the deadline each lock is still tried
+// once. The deadline only shortens the usual wait, which zero stands for.
+func OpenBefore(ctx context.Context, stateRoot string, deadline time.Time) (*Store, error) {
+	if time.Until(deadline) >= lockWait {
+		deadline = time.Time{}
+	}
+	return openBefore(ctx, stateRoot, func(ctx context.Context, stateRoot string, timeout time.Duration) (stateLock, error) {
 		return AcquireLock(ctx, stateRoot, timeout)
-	})
+	}, deadline)
+}
+
+// waitBefore is how long a lock may be waited for. A zero deadline stands for
+// the usual wait.
+func waitBefore(deadline time.Time) time.Duration {
+	if deadline.IsZero() {
+		return lockWait
+	}
+	return max(time.Until(deadline), 0)
 }
 
 // OpenExisting opens an already-created private core state without creating a
-// missing root or database. Background derived-cache publication uses it so a
-// detached worker can never resurrect state that its owner has removed.
+// missing root or database, and refuses an older schema instead of upgrading
+// it. Background derived-cache publication uses it so a detached worker can
+// never resurrect state that its owner has removed.
 func OpenExisting(ctx context.Context, stateRoot string) (*Store, error) {
 	return openExisting(ctx, stateRoot, false)
 }
@@ -588,72 +642,90 @@ func schemaAheadAtRest(ctx context.Context, stateRoot string, maxVersion int) *S
 // probeCoreSchema reads committed WAL frames on a private copy. Even a
 // read-only SQLite connection to the original could change its sidecars.
 func probeCoreSchema(ctx context.Context, stateRoot string, maxVersion int, verifyContent bool) error {
+	_, err := probeCoreVersion(ctx, stateRoot, maxVersion, verifyContent)
+	return err
+}
+
+// probeCoreVersion also returns the stored version, or 0 for a database that
+// has no schema yet.
+func probeCoreVersion(ctx context.Context, stateRoot string, maxVersion int, verifyContent bool) (version int, err error) {
 	if verifyContent {
 		// The contention fallback treats any failure as an unknown version.
 		return probeCoreSchemaOnce(ctx, stateRoot, maxVersion, true)
 	}
-	return retrySchemaProbe(ctx, func() error {
-		return probeCoreSchemaOnce(ctx, stateRoot, maxVersion, false)
+	err = retrySchemaProbe(ctx, func() error {
+		version, err = probeCoreSchemaOnce(ctx, stateRoot, maxVersion, false)
+		return err
 	})
+	return version, err
 }
 
-func probeCoreSchemaOnce(ctx context.Context, stateRoot string, maxVersion int, verifyContent bool) error {
+func probeCoreSchemaOnce(ctx context.Context, stateRoot string, maxVersion int, verifyContent bool) (int, error) {
 	probe, err := schemaProbeSnapshotAttempt(ctx, stateRoot, verifyContent, !verifyContent)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer probe.cleanup()
 	if probe.settled == nil {
-		return readPrivateCoreSchema(ctx, probe.path, maxVersion)
+		return readPrivateCoreVersion(ctx, probe.path, maxVersion)
 	}
 	version, ok := readLinkedSchemaVersion(ctx, probe.path)
 	schemaProbeLinkRead()
 	if err := probe.settled(); err != nil {
-		return err
+		return 0, err
 	}
 	if ok {
-		return checkSchemaAhead(version, maxVersion)
+		return version, checkSchemaAhead(version, maxVersion)
 	}
 	// Anything other than one version row is decided on a private copy.
 	private, err := schemaProbeSnapshotAttempt(ctx, stateRoot, false, false)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer private.cleanup()
-	return readPrivateCoreSchema(ctx, private.path, maxVersion)
+	return readPrivateCoreVersion(ctx, private.path, maxVersion)
 }
 
 func readPrivateCoreSchema(ctx context.Context, path string, maxVersion int) error {
+	_, err := readPrivateCoreVersion(ctx, path, maxVersion)
+	return err
+}
+
+func readPrivateCoreVersion(ctx context.Context, path string, maxVersion int) (int, error) {
 	// The private directory permits WAL shared-memory setup. A read-only
 	// connection can see committed WAL without checkpointing into a large clone
 	// when it closes. Only a hot rollback journal needs a writable connection.
-	err := readProbeSchema(ctx, path, maxVersion, "ro")
+	version, err := readProbeSchema(ctx, path, maxVersion, "ro")
 	var sqliteErr *sqlite.Error
 	if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_READONLY_ROLLBACK {
 		return readProbeSchema(ctx, path, maxVersion, "rw")
 	}
-	return err
+	return version, err
 }
 
-func readProbeSchema(ctx context.Context, path string, maxVersion int, mode string) error {
+func readProbeSchema(ctx context.Context, path string, maxVersion int, mode string) (int, error) {
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=" + mode}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer db.Close()
 	fresh, err := schemaMetadataIsFresh(ctx, db)
 	if err != nil || fresh {
-		return err
+		return 0, err
 	}
 	version, err := schemaVersion(ctx, db)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return checkSchemaAhead(version, maxVersion)
+	return version, checkSchemaAhead(version, maxVersion)
 }
 
 func open(ctx context.Context, stateRoot string, acquire lockAcquirer) (store *Store, err error) {
+	return openBefore(ctx, stateRoot, acquire, time.Time{})
+}
+
+func openBefore(ctx context.Context, stateRoot string, acquire lockAcquirer, deadline time.Time) (store *Store, err error) {
 	stateRoot, err = platform.GuardStateRoot(stateRoot)
 	if err != nil {
 		return nil, err
@@ -661,13 +733,19 @@ func open(ctx context.Context, stateRoot string, acquire lockAcquirer) (store *S
 	if err := platform.EnsureStateRoot(stateRoot); err != nil {
 		return nil, err
 	}
-	return openAtExistingRoot(ctx, stateRoot, acquire, true, CurrentSchemaVersion)
+	return openAtExistingRootBefore(ctx, stateRoot, acquire, true, CurrentSchemaVersion, deadline)
 }
 
 func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcquirer, create bool, maxVersion int) (store *Store, err error) {
-	lock, err := acquire(ctx, stateRoot, lockWait)
+	return openAtExistingRootBefore(ctx, stateRoot, acquire, create, maxVersion, time.Time{})
+}
+
+func openAtExistingRootBefore(ctx context.Context, stateRoot string, acquire lockAcquirer, create bool, maxVersion int, deadline time.Time) (store *Store, err error) {
+	lock, err := acquire(ctx, stateRoot, waitBefore(deadline))
 	if err != nil {
-		if errors.Is(err, ErrStateBusy) {
+		// The probe reads the whole database, for which a caller whose
+		// deadline has just passed has no time left.
+		if errors.Is(err, ErrStateBusy) && deadline.IsZero() {
 			if ahead := schemaAheadAtRest(ctx, stateRoot, maxVersion); ahead != nil {
 				return nil, ahead
 			}
@@ -693,8 +771,23 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 	path := filepath.Join(stateRoot, "agentdeck.sqlite3")
 	if _, statErr := os.Stat(path); statErr == nil {
 		sweepAbandonedSchemaProbes(stateRoot)
-		if err := probeCoreSchema(ctx, stateRoot, maxVersion, false); err != nil {
+		version, err := probeCoreVersion(ctx, stateRoot, maxVersion, false)
+		if err != nil {
 			return nil, err
+		}
+		// Opening existing state in the background never starts an upgrade.
+		if version > 0 && version < maxVersion && (!create || !platform.StateMigrationAdmitted(stateRoot)) {
+			// A damaged database is reported as such, not as an old one.
+			reader, err := OpenReadOnly(ctx, stateRoot)
+			if err != nil {
+				return nil, err
+			}
+			return nil, errors.Join(ErrMigrationRequired, reader.Close())
+		}
+		if version > 0 && version < maxVersion {
+			if err := admitSessionPeer(ctx, stateRoot); err != nil {
+				return nil, err
+			}
 		}
 	} else if !create || !errors.Is(statErr, fs.ErrNotExist) {
 		return nil, statErr
@@ -707,7 +800,11 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 	if err != nil {
 		return nil, err
 	}
-	databasePath := sqliteFileURI(path, "mode=rw&"+writablePragmas)
+	pragmas := writablePragmas
+	if !deadline.IsZero() {
+		pragmas = strings.Replace(pragmas, "busy_timeout(5000)", fmt.Sprintf("busy_timeout(%d)", min(waitBefore(deadline).Milliseconds(), 5000)), 1)
+	}
+	databasePath := sqliteFileURI(path, "mode=rw&"+pragmas)
 	db, err := openWritableSQL(databasePath, "core")
 	if err != nil {
 		return nil, err
@@ -727,6 +824,333 @@ func openAtExistingRoot(ctx context.Context, stateRoot string, acquire lockAcqui
 		return nil, err
 	}
 	return store, nil
+}
+
+// admitSessionStorage runs on a new writable connection before it changes
+// anything. An index with sources but older coverage storage is upgraded only
+// by a process that may migrate this root.
+func admitSessionStorage(ctx context.Context, db sqliteRowQueryer, stateRoot string) error {
+	version, err := servingStorageVersion(ctx, db)
+	if err != nil || version == ServingStorageVersion {
+		return err
+	}
+	var sources bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_sources')`).Scan(&sources); err != nil {
+		return err
+	}
+	if !sources {
+		return nil
+	}
+	if !platform.StateMigrationAdmitted(stateRoot) {
+		return ErrMigrationRequired
+	}
+	core, _ := peekCoreVersion(ctx, stateRoot)
+	return checkSchemaAhead(core, CurrentSchemaVersion)
+}
+
+// ErrSessionStorageRefused reports a session database that is damaged or newer
+// than this program. No database of the pair is upgraded beside it.
+var ErrSessionStorageRefused = errors.New("the session index cannot be upgraded; run agentdeck session purge-index to discard it, or use the AgentDeck version that wrote it")
+
+// admitSessionPeer checks the session database before the core is upgraded.
+// An absent or empty one has nothing to upgrade.
+func admitSessionPeer(ctx context.Context, stateRoot string) error {
+	path := filepath.Join(stateRoot, "sessions.sqlite3")
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && info.Mode().IsRegular() && info.Size() == 0 {
+		return nil
+	}
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("it is not a regular file")
+	}
+	var version int
+	if err == nil {
+		var db *sql.DB
+		if db, err = openPeek(path); err == nil {
+			defer db.Close()
+			version, err = servingStorageVersion(ctx, db)
+		}
+		if err == nil && version == ServingStorageVersion {
+			err = validateSessionLogicalStorage(ctx, db)
+		}
+	}
+	var sqliteErr *sqlite.Error
+	switch {
+	case err == nil:
+		return nil
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_BUSY:
+		return fmt.Errorf("%w: session index: %w", ErrStateBusy, err)
+	}
+	return fmt.Errorf("%w: %w", ErrSessionStorageRefused, err)
+}
+
+// CheckStatePair reports what keeps the databases below root from being used
+// or upgraded together. It writes nothing, and an absent database is fine.
+func CheckStatePair(ctx context.Context, stateRoot string) error {
+	stateRoot, err := platform.GuardStateRoot(stateRoot)
+	if err != nil {
+		return err
+	}
+	if err := admitSessionPeer(ctx, stateRoot); err != nil {
+		return err
+	}
+	if !hasContent(filepath.Join(stateRoot, "agentdeck.sqlite3")) {
+		return nil
+	}
+	core, err := OpenReadOnly(ctx, stateRoot)
+	if err != nil {
+		return err
+	}
+	_, err = core.StorageVersion(ctx)
+	return errors.Join(err, core.Close())
+}
+
+func refuseNewerSessionStorage(ctx context.Context, db sqliteRowQueryer) error {
+	var version sql.NullInt64
+	err := db.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='serving_generation') THEN 1 END`).Scan(&version)
+	if err != nil || !version.Valid {
+		return err
+	}
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT schema_version FROM serving_generation WHERE singleton=1)`).Scan(&version); err != nil {
+		return err
+	}
+	return checkSchemaAhead(int(version.Int64), ServingStorageVersion)
+}
+
+// StateMigrationPending reports whether a database below root definitely has
+// an older supported version. It is a short read that creates no file and
+// keeps no connection. A missing, locked or unreadable database is not
+// pending: the ordinary open reports what is wrong with it. An older database
+// beside a newer one can never be upgraded and is reported as SchemaAhead.
+func StateMigrationPending(ctx context.Context, stateRoot string) (bool, error) {
+	stateRoot, err := platform.GuardStateRoot(stateRoot)
+	if err != nil {
+		return false, err
+	}
+	core, coreKnown := peekCoreVersion(ctx, stateRoot)
+	sessions, sessionsKnown := peekVersion(ctx, filepath.Join(stateRoot, "sessions.sqlite3"), "serving_generation", "schema_version")
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if !(coreKnown && core < CurrentSchemaVersion || sessionsKnown && sessions < ServingStorageVersion) {
+		return false, nil
+	}
+	if err := errors.Join(checkSchemaAhead(core, CurrentSchemaVersion), checkSchemaAhead(sessions, ServingStorageVersion)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// CoreIsOlder reports whether the core alone definitely has an older supported
+// version. It never looks at the session database.
+func CoreIsOlder(ctx context.Context, stateRoot string) (bool, error) {
+	stateRoot, err := platform.GuardStateRoot(stateRoot)
+	if err != nil {
+		return false, err
+	}
+	core, known := peekCoreVersion(ctx, stateRoot)
+	return known && core < CurrentSchemaVersion, ctx.Err()
+}
+
+// CoreMigrationPending is StateMigrationPending for a command that must not
+// open the session database of an upgraded pair. Beside a current core it does
+// so only while the note of an unfinished upgrade is there: how far an
+// interrupted upgrade came shows only in what the session database committed.
+// Files alone cannot tell, because an uncommitted upgrade changes them too.
+// Without a core there is no upgraded pair yet, and an older session index can
+// be there all the same. An index that cannot be read is an error, never proof
+// that nothing is pending.
+func CoreMigrationPending(ctx context.Context, stateRoot string) (bool, error) {
+	older, err := CoreIsOlder(ctx, stateRoot)
+	if err != nil || older {
+		return older, err
+	}
+	stateRoot, err = platform.GuardStateRoot(stateRoot)
+	if err != nil {
+		return false, err
+	}
+	if core, known := peekCoreVersion(ctx, stateRoot); known {
+		if core != CurrentSchemaVersion {
+			return false, ctx.Err()
+		}
+		if note, err := sessionUpgradeNote(ctx, stateRoot); err != nil || note == "" {
+			return false, err
+		}
+	} else if hasContent(filepath.Join(stateRoot, "agentdeck.sqlite3")) {
+		// A core whose creation was interrupted has no schema and counts as
+		// absent. The ordinary open reports what is wrong with any other.
+		if version, err := probeCoreVersion(ctx, stateRoot, CurrentSchemaVersion, false); err != nil || version != 0 {
+			return false, ctx.Err()
+		}
+	}
+	sessions, known := peekVersion(ctx, filepath.Join(stateRoot, "sessions.sqlite3"), "serving_generation", "schema_version")
+	if !known {
+		return false, admitSessionPeer(ctx, stateRoot)
+	}
+	return sessions < ServingStorageVersion, nil
+}
+
+func sessionUpgradeNote(ctx context.Context, stateRoot string) (note string, err error) {
+	core, err := OpenReadOnly(ctx, stateRoot)
+	if err != nil {
+		return "", err
+	}
+	defer core.Close()
+	note, _, err = core.Setting(ctx, sessionUpgradeSetting)
+	return note, err
+}
+
+func peekCoreVersion(ctx context.Context, stateRoot string) (version int, known bool) {
+	path := filepath.Join(stateRoot, "agentdeck.sqlite3")
+	if hasContent(path+"-journal") || hasContent(path+"-wal") && !hasContent(path+"-shm") {
+		// Reading it in place would create or recover sidecars, which a newer
+		// core must not suffer. The probe of an ordinary open reads a copy.
+		version, err := probeCoreVersion(ctx, stateRoot, CurrentSchemaVersion, false)
+		return version, err == nil && version > 0
+	}
+	return peekVersion(ctx, path, "schema_metadata", "version")
+}
+
+func hasContent(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
+}
+
+// openPeek opens a database for a short read that leaves its files alone.
+func openPeek(path string) (*sql.DB, error) {
+	options := "mode=ro&_pragma=busy_timeout(200)"
+	if !hasContent(path + "-wal") {
+		// The main file alone is complete, and an ordinary read would create
+		// the missing sidecars.
+		options = "mode=ro&immutable=1"
+	}
+	db, err := sql.Open("sqlite", sqliteFileURI(path, options))
+	if err == nil {
+		db.SetMaxOpenConns(1)
+	}
+	return db, err
+}
+
+// peekVersion reads one version row. known is false for a file without tables
+// and for one that cannot be read. A session index that predates coverage has
+// no version table and counts as version 0; a core without one is damaged.
+func peekVersion(ctx context.Context, path, table, column string) (version int, known bool) {
+	if !hasContent(path) {
+		return 0, false
+	}
+	db, err := openPeek(path)
+	if err != nil {
+		return 0, false
+	}
+	defer db.Close()
+	var tables int
+	var present bool
+	if err := db.QueryRowContext(ctx, `SELECT count(*),coalesce(max(name=?),0) FROM sqlite_master WHERE type='table'`, table).Scan(&tables, &present); err != nil || tables == 0 {
+		return 0, false
+	}
+	if !present {
+		return 0, table == "serving_generation"
+	}
+	if err := db.QueryRowContext(ctx, `SELECT `+column+` FROM `+table).Scan(&version); err != nil {
+		return 0, false
+	}
+	return version, true
+}
+
+// MigrateState upgrades both databases of a root under one scan lock and
+// verifies the pair before it releases the lock. The caller holds the
+// exclusive ownership session of a protected root. Each database commits on
+// its own, so an interrupted upgrade continues where it stopped. An absent
+// session index stays absent.
+func MigrateState(ctx context.Context, stateRoot string) error {
+	return MigrateStateBefore(ctx, stateRoot, time.Time{})
+}
+
+// MigrateStateBefore is MigrateState with a deadline for the wait for the scan
+// lock and the state lock; see OpenBefore.
+func MigrateStateBefore(ctx context.Context, stateRoot string, deadline time.Time) (err error) {
+	stateRoot, err = platform.GuardStateRoot(stateRoot)
+	if err != nil {
+		return err
+	}
+	if !platform.StateMigrationAdmitted(stateRoot) {
+		return ErrMigrationRequired
+	}
+	if err := platform.EnsureStateRoot(stateRoot); err != nil {
+		return err
+	}
+	lock, err := AcquireScanLock(ctx, stateRoot, waitBefore(deadline))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Release()) }()
+	return migrateStateLocked(ctx, stateRoot, deadline)
+}
+
+// migratedCore runs after the core database has committed its upgrade and
+// before the session database starts. Tests replace it.
+var migratedCore = func() error { return nil }
+
+// MigrateStateLocked is MigrateState for a caller that holds the scan lock.
+// Neither database changes unless both can be upgraded.
+func MigrateStateLocked(ctx context.Context, stateRoot string) error {
+	return migrateStateLocked(ctx, stateRoot, time.Time{})
+}
+
+func migrateStateLocked(ctx context.Context, stateRoot string, deadline time.Time) error {
+	if err := admitSessionPeer(ctx, stateRoot); err != nil {
+		return err
+	}
+	core, err := OpenBefore(ctx, stateRoot, deadline)
+	if err != nil {
+		return err
+	}
+	_, err = core.StorageVersion(ctx)
+	if err := errors.Join(err, core.Close()); err != nil {
+		return err
+	}
+	if err := migratedCore(); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(stateRoot, "sessions.sqlite3")); err == nil {
+		sessions, err := OpenSessions(ctx, stateRoot)
+		if err != nil {
+			return err
+		}
+		if err := sessions.Close(); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	pending, err := StateMigrationPending(ctx, stateRoot)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return ErrMigrationRequired
+	}
+	return clearSessionUpgrade(ctx, stateRoot, deadline)
+}
+
+// ClearSessionUpgrade removes the note of an unfinished upgrade after both
+// databases have been verified.
+func ClearSessionUpgrade(ctx context.Context, stateRoot string) error {
+	return clearSessionUpgrade(ctx, stateRoot, time.Time{})
+}
+
+func clearSessionUpgrade(ctx context.Context, stateRoot string, deadline time.Time) error {
+	note, err := sessionUpgradeNote(ctx, stateRoot)
+	if err != nil || note == "" {
+		return err
+	}
+	core, err := OpenBefore(ctx, stateRoot, deadline)
+	if err != nil {
+		return err
+	}
+	return errors.Join(core.DeleteSetting(ctx, sessionUpgradeSetting), core.Close())
 }
 
 func (s *Store) Close() error {

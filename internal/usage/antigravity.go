@@ -12,6 +12,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/activity"
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -88,9 +89,12 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 	p.thread = sql.NullString{Valid: true}
 	p.priorStarted = checkpoint.started
 	p.state.session = src.Native.Summary.ID
+	if err := p.captureReplay(ctx, s.Store.DB, p.state.session); err != nil {
+		return err
+	}
 	priorKey, priorClass, priorIntent := decodeAntigravityCursor(checkpoint.turn)
 	cursorKey := src.Native.SessionCursorKey(priorKey)
-	reuse := !p.forceRebuild && priorKey == cursorKey && checkpoint.parserVersion == ParserVersion &&
+	reuse := !p.forceRebuild && priorKey == cursorKey && checkpoint.parserVersion == currentUsageRevision(entry.Client) &&
 		checkpoint.changed >= 0 && entry.Size >= checkpoint.size
 	if reuse && checkpoint.identity == entry.Identity && checkpoint.size == entry.Size &&
 		checkpoint.modified == entry.ModifiedAt && checkpoint.changed == entry.ChangedAt {
@@ -109,7 +113,11 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 	var machine string
 	messageClass, intent := activity.MessageClassNone, ""
 	restore := func() { messageClass, intent = priorClass, priorIntent }
-	capture, err := coordinator.ResumeAntigravity(ctx, src, prior, restore, func(r ingest.AntigravityRecord) {
+	readCtx := ctx
+	if readset.Enabled {
+		readCtx = readset.With(ctx, "usage", src.Path, readset.Why(checkpoint.found, usageParserOutdated(entry.Client, checkpoint.parserVersion), p.forceRebuild, false, prior.Cursor))
+	}
+	capture, err := coordinator.ResumeAntigravity(readCtx, src, prior, restore, func(r ingest.AntigravityRecord) {
 		if r.Kind == "USER_INPUT" {
 			messageClass, intent = activity.ScanMessage(r.Text)
 		}
@@ -157,6 +165,10 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 	if err != nil {
 		return ingest.SourceFailure(src, err)
 	}
+	p.formatID, err = capture.Recognize(src, ingest.DomainUsage)
+	if err != nil {
+		return err
+	}
 	p.proof.change, p.proof.peer = capture.ProofChange, capture.ProofPeer
 	if capture.ProofPeer == nil {
 		p.proof.candidate = nil
@@ -167,6 +179,7 @@ func (s *Service) prepareAntigravity(ctx context.Context, p *preparedSource, coo
 		p.r["native_conflicts"]++
 	}
 	p.r["malformed"] += capture.Torn - capture.Recovered
+	p.fullNativeReplay = checkpoint.found && !capture.Append
 	p.cursor, p.anchorHash = capture.Cursor, capture.Prefix
 	p.state.turn = capture.CursorKey + ":" + messageClass + ":" + intent
 	p.readBytes = capture.Cursor

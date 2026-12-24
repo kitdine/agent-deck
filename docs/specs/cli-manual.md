@@ -641,8 +641,9 @@ Antigravity 优先读取主日志。主日志不可用时才以可识别的备�
 `source_proof_unverifiable`，与日志本身不可读的 `source_unreadable` 区分。
 原有结果保留，后续扫描会自动重试这些来源。
 
-只监视用量的 `watch --domains usage` 不会打开或创建会话库及其侧文件，也不会借用
-会话侧证明。
+只监视用量的 `watch --domains usage` 在各轮扫描中不会打开或创建会话库及其侧文件，也不会借用
+会话侧证明。启动时遇到旧版状态会先升级，规则见
+[CLI 设计](cli-design.md#transactions-recovery-and-concurrency)。
 
 `replaced`、`unsupported`、`removed`、`native_conflicts` 四项只出现在 JSON 里，text 输出不显示它们；text 输出只显示表中其余各项。
 
@@ -1892,7 +1893,7 @@ SQLite 正常轮转侧文件与客户端替换外部日志仍受支持。
 | --- | --- | --- | --- | --- |
 | `usage hook setup\|status\|remove` | 安装、检查或移除 Codex/Claude 的 AgentDeck-owned session-route Hook entries；不修改无关 hooks，Codex trust 限制由 status 明示 | `--client codex\|claude\|all` | 可选；默认 `all` | `agentdeck usage hook setup --client codex` |
 | `doctor` | quick read-only diagnostics；检查 key 权限、按 sealed key version 推导的 key ID、算法/版本、nonce 和 secret ownership，不解密。quick 与 full 都会在开启了 Antigravity 额度捕获而其设置里已没有 AgentDeck 登记的状态行命令时，报告 `antigravity_capture_inactive` 与重新开启的命令；某个客户端的额度锁文件被替换或损坏、新读数无法保存时，报告 `quota_delivery_unavailable`，恢复方式是 `agentdeck desktop quota-refresh --manual --format json` | `--full`：额外认证全部 credential ciphertext，并增加 usage、session、extension 和价格深度检查 | 无 | `agentdeck doctor --full` |
-| `state migrate` | 显式将本地 core state 迁移到当前 schema；doctor 永不自动迁移 | 无 | 无 | `agentdeck state migrate` |
+| `state migrate` | 显式将本地核心库与会话库迁移到当前 schema；doctor 永不自动迁移 | 无 | 无 | `agentdeck state migrate` |
 | `watch` | 前台监控 local sources；复用各 domain 已成功 scan 的 checkpoint，不重复 bootstrap 已完成的扫描；text 行首时间使用本机时区并在值后标出，NDJSON 保持 UTC | `--interval <duration>`；`--domains <list>` | 均可选；interval 默认 `1m`，domains 默认 `usage,session,extension` | `agentdeck watch --interval 30s --domains usage --format ndjson` |
 | `run <codex\|claude> [-- <args...>]` | 兼容的低层 launcher；启动客户端并建立 exact/estimated usage attribution，允许无 child args；session resume 以 Hook boundary 为主 | client：位置参数；dash 后参数可为空 | client 必填 | `agentdeck run codex --` |
 | `version` | 输出 release、commit、branch、Go version 和 UTC build time | 无 | 无 | `agentdeck version --format json` |
@@ -1925,7 +1926,7 @@ v0.7.0 的历史支持版本是 35。当时旧 Schema 12 报告 `schema_outdated
 `0`；普通读写命令因 `schema_ahead` 拒绝时退出 `1`。已有元数据损坏处理不改成
 未来版本错误。Text 和 JSON 都不输出原始 SQL、SQLite 查询或驱动错误。
 `state migrate` 的 text 成功信息明确确认完成，JSON 返回 `migrated: true`。
-普通命令首次以可写方式打开旧 core 库时也会自动按顺序迁移；并非只能手动迁移。
+普通命令确定要写入旧版状态时也会自动按顺序迁移；并非只能手动迁移。
 Schema 35 会清空旧会话分类缓存并使相关派生投影失效；下一次正常扫描重新分类前，
 既有会话可能暂时显示 `unknown`。保存的分类偏好和人工覆盖不会被清除。
 已发布 v0.6.5 支持 core schema 30，v0.7.0 支持 35；可重建的 sessions 索引单独按列检查，
@@ -2013,7 +2014,7 @@ daemon 重启、真实数据库重建或可执行的 OS `recovery_command`。
 - `watch` text 以本地时间和领域语义显示完成/跳过摘要；NDJSON 保持版本化、机器可读事件。各 domain 的 changes 都表示真实 added+updated+removed 逻辑变化，extension 不使用 found 总数。Usage 以逻辑 events/records、session 以当前可见 documents 为单位；删除重复 source 且仍有副本接管时为 0，删除最后来源时为实际消失的逻辑行数，而不是 source path 数。
 - Session 的可见 document 序列按 kind/text 内容做确定性差分，不按数组位置或 source path 识别：开头、中间或末尾插入/删除一条只计一个逻辑变化，单条内容替换计一个 updated，重复文本仍保持确定对齐。
 - `--domains` 允许只监控需要的 domain。`--domains usage` 不得隐式运行 session 或
-  extension scanner，也不得创建或打开 `sessions.sqlite3`。
+  extension scanner，各轮扫描也不得创建或打开 `sessions.sqlite3`。
 - 后续 poll 先比较廉价 inventory，仅把新增、append、mutated、removed paths 交给对应
   scanner；单个 changed path 不能触发全域内容读取。
 - Standalone scan 与 watch 必须共用同一个 inventory、checkpoint 和 incremental scanner

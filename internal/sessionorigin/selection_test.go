@@ -14,6 +14,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/store/storetest"
 )
 
 // All databases below are isolated fixtures under t.TempDir().
@@ -550,14 +551,17 @@ func TestIncrementalSelectionEqualsAFullRebuild(t *testing.T) {
 func TestUnreadableStoresAreUnavailableNotUnknown(t *testing.T) {
 	s := mixedFixture(t)
 	// A core that predates origin storage holds no origin fact: all unknown.
-	if _, err := s.core.DB.Exec(`UPDATE schema_metadata SET version=?`, store.OriginSchemaVersion-1); err != nil {
+	if _, err := s.core.DB.Exec(storetest.CoreSchema42+`UPDATE schema_metadata SET version=?`, store.OriginSchemaVersion-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.sessions.DB.Exec(storetest.SessionStorage1); err != nil {
 		t.Fatal(err)
 	}
 	old := s.selectScope(t, Selection{Scope: ScopeWork})
 	if old.Counts.Sessions != len(mixedEffective) || old.UnknownCount != len(mixedEffective) {
 		t.Fatalf("pre-origin core %+v unknown=%d", old.Counts, old.UnknownCount)
 	}
-	if _, err := s.core.DB.Exec(`UPDATE schema_metadata SET version=?`, store.CurrentSchemaVersion); err != nil {
+	if _, err := s.core.DB.Exec(`UPDATE schema_metadata SET version=?`, store.SourceRowIdentitySchemaVersion); err != nil {
 		t.Fatal(err)
 	}
 	closedCore, err := store.Open(context.Background(), s.root)
@@ -821,8 +825,17 @@ func TestSchema34ReadOnlyKeepsLegacyOriginUntilNormalUpgrade(t *testing.T) {
 	if _, err = s.core.DB.Exec(`UPDATE session_origins SET automatic='auxiliary',reason_code='maintenance_origin',rule_version='codex-otel-background-v1',input_token=?`, token); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.core.DB.Exec(`
+	if _, err = s.sessions.DB.Exec(storetest.SessionStorage1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.core.DB.Exec(storetest.CoreSchema42 + `
          ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
+         DROP TABLE usage_correction_evidence;
+         DROP TABLE usage_replay_pending;
+         ALTER TABLE usage_source_files DROP COLUMN client;
+         ALTER TABLE usage_source_files DROP COLUMN source_kind;
+         ALTER TABLE usage_source_files DROP COLUMN format_id;
+         ALTER TABLE usage_source_files DROP COLUMN adapter_cursor;
          DROP TRIGGER quota_antigravity_samples_on_session_delete;
          DROP TABLE quota_antigravity_samples;
          ALTER TABLE quota_envelopes_v2 DROP COLUMN credits_account_evidence;

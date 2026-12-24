@@ -192,3 +192,71 @@ func TestDesktopBootstrapUsesSeparateVersionedStream(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageDiagnoseEvidenceConflictAndStoredCoverage(t *testing.T) {
+	ctx, root := t.Context(), filepath.Join(t.TempDir(), "state")
+	core, err := store.Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	generation, err := core.DerivedSnapshotGeneration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const privateSource = "/fixture/private-source.jsonl"
+	if err := core.AcceptInventory(ctx, "read", generation.Epoch,
+		[]store.InventorySource{{Path: privateSource, Identity: "fixture", End: 123}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := core.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := store.PutPendingUsageEvidence(ctx, tx, store.PendingUsageEvidence{
+		UsageEvidenceScope: store.UsageEvidenceScope{Client: "codex", Thread: "fixture-thread", RangeStart: 12, RangeEnd: 13},
+		SourcePath:         privateSource, CandidateKey: "private-candidate", RecordFamily: "codex_legacy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitUsageSourceCoverage(ctx, tx, "read", privateSource, "fixture", "codex", 123, 123); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.FinishInventory(ctx, "read", "partial"); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	status := execute([]string{"--state-dir", root, "--format", "json", "usage", "diagnose"}, bytes.NewReader(nil), &stdout, &stderr)
+	if status != 0 || stderr.Len() != 0 {
+		t.Fatalf("usage diagnose failed: %d %s", status, stderr.String())
+	}
+	var envelope struct {
+		Data     map[string]int `json:"data"`
+		Warnings []string       `json:"warnings"`
+		Partial  bool           `json:"partial"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if !envelope.Partial || !slices.Contains(envelope.Warnings, "source_coverage_partial") ||
+		envelope.Data["usage_evidence_conflict"] != 1 {
+		t.Fatalf("diagnostics did not describe pending evidence: %+v", envelope)
+	}
+	if bytes.Contains(stdout.Bytes(), []byte(privateSource)) || bytes.Contains(stdout.Bytes(), []byte("private-candidate")) {
+		t.Fatal("diagnostics exposed private evidence")
+	}
+	coverage, err := core.ReadSourceCoverage(ctx)
+	if err != nil || coverage.State != "partial" || coverage.Committed != 0 || coverage.Sources != 1 {
+		t.Fatalf("stored coverage: %+v, %v", coverage, err)
+	}
+	var offset int64
+	var state string
+	if err := core.DB.QueryRowContext(ctx, `SELECT committed_end,state FROM source_domain_checkpoints WHERE inventory_id='read'`).
+		Scan(&offset, &state); err != nil || offset != 123 || state != "failed" {
+		t.Fatalf("read watermark = %d, state = %q: %v", offset, state, err)
+	}
+}

@@ -2,7 +2,6 @@ package telemetry
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -12,7 +11,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
-func TestServeReconcilesNewBackgroundUsageAndPublishesConflictRetractions(t *testing.T) {
+func TestServeReconcilesNewBackgroundUsageAndRetainsItAfterConflictingDelivery(t *testing.T) {
 	database, root := openStore(t)
 	if err := SaveConfig(root, Config{Enabled: true, Port: freePort(t), RetentionDays: 7}); err != nil {
 		t.Fatal(err)
@@ -108,14 +107,21 @@ func TestServeReconcilesNewBackgroundUsageAndPublishesConflictRetractions(t *tes
 		t.Fatalf("background projection=%d err=%v", projected, err)
 	}
 	post("11")
-	waitPublication()
-	assertOwnership(t, database, "finite-background", ownership{states: map[string]int{"conflict": 2}})
-	if err := index.DB.QueryRow(`SELECT count(*) FROM session_sources WHERE substr(source_path,1,5)='otel:'`).Scan(&projected); err != nil || projected != 0 {
-		t.Fatalf("retracted session still projected=%d err=%v", projected, err)
+	deadline := time.Now().Add(5 * time.Second)
+	for ownershipOf(t, database, "finite-background").states["conflict"] != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("conflicting delivery was not processed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	assertOwnership(t, database, "finite-background", ownership{otelEvents: 1, otelTokens: 1010, usageSessions: 1,
+		markers: 1, states: map[string]int{"conflict": 1, "otel_owned": 1}})
+	if err := index.DB.QueryRow(`SELECT count(*) FROM session_sources WHERE substr(source_path,1,5)='otel:'`).Scan(&projected); err != nil || projected != 1 {
+		t.Fatalf("unchanged session projection=%d err=%v", projected, err)
 	}
 }
 
-func TestReconcilerRetriesNormalizationProjectionAfterFailure(t *testing.T) {
+func TestReconcilerDoesNotProjectConflictingNormalizationWithoutCountedChange(t *testing.T) {
 	database, _ := openStore(t)
 	ownedConversation(t, database, "conflict-projection")
 	journal := &Journal{Dir: t.TempDir(), SegmentBytes: DefaultSegmentBytes, Cap: DefaultJournalCap, Now: func() time.Time { return receivedAt }}
@@ -130,21 +136,14 @@ func TestReconcilerRetriesNormalizationProjectionAfterFailure(t *testing.T) {
 	r := &Reconciler{Store: database, Journal: journal, Now: func() time.Time { return receivedAt.Add(time.Hour) }, Batch: 10,
 		SessionsChanged: func(context.Context) error {
 			calls++
-			if calls == 1 {
-				return errors.New("synthetic projection failure")
-			}
 			return nil
 		}}
-	if result, err := r.Drain(context.Background()); err != nil || !result.Changed {
-		t.Fatalf("drain retraction=%+v err=%v", result, err)
+	if result, err := r.Drain(context.Background()); err != nil || result.Changed || result.Conflict != 1 {
+		t.Fatalf("drain conflict=%+v err=%v", result, err)
 	}
-	if _, err := r.Settle(context.Background()); err == nil {
-		t.Fatal("projection failure hidden")
-	}
-	if result, err := r.Settle(context.Background()); err != nil || !result.Changed || calls != 2 {
-		t.Fatalf("projection not retried: %+v calls=%d err=%v", result, calls, err)
-	}
-	if result, err := r.Settle(context.Background()); err != nil || result.Changed || calls != 2 {
-		t.Fatalf("successful projection repeated: %+v calls=%d err=%v", result, calls, err)
+	for range 2 {
+		if result, err := r.Settle(context.Background()); err != nil || result.Changed || calls != 0 {
+			t.Fatalf("unchanged usage was reprojected: %+v calls=%d err=%v", result, calls, err)
+		}
 	}
 }

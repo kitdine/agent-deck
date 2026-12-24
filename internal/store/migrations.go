@@ -362,6 +362,9 @@ var migrations = []migration{
 	{version: AntigravityProofSchemaVersion, statements: []string{
 		`ALTER TABLE usage_source_files ADD COLUMN antigravity_proof BLOB`,
 	}},
+	{version: SourceRowIdentitySchemaVersion, statements: append(sourceRowIdentityStatements,
+		`DROP TRIGGER IF EXISTS telemetry_jsonl_retracts_otel`), apply: backfillSourceRowIdentity},
+	{version: IncrementalIngestSchemaVersion, apply: migrateIncrementalIngest},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (
@@ -789,6 +792,12 @@ func migrate(ctx context.Context, db *sql.DB, ordered []migration) error {
 				return fmt.Errorf("migration %d: %w", migration.version, err)
 			}
 		}
+		if migration.version == IncrementalIngestSchemaVersion {
+			if err := noteSessionUpgrade(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("migration %d: %w", migration.version, err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, "UPDATE schema_metadata SET version = ?", migration.version); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("migration %d: %w", migration.version, err)
@@ -857,6 +866,13 @@ func bootstrapAndMigrate(ctx context.Context, db *sql.DB, ordered []migration) e
 			return fmt.Errorf("migration %d: %w", migration.version, err)
 		}
 		version = migration.version
+	}
+	// A session index can be older than the core that is created beside it.
+	if version >= IncrementalIngestSchemaVersion {
+		if err := noteSessionUpgrade(ctx, tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 	}
 	return tx.Commit()
 }

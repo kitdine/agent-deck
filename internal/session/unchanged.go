@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 )
 
 // unchangedSources proves the entire discovered source set against committed
@@ -166,7 +167,7 @@ func validateAcceptedRange(ctx context.Context, path string, state sourceState) 
 		return err
 	}
 	defer file.Close()
-	digest, err := ingest.ExtendPrefix(ctx, file, 0, complete, "")
+	digest, err := ingest.ExtendPrefix(ctx, readset.At(file, "session", path, "unchanged_digest"), 0, complete, "")
 	if err != nil {
 		return err
 	}
@@ -177,7 +178,7 @@ func validateAcceptedRange(ctx context.Context, path string, state sourceState) 
 		return nil
 	}
 	partial := make([]byte, len(state.partial))
-	if _, err = io.ReadFull(io.NewSectionReader(file, complete, int64(len(partial))), partial); err != nil {
+	if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, complete, int64(len(partial))), "session", path, "prefix_verify", "partial_tail"), partial); err != nil {
 		return ingest.ErrSourceChanged
 	}
 	if !bytes.Equal(partial, state.partial) {
@@ -228,7 +229,7 @@ func observedFile(src source, path, identity string, info os.FileInfo, changedAt
 // bytes to generation; any difference leaves the source to a bounded rebuild.
 func capturedProjectionMatches(ctx context.Context, executor sessionExecutor, client string, state sourceState, generation ingest.Source) (bool, ingest.RangeProof, error) {
 	var meta Metadata
-	results, partial, proof, err := parseCapturedRange(ctx, client, generation, 0, state.cursor, nil, &meta)
+	results, partial, proof, err := parseCapturedRange(readset.With(ctx, "session", generation.Path, readset.Why(true, false, false, false, 0)), client, generation, 0, state.cursor, nil, &meta)
 	if err != nil {
 		return false, ingest.RangeProof{}, err
 	}

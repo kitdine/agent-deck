@@ -144,6 +144,61 @@ func TestRecordsMarkersWithoutPrivateText(t *testing.T) {
 	}
 }
 
+func TestScanTransactionMeasurementAndPublicationMarkers(t *testing.T) {
+	dir := privateDir(t)
+	t.Setenv(EnvOut, "")
+	disabled := MeasureTransactions()
+	t.Setenv(EnvOut, dir)
+	if !Start(RoleHelper) {
+		t.Fatal("expected recording to start")
+	}
+	t.Cleanup(func() { _ = Close() })
+	rollback := errors.New("injected transaction failure")
+	Tx("core", "before_scan")(rollback)
+	counts := MeasureTransactions()
+	started := Tx("core", "write_batch")
+	Tx("session", "reread_plan")(nil)
+	Tx("session", "reread_rowid_delete")(rollback)
+	Tx("other", "not_a_scan_driver")(rollback)
+	Tx("core", "invalid label")(rollback)
+	Tx("session", "commit_coverage")(nil)
+	started(rollback)
+	Mark(PublicationAttempt)
+	Mark(PublicationAttempt)
+	Mark(PublicationCommit)
+	if got := disabled(); got != nil {
+		t.Fatalf("disabled measurement returned counts from the new trace: %v", got)
+	}
+	Mark(ScanEnd, counts()...)
+	Tx("core", "after_scan")(nil)
+	if err := Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var publications []string
+	var scanEnd map[string]any
+	var nestedRollback bool
+	for _, line := range readTrace(t, filepath.Join(dir, "helper-000001.jsonl")) {
+		switch line["stage"] {
+		case "publication.attempt", "publication.commit":
+			publications = append(publications, line["stage"].(string))
+		case "tx.session.reread_rowid_delete":
+			nestedRollback = line["err"] == "rollback"
+		case "scan.end":
+			scanEnd, _ = line["n"].(map[string]any)
+		}
+	}
+	if got := strings.Join(publications, ","); got != "publication.attempt,publication.attempt,publication.commit" {
+		t.Errorf("publication markers = %q", got)
+	}
+	if !nestedRollback {
+		t.Error("nested rollback marker missing from the trace")
+	}
+	if scanEnd["transactions"] != float64(2) || scanEnd["transaction_rollbacks"] != float64(1) {
+		t.Errorf("scan.end transaction counts = %v, want 2 transactions with 1 rollback", scanEnd)
+	}
+}
+
 func TestSequenceSeparatesProcessesOfOneRole(t *testing.T) {
 	dir := privateDir(t)
 	t.Setenv(EnvOut, dir)

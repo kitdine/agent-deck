@@ -228,6 +228,9 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 	if err != nil {
 		return ServingSnapshot{}, err
 	}
+	if before.SessionSchema != store.ServingStorageVersion {
+		return ServingSnapshot{}, store.ErrMigrationRequired
+	}
 	var result Result
 	if todayOnly {
 		result, err = s.BuildToday(ctx)
@@ -312,8 +315,9 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 	if persist {
 		if !prepared.Header.SessionPrepared {
 			// A full build can also be narrow when the session query fails.
-			// Report that partial result, but keep a valid 40 until a full 41
-			// can replace it. Today's bootstrap retains any valid full view.
+			// Report that partial result, but keep a valid publication of a
+			// retained predecessor schema until a full one can replace it.
+			// Today's bootstrap retains any valid full view.
 			previous, state, readErr := s.readServingSnapshot(ctx, &after)
 			if err := ctx.Err(); err != nil {
 				return ServingSnapshot{}, err
@@ -325,8 +329,7 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 			case servingMissing, servingRejected:
 				// No valid publication to protect.
 			case servingVerified:
-				upgrade := after.CoreSchema == store.AntigravityProofSchemaVersion &&
-					previous.Header.Generation.CoreSchema == store.AntigravitySchemaVersion
+				upgrade := previous.Header.Generation.CoreSchema != after.CoreSchema
 				if previous.Header.SessionPrepared && (todayOnly || upgrade) {
 					return prepared, nil
 				}
@@ -462,7 +465,7 @@ func (s Service) readServingSnapshot(ctx context.Context, expected *store.Servin
 	header := snapshot.Header
 	old := header.Generation
 	if header.FormatVersion != servingFormatVersion || header.WireVersion != ServingWireVersion || header.ProjectionVersion != servingProjectionVersion || header.PublicationID == "" ||
-		old.StateIdentity != identity.StateIdentity || old.CoreEpoch != identity.CoreEpoch || old.SessionEpoch != identity.SessionEpoch || !compatibleServingCoreSchema(old.CoreSchema, identity.CoreSchema) || old.SessionSchema != identity.SessionSchema ||
+		old.StateIdentity != identity.StateIdentity || old.CoreEpoch != identity.CoreEpoch || old.SessionEpoch != identity.SessionEpoch || !compatibleServingGeneration(old, identity) ||
 		snapshot.Payload.SchemaVersion != 1 || snapshot.Payload.Command != "desktop.snapshot" || snapshot.Payload.Data.WireVersion != WireVersion || snapshot.Payload.Data.GeneratedAt != header.GeneratedAt {
 		return ServingSnapshot{}, servingRejected, ErrServingInvalid
 	}

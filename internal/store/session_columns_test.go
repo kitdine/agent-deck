@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/kitdine/agent-deck/internal/store/storetest"
 )
 
 // oldSessionIndex writes an index without the named columns.
@@ -17,7 +19,7 @@ func oldSessionIndex(t *testing.T, columns ...string) string {
 		t.Fatal(err)
 	}
 	defer index.Close()
-	ownershipExec(t, index.DB, "ALTER TABLE session_sources DROP COLUMN antigravity_proof")
+	ownershipExec(t, index.DB, storetest.SessionStorage1+"ALTER TABLE session_sources DROP COLUMN antigravity_proof")
 	for _, column := range columns {
 		if _, err := index.DB.Exec(`ALTER TABLE session_metadata DROP COLUMN ` + column); err != nil {
 			t.Fatal(err)

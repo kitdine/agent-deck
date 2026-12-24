@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -56,6 +57,8 @@ const (
 	OTelNormalized    Stage = "otel.normalized"
 	OTelSend          Stage = "otel.send"
 
+	PublicationAttempt Stage = "publication.attempt"
+
 	// Usage sub-stages locate the P09 critical path; nested spans overlap.
 	UsageSource          Stage = "usage.source"
 	UsagePrepare         Stage = "usage.prepare"
@@ -77,7 +80,7 @@ const (
 
 var goStages = map[Stage]bool{
 	JobStart: true, IngestRead: true, IngestReduce: true, IngestWrite: true,
-	ProjectionDone: true, PublicationCommit: true, SourceWritten: true,
+	ProjectionDone: true, PublicationAttempt: true, PublicationCommit: true, SourceWritten: true,
 	ScanBegin: true, ScanEnd: true, ResourceLifetime: true, OTelAck: true, OTelNormalized: true, OTelSend: true,
 	UsageSource: true, UsagePrepare: true, UsagePublicationWait: true, UsagePublication: true,
 	UsageSessionRebuild: true, UsageCommit: true, UsageOrphanScan: true, UsageOrphanCleanup: true,
@@ -112,11 +115,13 @@ type record struct {
 }
 
 type recorder struct {
-	mu      sync.Mutex
-	file    *os.File
-	w       *bufio.Writer
-	invalid int64
-	closed  bool
+	mu           sync.Mutex
+	file         *os.File
+	w            *bufio.Writer
+	invalid      int64
+	transactions int64
+	rollbacks    int64
+	closed       bool
 }
 
 var active atomic.Pointer[recorder]
@@ -196,6 +201,31 @@ func Tx(domain, label string) func(err error) {
 	}
 }
 
+// MeasureTransactions samples driver transaction markers completed on the
+// current process trace. The returned function reports the delta since this
+// call, including rollback markers, or nil when recording was disabled.
+// Use it around a scan in its dedicated process to avoid unrelated writes.
+func MeasureTransactions() func() []Count {
+	rec := active.Load()
+	if rec == nil {
+		return func() []Count { return nil }
+	}
+	before, rolledBackBefore := rec.transactionCounts()
+	return func() []Count {
+		after, rolledBackAfter := rec.transactionCounts()
+		return []Count{
+			{Key: "transactions", Value: after - before},
+			{Key: "transaction_rollbacks", Value: rolledBackAfter - rolledBackBefore},
+		}
+	}
+}
+
+func (r *recorder) transactionCounts() (int64, int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.transactions, r.rollbacks
+}
+
 // Close writes the process lifetime resources and flushes the trace file.
 // Go processes report getrusage(RUSAGE_SELF) only; phys_footprint is App-only.
 func Close() error {
@@ -244,6 +274,14 @@ func (r *recorder) write(stage string, valid bool, t int64, dur *int64, counts [
 		// A rejected marker makes the trace tool-invalid instead of leaking text.
 		r.invalid++
 		return
+	}
+	// The session reread markers time work nested inside a driver transaction.
+	if strings.HasPrefix(stage, "tx.core.") ||
+		(strings.HasPrefix(stage, "tx.session.") && !strings.HasPrefix(stage, "tx.session.reread_")) {
+		r.transactions++
+		if code == "rollback" {
+			r.rollbacks++
+		}
 	}
 	_ = json.NewEncoder(r.w).Encode(record{Stage: stage, T: t, Dur: dur, N: n, Err: code})
 }

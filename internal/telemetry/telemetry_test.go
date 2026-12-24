@@ -3,6 +3,7 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -102,6 +103,9 @@ func TestDecodeClassifiesInvalidCountsWithoutMetering(t *testing.T) {
 		{"reasoning exceeds output", []attr{i("reasoning_token_count", "3")}, "4", "2", "reasoning_exceeds_output"},
 		{"total disagrees", []attr{i("total_token_count", "7")}, "4", "2", "total_disagrees_with_components"},
 		{"total agrees", []attr{i("total_token_count", "6")}, "4", "2", ""},
+		{"legacy total disagrees", []attr{i("tool_token_count", "7")}, "4", "2", "total_disagrees_with_components"},
+		{"legacy total invalid", []attr{i("tool_token_count", "-1")}, "4", "2", "count_negative"},
+		{"canonical total takes priority", []attr{i("tool_token_count", "7"), i("total_token_count", "6")}, "4", "2", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fields := []attr{s("event.name", "codex.sse_event"), s("event.kind", "response.completed"), i("input_token_count", test.input), i("output_token_count", test.output)}
@@ -553,4 +557,44 @@ func freePort(t *testing.T) int {
 	}
 	defer listener.Close()
 	return listener.Addr().(*net.TCPAddr).Port
+}
+
+func TestDecodeCodexCompletionTotalPreservesLegacyDeliveryKey(t *testing.T) {
+	ctx := t.Context()
+	resource := []attr{s("service.name", "codex_exec"), s("service.version", "0.175.0")}
+	fields := completed("conversation", "4", "2")
+	before, err := Decode([]byte(exportBody(resource, fields)))
+	if err != nil || len(before) != 1 || before[0].TotalTokens != nil {
+		t.Fatalf("legacy normalized observation: %+v %v", before, err)
+	}
+	after, err := Decode([]byte(exportBody(resource, append(fields, i("tool_token_count", "6")))))
+	if err != nil || len(after) != 1 || after[0].TotalTokens == nil || *after[0].TotalTokens != 6 || after[0].Invalid != "" {
+		t.Fatalf("decoded producer alias: %+v %v", after, err)
+	}
+	raw, err := json.Marshal(after[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replay Record
+	if err := json.Unmarshal(raw, &replay); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := replay.Key(), before[0].Key(); got != want {
+		t.Fatalf("journal round trip changed delivery identity: %s != %s", got, want)
+	}
+	database, _ := openStore(t)
+	if result, err := Import(ctx, database, before, receivedAt); err != nil || result.Inserted != 1 {
+		t.Fatalf("seed delivery: %+v %v", result, err)
+	}
+	if result, err := Import(ctx, database, []Record{replay}, receivedAt.Add(time.Second)); err != nil ||
+		result.Duplicate != 1 || result.Inserted != 0 || result.Conflict != 0 {
+		t.Fatalf("alias replay was treated as another observation: %+v %v", result, err)
+	}
+	// A differently observed record is not an exact replay, but a total
+	// missing from older normalization cannot prove that it conflicts.
+	replay.ObservedAt = "2026-12-20T12:00:00Z"
+	if result, err := Import(ctx, database, []Record{replay}, receivedAt.Add(2*time.Second)); err != nil ||
+		result.Inserted != 1 || result.Conflict != 0 {
+		t.Fatalf("an omitted legacy total created a false conflict: %+v %v", result, err)
+	}
 }

@@ -241,7 +241,13 @@ func TestRolloutLongRecordAndDecodedBudget(t *testing.T) {
 	if err != nil || parsed != 1 || capture.Cursor != int64(len(body)) {
 		t.Fatalf("single long record did not import: parsed=%d capture=%d error=%v", parsed, capture.Cursor, err)
 	}
-	if _, err := readRollout(context.Background(), source, open, 0, nil, nil, nil, 64<<10); !errors.Is(err, ErrDecodedRolloutLimit) {
+	const decodedLimit = 64 << 10
+	var metrics Metrics
+	if _, err := readRollout(context.Background(), source, open, 0, nil, nil, nil, decodedLimit, &metrics); !errors.Is(err, ErrDecodedRolloutLimit) {
 		t.Fatalf("valid frame bypassed decoded stream budget: %v", err)
 	}
+	// The decoder read one more byte to decide whether the limit was exceeded.
+	assertIngestCounts(t, &metrics, map[string]int64{
+		"decompressed_bytes": decodedLimit + 1, "plain_read_bytes": 0, "verification_read_bytes": 0,
+	})
 }
