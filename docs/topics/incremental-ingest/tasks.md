@@ -22,7 +22,7 @@ updated: 2026-12-19
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `scan-metrics` | [x] | [x] |
-| 2. `checkpoint-upgrade` | [ ] | [ ] |
+| 2. `checkpoint-upgrade` | [x] | [x] |
 | 3. `usage-plan` | [ ] | [ ] |
 | 4. `session-plan` | [ ] | [ ] |
 | 5. `change-set` | [ ] | [ ] |
