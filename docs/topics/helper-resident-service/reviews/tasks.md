@@ -223,3 +223,30 @@ Completion gate: VERIFIED
 #### 上轮发现处置
 
 Round 3 已 `PASS` 且无遗留开放发现；本次针对引入 Sparkle 2 的修订（文档矩阵、共享文件说明及任务 8、9、11）完整自洽，无新发现。
+
+## Round 5 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：10/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：分支 `t3/helper-resident-service-design`，HEAD `eee8a3343c84dd7d289779ac25ab0f16b75b3196`，`docs/topics/helper-resident-service/tasks.md` blob `564b1be7f917f6dd9e8c9700cec8a883dcf7b865`。
+- 起因。同步与 `quota-stability` 的共享文件写入顺序，只改任务 6 一行。此前各轮通过的其余内容未改。
+- 评审者与方法。执笔为 Claude `claude-opus-5-6`，`low`。评审为 OpenCode `openai/gpt-6.2-sol`，`low`，独立冷会话，与执笔不同 harness。只读核对差异、同文件其余排号或顺序说法，以及 Go 与 Swift 当前的核心版本号。
+- 核对结论。三个交接文件均存在。先由 `quota-stability` 任务 12 在现有锁上完成接线，再由本专题任务 6 调整权限和锁粒度，并保留对方的回归用例。改动符合主控裁定，本专题不占迁移号。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh helper-resident-service`、`git diff --check` 均退出 0。未运行产品测试。
+- 范围限制。评审时 `quota-stability` 的 `tasks.md` 仍写着相反顺序，由该专题任务 4 和 12 的本轮改动同步。同步前两份文档互相等待，任务 6 不得开工。
