@@ -136,10 +136,9 @@ struct PanelRow<Label: View>: View {
 	@ViewBuilder let label: Label
 
 	var body: some View {
-		let narrow = MenuBarGeometry.isNarrow
 		VStack(alignment: .leading, spacing: 5) {
-			HStack(alignment: .firstTextBaseline, spacing: narrow ? 5 : 8) {
-				HStack(alignment: .firstTextBaseline, spacing: narrow ? 4 : 6) {
+			HStack(alignment: .firstTextBaseline, spacing: 8) {
+				HStack(alignment: .firstTextBaseline, spacing: 6) {
 					if let dot {
 						Circle().fill(dot).frame(width: 7, height: 7)
 							.alignmentGuide(.firstTextBaseline) { $0[.bottom] + 1 }
@@ -294,15 +293,9 @@ struct StatGrid: View {
 	var fixedWidthChip: StatChip.ID? = nil
 
 	var body: some View {
-		let dense = chips.count > 3 && MenuBarGeometry.isNarrow
-		let rows = dense ? stride(from: 0, to: chips.count, by: 2).map { Array(chips[$0 ..< min($0 + 2, chips.count)]) } : [chips]
-		VStack(spacing: 6) {
-			ForEach(rows, id: \.first?.id) { row in
-				HStack(spacing: 6) {
-					ForEach(row) { chip in
-						tile(chip).fixedSize(horizontal: chip.id == fixedWidthChip, vertical: false)
-					}
-				}
+		HStack(spacing: 6) {
+			ForEach(chips) { chip in
+				tile(chip).fixedSize(horizontal: chip.id == fixedWidthChip, vertical: false)
 			}
 		}
 	}

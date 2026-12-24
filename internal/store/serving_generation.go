@@ -112,6 +112,22 @@ func installServingRevisionTriggers(ctx context.Context, tx *sql.Tx, tables []st
 // unknown.
 const servingIdentityBudget = 200 * time.Millisecond
 
+type servingIdentityBudgetKey struct{}
+
+// WithServingIdentityBudget overrides the startup identity budget for reads
+// within ctx. Tests use it to exercise real reads independently of host load.
+// A caller's earlier deadline still takes precedence.
+func WithServingIdentityBudget(ctx context.Context, budget time.Duration) context.Context {
+	return context.WithValue(ctx, servingIdentityBudgetKey{}, budget)
+}
+
+func servingIdentityReadBudget(ctx context.Context) time.Duration {
+	if budget, ok := ctx.Value(servingIdentityBudgetKey{}).(time.Duration); ok {
+		return budget
+	}
+	return servingIdentityBudget
+}
+
 // ServingGenerationReader borrows process-owned read-only pools for the two
 // identity observations. Generation values are never cached. The reader itself
 // is request-local, not shared concurrently, and owns one deadline fixed when
@@ -125,9 +141,9 @@ type ServingGenerationReader struct {
 	releaseCore, releaseSessions func() error
 }
 
-// OpenServingGenerationReader opens a reader under servingIdentityBudget.
+// OpenServingGenerationReader opens a reader under the startup identity budget.
 func OpenServingGenerationReader(ctx context.Context, stateRoot string) (*ServingGenerationReader, error) {
-	return openServingGenerationReader(ctx, stateRoot, servingIdentityBudget)
+	return openServingGenerationReader(ctx, stateRoot, servingIdentityReadBudget(ctx))
 }
 
 // budget never extends the caller's deadline or outlives its cancellation.
@@ -217,9 +233,9 @@ func (r *ServingGenerationReader) Read() (ServingGeneration, error) {
 }
 
 // ReadServingGeneration never creates, migrates, scans, or takes a writer lock.
-// It is the identity check, bounded by servingIdentityBudget.
+// It is the identity check, bounded by the startup identity budget.
 func ReadServingGeneration(ctx context.Context, stateRoot string) (ServingGeneration, error) {
-	return readServingGeneration(ctx, stateRoot, servingIdentityBudget)
+	return readServingGeneration(ctx, stateRoot, servingIdentityReadBudget(ctx))
 }
 
 // VerifyServingGenerationBudget bounds one VerifyServingGeneration call: the

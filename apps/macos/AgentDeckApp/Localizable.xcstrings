@@ -3179,22 +3179,6 @@
       }
     }
   },
-  "Unavailable · app is older": {
-    "localizations": {
-      "en": {
-        "stringUnit": {
-          "state": "translated",
-          "value": "Unavailable · app is older"
-        }
-      },
-      "zh-Hans": {
-        "stringUnit": {
-          "state": "translated",
-          "value": "不可用 · 应用版本过旧"
-        }
-      }
-    }
-  },
   "Switching is unavailable while AgentDeck is older than its database": {
     "localizations": {
       "en": {
@@ -4927,22 +4911,6 @@
         }
       }
     },
-    "Providers": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Providers"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "服务商"
-          }
-        }
-      }
-    },
     "Quit AgentDeck": {
       "localizations": {
         "en": {
@@ -5427,22 +5395,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "切换失败 · %@"
-          }
-        }
-      }
-    },
-    "Switch in progress": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch in progress"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在切换"
           }
         }
       }

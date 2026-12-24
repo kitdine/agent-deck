@@ -401,6 +401,16 @@ extension DesktopCopyTests {
 		]
 	}
 
+	func testPickerUnavailableCopySurvivesRemovalOfProviderSummary() throws {
+		for (language, expected) in [("en", "Provider unavailable"), ("zh-Hans", "服务商不可用")] {
+			let localized = try bundle(language)
+			XCTAssertEqual(localized.localizedString(forKey: DesktopCopy.pickerProviderUnavailable, value: nil, table: nil), expected)
+			for key in ["Providers", "Unavailable · app is older", "Switch in progress"] {
+				XCTAssertEqual(localized.localizedString(forKey: key, value: "missing", table: nil), "missing")
+			}
+		}
+	}
+
 	func testEnglishCountCopyHasASingularFormAndChineseReadsTheSame() throws {
 		let english = try bundle("en")
 		let chinese = try bundle("zh-Hans")
@@ -423,10 +433,9 @@ extension DesktopCopyTests {
 		let lines = try sources.flatMap { file in
 			try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map { (file.lastPathComponent, String($0)) }
 		}
-		// A column heading over a number, and a choice only offered between two or more.
+		// A column heading over a number.
 		let exempt = [
 			("MenuBarViewModel.swift", "label: t(DesktopCopy.heroCalls)"),
-			("MenuBarViewModel.swift", "t(DesktopCopy.switchChooseTarget, Int64(choices.count))"),
 		]
 		for copy in Self.countCopy {
 			let plural = try NSRegularExpression(pattern: "DesktopCopy\\.\(copy.name)s?(?![A-Za-z])")

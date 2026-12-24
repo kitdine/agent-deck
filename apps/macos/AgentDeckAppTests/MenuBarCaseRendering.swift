@@ -45,7 +45,7 @@ struct MenuBarCase {
 		self.item = item
 		id = item.id
 		frame = item.frame
-		width = item.q["width"] == "280" ? 280 : 420
+		width = MenuBarGeometry.width
 		let root = try JSONSerialization.jsonObject(with: data) as! [String: Any]
 		var wire = root["envelope"] as! [String: Any]
 		// A whole-panel picture leaves the rhythm out, as the prototype's does.
@@ -85,7 +85,6 @@ struct MenuBarCase {
 	private static func stamp(_ seconds: Double) -> String { Date(timeIntervalSince1970: seconds).formatted(.iso8601) }
 
 	func applyEnvironment() {
-		setenv("AGENTDECK_TEST_WIDTH", String(Int(width)), 1)
 		setenv("AGENTDECK_TEST_LOCALE", item.q["lang"] == "en" ? "en" : "zh-Hans", 1)
 		setenv("AGENTDECK_TEST_APPEARANCE", item.q["theme"] == "light" ? "light" : "dark", 1)
 	}
@@ -414,7 +413,7 @@ struct MenuBarCase {
 			return frame == "menubar" ? menuBarItem(model, over: panel, dark: scheme == .dark) : panel
 		}
 		let trigger = anchor.convert(anchor.bounds, to: hosting)
-		let side: CreditsPlacement.Side = item.q["anchor"] == "right" ? .left : item.q["anchor"] == "left" ? .right : width == 280 ? .over : .right
+		let side: CreditsPlacement.Side = item.q["anchor"] == "right" ? .left : .right
 		func view(_ arrow: CGFloat) -> some View {
 			CreditsFlyoutView(client: client.client, credits: credits, now: model.currentDate, side: side,
 				width: CreditsPlacement.width(side, panel: width), arrow: arrow).environment(\.colorScheme, scheme)

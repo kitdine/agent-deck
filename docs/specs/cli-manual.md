@@ -139,7 +139,7 @@ Claude。`provider add|update`、`credential add|update` 的 `--clients` 任一�
 `shell env antigravity` 以及 `usage hook` 的 `antigravity` 都返回各入口现有的
 `invalid_argument` 文案并退出 `2`，拒绝发生在配置、凭据或进程副作用之前。
 `provider status [name]` 保持两端矩阵。AgentDeck 不为 Antigravity 创建 provider
-选择、运行绑定或推断的 provider 行，菜单栏 Provider 页脚与切换也只覆盖两端。
+选择、运行绑定或推断的 provider 行。菜单栏顶栏的 Provider 切换只覆盖 Codex 和 Claude。
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
@@ -1594,12 +1594,14 @@ provider 切换和配额/提醒设置。
   扫描、只刷新额度和重开面板不会改变本轮提示。退出后不会补显旧数。会话单独失败且进程退出与终态一致时，
   有效用量提示仍可显示，保留失败说明和重试。有可展示的快照时沿用它自己的日期，
   没有数据的首次失败不生成日期。参见[菜单栏中英文标本](../../prototype/README.md#菜单栏本轮用量汇总)。
-- **菜单栏表面**：quota、usage、breakdown、attribution、sessions 五个面板，加上
-  不受筛选的 rhythm 区块、承载刷新、Widget 发布、schema 与 health 详情的通知条，
-  以及 provider 页脚。成功数据时间、完整刷新尝试与 Widget 发布状态相互独立：
+- **菜单栏表面**：弹窗宽度固定为 420 点。quota、usage、breakdown、attribution、
+  sessions 五个面板，加上不受筛选的 rhythm 区块。通知条显示刷新、Widget 发布和 schema
+  等提示，部分提示可打开「运行状况」详情。页脚仅有右下角的「运行状况」入口。
+  成功数据时间、完整刷新尝试与 Widget 发布状态相互独立：
   running/失败保留已有数据，Widget 发布失败不会把当前菜单栏数据标为 stale 或 badge。
-  client（All、Codex、Claude、Antigravity）与 period 两个筛选器统辖适用的数据面板，
-  provider 页脚仍只有两端。三个 work-signal 模块读取所选
+  client（All、Codex、Claude、Antigravity）与 period 两个筛选器统辖适用的数据面板。
+  顶栏的 Provider 按钮在同一弹窗内打开切换页，可查看 Codex 和 Claude 当前使用的
+  provider 与连接方式。三个 work-signal 模块读取所选
   Client x Period item，渲染 captured summary cards 与 Activity、Workflow、Tooling
   details；每族只有在自身 unavailable 时保留 `Not captured yet`，可读但无该族数据的
   scope 使用 empty 或 `—`，不隐藏同 scope 已捕获的 sibling families。

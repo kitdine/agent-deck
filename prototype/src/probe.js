@@ -285,8 +285,7 @@ export function runProbe() {
     // 健康提示：在内容区顶部，点进去是二级页面而不是就地展开
     const healthState = (name) => click($(`[data-stage-axis="health"] button[data-value="${name}"]`));
     check("只有警告时不出提示条，页脚图标带小点", !$(".notice") && !!$(".health-entry.has-warn i"));
-    // 页脚外面还有一层随扫描状态切换的 div，`.popover > footer` 匹配不到任何元素。
-    check("footer 只剩服务商一行", $$(".popover footer > *").length === 1);
+    check("页脚仅保留健康入口", !!$(".popover .health-footer > button.health-entry:only-child"));
     check("更新时间在右上角", !!$(".header-right .freshness"));
     click($(".health-entry"));
     await wait(60);
@@ -328,7 +327,7 @@ export function runProbe() {
     click(notice);
     await wait(60);
     check("健康详情是二级页面", !!$(".detail-head"));
-    check("健康详情不挤占 footer", !!$(".popover footer") && !$(".popover footer .notices"));
+    check("健康详情不挤占 footer", !!$(".popover .health-footer") && !$(".popover .health-footer .notices"));
     click($(".detail-head button"));
     await wait(60);
     check("能从健康详情返回", !$(".detail-head"));
@@ -635,21 +634,19 @@ export function runProbe() {
         card("claude")?.querySelector(".quota-identity-assoc")?.textContent === dict().quota.identity.associationUnconfirmed,
     );
 
-    click($('.stage-group button[data-value="280"]'));
-    await wait(80);
-    const narrowLabel = card("codex")?.querySelector(".quota-identity-label");
-    const narrowPill = card("codex")?.querySelector(".quota-plan");
+    const loginLabel = card("codex")?.querySelector(".quota-identity-label");
+    const planPill = card("codex")?.querySelector(".quota-plan");
     check(
-      "280 pt 时登录标签保持可见并进入 aria-label（F3）",
-      $(".popover")?.classList.contains("narrow") &&
-        !!narrowLabel &&
-        getComputedStyle(narrowLabel).clipPath === "none" &&
-        narrowLabel.getBoundingClientRect().width > 0 &&
+      "420 pt 时登录标签保持可见并进入 aria-label（F3）",
+      $(".popover")?.getBoundingClientRect().width === 420 &&
+        !!loginLabel &&
+        getComputedStyle(loginLabel).clipPath === "none" &&
+        loginLabel.getBoundingClientRect().width > 0 &&
         (card("codex")?.querySelector(".quota-identity")?.getAttribute("aria-label") ?? "").includes(dict().quota.identity.title),
     );
     check(
-      "280 pt 时 Pro 100 胶囊保持单行（F6）",
-      !!narrowPill && narrowPill.getBoundingClientRect().height <= 20,
+      "420 pt 时 Pro 100 胶囊保持单行（F6）",
+      !!planPill && planPill.getBoundingClientRect().height <= 20,
     );
 
     quotaVariant("longPlan");
@@ -658,21 +655,13 @@ export function runProbe() {
     const longCodexPill = longCodexCard?.querySelector(".quota-plan");
     const longClaudePlan = card("claude")?.querySelector(".quota-identity-plan");
     check(
-      "280 pt 下 64 字符安全套餐省略且不超出卡片（F1）",
+      "420 pt 下 64 字符安全套餐省略且不超出卡片（F1）",
       !!longCodexPill &&
         longCodexPill.scrollWidth > longCodexPill.clientWidth &&
         longCodexPill.getBoundingClientRect().right <= longCodexCard.getBoundingClientRect().right + 1 &&
         !!longClaudePlan &&
         longClaudePlan.scrollWidth > longClaudePlan.clientWidth &&
         longClaudePlan.getBoundingClientRect().right <= card("claude").getBoundingClientRect().right + 1,
-    );
-
-    click($('.stage-group button[data-value="420"]'));
-    await wait(80);
-    check(
-      "420 pt 下 64 字符安全套餐同样不超出卡片（F1）",
-      (card("codex")?.querySelector(".quota-plan")?.getBoundingClientRect().right ?? 0) <=
-        (card("codex")?.getBoundingClientRect().right ?? 0) + 1,
     );
 
     quotaVariant("identityConfirmed");
