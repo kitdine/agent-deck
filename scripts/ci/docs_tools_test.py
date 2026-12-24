@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import functools
 import importlib.util
 import json
@@ -2368,8 +2369,17 @@ class CIWorkflowPathTest(unittest.TestCase):
             (ci['go_checks'], {
                 'Go tests': 'GOCACHE="$(go env GOCACHE)" make test',
                 'Go vet': 'GOCACHE="$(go env GOCACHE)" make vet',
-                'Check ownership package entrypoint inventory':
-                    "GOCACHE=\"$(go env GOCACHE)\" scripts/run-go-test.sh -tags agentdeck_acceptance -run '^TestOwnershipPackageEntrypointInventory$' ./cmd/agentdeck",
+                'Check ownership package entrypoint inventory': '\n'.join((
+                    'log="$(mktemp)"',
+                    "trap 'rm -f \"$log\"' EXIT",
+                    'GOCACHE="$(go env GOCACHE)" AGENTDECK_GO_TEST_LOG="$log" \\',
+                    "  scripts/run-go-test.sh -tags agentdeck_acceptance -run '^TestOwnershipPackageEntrypointInventory$' ./cmd/agentdeck",
+                    "if ! grep -Eq -- '^--- PASS: TestOwnershipPackageEntrypointInventory \\([^)]+\\)$' \"$log\"; then",
+                    '  echo "expected TestOwnershipPackageEntrypointInventory to run and pass" >&2',
+                    '  cat "$log" >&2',
+                    '  exit 1',
+                    'fi',
+                )),
                 'Run native macOS race tests': 'GOCACHE="$(go env GOCACHE)" python3 scripts/ci/go_race_packages.py mac',
             }),
             (ci['desktop'], {
@@ -2435,6 +2445,137 @@ class CIWorkflowPathTest(unittest.TestCase):
             self.assertNotIn('if', named_step(ci['go_checks'], step))
         self.assertNotIn('if', named_step(shared['inventory'], 'List and partition race tests'))
         self.assertNotIn('if', named_step(shared['tests'], 'Run and reconcile race shard'))
+
+    def _run_ownership_inventory_step(self, fake_go_output, *, fake_go_status=0):
+        settings = workflow_run_settings('go_checks', 'Check ownership package entrypoint inventory')
+        with tempfile.TemporaryDirectory() as temp:
+            temp_path = Path(temp)
+            workspace = temp_path / 'workspace'
+            (workspace / 'scripts').mkdir(parents=True)
+            shutil.copy2(ROOT / 'scripts/run-go-test.sh', workspace / 'scripts/run-go-test.sh')
+            bin_dir = temp_path / 'bin'
+            bin_dir.mkdir()
+            args_file = temp_path / 'go-args.txt'
+            cache_dir = temp_path / 'gocache'
+            fake_go = bin_dir / 'go'
+            fake_go.write_text(
+                '#!/bin/sh\n'
+                'if [ "$1" = "env" ] && [ "$2" = "GOCACHE" ]; then\n'
+                '  printf \'%s\\n\' "$FAKE_GOCACHE"\n'
+                '  exit 0\n'
+                'fi\n'
+                'printf \'GOCACHE=%s\\nARGS=%s\\n\' "${GOCACHE:-}" "$*" > "$FAKE_GO_ARGS_FILE"\n'
+                'printf \'%s\' "$FAKE_GO_OUTPUT"\n'
+                'exit "${FAKE_GO_STATUS:-0}"\n'
+            )
+            fake_go.chmod(0o755)
+            path_env = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+            result = run_workflow_script(
+                settings,
+                workspace=workspace,
+                runner_env={
+                    'PATH': path_env,
+                    'FAKE_GOCACHE': str(cache_dir),
+                    'FAKE_GO_ARGS_FILE': str(args_file),
+                    'FAKE_GO_OUTPUT': fake_go_output,
+                    'FAKE_GO_STATUS': str(fake_go_status),
+                },
+            )
+            recorded = args_file.read_text() if args_file.exists() else ''
+            return result, recorded, str(cache_dir)
+
+    def _assert_ownership_inventory_step_rejects_zero_tests(self):
+        result, _, _ = self._run_ownership_inventory_step(
+            'testing: warning: no tests to run\n'
+            'PASS\n'
+            'ok  \tgithub.com/kitdine/agent-deck/cmd/agentdeck\t0.012s\n',
+            fake_go_status=0,
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('expected TestOwnershipPackageEntrypointInventory to run and pass', result.stderr)
+        self.assertIn('testing: warning: no tests to run', result.stderr)
+
+    def test_ownership_inventory_step_requires_target_test_to_run_and_pass(self):
+        result, recorded, cache_dir = self._run_ownership_inventory_step(
+            '=== RUN   TestOwnershipPackageEntrypointInventory\n'
+            '--- PASS: TestOwnershipPackageEntrypointInventory (0.01s)\n'
+            'PASS\n'
+            'ok  \tgithub.com/kitdine/agent-deck/cmd/agentdeck\t0.012s\n',
+            fake_go_status=0,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f'GOCACHE={cache_dir}\n', recorded)
+        self.assertIn(
+            'ARGS=test -mod=vendor -count=1 -v -tags agentdeck_acceptance '
+            '-run ^TestOwnershipPackageEntrypointInventory$ ./cmd/agentdeck\n',
+            recorded,
+        )
+
+        self._assert_ownership_inventory_step_rejects_zero_tests()
+
+        for case, output, status in (
+            (
+                'skipped_test',
+                '=== RUN   TestOwnershipPackageEntrypointInventory\n'
+                '--- SKIP: TestOwnershipPackageEntrypointInventory (0.00s)\n'
+                'PASS\n'
+                'ok  \tgithub.com/kitdine/agent-deck/cmd/agentdeck\t0.012s\n',
+                0,
+            ),
+            (
+                'prefix_match_other_test',
+                '=== RUN   TestOwnershipPackageEntrypointInventoryOther\n'
+                '--- PASS: TestOwnershipPackageEntrypointInventoryOther (0.01s)\n'
+                'PASS\n'
+                'ok  \tgithub.com/kitdine/agent-deck/cmd/agentdeck\t0.012s\n',
+                0,
+            ),
+            (
+                'indented_log_line',
+                '    ownership_packages_acceptance_test.go:1: --- PASS: TestOwnershipPackageEntrypointInventory (0.01s)\n'
+                'PASS\n'
+                'ok  \tgithub.com/kitdine/agent-deck/cmd/agentdeck\t0.012s\n',
+                0,
+            ),
+            (
+                'failing_test',
+                '=== RUN   TestOwnershipPackageEntrypointInventory\n'
+                '--- FAIL: TestOwnershipPackageEntrypointInventory (0.01s)\n'
+                'FAIL\n'
+                'FAIL\tgithub.com/kitdine/agent-deck/cmd/agentdeck\t0.012s\n',
+                1,
+            ),
+        ):
+            with self.subTest(case=case):
+                bad_result, _, _ = self._run_ownership_inventory_step(output, fake_go_status=status)
+                self.assertNotEqual(bad_result.returncode, 0, bad_result.stdout + bad_result.stderr)
+
+        # Mutation: stripping the PASS-line guard back to the bare run-go-test.sh
+        # invocation must break both the workflow command lock and the zero-test check.
+        real_parsed_workflow = parsed_workflow
+        mutated_ci = copy.deepcopy(real_parsed_workflow('ci.yml'))
+        named_step(
+            mutated_ci['jobs']['go_checks'],
+            'Check ownership package entrypoint inventory',
+        )['run'] = (
+            'GOCACHE="$(go env GOCACHE)" scripts/run-go-test.sh '
+            "-tags agentdeck_acceptance -run '^TestOwnershipPackageEntrypointInventory$' ./cmd/agentdeck"
+        )
+
+        def patched_parsed_workflow(filename='ci.yml'):
+            return mutated_ci if filename == 'ci.yml' else real_parsed_workflow(filename)
+
+        with mock.patch(__name__ + '.parsed_workflow', side_effect=patched_parsed_workflow):
+            mutated_result = unittest.TestResult()
+            type(self)('test_product_jobs_and_steps_cannot_mask_failures').run(mutated_result)
+            self.assertFalse(mutated_result.wasSuccessful())
+            self.assertEqual(mutated_result.errors, [])
+            self.assertTrue(
+                any('Check ownership package entrypoint inventory' in str(case) for case, _ in mutated_result.failures),
+                mutated_result.failures,
+            )
+            with self.assertRaises(AssertionError):
+                self._assert_ownership_inventory_step_rejects_zero_tests()
 
     def test_verify_accepts_both_skipped_product_jobs_only_after_successful_reuse(self):
         needs = {
