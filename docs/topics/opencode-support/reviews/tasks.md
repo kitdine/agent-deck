@@ -532,3 +532,31 @@ Completion gate: VERIFIED
 - `OCS-R10-F2` CLOSED。任务 3 已移除对 T2 协议/收据升版、升级排空及旧收据失败语义的额外依赖，剩余依赖与 T2 已提交设计 `ab51289b` 完全匹配。
 - `OCS-R10-F3` CLOSED。经通读 `docs/specs/cli-design.md` 与 `docs/specs/cli-manual.md` 全部受影响位置，上轮指出的 `WidgetClient` 枚举（`cli-design.md:3496-3499`）、FSEvents 监视来源（`cli-design.md:3342-3351`）、`usage scan` 与读取根/改道规则（`cli-manual.md:521-541`）及菜单栏共用客户端筛选（`cli-design.md:3329-3330,3352-3362`、`cli-manual.md:1589-1593`）均已落实到任务 6、7、8、9 的文档同步清单与检查点，任务 10 明确了串行整合与复核；额度卡片、额度 intents 与 12 项会话批名单保持不变，未见其他遗漏。
 - `OCS-R1-F1` 至 `OCS-R1-F4`、`OCS-R1-F6`、`OCS-R2-F1` 至 `OCS-R2-F6`、`OCS-R3-F1` 至 `OCS-R3-F3`、`OCS-R4-F1`、`OCS-R5-F1`、`OCS-R6-F1`、`OCS-R7-F1` 至 `OCS-R7-F3`、`OCS-R8-F1`、`OCS-R9-F1` 至 `OCS-R9-F3` 保持关闭，未见回退。文件监视接线（L2 分类与 L3 真实 FSEvents 验收）、四态查询消费及共有限制 1–5 对照验收均保留，未恢复已撤下的专属冷读修补、独立排写或重载机制。
+
+## Round 12 — 2026-12-24
+
+### 📋 文档复评
+
+📊 综合评分：9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+本文档随 2026-12-23 的两项用户决定（可读的新库自动计入并去重；大库改成分段读取）一起修订，与另外五份文档作为一个整体经八次评审后通过。修订起因、每次评审的结论与发现、主控裁定和十条残余限制写在[架构记录](architecture.md)的 Round 12，这里不重复。
+
+本文档的改动：任务 3 按新准入规则收口；新增任务 3a `segmented-capture`；任务 6 改为核对交给任务 10 的条款稿；任务 7 只管 Go 编码与公开金标，任务 9 独占 Swift 与 Widget 解码、App 模型和 Health 提示判断，任务 8 验收菜单栏呈现；任务 8 的断言引用 `DesktopCopy.healthAttention` 的本地化文本。评审之后主控只改了本文档开头的状态说明，没有改任何任务条文。
+
+- **评审者与方法** 末轮评审者为 T3 Code 中的 Claude Opus 5.6（high）冷会话，与执笔的 Codex gpt-6.2-sol 分属不同 harness，只读。
+- **Reviewed state** 分支 `t3/opencode-usage-design`，HEAD `66e5294c680e0ad37beab2cc68db603e9bcb1e17` 上的未提交文档修订。六份文档的 Git blob：`requirements.md` `b2074c6c8602f4e9ff45d87f020739e5e09a1475`、`architecture.md` `29c98a2606090664bbb53f503646f7f9ae418205`、`ux/cli.md` `2a0bcad5903f24e74879db292edbd59d448b9612`、`ux/menubar.md` `4a0785435594af5c299892060569972895b7cf59`、`ux/widget.md` `366ad541de8f0151d11465648f66793049489ba9`、`tasks.md` `faac8c71860baac7e81a411bf0337062c3236e30`。六份合并的补丁指纹（`git diff HEAD -- docs/topics/opencode-support` 的 `git hash-object`）为 `a8db42652d368514c9846c9c7f72fb8052e12016`。
+- **未覆盖范围** 没有运行产品测试，没有渲染界面，没有打开真实的 OpenCode 数据库。

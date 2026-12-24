@@ -55,7 +55,7 @@ agentdeck usage reconcile --client opencode
 
 默认先走复用的扫描协调入口，再读本地发布代际；`--no-scan` 仅读旧代际的数据，
 不打开 OpenCode SQLite。顶部依次标明范围、来源状态、数据时间；
-跨谱系项目或会话重号时显示可辨短标，JSON 返回完整限定号；歧义裸号按参数错误提示改用限定号。
+项目与会话按原生 ID 显示，JSON 返回完整限定号；歧义裸号按参数错误提示改用限定号。
 随后为分组、五列、
 覆盖与分页。少读、等待、失败的原因不显示文件路径。成功只读空库与无匹配项不是错误，
 单次命令部分成功沿用现行 envelope 的 `partial`/`warnings`，没有可读的 AgentDeck
@@ -76,8 +76,8 @@ agentdeck usage reconcile --client opencode
 230 个已记账 Token 包括留存的 39；两次有价调用共 115 Token，按合成响应映射及
 每百万 2,000 USD 计 ≈$0.23，另一次缺价。全部客户端显示 ≈$0.83，已知实付仍 $0.60。
 [时间](../../../specs/cli-design.md#L4548-L4563)按机器本地显示至秒并标时区；下列
-当前及缓存例分别对应 JSON `source.as_of` 的 `2026-08-18T14:01:00Z` 与
-`2026-12-19T14:00:00Z`，不改自动化输出的 UTC 时刻。
+当前例的 `reconciliation.as_of` 为 `2026-08-18T14:01:00Z`，代表最近核对；完整定稿可能早于这一时间。
+缓存例的 `last_snapshot.as_of` 为 `2026-12-19T14:00:00Z`。自动化输出保持 UTC。
 
 | 标本 | 核对 | Git blob |
 | --- | --- | --- |
@@ -86,7 +86,8 @@ agentdeck usage reconcile --client opencode
 
 ```text
 OpenCode usage — All history — Session
-Source: current  As of: 2026-08-18 07:01:00 America/Los_Angeles
+History coverage: complete · 2026-08-18 07:00:00 America/Los_Angeles
+Current reconciliation · Checked: 2026-08-18 07:01:00 America/Los_Angeles
 
 session-02 (Project Alpha · project-01)
 Token column        Database total   Attributed    Difference
@@ -104,7 +105,8 @@ Page 1 · 1 result
 
 ```text
 OpenCode usage — All history — Model
-Source: current  As of: 2026-08-18 07:01:00 America/Los_Angeles
+History coverage: complete · 2026-08-18 07:00:00 America/Los_Angeles
+Current reconciliation · Checked: 2026-08-18 07:01:00 America/Los_Angeles
 Attributed only
 provider-a/model-x  Input 40  Output 10  Reasoning 2  Cache read 24  Cache write 0
 provider-b/model-x  Input 60  Output 14  Reasoning 1  Cache read 40  Cache write 0
@@ -113,24 +115,96 @@ Page 1 · 2 results
 
 ```text
 OpenCode usage — Session
-Source: cached (last read incomplete)
-As of: 2026-12-19 06:00:00 America/Los_Angeles
-session-02 — Comparison: unknown
-Input: database total n/a
-  Attributed 100; difference n/a
-Coverage: 2 pending, 1 unattributed, 1 without a usage date
+History coverage: complete · 2026-12-20 06:00:00 America/Los_Angeles
+session-02 · Current reconciliation unavailable: session exceeds the read budget.
+Current input: database total n/a · attributed n/a · difference n/a · retained n/a
+Last complete reconciliation · 2026-12-19 06:00:00 America/Los_Angeles
+Cached input: database total 120 · attributed 100 · difference +20 · retained 25
 ```
 
 | 状态 | 用户可见行为 |
 | --- | --- |
 | 刷新中/等待 | 复用扫描协调的 stderr 进度。默认读取请求可取消；stdout 不先输出不完整 JSON。 |
-| 当前、真零、空页 | 当前成功代际显示 `Source: current`；真实 0 显示 `0`。当前库没有会话显示 `No OpenCode usage in this database.`；筛选/分页无匹配显示 `No matching rows on this page.` |
+| 当前、真零、空页 | 当前成功代际显示 `Current reconciliation` 与对应时间；真实 0 显示 `0`。当前库没有会话显示 `No OpenCode usage in this database.`；筛选/分页无匹配显示 `No matching rows on this page.` |
 | 当前、部分归属 | `Coverage: … pending, … unattributed, … without a usage date`；已知数仍可读；未知列用 `n/a`；差额方向与 `partial` 独立，负数显示 `-`、正数显示 `+`，不可比较不显示 0。 |
-| 完整清单确认删除 | 留存的历史会话仍可核查；`Source row not present` 表明当前库现已无此行，当前累计和差额 `n/a`，`Retained usage (separate)` 显示既有量；恢复并不产生新消费。 |
-| 旧结果 | `Source: cached (last read incomplete)`；标上旧时间和原因。`--no-scan` 如果前次成功且未尝试验证本次源，显示 `Source: cached (--no-scan)`。 |
+| 完整清单确认会话缺席 | `Source row not present`；当前 C/A 和差额均为 `n/a`。 `Retained usage (separate)` 显示确认缺席时、该观察点之前的全部已计历史。已定稿后删除和从未定稿即删除采用相同口径。旧定稿里的留存若另列，仍标旧、不冒充这次的留存。恢复不产生新消费。 |
+| 旧结果 | 当前数值均为 n/a；另列 `Last complete reconciliation`、旧时间及 `Cached …`。 `--no-scan` 的原因另标，不能把旧数值放进当前字段。 |
 | 未安装/无库，首次无缓存 | `OpenCode database not found.`，不提示登录，不把未安装画成零计量；若之前已登记则显示旧结果和来源缺失。 |
 | 未知格式、不可用，首次无缓存 | `OpenCode database format is not supported.` 或 `OpenCode usage unavailable.`，无数值；先前成功的用量可保留并带明确原因。 |
 | `--no-scan` 未有成功结果 | `No cached OpenCode usage. Run without --no-scan.`；明确未读取，不推断未安装。 |
+
+### 历史覆盖与当前对账
+
+综合命令仍显示历史覆盖。对账结果标题之后、首个会话行之前显示范围状态；单会话行在标识后显示自身原因。
+混合范围显示具体计数：例如现有 3 个会话，1 个可对账，1 个待对账，1 个超限。首行英文
+`Current reconciliation: 1 unavailable · 1 pending`，中文「当前对账：1 个不可用 · 1 个待处理」。
+三个会话按既有筛选和分组顺序保留，已完成行正常展示。项目行按列汇总已定稿、C 和 A 可比较的会话，显示
+这部分的小计与不可比较会话数；只有没有可比较成员的列为 null，真正确认的空范围才为 0。Provider、模型和
+日分组只累加可用的当前明细，对部分覆盖照常标缺口；不合计 C 或差额。单会话超限英文用
+`Current reconciliation unavailable: session exceeds the read budget.`，中文用「当前对账不可用：会话超出读取预算。」
+普通超时显示 `Current reconciliation timed out; retry scheduled.`／「本次当前对账超时，已安排重试。」。
+当前值和留存未知显示 n/a，缓存向量仅在“最后完整对账”分段显示。上方第三个标本与下方 JSON 为同一行的
+合成对照。混合范围标本的用量和历史金额按实际历史覆盖展示，不出现“没有用量”。
+
+项目行标本 CLI-OC-PROJECT-MIXED，三个会话中仅一个可比较：
+
+```text
+Project Alpha · Current reconciliation: 1 unavailable · 1 pending
+Input: database total 120 · attributed 100 · difference +20
+Coverage: partial · 1 comparable, 2 not comparable
+Comparable sessions checked through: 2026-08-18 07:01:00 America/Los_Angeles
+```
+
+中文「覆盖：部分 · 1 个可比较，2 个不可比较」。小计不含两条未定稿数据；JSON 的向量在有可比较成员的列
+仍然给值，项目行用 `comparable_sessions=1`、`not_comparable_sessions=2` 表达覆盖。
+`comparison` 继续输出原有方向枚举，不新增 partial 枚举。确认缺席不参与这些 C/A 小计，保留本次留存向量和 `retained_as_of`，例如未曾定稿的会话删掉时
+`C / A / difference = null`，已提交的 100 仍显示为本次留存 100。
+
+`source.as_of` 等于最后完整历史覆盖的 `history_coverage.as_of`。`reconciliation.as_of` 仅给当前成功核对的时间，
+头部复用时可以推进。会话的 `reconciliation.snapshot_as_of` 是生成 C/A 的源读视图时间，保持原值直到下一次定稿。
+范围展示参与可用合计的最早核对时间，不假设有单一快照时间。只有旧定稿时，旧向量和时间在本行的
+`last_snapshot`；确认缺席的新留存不放进旧快照。机器输出固定 UTC。
+
+```json
+{
+  "schema_version": 1,
+  "command": "usage reconcile",
+  "generated_at": "2026-12-20T14:01:00Z",
+  "partial": false,
+  "warnings": [],
+  "error": null,
+  "data": {
+    "source": {
+      "state": "current", "reason": null, "cached": false,
+      "as_of": "2026-12-20T14:00:00Z",
+      "history_coverage": {"state": "complete", "as_of": "2026-12-20T14:00:00Z"},
+      "reconciliation": {
+        "state": "unavailable", "reason": "session_view_limit", "as_of": null,
+        "snapshot_as_of": null, "pending_count": 0, "unavailable_count": 1
+      }
+    },
+    "group_by": "session",
+    "filters": {"client": "opencode"},
+    "page": 1, "limit": 20, "total_rows": 1,
+    "coverage": {"pending": 0, "unattributed": 0, "without_usage_date": 0},
+    "rows": [{
+      "session_id": "session-02",
+      "source_member_state": "present",
+      "reconciliation": {"state": "unavailable", "reason": "session_view_limit", "as_of": null, "snapshot_as_of": null},
+      "cumulative": null, "attributed": null, "difference": null, "retained": null, "retained_as_of": null,
+      "comparison": "unknown",
+      "last_snapshot": {
+        "as_of": "2026-12-19T14:00:00Z",
+        "cumulative": {"input": 120, "output": 19, "reasoning": 3, "cache_read": 64, "cache_write": 0},
+        "attributed": {"input": 100, "output": 24, "reasoning": 3, "cache_read": 64, "cache_write": 0},
+        "difference": {"input": 20, "output": -5, "reasoning": 0, "cache_read": 0, "cache_write": 0},
+        "retained": {"input": 25, "output": 4, "reasoning": 0, "cache_read": 10, "cache_write": 0},
+        "comparison": "mixed"
+      }
+    }]
+  }
+}
+```
 
 ## 可读性、输入与机器契约
 
@@ -143,7 +217,7 @@ Coverage: 2 pending, 1 unattributed, 1 without a usage date
   无装饰版使用 ASCII 分隔。`--quiet` 不消音失败/缺口告警，报表仍在 stdout。
 - JSON 复用现有 `schema_version`、`command`、`generated_at`、`data`、`warnings`、
   `partial`、`error`。`data` 给 `source {state,reason,as_of,cached}`、`group_by`、
-  `filters`、`page`、`limit`、`total_rows`、`coverage`、`rows`；`day` 组额外给出
+  `filters`、`page`、`limit`、`total_rows`、`coverage`、`rows`；源对象的两个轴及各自时间见上例。`day` 组额外给出
   `timezone`。来源状态至少区分
   `current`、`cached`、`absent`、`unsupported`、`unavailable` 和 `not_scanned`；
   有旧代时原因通过 `reason` 说明。项目/会话行有 `attributed`、`cumulative`、

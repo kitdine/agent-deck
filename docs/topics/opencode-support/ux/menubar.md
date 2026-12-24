@@ -83,3 +83,38 @@ Antigravity、OpenCode；保留默认「全部」和当前期间。420 pt 标本
 独立用量筛选、T5 只留 420 pt 和 T7 行为未变。系统辅助功能（含 VoiceOver）与 Tab
 导航按[项目规则](../../../../.agent-instructions/project-rules.md#prohibited-actions--禁止事项)
 不执行，也不列为后续项。
+
+## 历史覆盖与当前对账
+
+复用现有 Health 详情的说明区 `HealthDetailModel.notes`。说明区位于
+[检查列表之后、数据来源说明之前](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L1143-L1159)，
+由 [Health 详情模型](../../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L1804-L1835)传入。
+OpenCode 和 All 各显示一条带 OpenCode 前缀的说明，其他客户端筛选不显示这条。只用同次发布的已知
+`unavailable_count` 和 `pending_count`，零项省略，两项均为零或计数均未知时整条省略。不添检查行、
+动作或按钮，保持金额、历史覆盖和其它检查的现有口径。
+
+**底栏提示。** [现有判定](../../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L812-L825)对检查错误
+返回 error；否则检查告警或既有 `healthNotes` 中的公开告警可返回 warning。
+[按钮](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L1506-L1527)只在该判定非空时显示提示点，
+并在可访问名称加待查看提示。任务 9 把对账说明只追加到详情展示的 `HealthDetailModel.notes`，保留由公开
+告警派生的 `healthNotes` 作为提示点输入，不把说明加入 `snapshot.warnings`。仅有对账说明时底栏
+Health 不亮橙点、可访问名称不附加待查看提示，详情仍可进入。已有告警备注和检查告警保持橙点，有失败检查时
+错误级别仍优先，详情标题的失败状态也只由检查项决定。任务 9 回归验证三种输入；任务 8 在真实底栏和详情消费结果。
+
+| 成品文案条件 | English | 简体中文 |
+| --- | --- | --- |
+| 仅待处理，1 个 | `OpenCode: 1 session awaiting reconciliation.` | `OpenCode：1 个会话待对账。` |
+| 仅不可用，1 个，尚无确认超限 | `OpenCode: 1 session cannot be reconciled.` | `OpenCode：1 个会话无法对账。` |
+| 仅不可用，1 个，已确认超限 | `OpenCode: 1 session cannot be reconciled. A session exceeds the current reconciliation read budget.` | `OpenCode：1 个会话无法对账。有会话超出当前对账读取预算。` |
+| 不可用和待处理各 1 个，尚无确认超限 | `OpenCode: 1 session cannot be reconciled · 1 session awaiting reconciliation.` | `OpenCode：1 个会话无法对账 · 1 个会话待对账。` |
+| 不可用和待处理各 1 个，已确认超限 | `OpenCode: 1 session cannot be reconciled · 1 session awaiting reconciliation. A session exceeds the current reconciliation read budget.` | `OpenCode：1 个会话无法对账 · 1 个会话待对账。有会话超出当前对账读取预算。` |
+
+使用完整的本地化模板 `opencode.reconciliation.note_pending`、`note_unavailable`、
+`note_unavailable_limit`、`note_mixed`、`note_mixed_limit`（均使用相同前缀
+`opencode.reconciliation.`）。按不可用、待处理顺序传入计数，英文按 ICU 单复数，完整句中仅出现一次
+OpenCode 前缀。超限原因和计数同属一条说明，允许自然换行。只在已有 `session_view_limit` 时选超限模板，
+一次超时仍计待处理。
+
+**混合态标本 MB-OC-MIXED**（420 pt，历史完整，3 个会话中 1 正常）：Health 检查列表后的说明区显示上表
+最后一行完整文案。示例没有其他告警或失败，底栏 Health 不显示提示点；OpenCode 及 All 历史用量继续显示。
+旧客户端忽略可选字段。

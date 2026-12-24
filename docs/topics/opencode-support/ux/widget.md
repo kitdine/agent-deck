@@ -72,3 +72,20 @@ Small/Medium/Large；`?surface=widget-readability&oc=current` 和 `&oc=legacy`
 回退、标签与旧配置兼容；同代发布和沙箱仍由原生候选验证。系统辅助功能（含
 VoiceOver）及 Tab 导航按[项目规则](../../../../.agent-instructions/project-rules.md#prohibited-actions--禁止事项)
 不执行，不列为后续项。终态和标本须先过最终 UX 复评，再评审分解。
+
+## 历史覆盖与当前对账
+
+OpenCode 量级/构成卡保留历史用量。**中号和大号**在现有覆盖/观测脚注之下用一行显示计数，空间不足可换行，
+先保留历史数值和原历史覆盖；**小号**仅在现有历史数值的辅助功能说明末尾追加。**特大客户端对比**只在
+OpenCode 行右侧现有覆盖副标下放一行紧凑计数，其他三行及 All 历史状态无变化。计数为 0 的部分省略，
+均为 0 则整行省略。名单未知不给伪 0。首次或旧版无状态的 Widget 继续旧解码流程。
+
+| 本地化键 | 英文（1 不可用、1 待处理） | 中文 |
+| --- | --- | --- |
+| `opencode.reconciliation.compact_counts` | `Reconcile: 1 unavailable · 1 pending` | `对账：1 不可用 · 1 待处理` |
+| `opencode.reconciliation.accessibility_limit` | `OpenCode reconciliation: 1 session exceeds the read budget; 1 session is pending.` | `OpenCode 对账：1 个会话超出读取预算，1 个待处理。` |
+
+按计数复用 ICU 单复数，只在确认超限时读出读取预算，普通超时按待处理读出。**混合态标本 WD-OC-MIXED**：
+3 个会话，历史完整，1 个正常、1 个超限、1 个待处理。中/大号显示 `Reconcile: 1 unavailable · 1 pending`
+或「对账：1 不可用 · 1 待处理」；小号历史画面不变，辅助功能读出上表完整语言；特大仅在 OpenCode 行显示
+紧凑计数。它不是额度异常、无数据或 All 的历史部分覆盖。

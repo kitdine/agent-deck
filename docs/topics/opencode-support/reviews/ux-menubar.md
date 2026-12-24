@@ -137,3 +137,31 @@ Completion gate: VERIFIED
 - `OCS-R2-F2` CLOSED。`docs/topics/opencode-support/architecture.md:278–295` 把唯一限定名写入旧 `model` 与计价 `key`，同行可选扩展仅负责新显示，无额外可累加记录。`apps/macos/AgentDeckShared/DesktopWire.swift:632–648,819–838` 和 `apps/macos/AgentDeckApp/MenuBarViewModel.swift:1179–1195` 支持该读法。`docs/topics/opencode-support/tasks.md:188–191,206–207,227–229` 明列旧版、重编码丢扩展和计价开关测试。未登记来源的全局覆盖另见 `OCS-R3-F3`。
 - `OCS-R2-F3` CLOSED。`docs/topics/opencode-support/architecture.md:194–220` 区分目录/API 等价显示成本与实付证据，`docs/topics/opencode-support/ux/cli.md:20–26,73–80` 和 `docs/topics/opencode-support/ux/menubar.md:20–23` 保留有价部分。样本核对 OpenCode ≈$0.23、All ≈$0.83，实付已知小计仍为 $0.60，匹配 `cmd/agentdeck/usage_stats_layout.go:94–105` 和 `apps/macos/AgentDeckShared/WidgetClientComparison.swift:54–61`。
 - `OCS-R2-F6` CLOSED。`docs/topics/opencode-support/ux/menubar.md:22–45,66–80` 和四张会话标本区分当前有用量与旧发布缺范围。`docs/topics/opencode-support/architecture.md:299–319`、`docs/topics/opencode-support/tasks.md:195–207` 明确同期间计数、项目、无 origin 请求及旧请求晚到的断言。
+
+## Round 4 — 2026-12-24
+
+### 📋 文档复评
+
+📊 综合评分：9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+本文档随 2026-12-23 的两项用户决定（可读的新库自动计入并去重；大库改成分段读取）一起修订，与另外五份文档作为一个整体经八次评审后通过。修订起因、每次评审的结论与发现、主控裁定和十条残余限制写在[架构记录](architecture.md)的 Round 12，这里不重复。
+
+本文档的改动：OpenCode 对账说明放进现有 Health 详情说明区，单独出现时不点亮底栏提示点，不改变按钮的可访问名称；五种条件的中英文成品文案与标本条目。界面尚未渲染，由 `menubar-usage` 验收。
+
+- **评审者与方法** 末轮评审者为 T3 Code 中的 Claude Opus 5.6（high）冷会话，与执笔的 Codex gpt-6.2-sol 分属不同 harness，只读。
+- **Reviewed state** 分支 `t3/opencode-usage-design`，HEAD `66e5294c680e0ad37beab2cc68db603e9bcb1e17` 上的未提交文档修订。六份文档的 Git blob：`requirements.md` `b2074c6c8602f4e9ff45d87f020739e5e09a1475`、`architecture.md` `29c98a2606090664bbb53f503646f7f9ae418205`、`ux/cli.md` `2a0bcad5903f24e74879db292edbd59d448b9612`、`ux/menubar.md` `4a0785435594af5c299892060569972895b7cf59`、`ux/widget.md` `366ad541de8f0151d11465648f66793049489ba9`、`tasks.md` `faac8c71860baac7e81a411bf0337062c3236e30`。六份合并的补丁指纹（`git diff HEAD -- docs/topics/opencode-support` 的 `git hash-object`）为 `a8db42652d368514c9846c9c7f72fb8052e12016`。
+- **未覆盖范围** 没有运行产品测试，没有渲染界面，没有打开真实的 OpenCode 数据库。
