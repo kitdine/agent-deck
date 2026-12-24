@@ -39,7 +39,7 @@ scripts/run-go-test.sh ./internal/store ./internal/telemetry ./internal/usage -r
 
 ### 2. `indexed-source-evidence`
 
-- 依赖任务 1。按 T1 → T2 `checkpoint-upgrade` 来源及写入迁移 → T8 两表 → I3 顺序接收已核定的迁移头、最终查询、排序规则、旧行策略和 T2 写入口。无需等待 T2 `settlement-integration` 或 `scan-acceptance`。
+- 依赖任务 1，无需等待 T2 `settlement-integration` 或 `scan-acceptance`。独立索引判定可提前开展；正式迁移按 T1 42 → T2 基础步 `checkpoint-upgrade` 43 → T8 两表 44 → T2 6a `logical-record-pages` 45 → I3 的现行排号，接收已核定的迁移头、最终查询、排序规则、旧行策略和 T2 写入口。I3 有新增 DDL 时取实际前驱加一，现行排 46；无 DDL 不占号，装配时以主控核定为准。
 - 范围为 `internal/store/{migrations,store}.go`、新增 `internal/store/telemetry_source_index_migration_test.go`。按[装配查询与索引对照](architecture.md#装配查询与索引对照)冻结 T1/T2 逐观测结算的实际 SQL，按热点表、连接键和谓词推导索引。仅在保留来源等值查询时比较会话号单列与带客户端复合索引。逐项核实计划中的定位键、剩余过滤及结果等价性。无热点或无收益时不建索引、不升版本，交版本契约处置。已有等价索引按架构的隔离条件只在私有对照移除该索引，交任务 4 量化收益。复用时不重复建、不升版本、不改兼容上限和金标。
 - 仅在需要新索引时，由本任务负责该步迁移及以下联动，T2 `settlement-integration` 再核定组合头。验证 v0.10.0 旧库升级、紧邻旧头、新库、幂等重开、失败时 DDL 与元数据一同回滚、重试、并发打开、超前拒绝与配套备份恢复。只增索引不改变投影，接受紧邻前驱的有效完整快照，验证同版、允许前驱、拒绝的旧代、错代和超前代，不能放宽其他校验。
 - 参照 `e385e969`、`bff3569f`，同步 `internal/desktop/{serving_schema,serving_cache}.go` 及测试、`apps/macos/AgentDeckShared/{DesktopWire,EmbeddedHelperRunner}.swift` 的适用上限与兼容路径，核对 `cmd/agentdeck/serving_schema_contract_test.go`、`apps/macos/AgentDeckVerification/main.swift`、`apps/macos/AgentDeckTests/{DesktopWireTests,DesktopRefreshCoordinatorTests,EmbeddedHelperRunnerTests}.swift`。同步 `desktop/fixtures/v1/verify.swift`、同目录 `snapshot-{complete,empty-client,schema-ahead}.json` 和 `cmd/agentdeck/testdata/snapshot-performance/synthetic-snapshot.json`，保留 partial、legacy 及真实旧代样例。

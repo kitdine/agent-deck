@@ -112,3 +112,16 @@ Completion gate: VERIFIED
 #### 上轮发现处置
 
 - `TSC-R2-F1`（连带项）`CLOSED`。`docs/topics/telemetry-settlement-contention/requirements.md:13` 将归属谓词交给 T1/T2。`docs/topics/telemetry-settlement-contention/requirements.md:19` 排除未知旧行和其他客户端同号证据，允许满足准入与等待期的独立观测入账，与 `docs/topics/versioned-client-adapters/architecture.md:142` 至 `docs/topics/versioned-client-adapters/architecture.md:144` 一致。
+
+## Round 4 — 2026-12-24
+
+- 范围：只同步核心库迁移排号与次序的表述，不改其它要求、依赖、验收条件或任务范围。起因是一次跨专题的只读核对，发现各专题文档在 T2 新增任务 6a 之后没有同步。
+- 现行排号（主控裁定，装配时以主控核定为准）：T1 42 → T2 基础步 43 → T8 两表 44 → T2 6a 45 → I3 仅在需要新增 DDL 时取实际前驱加一，现行排 46，否则不占号 → T7 取最后一个号。T2 6b、T3、T4、T6 不占号。各分支的号是具名常量的暂号。
+- 执笔：OpenCode `openai/gpt-6.2-sol`（high）。评审：Antigravity `gemini-4-neon`（high），独立冷会话，不同 harness。
+- 候选：HEAD `aa835c0a941ad24b1bb121dee9e698cee7846058`，文档 blob `b67b413584a657d2012c7c386e78869d275fa1e0`。
+- 评审结论：PASS，评分 96/100。排号与算术逐条一致，三个专题之间互不矛盾；逐个 hunk 对照改前原文，没有改变含义的句子；与各分支的 schema 常量和迁移注册相符；引用的任务锚点都存在；没有把暂号写成不可变事实，也没有让人误以为 I3 一定占号。
+- 发现：本文档无。
+- 检查：`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh telemetry-settlement-contention`、`git diff --check` 均退出 0。未运行产品测试，本轮只覆盖文档表述。
+
+Verdict: PASS
+Completion gate: VERIFIED
