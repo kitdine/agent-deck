@@ -473,3 +473,18 @@ W1 的依据是一份正式签名版在有小组件时成功重载的系统日�
 
 Verdict: PASS
 Completion gate: NOT_VERIFIED
+
+## Round 12 — 2026-12-24
+
+- 起因：Round 11 的候选提交后在分支上再跑一次演练，run 51570961272，head `f34ec7158e1163a2b5416e734f4fd3259bc2e132`，第一次尝试，未重跑。本轮没有代码改动，也没有新的评审；记录演练结果与主控判读。
+- 执行：Antigravity `gemini-4-neon`（high）触发并监看，主控逐项对照原始产物核对。
+- 常规检查：5 项全部通过。`identity` 与 `acceptance` 按演练模式跳过，没有进入环境部署。
+- 授权探测：阳性。`AuthorizationCopyRights` 与 `SMJobSubmit` 都返回 0，任务以 UID 0 运行，没有出现系统授权界面，清理后读回不存在，两个授权项恢复并读回一致。与 run 51561150587 一致。
+- Widget 探测：阴性，脚本结论与人工读原始日志一致。时序成立：`chronod` 在登记后约 1.6 秒写下 `Added extensions`，重载在其后约 2.3 秒发出，观察满 25 秒。客户端发出 6 次 `reloadTimelines(ofKind:)`；`chronod` 在窗口内与本扩展相关的记录共 6 条，全部是 `Ignoring restricted or unknown extension com.kitdine.agentdeck`，与 6 次请求一一交错。`externalRequest … WidgetCenterServer`、具体 kind 的 `Setting last requested reload date`、`kind=all`、`extensionChanged` 都是 0 条。清理后登记读回为空。
+- 判读：Round 11 的时序缺陷已消除，判据没有再出现假阳性。`Ignoring restricted or unknown extension` 说明 `chronod` 发现了扩展却不接受它的请求。演练用 ad-hoc 签名，真实验收用 Developer ID 签名，这条记录是否也出现在正式签名构建上，本次演练回答不了。零小组件下正式签名构建写什么记录仍然未知。
+- 残余风险：Round 11 清单第 2 项保持，其余各项不变。
+
+- 下一步：Widget 判据交用户决定。门禁保持未验证。
+
+Verdict: PASS
+Completion gate: NOT_VERIFIED
