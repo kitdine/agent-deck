@@ -39,6 +39,7 @@ from socketserver import TCPServer
 
 from sparkle_rehearsal_probes import (
     ProbeError, RehearsalProbes, clear_job_widget_registrations, widget_registration_paths,
+    widget_reload_evidence, widget_reload_verdict,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -972,9 +973,8 @@ class Host:
                 if entry["path"] and Path(entry["path"]).resolve() in paths]
 
     def widget_reloads(self, start, pid):
-        """(requests logged inside that process, handling by the widget service)."""
-        entries = self.log(start, widget_reload_predicate(pid))
-        return [e for e in entries if e["pid"] == pid], [e for e in entries if e["process"] == "chronod"]
+        """Raw witnesses for client requests, handling, and explicit ignores."""
+        return self.log(start, widget_reload_predicate(pid))
 
     # Handoff probes
 
@@ -1031,9 +1031,9 @@ def parse_registration(text):
 
 
 def widget_reload_predicate(pid):
-    return ('eventMessage CONTAINS[c] "reload" AND ('
-            f'(subsystem == "com.apple.chrono" AND processID == {int(pid)}) OR '
-            f'(process == "chronod" AND eventMessage CONTAINS "{BUNDLE_ID}"))')
+    return (f'(subsystem == "com.apple.chrono" AND processID == {int(pid)} AND eventMessage CONTAINS[c] "reload") OR '
+            f'(process == "chronod" AND eventMessage CONTAINS "{BUNDLE_ID}" AND '
+            '(eventMessage CONTAINS[c] "reload" OR eventMessage BEGINSWITH "Ignoring restricted or unknown extension"))')
 
 
 def parse_log(text, start):
@@ -1047,7 +1047,8 @@ def parse_log(text, start):
         if logged >= start:
             entries.append({"time": logged, "pid": entry["processID"], "message": entry["eventMessage"],
                             "path": entry.get("processImagePath", ""),
-                            "process": Path(entry.get("processImagePath", "")).name})
+                            "process": Path(entry.get("processImagePath", "")).name,
+                            "category": entry.get("category", ""), "level": entry.get("messageType", "")})
     return entries
 
 
@@ -1540,14 +1541,31 @@ def expect_widget(ctx, pid, step):
     registration = wait_widget_registration(ctx, f"{step}：系统登记的扩展不是新版")
     started = ctx.host.started(pid)
 
+    observed = None
+
     def reloaded():
-        asked, handled = ctx.host.widget_reloads(started, pid)
+        nonlocal observed
+        entries = ctx.host.widget_reloads(started, pid)
+        observed = widget_reload_evidence(entries, pid, BUNDLE_ID, WIDGET_ID)
+        asked, handled = observed["client"], observed["handled"]
         return (asked, handled) if asked and handled else None
-    asked, handled = wait_for(reloaded, 60, f"{step}：统一日志里没有新版进程 {pid} 启动后发出、系统收到的 Widget 刷新请求",
-                              interval=5, clock=ctx.clock)
-    evidence = ctx.work / "evidence/widget-reload.log"
-    with evidence.open("a", encoding="utf-8") as stream:
-        stream.write("\n".join([f"# {step}，新版进程 {pid}", *(e["message"] for e in asked[:10] + handled[:10]), ""]))
+
+    try:
+        asked, handled = wait_for(reloaded, 60, f"{step}：统一日志里没有新版进程 {pid} 启动后发出、系统收到的 Widget 刷新请求",
+                                  interval=5, clock=ctx.clock)
+    except Failure as error:
+        if observed is None:
+            raise
+        status, reason = widget_reload_verdict(observed)
+        raise Failure(f"{error} [{status}] {reason}") from error
+    finally:
+        if observed is not None:
+            evidence = ctx.work / "evidence/widget-reload.log"
+            with evidence.open("a", encoding="utf-8") as stream:
+                stream.write(f"# {step}，新版进程 {pid}\n")
+                for group in ("client", "handled", "arrived", "ignored", "unknown"):
+                    for entry in observed[group]:
+                        stream.write(f"{group}: {entry['message']}\n")
     ctx.record(f"{step}：新版扩展已注册，新版进程发出的刷新请求已被系统收到", 登记的版本=registration["version"],
                扩展代码摘要=installed["cdhash"], 新版进程=pid, 进程内记录=len(asked), 系统记录=len(handled))
 
@@ -2415,7 +2433,7 @@ def command_rehearse(options):
              f"候选提交 `{build['commit']}`", "", "| 检查 | 结果 |", "| --- | --- |",
              "| 两个候选、appcast 与反例 ZIP | 通过 |", "| UI 测试编译 | 通过 |"]
     lines += [f"| {title} | {cell(outcome)} |" for title, outcome in steps]
-    labels = {"positive": "观察到", "negative": "阴性", "not_completed": "未完成"}
+    labels = {"positive": "观察到", "negative": "阴性", "not_completed": "未完成", "manual_review": "需人工判读"}
     lines += ["", "### 诊断探测（独立记录）", "", "| 探测 | 结论 | 原因 | 清理 |", "| --- | --- | --- | --- |"]
     for name, result in diagnostics.items():
         value = result["status"]

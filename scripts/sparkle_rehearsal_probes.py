@@ -65,6 +65,54 @@ def clear_job_widget_registrations(paths, read_paths, unregister, work, keep=Non
     return remaining
 
 
+def widget_reload_evidence(entries, pid, bundle_id, widget_id):
+    """Classify the same bounded log observations in rehearsal and in flow."""
+    observed = {"client": [], "handled": [], "arrived": [], "ignored": [], "unknown": []}
+    ignored = f"Ignoring restricted or unknown extension {bundle_id}"
+    target = re.escape(f"{bundle_id}::{widget_id}")
+    # The verified chronod record refers to a specific timeline instance and
+    # identifies the requesting process in the externalRequest source handle.
+    handling = re.compile(rf"^\[{target}:[^\]\r\n]+\] Reload with configuration \[externalRequest\("
+                          r"\[source:<BSProcessHandle: 0x[0-9a-fA-F]+; AgentDeck:(\d+); valid: YES>\],"
+                          r" reason: WidgetCenterServer\)")
+    arrival = re.compile(r"^(?:Setting|Error setting) last requested reload date for key: "
+                         rf"<_ReloadStateKey: extensionBundleIdentifier={re.escape(widget_id)}, kind=([^>]+)>:")
+    for entry in entries:
+        if entry["pid"] == pid and entry["message"].startswith("reloadTimelines(ofKind:) - reloaded timelines of kind "):
+            observed["client"].append(entry)
+            continue
+        if entry["process"] != "chronod" or bundle_id not in entry["message"]:
+            continue
+        message = entry["message"]
+        request = handling.match(message)
+        dated = arrival.match(message)
+        if message == ignored:
+            observed["ignored"].append(entry)
+        elif dated:
+            if dated[1] != "all":
+                observed["arrived"].append(entry)
+        elif (entry.get("level", "").casefold() in {"error", "fault"}
+              or message.endswith(" for reason: extensionChanged")):
+            continue
+        elif request and request[1] == str(pid):
+            observed["handled"].append(entry)
+        elif "reload" in message.casefold():
+            observed["unknown"].append(entry)
+    return observed
+
+
+def widget_reload_verdict(observed):
+    if not observed["client"]:
+        return "not_completed", "no WidgetKit client reload log for the probe PID"
+    if observed["handled"]:
+        return "positive", "chronod handled an externalRequest from this AgentDeck PID via WidgetCenterServer"
+    if observed["arrived"]:
+        return "manual_review", "chronod saw a kind-specific reload request but did not confirm handling"
+    if observed["unknown"]:
+        return "manual_review", "unrecognized chronod reload records require manual review"
+    return "negative", "client logged a reload; no confirmed chronod handling in the observation window"
+
+
 class RehearsalProbes:
     LABEL_PREFIX = "com.kitdine.agentdeck.rehearsal-auth."
     JOB_ABSENT = "Could not find service"
@@ -286,6 +334,26 @@ class RehearsalProbes:
             if "Signature=adhoc" not in signed or re.search(r"flags=[^\n]*\bruntime\b", signed):
                 raise ProbeError(f"Widget probe {name} is not ad-hoc without Hardened Runtime")
 
+    def wait_for_widget_discovery(self, start, bundle_id, widget_id, parse_log):
+        stamp = datetime.fromtimestamp(start).strftime("%Y-%m-%d %H:%M:%S")
+        identifier = f"<WidgetExtension - identifier: {bundle_id}::{widget_id},"
+        predicate = ('process == "chronod" AND eventMessage BEGINSWITH "Added extensions:" '
+                     f'AND eventMessage CONTAINS "{identifier}"')
+        deadline = time.monotonic() + 10
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                raw = self.run("/usr/bin/log", "show", "--start", stamp, "--info", "--debug", "--style", "ndjson",
+                               "--predicate", predicate, timeout=remaining).stdout
+            except subprocess.TimeoutExpired:
+                break
+            self.save("widget-chronod-discovery.ndjson", raw)
+            for entry in parse_log(raw, start):
+                if (entry["process"] == "chronod" and entry["message"].startswith("Added extensions:")
+                        and identifier in entry["message"]):
+                    return entry
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        raise ProbeError("no chronod Added extensions record for the copied Widget within 10 seconds")
+
     def widget(self, bundle_id, widget_id, reload_predicate, parse_log):
         result = {"status": "not_completed", "cleanup": "not_needed", "client": 0, "chronod": 0}
         source = self.work / "candidates/new/AgentDeck.app"
@@ -306,10 +374,14 @@ class RehearsalProbes:
             self.state(self.widget_state, str(app))
             self.run("/usr/bin/ditto", source, app, timeout=35, artifact="widget-copy.txt")
             self.sign_widget_copy(app)
+            registering = time.time()
             self.run("/usr/bin/pluginkit", "-a", extension, artifact="widget-register.txt")
             if self.widget_registration(widget_id, "widget-registration-after.txt") != [str(extension)]:
                 raise ProbeError("Widget extension was not registered uniquely at the copied path")
 
+            discovery = self.wait_for_widget_discovery(registering, bundle_id, widget_id, parse_log)
+            result["registration_seen_at"] = discovery["time"]
+            result["key_lines"] = [f'chronod discovery: {discovery["message"]}']
             start = time.time()
             result["started_at"] = start
             with (self.evidence / "widget-reload-command.txt").open("w") as output:
@@ -329,20 +401,22 @@ class RehearsalProbes:
             stamp = datetime.fromtimestamp(start).strftime("%Y-%m-%d %H:%M:%S")
             deadline = time.monotonic() + 25
             while True:
-                end = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                end = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S")
                 log = ("/usr/bin/log", "show", "--start", stamp, "--end", end, "--info", "--debug", "--style", "ndjson", "--predicate")
                 raw = self.run(*log, reload_predicate(pid), timeout=45).stdout
                 self.save("widget-reload-matches.ndjson", raw)
-                entries = parse_log(raw, start)
-                result["client"] = sum(entry["pid"] == pid for entry in entries)
-                result["chronod"] = sum(entry["process"] == "chronod" for entry in entries)
-                if (result["client"] and result["chronod"]) or time.monotonic() >= deadline:
+                observed = widget_reload_evidence(parse_log(raw, start), pid, bundle_id, widget_id)
+                status, reason = widget_reload_verdict(observed)
+                if status == "positive" or time.monotonic() >= deadline:
                     break
                 time.sleep(3)
-            result.update(self.widget_verdict(result["client"], result["chronod"]))
-            client_lines = [f'client PID {pid}: {entry["message"]}' for entry in entries if entry["pid"] == pid]
-            service_lines = [f'chronod: {entry["message"]}' for entry in entries if entry["process"] == "chronod"]
-            result["key_lines"] = client_lines[:3] + service_lines[:3]
+            result.update(status=status, reason=reason, client=len(observed["client"]),
+                          chronod=len(observed["handled"]), arrived=len(observed["arrived"]),
+                          ignored=len(observed["ignored"]), unknown=len(observed["unknown"]))
+            for group, label in (("client", f"client PID {pid}"), ("handled", "chronod"),
+                                 ("arrived", "chronod arrival"), ("ignored", "chronod note"),
+                                 ("unknown", "chronod unrecognized")):
+                result["key_lines"].extend(f'{label}: {entry["message"]}' for entry in observed[group][:3])
             try:
                 broad = self.run(*log, f'process == "chronod" AND eventMessage CONTAINS "{bundle_id}"', timeout=45)
                 self.save("widget-chronod-by-bundle.ndjson", broad.stdout)
@@ -357,11 +431,3 @@ class RehearsalProbes:
             if received:
                 signal.raise_signal(received[0])
         return result
-
-    @staticmethod
-    def widget_verdict(client, chronod):
-        if not client:
-            return {"status": "not_completed", "reason": "no WidgetKit client reload log for the probe PID"}
-        if not chronod:
-            return {"status": "negative", "reason": "client logged a reload; no matching chronod reload log"}
-        return {"status": "positive", "reason": "client and chronod both logged matching reload events"}

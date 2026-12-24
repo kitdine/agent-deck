@@ -27,10 +27,21 @@ from unittest.mock import MagicMock, Mock, patch
 
 import sparkle_update_acceptance as acceptance
 from sparkle_update_acceptance import Failure, Interrupted
-from sparkle_rehearsal_probes import ProbeError, RehearsalProbes
+from sparkle_rehearsal_probes import ProbeError, RehearsalProbes, widget_reload_evidence, widget_reload_verdict
 
 HOSTED = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
 AGENT = f"AgentDeck/{acceptance.OLD_VERSION} Sparkle/2.11.0"
+WIDGET_TARGET = f"{acceptance.BUNDLE_ID}::{acceptance.WIDGET_ID}"
+WIDGET_CLIENT_LOG = f"reloadTimelines(ofKind:) - reloaded timelines of kind '{acceptance.WIDGET_ID}.magnitude'"
+# Runner substitutions use the format verified in the formal-install fixture.
+WIDGET_HANDLING_LOG = (f"[{WIDGET_TARGET}:{acceptance.WIDGET_ID}.magnitude:1001] Reload with configuration "
+                       "[externalRequest([source:<BSProcessHandle: 0xabcdef; AgentDeck:123; valid: YES>], "
+                       "reason: WidgetCenterServer)-immediate-budgeted-1]")
+WIDGET_DISCOVERY_LOG = f"Added extensions: [<WidgetExtension - identifier: {WIDGET_TARGET}, version: 110299>]"
+WIDGET_IGNORE_LOG = f"Ignoring restricted or unknown extension {acceptance.BUNDLE_ID}"
+WIDGET_RUN_LOG = Path(__file__).with_name("testdata") / "sparkle-widget-rehearsal-51561150587.ndjson"
+WIDGET_SUCCESS_LOG = WIDGET_RUN_LOG.with_name("sparkle-widget-real-success.ndjson")
+
 
 
 class World:
@@ -116,10 +127,10 @@ class World:
         if not self.faults.get("stale_registration"):
             self.registered = self.version
         if self.version == acceptance.OLD_VERSION or not self.faults.get("no_reload"):
-            self.reloads += [{"time": self.now, "pid": pid, "process": process, "message": "reload"}
-                             for pid, process in ((self.app, "AgentDeck"), (5, "chronod"))
-                             # The service can act for another reason than this process.
-                             if process == "chronod" or self.version == acceptance.OLD_VERSION or not self.faults.get("foreign_reload")]
+            if self.version == acceptance.OLD_VERSION or not self.faults.get("foreign_reload"):
+                self.reloads.append({"time": self.now, "pid": self.app, "process": "AgentDeck", "message": WIDGET_CLIENT_LOG})
+            self.reloads.append({"time": self.now, "pid": 5, "process": "chronod", "category": "timeline.store",
+                                 "message": WIDGET_HANDLING_LOG.replace("AgentDeck:123;", f"AgentDeck:{self.app};")})
         asked = "SUEnableAutomaticChecks" in self.preferences
         if self.preferences.get("SUHasLaunchedBefore") and not asked:
             self.shown.add("prompt")
@@ -394,8 +405,7 @@ class Host:
         return self.world.started[pid]
 
     def widget_reloads(self, start, pid):
-        entries = [e for e in self.world.reloads if e["time"] >= start]
-        return [e for e in entries if e["pid"] == pid], [e for e in entries if e["process"] == "chronod"]
+        return [e for e in self.world.reloads if e["time"] >= start]
 
     def sparkle_log(self, start):
         refused = [{"time": start, "pid": 9, "process": "AgentDeck", "message": "Submit error: denied"}]
@@ -1302,10 +1312,12 @@ class RehearsalProbeTests(unittest.TestCase):
 
     def test_widget_uses_only_the_reload_argument_and_keeps_raw_logs_and_cleanup(self):
         pid = 123
-        cases = [("positive", True, True, False), ("negative", True, False, False),
-                 ("not_completed", False, True, False), ("positive", True, True, True)]
-        for expected, client, chronod, wide_timeout in cases:
-            with self.subTest(expected=expected, wide_timeout=wide_timeout), tempfile.TemporaryDirectory() as directory:
+        cases = [("positive", True, WIDGET_HANDLING_LOG, False, False), ("negative", True, None, False, True),
+                 ("not_completed", False, WIDGET_HANDLING_LOG, False, False), ("positive", True, WIDGET_HANDLING_LOG, True, False),
+                 ("manual_review", True, WIDGET_HANDLING_LOG.replace("WidgetCenterServer", "newReason"), False, False),
+                 ("positive", True, WIDGET_HANDLING_LOG, False, True)]
+        for expected, client, service, wide_timeout, early_note in cases:
+            with self.subTest(expected=expected, wide_timeout=wide_timeout, early_note=early_note), tempfile.TemporaryDirectory() as directory:
                 probes = self.probes(directory)
                 probes.APPLICATIONS = Path(directory) / "Applications"
                 probes.APPLICATIONS.mkdir()
@@ -1314,6 +1326,13 @@ class RehearsalProbeTests(unittest.TestCase):
                 commands = []
                 log_timeouts = []
                 raw_entries = []
+                clock = World()
+                registration_time = clock.now + 0.25
+
+                def entry(process_id, name, message, category, now):
+                    stamp = acceptance.datetime.fromtimestamp(now, acceptance.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f%z")
+                    return json.dumps({"timestamp": stamp, "processID": process_id, "processImagePath": name,
+                                       "category": category, "eventMessage": message}) + "\n"
 
                 def run(*args, **options):
                     commands.append(args)
@@ -1327,10 +1346,17 @@ class RehearsalProbeTests(unittest.TestCase):
                     if args[:2] == ("/usr/bin/pluginkit", "-r"):
                         registrations.remove(str(args[2]))
                     if args[0] == "/usr/bin/log":
+                        if "Added extensions:" in args[-1]:
+                            self.assertIn(WIDGET_TARGET, args[-1])
+                            self.assertLessEqual(options["timeout"], 10)
+                            before = entry(234, "chronod", WIDGET_DISCOVERY_LOG, "extensions-verbose", registration_time - 0.5)
+                            added = entry(234, "chronod", WIDGET_DISCOVERY_LOG, "extensions-verbose", registration_time)
+                            return SimpleNamespace(stdout=before + (added if clock.now >= registration_time else ""))
                         log_timeouts.append(options["timeout"])
                         if "processID" in args[-1]:
                             self.assertEqual(args[-1], acceptance.widget_reload_predicate(pid))
-                            return SimpleNamespace(stdout="".join(raw_entries))
+                            entries = raw_entries[:-1] if early_note and service and clock.now < registration_time + 3 else raw_entries
+                            return SimpleNamespace(stdout="".join(entries))
                         self.assertIn(acceptance.BUNDLE_ID, args[-1])
                         if wide_timeout:
                             raise subprocess.TimeoutExpired(args, options["timeout"])
@@ -1340,25 +1366,29 @@ class RehearsalProbeTests(unittest.TestCase):
                 def launch(args, **_):
                     self.assertEqual(args[1:], ["--reload-widget-timelines"])
                     self.assertEqual(Path(args[0]).parents[3], probes.APPLICATIONS)
-                    stamp = acceptance.datetime.now(acceptance.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f%z")
-                    for include, process_id, name in [(client, pid, "AgentDeck"), (chronod, 234, "chronod")]:
-                        if include:
-                            raw_entries.append(json.dumps({"timestamp": stamp, "processID": process_id, "processImagePath": "/" + name,
-                                                           "eventMessage": "reload"}) + "\n")
+                    self.assertGreaterEqual(clock.now, registration_time)
+                    if client:
+                        raw_entries.append(entry(pid, "AgentDeck", WIDGET_CLIENT_LOG, "widget", clock.now))
+                    if early_note:
+                        raw_entries.append(entry(234, "chronod", WIDGET_IGNORE_LOG, "extensions", clock.now))
+                    if service:
+                        raw_entries.append(entry(234, "chronod", service, "timeline.store", clock.now + (3 if early_note else 0)))
                     return contextlib.nullcontext(SimpleNamespace(pid=pid, wait=lambda timeout: 0, poll=lambda: 0))
 
                 with (patch.object(probes, "run", side_effect=run), patch.object(probes, "sign_widget_copy") as sign,
                       patch.object(probes, "widget_registration", side_effect=lambda *_: registrations.copy()),
                       patch("sparkle_rehearsal_probes.subprocess.Popen", side_effect=launch),
-                      patch("sparkle_rehearsal_probes.time.monotonic", side_effect=[0, 26])):
+                      patch("sparkle_rehearsal_probes.time", clock)):
                     result = probes.widget(acceptance.BUNDLE_ID, acceptance.WIDGET_ID,
                                            acceptance.widget_reload_predicate, acceptance.parse_log)
                 sign.assert_called_once()
                 self.assertEqual((result["status"], result["cleanup"]), (expected, "verified_unregistered_and_removed"))
+                self.assertEqual(result["registration_seen_at"], registration_time)
+                self.assertGreaterEqual(result["started_at"], registration_time)
                 self.assertEqual((registrations, list(probes.APPLICATIONS.iterdir())), ([], []))
                 self.assertFalse(probes.widget_state.exists())
                 self.assertEqual((probes.evidence / "widget-reload-matches.ndjson").read_text(), "".join(raw_entries))
-                self.assertEqual(log_timeouts, [45, 45])
+                self.assertEqual(set(log_timeouts), {45})
                 self.assertIn(("/usr/bin/pluginkit", "-r", staged), commands)
                 if wide_timeout:
                     self.assertIn("timed out", result["broad_log_error"])
@@ -1366,10 +1396,154 @@ class RehearsalProbeTests(unittest.TestCase):
                     self.assertFalse((probes.evidence / "widget-chronod-by-bundle.ndjson").exists())
                 else:
                     self.assertEqual((probes.evidence / "widget-chronod-by-bundle.ndjson").read_text(), "original broad chronod log\n")
-                if client or chronod:
-                    self.assertIn("reload", " ".join(result["key_lines"]))
-                matched, broad = [args for args in commands if args[0] == "/usr/bin/log"]
+                if expected == "manual_review":
+                    self.assertIn(f"chronod unrecognized: {service}", result["key_lines"])
+                if early_note:
+                    self.assertIn(f"chronod note: {WIDGET_IGNORE_LOG}", result["key_lines"])
+                    self.assertGreaterEqual(clock.now, registration_time + (3 if service else 25))
+                matched, broad = [args for args in commands if args[0] == "/usr/bin/log"][-2:]
                 self.assertEqual(matched[:-1], broad[:-1])
+
+    def test_widget_discovery_times_out_without_running_the_app(self):
+        with tempfile.TemporaryDirectory() as directory:
+            probes = self.probes(directory)
+            probes.APPLICATIONS = Path(directory) / "Applications"
+            probes.APPLICATIONS.mkdir()
+            registrations = []
+            clock = World()
+
+            def run(*args, **_):
+                if args[0] == "/usr/bin/codesign":
+                    return SimpleNamespace(stderr="Signature=adhoc")
+                if args[0] == "/usr/bin/ditto":
+                    (args[-1] / "Contents/PlugIns/AgentDeckWidget.appex").mkdir(parents=True)
+                if args[:2] == ("/usr/bin/pluginkit", "-a"):
+                    registrations.append(str(args[2]))
+                if args[:2] == ("/usr/bin/pluginkit", "-r"):
+                    registrations.remove(str(args[2]))
+                # The old query matched a timeline refresh without discovery.
+                stamp = acceptance.datetime.fromtimestamp(clock.now, acceptance.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f%z")
+                return SimpleNamespace(stdout=json.dumps({"timestamp": stamp, "processID": 234, "processImagePath": "chronod",
+                                                          "eventMessage": WIDGET_HANDLING_LOG}))
+
+            with (patch.object(probes, "run", side_effect=run), patch.object(probes, "sign_widget_copy"),
+                  patch.object(probes, "widget_registration", side_effect=lambda *_: registrations.copy()),
+                  patch("sparkle_rehearsal_probes.subprocess.Popen") as launch,
+                  patch("sparkle_rehearsal_probes.time", clock)):
+                result = probes.widget(acceptance.BUNDLE_ID, acceptance.WIDGET_ID,
+                                       acceptance.widget_reload_predicate, acceptance.parse_log)
+            self.assertEqual(result["status"], "not_completed")
+            self.assertIn("Added extensions", result["reason"])
+            self.assertEqual(result["cleanup"], "verified_unregistered_and_removed")
+            self.assertEqual((registrations, list(probes.APPLICATIONS.iterdir())), ([], []))
+            launch.assert_not_called()
+
+    def test_rehearsal_51561150587_registration_logs_do_not_prove_client_handling(self):
+        raw = WIDGET_RUN_LOG.read_text(encoding="utf-8")
+        start = acceptance.datetime.fromisoformat("2026-12-24T10:11:55.096729+00:00").timestamp()
+        entries = acceptance.parse_log(raw, start)
+        # The old predicate saw six client messages and three daemon matches.
+        old_chronod = [row for row in entries if row["process"] == "chronod" and "reload" in row["message"].casefold()]
+        self.assertEqual(len(old_chronod), 3)
+        self.assertIn('eventMessage BEGINSWITH "Ignoring restricted or unknown extension"', acceptance.widget_reload_predicate(9722))
+        observed = widget_reload_evidence(entries, 9722, acceptance.BUNDLE_ID, acceptance.WIDGET_ID)
+        self.assertEqual(len(observed["client"]), 6)
+        self.assertEqual(len(observed["ignored"]), 6)
+        self.assertEqual(observed["handled"], [])
+        self.assertEqual(observed["unknown"], [])
+        reason = "client logged a reload; no confirmed chronod handling in the observation window"
+        self.assertEqual(widget_reload_verdict(observed), ("negative", reason))
+
+        # The notification alone tells us neither processing nor rejection.
+        for remaining in ([*observed["client"], *observed["ignored"]],
+                          [row for row in entries if row["message"] != WIDGET_IGNORE_LOG]):
+            observed = widget_reload_evidence(remaining, 9722, acceptance.BUNDLE_ID, acceptance.WIDGET_ID)
+            self.assertEqual(widget_reload_verdict(observed), ("negative", reason))
+            self.assertFalse(observed["handled"] or observed["arrived"] or observed["unknown"])
+
+    def test_formal_install_external_request_proves_processing_despite_ignoring_note(self):
+        entries = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"), 0)
+        observed = widget_reload_evidence(entries, 123, acceptance.BUNDLE_ID, acceptance.WIDGET_ID)
+        self.assertEqual(widget_reload_verdict(observed)[0], "positive")
+        self.assertEqual(len(observed["client"]), 1)
+        self.assertEqual(len(observed["ignored"]), 2)
+        self.assertEqual(len(observed["arrived"]), 1)
+        proof, = observed["handled"]
+        for old, new in (("AgentDeck:123;", "AgentDeck:1234;"), ("WidgetCenterServer", "otherReason"),
+                         ("WidgetCenterServer", "WidgetCenterServerOther"),
+                         (f"{WIDGET_TARGET}:", f"{acceptance.BUNDLE_ID}::other.extension:")):
+            with self.subTest(change=new):
+                updated = [dict(entry, message=entry["message"].replace(old, new)) if entry is proof else entry for entry in entries]
+                observed = widget_reload_evidence(updated, 123, acceptance.BUNDLE_ID, acceptance.WIDGET_ID)
+                self.assertFalse(observed["handled"])
+                self.assertEqual(widget_reload_verdict(observed)[0], "manual_review")
+
+    def test_kind_specific_reload_date_is_manual_review_but_all_is_registration_noise(self):
+        rows = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"), 0)
+        client, = [entry for entry in rows if entry["pid"] == 123]
+        dated, = [entry for entry in rows if entry["message"].startswith("Setting last requested reload date")]
+        for kind, expected in ((f"{acceptance.WIDGET_ID}.clientComparison", "manual_review"), ("all", "negative")):
+            for error in (False, True):
+                with self.subTest(kind=kind, error=error):
+                    message = re.sub(r"kind=[^>]+", f"kind={kind}", dated["message"])
+                    if error:
+                        message = message.replace("Setting", "Error setting", 1)
+                    record = dict(dated, message=message, level="Error" if error else "Default")
+                    observed = widget_reload_evidence([client, record], 123, acceptance.BUNDLE_ID, acceptance.WIDGET_ID)
+                    self.assertEqual(widget_reload_verdict(observed)[0], expected)
+                    self.assertEqual(observed["arrived"], [record] if kind != "all" else [])
+
+    def test_error_level_service_log_cannot_confirm_widget_reload(self):
+        target = {"pid": 123, "process": "AgentDeck", "message": WIDGET_CLIENT_LOG}
+        service = {"pid": 234, "process": "chronod", "category": "timeline", "message": WIDGET_HANDLING_LOG}
+        for level in ("Error", "Fault"):
+            with self.subTest(level=level):
+                observed = widget_reload_evidence([target, dict(service, level=level)], 123, acceptance.BUNDLE_ID, acceptance.WIDGET_ID)
+                self.assertEqual(widget_reload_verdict(observed)[0], "negative")
+                self.assertEqual(observed["handled"], [])
+
+    def test_flow_accepts_confirmed_handler_with_ignoring_note(self):
+        records = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"), 0)
+        with tempfile.TemporaryDirectory() as directory:
+            ctx = self.widget_flow_context(directory, records)
+            with patch.object(acceptance, "check_extension", return_value={"cdhash": "test"}):
+                try:
+                    acceptance.expect_widget(ctx, 123, "flow fixture")
+                except Failure as error:
+                    self.fail(str(error))
+            ctx.record.assert_called_once()
+            saved = (Path(directory) / "evidence/widget-reload.log").read_text(encoding="utf-8")
+            self.assertIn(f"ignored: {WIDGET_IGNORE_LOG}", saved)
+            self.assertIn("handled: ", saved)
+
+    def test_flow_requires_confirmed_widget_handling_and_saves_original_records(self):
+        entries = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"), 0)
+        client = next(entry for entry in entries if entry["pid"] == 123)
+        note = next(entry for entry in entries if entry["message"] == WIDGET_IGNORE_LOG)
+        unknown = WIDGET_HANDLING_LOG.replace("WidgetCenterServer", "newReason")
+        arrival = next(entry for entry in entries if entry["message"].startswith("Setting last requested reload date"))
+        cases = [
+            ("negative", [client, note], "ignored: " + WIDGET_IGNORE_LOG),
+            ("manual_review", [client, {"pid": 234, "process": "chronod", "message": unknown}], "unknown: " + unknown),
+            ("manual_review", [client, arrival], "arrived: " + arrival["message"]),
+            ("not_completed", [note], "ignored: " + WIDGET_IGNORE_LOG),
+        ]
+        for expected, records, evidence in cases:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                ctx = self.widget_flow_context(directory, records)
+                with patch.object(acceptance, "check_extension", return_value={"cdhash": "test"}):
+                    with self.assertRaisesRegex(Failure, rf"\[{expected}\]"):
+                        acceptance.expect_widget(ctx, 123, "flow fixture")
+                ctx.record.assert_not_called()
+                self.assertIn(evidence, (Path(directory) / "evidence/widget-reload.log").read_text(encoding="utf-8"))
+
+    @staticmethod
+    def widget_flow_context(directory, records):
+        work = Path(directory)
+        (work / "evidence").mkdir()
+        return SimpleNamespace(work=work, clock=World(), record=Mock(), host=SimpleNamespace(
+            widget_registration=lambda: {"version": acceptance.NEW_VERSION},
+            started=lambda _: 0, widget_reloads=lambda *_: records))
 
     def test_widget_probe_refuses_to_register_over_existing_extension(self):
         with tempfile.TemporaryDirectory() as directory:

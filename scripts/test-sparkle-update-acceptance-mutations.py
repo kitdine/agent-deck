@@ -18,7 +18,8 @@ SCRIPTS = Path(__file__).resolve().parent
 MODULE, TESTS = "sparkle_update_acceptance.py", "test-sparkle-update-acceptance.py"
 PROBES = "sparkle_rehearsal_probes.py"
 AUTH_SOURCE = "sparkle-rehearsal-authorization.m"
-COPIED = (MODULE, TESTS, PROBES, AUTH_SOURCE, "sparkle-update-acceptance-record.md")
+COPIED = (MODULE, TESTS, PROBES, AUTH_SOURCE, "sparkle-update-acceptance-record.md",
+          "testdata/sparkle-widget-rehearsal-51561150587.ndjson", "testdata/sparkle-widget-real-success.ndjson")
 
 FAULTS = "ScenarioTests.test_each_misbehaviour_fails_its_scenario"
 FLOWS = "ObservationTests.test_lines_and_flows_that_cannot_be_attributed_are_failures"
@@ -36,7 +37,12 @@ RIGHTS = "AuthorizationTests."
 REHEARSAL = "RehearsalProbeTests."
 AUTH_RESULT = REHEARSAL + "test_authorization_reports_root_denial_and_unfinished_and_removes_owned_job"
 AUTH_STATIC = REHEARSAL + "test_native_authorization_source_submits_only_the_bounded_id_fixture"
-OTHER_FILES = {**dict.fromkeys(("Q01", "Q02", "Q03", "Q04", "Q05", "Q09"), PROBES),
+WIDGET_DIAGNOSTIC = REHEARSAL + "test_widget_uses_only_the_reload_argument_and_keeps_raw_logs_and_cleanup"
+WIDGET_RUN = REHEARSAL + "test_rehearsal_51561150587_registration_logs_do_not_prove_client_handling"
+WIDGET_SUCCESS = REHEARSAL + "test_formal_install_external_request_proves_processing_despite_ignoring_note"
+WIDGET_ARRIVAL = REHEARSAL + "test_kind_specific_reload_date_is_manual_review_but_all_is_registration_noise"
+OTHER_FILES = {**dict.fromkeys(("Q01", "Q02", "Q03", "Q04", "Q05", "Q09", "Q10", "Q11", "Q12", "Q13", "Q15", "Q17",
+                              "Q18", "Q19", "Q20", "Q21", "Q22"), PROBES),
                **dict.fromkeys(("Q06", "Q07", "Q08"), AUTH_SOURCE)}
 
 # (id, what is weakened, text, replacement, test that must fail)
@@ -158,7 +164,8 @@ MUTATIONS = [
     ("H01", "扩展只核对版本、不核对代码摘要", 'installed == expected and installed["version"]', 'installed["version"]', FAULTS),
     ("H02", "更换后不核对磁盘上的扩展", 'installed = check_extension(ctx, step)', 'installed = ctx.host.extension_identity()', FAULTS),
     ("H03", "登记的扩展可以是旧版", 'return registration if is_new(registration) else None', 'return registration', FAULTS),
-    ("H04", "刷新请求可以来自其他进程", 'return (asked, handled) if asked and handled else None', 'return (asked, handled) if handled else None', FAULTS),
+    ("H04", "刷新请求可以来自其他进程", 'return (asked, handled) if asked and handled else None',
+     'return (asked, handled) if handled else None', FAULTS),
     ("H05", "日志可以早于起点", '        if logged >= start:', '        if True:', "EvidenceTests.test_log_entries_before_the_start_are_dropped"),
     ("H06", "首次重启前的登记版本不等待", 'return wait_for(registered, REGISTRATION_SECONDS,',
      'return wait_for(registered, 0 if allow_existing else REGISTRATION_SECONDS,', OBSERVED),
@@ -257,6 +264,34 @@ MUTATIONS = [
     ("Q07", "删除探测任务 label 前缀限制", '![label hasPrefix:@"com.kitdine.agentdeck.rehearsal-auth."]', 'NO', AUTH_STATIC),
     ("Q08", "取消授权 API 的超时", 'alarm(8);', 'alarm(0);', AUTH_STATIC),
     ("Q09", "将缺少结果的授权调用视为普通结束", '            elif pending:\n', '            elif False:\n', AUTH_RESULT),
+    ("Q10", "把真实演练的所有 chronod reload 命中当作处理",
+     '        if message == ignored:', '        if "reload" in message.casefold():\n            observed["handled"].append(entry)\n        elif message == ignored:',
+     WIDGET_RUN),
+    ("Q11", "把 Ignoring 当成拒绝，覆盖真实处理",
+     '    if not observed["client"]:', '    if observed["ignored"]:\n        return "negative", observed["ignored"][-1]["message"]\n    if not observed["client"]:',
+     WIDGET_SUCCESS),
+    ("Q12", "将非 WidgetCenterServer 的处理记录算作阳性",
+     r' reason: WidgetCenterServer\)', r' reason: [^)]+\)', WIDGET_SUCCESS),
+    ("Q13", "未等 chronod 发现扩展就启动探测",
+     'discovery = self.wait_for_widget_discovery(registering, bundle_id, widget_id, parse_log)',
+     'discovery = {"time": registering, "message": "skipped discovery"}', WIDGET_DIAGNOSTIC),
+    ("Q14", "日志谓词漏掉 Ignoring 附带记录",
+     ' OR eventMessage BEGINSWITH "Ignoring restricted or unknown extension"', '', WIDGET_RUN),
+    ("Q15", "把登记调用前的 chronod 发现当成本轮证据",
+     'for entry in parse_log(raw, start):', 'for entry in parse_log(raw, start - 1):', WIDGET_DIAGNOSTIC),
+    ("Q16", "真实验收因 Ignoring 否定带 PID 的处理",
+     'if asked and handled else None', 'if asked and handled and not observed["ignored"] else None',
+     REHEARSAL + "test_flow_accepts_confirmed_handler_with_ignoring_note"),
+    ("Q17", "把错误级别的处理形态当成阳性",
+     'entry.get("level", "").casefold() in {"error", "fault"}', 'False',
+     REHEARSAL + "test_error_level_service_log_cannot_confirm_widget_reload"),
+    ("Q18", "允许服务端处理记录来自其他 PID", 'elif request and request[1] == str(pid):', 'elif request:', WIDGET_SUCCESS),
+    ("Q19", "仅有 Ignoring 就判阳性", '    if observed["handled"]:', '    if observed["handled"] or observed["ignored"]:', WIDGET_RUN),
+    ("Q20", "忽略具体 kind 的请求到达记录", 'if dated[1] != "all":', 'if False:', WIDGET_ARRIVAL),
+    ("Q21", "把 kind=all 的登记副作用算作请求到达", 'if dated[1] != "all":', 'if True:', WIDGET_ARRIVAL),
+    ("Q22", "探测看到 Ignoring 就停止等待处理",
+     'if status == "positive" or time.monotonic() >= deadline:',
+     'if status == "positive" or observed["ignored"] or time.monotonic() >= deadline:', WIDGET_DIAGNOSTIC),
 ]
 
 
@@ -266,7 +301,9 @@ def run(tests, source=None, filename=MODULE):
         scripts = Path(root) / "scripts"
         scripts.mkdir()
         for name in COPIED:
-            (scripts / name).write_bytes((SCRIPTS / name).read_bytes())
+            copy = scripts / name
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes((SCRIPTS / name).read_bytes())
         if source is not None:
             (scripts / filename).write_text(source, encoding="utf-8")
         result = subprocess.run([sys.executable, "-B", scripts / TESTS, *tests], capture_output=True, text=True, timeout=300)
