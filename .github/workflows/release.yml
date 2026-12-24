@@ -133,7 +133,8 @@ jobs:
     if: >-
       ${{ always() &&
           ((github.event_name == 'push' && needs.release.result == 'success' &&
-            (!contains(github.ref_name, '-') || contains(github.ref_name, '-rc.'))) ||
+            ((!contains(github.ref_name, '-') && needs.release.outputs.latest == 'true') ||
+             contains(github.ref_name, '-rc.'))) ||
            github.event_name == 'workflow_dispatch') }}
     needs: release
     permissions:
@@ -509,7 +510,8 @@ jobs:
     # published.
     if: >-
       ${{ always() && github.event_name == 'push' && needs.desktop.result == 'success' &&
-          (!contains(github.ref_name, '-') || contains(github.ref_name, '-rc.')) }}
+          ((!contains(github.ref_name, '-') && needs.release.outputs.latest == 'true') ||
+           contains(github.ref_name, '-rc.')) }}
     needs: [release, desktop]
     permissions:
       contents: read

@@ -141,7 +141,7 @@ if ruby "$root/scripts/check-release-workflow.rb" "$workflow_without_tap_helper"
 fi
 
 workflow_without_rc_filter="$temporary/release-without-rc-filter.yml"
-sed "s/ || contains(github.ref_name, '-rc.')//" \
+sed "s/contains(github.ref_name, '-rc.')/false/" \
   "$root/.github/workflows/release.yml" >"$workflow_without_rc_filter"
 if ruby "$root/scripts/check-release-workflow.rb" "$workflow_without_rc_filter" >/dev/null 2>&1; then
   echo "workflow check accepted a missing RC-release filter" >&2
@@ -670,6 +670,12 @@ SH
 variants = mutations.map do |name, before, after, diagnostic|
   abort "FAIL: #{name} has no mutation anchor" unless source.include?(before)
   [name, source.sub(before) { after }, diagnostic]
+end
+%w[homebrew cask].each do |channel|
+  parsed = YAML.safe_load(source, aliases: true)
+  job = parsed.fetch("jobs").fetch(channel)
+  job["if"] = job.fetch("if").sub(" && needs.release.outputs.latest == 'true'", "")
+  variants << ["#{channel} proposes an older stable release", YAML.dump(parsed), "job condition must"]
 end
 early_appcast = source.sub(appcast_upload, "").sub('          gh release upload "$RELEASE_TAG"') do |line|
   appcast_upload + line

@@ -111,6 +111,168 @@ final class AppUpdaterTests: XCTestCase {
 		return try XCTUnwrap(Bundle(url: root.appendingPathComponent("Fixture.bundle", isDirectory: true)))
 	}
 
+	private func withUpdateDefaults(_ perform: (UserDefaults, String) throws -> Void) throws {
+		let domain = "test.sparkle.\(UUID().uuidString)"
+		let inherited = "test.global.\(UUID().uuidString)"
+		let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+		// A second, lower-priority suite stands in for the global domain.
+		defaults.setPersistentDomain([
+			"SUEnableAutomaticChecks": true, "SUAutomaticallyUpdate": true,
+			"SUHasLaunchedBefore": true, "SUSendProfileInfo": true,
+			"SUFeedURL": "https://untrusted.invalid/appcast.xml",
+		], forName: inherited)
+		defaults.addSuite(named: inherited)
+		defer {
+			defaults.removeSuite(named: inherited)
+			defaults.removePersistentDomain(forName: inherited)
+			defaults.removePersistentDomain(forName: domain)
+		}
+		XCTAssertTrue(defaults.bool(forKey: "SUEnableAutomaticChecks"))
+		XCTAssertTrue(defaults.bool(forKey: "SUAutomaticallyUpdate"))
+		XCTAssertNil(defaults.persistentDomain(forName: domain)?["SUEnableAutomaticChecks"])
+		try perform(defaults, domain)
+	}
+
+	func testInheritedConsentCannotScheduleOrPreselectDownloadsAndManualCheckDoesNotAnswer() throws {
+		try withUpdateDefaults { defaults, domain in
+			let policy = SparkleUpdatePolicy(defaults: defaults, domain: domain, feed: "http://localhost:8000/appcast.xml")
+			XCTAssertEqual(policy.prepare(), .manualOnly)
+			XCTAssertFalse(policy.allowsCheck(manual: false, downloading: false))
+			XCTAssertFalse(defaults.bool(forKey: "SUAutomaticallyUpdate"))
+			XCTAssertTrue(policy.allowsCheck(manual: true, downloading: false))
+			XCTAssertNil(defaults.persistentDomain(forName: domain)?["SUEnableAutomaticChecks"])
+			XCTAssertEqual(policy.prepare(), .prompt)
+			XCTAssertFalse(policy.allowsCheck(manual: false, downloading: true))
+			XCTAssertTrue(defaults.bool(forKey: "SUSendProfileInfo"))
+			XCTAssertEqual(policy.profileKeys, [])
+			XCTAssertEqual(policy.feed, "http://localhost:8000/appcast.xml")
+			for selector in ["updater:mayPerformUpdateCheck:error:", "allowedSystemProfileKeysForUpdater:", "feedURLStringForUpdater:"] {
+				XCTAssertTrue(policy.responds(to: NSSelectorFromString(selector)), selector)
+			}
+		}
+	}
+
+	func testOnlyAppAnswersEnableChecksAndDownloadsAndSurviveRelaunch() throws {
+		try withUpdateDefaults { defaults, domain in
+			for checks in [true, false] {
+				for downloads in [true, false] {
+					defaults.set(checks, forKey: "SUEnableAutomaticChecks")
+					defaults.set(downloads, forKey: "SUAutomaticallyUpdate")
+					let policy = SparkleUpdatePolicy(defaults: defaults, domain: domain, feed: "https://example.invalid")
+					XCTAssertEqual(policy.prepare(), .standard)
+					XCTAssertEqual(policy.allowsCheck(manual: false, downloading: false), checks)
+					XCTAssertEqual(policy.allowsCheck(manual: false, downloading: true), checks && downloads)
+					XCTAssertTrue(policy.allowsCheck(manual: true, downloading: false))
+					let saved = defaults.persistentDomain(forName: domain)
+					XCTAssertEqual(saved?["SUEnableAutomaticChecks"] as? Bool, checks)
+					XCTAssertEqual(saved?["SUAutomaticallyUpdate"] as? Bool, downloads)
+				}
+			}
+			defaults.set(true, forKey: "SUEnableAutomaticChecks")
+			defaults.removeObject(forKey: "SUAutomaticallyUpdate")
+			let policy = SparkleUpdatePolicy(defaults: defaults, domain: domain, feed: "https://example.invalid")
+			XCTAssertEqual(policy.prepare(), .standard)
+			XCTAssertTrue(policy.allowsCheck(manual: false, downloading: false))
+			XCTAssertFalse(policy.allowsCheck(manual: false, downloading: true))
+			XCTAssertFalse(defaults.bool(forKey: "SUAutomaticallyUpdate"))
+		}
+	}
+
+	func testManagedUpdateSettingsDoNotGrantPermissionOrChangeSavedAnswers() throws {
+		try withUpdateDefaults { defaults, domain in
+			defaults.set(true, forKey: "SUEnableAutomaticChecks")
+			for key in ["SUEnableAutomaticChecks", "SUAutomaticallyUpdate"] {
+				let policy = SparkleUpdatePolicy(defaults: defaults, domain: domain, feed: "https://example.invalid", forced: { $0 == key })
+				XCTAssertEqual(policy.prepare(), .blocked)
+				XCTAssertFalse(policy.allowsCheck(manual: false, downloading: false))
+				XCTAssertFalse(policy.allowsCheck(manual: true, downloading: false))
+				XCTAssertEqual(defaults.persistentDomain(forName: domain)?["SUEnableAutomaticChecks"] as? Bool, true)
+				XCTAssertNil(defaults.persistentDomain(forName: domain)?["SUAutomaticallyUpdate"])
+			}
+		}
+	}
+
+	func testSettingsCommitWhilePromptIsVisibleClosesItAndIgnoresStaleReply() throws {
+		try withUpdateDefaults { defaults, domain in
+			let policy = SparkleUpdatePolicy(defaults: defaults, domain: domain, feed: "https://example.invalid")
+			defaults.set(true, forKey: "SUHasLaunchedBefore")
+			var events: [String] = []
+			var session: SparkleUpdateSession!
+			session = SparkleUpdateSession(
+				startup: policy.prepare(),
+				save: { checks, downloads in
+					defaults.set(checks, forKey: "SUEnableAutomaticChecks")
+					if let downloads { defaults.set(downloads, forKey: "SUAutomaticallyUpdate") }
+					events.append("saved")
+				},
+				dismiss: {
+					XCTAssertTrue(policy.allowsCheck(manual: false, downloading: false))
+					events.append("dismissed")
+					// Closing a window can deliver a reply synchronously.
+					session.reply(checks: false, downloads: true)
+				},
+				start: { events.append("started") }
+			)
+			defer { session = nil }
+			XCTAssertEqual(session.startup, .prompt)
+			XCTAssertFalse(policy.allowsCheck(manual: false, downloading: false))
+			session.checkForUpdates(focus: { events.append("focused") }, check: { XCTFail("unexpected request") })
+			XCTAssertEqual(events, ["focused"])
+			session.setChecks(true)
+			XCTAssertEqual(defaults.persistentDomain(forName: domain)?["SUEnableAutomaticChecks"] as? Bool, true)
+			XCTAssertEqual(events, ["focused", "saved", "dismissed", "started"])
+			session.reply(checks: false, downloads: true)
+			XCTAssertEqual(events, ["focused", "saved", "dismissed", "started"])
+			XCTAssertTrue(policy.allowsCheck(manual: false, downloading: false))
+			XCTAssertFalse(policy.allowsCheck(manual: false, downloading: true))
+			XCTAssertEqual(session.startup, .standard)
+			session.setChecks(false)
+			XCTAssertEqual(defaults.persistentDomain(forName: domain)?["SUEnableAutomaticChecks"] as? Bool, false)
+			XCTAssertEqual(events, ["focused", "saved", "dismissed", "started", "saved"])
+		}
+	}
+
+	func testPermissionReplyCommitsOnceAndSettingsCanStillChangeIt() throws {
+		try withUpdateDefaults { defaults, domain in
+			defaults.set(true, forKey: "SUHasLaunchedBefore")
+			let policy = SparkleUpdatePolicy(defaults: defaults, domain: domain, feed: "https://example.invalid")
+			var starts = 0
+			let session = SparkleUpdateSession(
+				startup: policy.prepare(),
+				save: { checks, downloads in
+					defaults.set(checks, forKey: "SUEnableAutomaticChecks")
+					if let downloads { defaults.set(downloads, forKey: "SUAutomaticallyUpdate") }
+				},
+				dismiss: { XCTFail("Sparkle closes its own answered prompt") },
+				start: { starts += 1 }
+			)
+			session.reply(checks: true, downloads: true)
+			session.reply(checks: false, downloads: false)
+			XCTAssertTrue(policy.allowsCheck(manual: false, downloading: true))
+			session.setChecks(false)
+			XCTAssertFalse(policy.allowsCheck(manual: false, downloading: false))
+			XCTAssertEqual(defaults.persistentDomain(forName: domain)?["SUAutomaticallyUpdate"] as? Bool, true)
+			XCTAssertEqual(starts, 1)
+		}
+	}
+
+	func testManualCheckStartsOnceWithoutAnsweringAndBlockedSessionStaysIdle() {
+		for startup in [SparkleUpdatePolicy.Startup.manualOnly, .blocked] {
+			var events: [String] = []
+			let session = SparkleUpdateSession(
+				startup: startup,
+				save: { _, _ in XCTFail("no permission answer") },
+				dismiss: { XCTFail("no prompt") },
+				start: { events.append("started") }
+			)
+			for _ in 0..<2 {
+				session.checkForUpdates(focus: { XCTFail("no prompt") }, check: { events.append("checked") })
+			}
+			if startup == .blocked { session.setChecks(true) }
+			XCTAssertEqual(events, startup == .blocked ? [] : ["started", "checked", "checked"])
+		}
+	}
+
 	func testDebugBuildAndHostedTestEnvironmentNeverCreateController() throws {
 		let delegate = try XCTUnwrap(NSApp.delegate as? AgentDeckApplicationDelegate)
 		let liveUpdater = try XCTUnwrap(delegate.appUpdater)

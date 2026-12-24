@@ -82,9 +82,9 @@ ALLOWED_HEADERS = {
     "host", "accept", "accept-language", "accept-encoding", "user-agent",
     "connection", "cache-control", "pragma", "priority",
 }
-# The App, its helper, and Sparkle's own processes. Short-lived children can be
-# gone before a process sample sees them, so names back up the PID tree.
-APP_PROCESS_NAMES = {"AgentDeck", "agentdeck", "AgentDeckWidget", "Autoupdate", "Updater", "Downloader", "Installer"}
+# Only AgentDeck-specific names back up the PID tree for short-lived children.
+# Generic Sparkle process names belong to many unrelated applications.
+APP_PROCESS_NAMES = {"AgentDeck", "agentdeck", "AgentDeckWidget"}
 # System processes that send what another process asked for, to a target that
 # process chose: name lookups, background URL sessions, Private Relay, and
 # WebKit's network process. None is a child of the App. The kernel keeps 16
@@ -775,8 +775,14 @@ class Host:
                 return found
             found |= more
 
+    def updater_paths(self):
+        framework = self.installed / "Contents/Frameworks/Sparkle.framework"
+        return {(framework / tool).resolve() for tool in ("Autoupdate", "Updater.app/Contents/MacOS/Updater")}
+
     def updaters(self):
-        return [p for p in self.processes() if Path(p["path"]).name in ("Autoupdate", "Updater")]
+        paths = self.updater_paths()
+        return [p for p in self.processes() if Path(p["path"]).name in ("Autoupdate", "Updater")
+                and Path(p["path"]).resolve() in paths]
 
     def signal(self, pid, value=signal.SIGTERM):
         with contextlib.suppress(ProcessLookupError):
@@ -858,7 +864,9 @@ class Host:
         return parse_log(result.stdout, start)
 
     def sparkle_log(self, start):
-        return self.log(start, 'category == "Sparkle"')
+        paths = self.updater_paths() | {(self.installed / "Contents/MacOS/AgentDeck").resolve()}
+        return [entry for entry in self.log(start, 'category == "Sparkle"')
+                if entry["path"] and Path(entry["path"]).resolve() in paths]
 
     def widget_reloads(self, start, pid):
         """(requests logged inside that process, handling by the widget service)."""
@@ -925,6 +933,7 @@ def parse_log(text, start):
         # --start has whole seconds; an earlier line of that second is not ours.
         if logged >= start:
             entries.append({"time": logged, "pid": entry["processID"], "message": entry["eventMessage"],
+                            "path": entry.get("processImagePath", ""),
                             "process": Path(entry.get("processImagePath", "")).name})
     return entries
 
@@ -1010,19 +1019,23 @@ class Context:
         if choose:
             self.bridge.call("menu", choose="Quit AgentDeck")
         else:
-            self.host.signal(running[0]["pid"])
+            self.stop_app(running[0]["pid"])
         wait_for(lambda: not self.host.app_processes(), 40, "App 没有退出", clock=self.clock)
         self.close_ended()
         self.settle_claim()
 
+    def stop_app(self, pid):
+        check(any(p["pid"] == pid and p["end"] is None and p["start"] == self.host.started(pid)
+                  for p in self.processes), "拒绝结束本场景未启动的 App")
+        self.host.signal(pid)
+
     def quit_if_running(self):
         for process in self.host.app_processes():
-            self.host.signal(process["pid"])
+            self.stop_app(process["pid"])
         wait_for(lambda: not self.host.app_processes(), 40, "上一个场景的 App 没有退出", clock=self.clock)
         self.close_ended()
-        for process in self.host.updaters():
-            if process["uid"] == os.getuid():
-                self.host.signal(process["pid"])
+        # Sparkle launches independent jobs. Never signal them by name or path.
+        wait_for(lambda: not self.host.updaters(), 40, "上一个场景的安装器没有退出", clock=self.clock)
         self.clock.sleep(1)
         self.settle_claim()
 
@@ -1120,6 +1133,17 @@ class Context:
             said = [e["message"] for e in entries if process is None or e["process"] == process]
             return [e["message"] for e in entries] if all(any(text in line for line in said) for text in expected) else None
         return wait_for(logged, timeout, f"Sparkle 没有记录：{'、'.join(expected)}", interval=3, clock=self.clock)
+
+    def connection_failure(self, start, pid, kind):
+        # SULog+NSError.m logs the underlying URL error with its failing URL.
+        url = f"(URL http://localhost:{self.feed.port}/appcast.xml)"
+
+        def failed():
+            return next((e for e in self.host.sparkle_log(start)
+                         if e["pid"] == pid and url in e["message"]
+                         and re.search(r"could(?: not|n['’]t) connect to the server", e["message"], re.I)), None)
+
+        return wait_for(failed, OBSERVE_SECONDS, f"没有观察到本次{kind}检查连接回环服务失败", interval=2, clock=self.clock)
 
     def expect_unchanged(self, before, step):
         now = self.host.identity()
@@ -1232,17 +1256,21 @@ def flow(ctx):
     ctx.host.set_preference("SUEnableAutomaticChecks", True)
     ctx.feed.stop()
     try:
-        ctx.launch()
+        start, process = ctx.launch()
+        background = ctx.connection_failure(start, process["pid"], "后台")
         ctx.clock.sleep(20)
         ctx.bridge.call("absent", text=ERROR_TEXT)
+        manual_start = ctx.clock.time()
         ctx.bridge.call("menu", choose=CHECK_ITEM)
         ctx.bridge.call("wait", text=ERROR_TEXT)
         ctx.screenshot("update-service-unreachable")
         ctx.bridge.call("key", key="return")
+        manual = ctx.connection_failure(manual_start, process["pid"], "手动")
         ctx.expect_unchanged(before, "更新服务不可达")
     finally:
         ctx.feed.start()
-    ctx.record("更新服务不可达：后台不打扰，手动检查显示错误，旧版不变")
+    ctx.record("更新服务不可达：后台不打扰，手动检查显示错误，旧版不变", PID=process["pid"],
+               后台连接失败=background["time"], 手动连接失败=manual["time"], 静默观察秒数=20)
 
     # A reply later than three seconds is no longer near launch, so Sparkle
     # leaves the reminder to the menu.
@@ -1282,7 +1310,8 @@ def flow(ctx):
     wait_for(lambda: ctx.host.preference("SUAutomaticallyUpdate") == "1", 10, "自动下载没有开启", clock=ctx.clock)
     start, _ = ctx.relaunch_due()
     wait_for(lambda: ctx.count(start)[1], UPDATE_TIMEOUT, "自动下载没有请求 ZIP", clock=ctx.clock)
-    wait_for(ctx.host.updaters, UPDATE_TIMEOUT, "安装器没有启动", clock=ctx.clock)
+    wait_for(lambda: any(Path(p["path"]).name == "Autoupdate" for p in ctx.host.updaters()),
+             UPDATE_TIMEOUT, "安装器没有启动", clock=ctx.clock)
     ctx.clock.sleep(STAGE_SECONDS)
     ctx.expect_unchanged(before, "退出之前")
     ctx.quit()
@@ -1409,18 +1438,32 @@ def failure(ctx):
 def authorization(ctx):
     # Before any policy is changed: without interaction Sparkle must defer.
     before = ctx.begin(checks=True, downloads=True, owner="root:wheel")
+    check(before["owner"] == "0:0", "未验证授权延迟：旧版不属于 root")
     ctx.host.make_check_due()
     prompts = ctx.host.authorization_prompts()
     start, process = ctx.launch()
     check(process["uid"] == os.getuid(), "App 应以普通用户运行")
-    wait_for(lambda: ctx.count(start)[1], UPDATE_TIMEOUT, "没有尝试自动下载，不能证明被推迟", clock=ctx.clock)
+    wait_for(lambda: downloads(ctx.feed.since(start)), UPDATE_TIMEOUT, "未验证授权延迟：ZIP 没有完整传输", clock=ctx.clock)
     ctx.clock.sleep(STAGE_SECONDS)
+    # Sparkle 2.11 SPUCoreBasedUpdateDriver.m:235-247 retains the downloaded
+    # update only on AuthorizeLater. The immediate reminder must be in the
+    # downloaded stage (ready title, but still Install Update, not Install and
+    # Relaunch). Never start another check to produce this evidence.
+    if PENDING_ITEM in ctx.bridge.call("menu"):
+        ctx.bridge.call("menu", choose=PENDING_ITEM)
+    try:
+        ctx.bridge.call("wait", text="A new version of AgentDeck is ready to install!")
+        ctx.bridge.call("wait", button="Install Update")
+    except Failure as error:
+        raise Failure(f"未验证授权延迟：没有观察到保留的已下载更新：{error}") from None
+    check(ctx.count(start) == (1, 1), "未验证授权延迟：有多次检查或下载")
     check(ctx.host.authorization_prompts() <= prompts, "不允许交互时弹出了授权窗口")
     check(not ctx.host.system_job(), "不允许交互时提交了系统域安装")
     ctx.quit()
     ctx.clock.sleep(20)
     ctx.expect_unchanged(before, "不允许弹框时")
-    ctx.record("需要授权且不允许弹框：不安装", ZIP=ctx.count(start)[1], 系统域任务="未提交", 版本=before["version"], 归属=before["owner"])
+    ctx.record("需要授权且不允许弹框：不安装", ZIP="完整", 延迟依据="同次下载后恢复到已下载、未安装的提示",
+               系统域任务="未提交", 版本=before["version"], 归属=before["owner"])
 
     stage = "改写授权策略"
     with AuthorizationRights(ctx.work / "authorization"):
@@ -1428,21 +1471,20 @@ def authorization(ctx):
         before = ctx.begin(checks=False, owner="root:wheel")
         start, process = ctx.launch()
         ctx.start_install()
-        submitted = installer_root = False
         try:
             stage = "自定义授权项"
             # Submission happens before the ZIP is extracted, so watch the job
             # and the prompt together with the button.
             def observed():
-                nonlocal submitted, installer_root, stage
+                nonlocal stage
                 check(ctx.host.authorization_prompts() <= prompts, "出现了授权弹框")
                 log = [entry["message"] for entry in ctx.host.sparkle_log(start)]
                 check(not any("Failed copying system domain rights" in line for line in log), "Sparkle 没有取得自定义授权项")
                 if any("Submit error" in line for line in log):
                     stage = "系统域提交"
                     raise Failure("SMJobSubmit 被拒绝")
-                submitted = submitted or ctx.host.system_job()
-                installer_root = installer_root or any(
+                submitted = ctx.host.system_job()
+                installer_root = any(
                     p["uid"] == 0 and Path(p["path"]).name == "Autoupdate" for p in ctx.host.updaters())
                 return submitted and installer_root
             wait_for(observed, UPDATE_TIMEOUT, "没有观察到以 root 运行的系统域安装器", interval=1, clock=ctx.clock)

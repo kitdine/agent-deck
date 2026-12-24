@@ -114,11 +114,13 @@ abort "CLI release publication must attach only its three CLI assets" unless
 abort "release must expose its latest decision" unless
   release.dig("outputs", "latest") == "${{ steps.publish.outputs.latest }}"
 
+tap_tag = "((!contains(github.ref_name, '-') && needs.release.outputs.latest == 'true') || " \
+  "contains(github.ref_name, '-rc.'))"
 expected_condition = "always() && " \
   "((github.event_name == 'push' && needs.release.result == 'success' && " \
-  "(!contains(github.ref_name, '-') || contains(github.ref_name, '-rc.'))) || " \
+  "#{tap_tag}) || " \
   "github.event_name == 'workflow_dispatch')"
-raise "Homebrew job condition must allow only successful stable/RC pushes or manual dispatch" unless condition(homebrew["if"]) == expected_condition
+raise "Homebrew job condition must allow only successful latest stable/RC pushes or manual dispatch" unless condition(homebrew["if"]) == expected_condition
 raise "Homebrew job must depend on release" unless homebrew.fetch("needs") == "release"
 
 select_formula = step(homebrew, "Select Homebrew formula")
@@ -322,6 +324,8 @@ raise "the signing keychain must be removed even when an upload job fails" unles
   condition(keychain_step["if"]) == "always() && steps.inventory.outputs.mode == 'upload'"
 
 # The cask channel writes Casks/, never Formula/, and only after the DMG exists.
+raise "cask job condition must require latest stable or RC after desktop success" unless
+  condition(cask["if"]) == "always() && github.event_name == 'push' && needs.desktop.result == 'success' && #{tap_tag}"
 raise "cask job must have contents: read" unless cask.dig("permissions", "contents") == "read"
 raise "cask job must depend on release and desktop" unless cask.fetch("needs") == %w[release desktop]
 select_cask = step(cask, "Select Homebrew cask")

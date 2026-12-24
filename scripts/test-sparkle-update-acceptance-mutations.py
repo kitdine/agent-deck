@@ -34,6 +34,19 @@ RIGHTS = "AuthorizationTests."
 
 # (id, what is weakened, text, replacement, test that must fail)
 MUTATIONS = [
+    ("U01", "安装器只看进程名", 'and Path(p["path"]).resolve() in paths', 'and True',
+     "ObservationTests.test_unrelated_sparkle_processes_are_neither_evidence_nor_cleanup_targets"),
+    ("U02", "按同名进程归属网络流量", '"AgentDeckWidget"}', '"AgentDeckWidget", "Updater", "Autoupdate"}',
+     "ObservationTests.test_unrelated_sparkle_processes_are_neither_evidence_nor_cleanup_targets"),
+    ("U03", "后台连接失败不核对进程", 'if e["pid"] == pid and url in e["message"]', 'if url in e["message"]', FAULTS),
+    ("U04", "后台连接失败不核对端点", 'and url in e["message"]', '', FAULTS),
+    ("U05", "手动复用后台失败", 'ctx.connection_failure(manual_start,', 'ctx.connection_failure(start,', FAULTS),
+    ("U06", "授权延迟只看请求数", 'lambda: downloads(ctx.feed.since(start)), UPDATE_TIMEOUT, "未验证授权延迟', 'lambda: ctx.count(start)[1], UPDATE_TIMEOUT, "未验证授权延迟', FAULTS),
+    ("U07", "已进入安装也算授权延迟", 'ctx.bridge.call("wait", button="Install Update")', 'pass', FAULTS),
+    ("U08", "多次检查可拼成授权延迟", 'check(ctx.count(start) == (1, 1), "未验证授权延迟', 'check(True, "未验证授权延迟', FAULTS),
+    ("U09", "没有已下载标题也算授权延迟", 'ctx.bridge.call("wait", text="A new version of AgentDeck is ready to install!")', 'pass', FAULTS),
+    ("U10", "安装日志仅凭进程名归属", 'if entry["path"] and Path(entry["path"]).resolve() in paths', 'if True',
+     "ObservationTests.test_unrelated_sparkle_processes_are_neither_evidence_nor_cleanup_targets"),
     # New connections and their direction.
     ("C01", "只有单独的 SYN 才算新连接", '"S" in flags and "." not in flags if tcp', 'flags == {"S"} if tcp', FLOWS),
     ("C02", "同上，场景级", '"S" in flags and "." not in flags if tcp', 'flags == {"S"} if tcp', FAULTS),

@@ -70,18 +70,27 @@ class World:
     def say(self, *messages, process="Autoupdate"):
         self.sparkle += [{"time": self.now, "pid": 9, "process": process, "message": message} for message in messages]
 
-    def fetch(self):
+    def fetch(self, background=False):
         if self.reachable:
             self.request("/appcast.xml")
+        elif not self.faults.get("missing_background" if background else "missing_manual"):
+            pid = 987 if self.faults.get("other_connection") else self.app
+            port = 9999 if self.faults.get("other_port") else self.port
+            self.sparkle.append({"time": self.now, "pid": pid, "process": "AgentDeck",
+                                 "message": f"Error: Could not connect to the server. (null) (URL http://localhost:{port}/appcast.xml)"})
         return self.reachable
 
     def scheduled_check(self):
         self.preferences["SULastCheckTime"] = "now"
-        if not self.fetch() or self.preferences.get("SUSkippedVersion"):
+        if not self.fetch(background=True) or self.preferences.get("SUSkippedVersion"):
             return
         if self.preferences.get("SUAutomaticallyUpdate") == "1":
             self.request(f"/AgentDeck_v{acceptance.NEW_VERSION}_universal.zip")
             self.staged = self.owner != "0:0" or self.faults.get("installs_without_interaction", False)
+            if self.owner == "0:0" and not self.faults.get("unarchive_failed"):
+                self.shown.add("downloaded")
+                if self.faults.get("retried"):
+                    self.fetch()
         elif self.delay > 3:
             self.pending = True
         else:
@@ -144,6 +153,11 @@ class Bridge:
 
     def visible(self, window=None, text=None, button=None, **_):
         shown = self.world.shown
+        if "downloaded" in shown:
+            if text == "A new version of AgentDeck is ready to install!" and not self.world.faults.get("not_downloaded"):
+                return "text"
+            if button == "Install Update" and not self.world.faults.get("installing"):
+                return "button"
         if text == acceptance.PERMISSION_TEXT and "prompt" in shown or text == acceptance.ERROR_TEXT and "error" in shown:
             return "text"
         if window and "alert" in shown:
@@ -242,6 +256,7 @@ class Bridge:
                 world.job = world.root_installer = not world.faults.get("submit_refused")
             world.shown.add("ready")
         elif button == acceptance.RELAUNCH_BUTTON:
+            world.root_installer = world.job = False
             world.stop_app()
             world.replace()
             if world.version == acceptance.NEW_VERSION:
@@ -455,6 +470,10 @@ class ScenarioTests(unittest.TestCase):
             ("flow", {"extra": [outside.format("svc BE", "SEW")]}, "有新连接无法排除来自 App：['93.184.216.34:443（方向未知）']"),
             ("flow", {"forgets_skip": True}, "跳过的版本仍被后台提示"),
             ("flow", {"keeps_pending": True}, "菜单项没有复原"),
+            ("flow", {"missing_background": True}, "后台检查连接回环服务失败"),
+            ("flow", {"other_connection": True}, "后台检查连接回环服务失败"),
+            ("flow", {"other_port": True}, "后台检查连接回环服务失败"),
+            ("flow", {"missing_manual": True}, "手动检查连接回环服务失败"),
             ("flow", {"unregistered": True}, "系统登记的扩展不是新版"),
             ("flow", {"stale_registration": True}, "系统登记的扩展不是新版"),
             ("flow", {"old_extension": True}, "磁盘上的扩展不是新版候选"),
@@ -469,6 +488,11 @@ class ScenarioTests(unittest.TestCase):
             ("failure", {"fails_for_another_reason": True}, "不是受控标志"),
             ("failure", {"ignores_flag": True}, "旧版发生变化"),
             ("authorization", {"installs_without_interaction": True}, "旧版发生变化"),
+            ("authorization", {"broken_download": True}, "ZIP 没有完整传输"),
+            ("authorization", {"unarchive_failed": True}, "没有观察到保留的已下载更新"),
+            ("authorization", {"not_downloaded": True}, "没有观察到保留的已下载更新"),
+            ("authorization", {"installing": True}, "没有观察到保留的已下载更新"),
+            ("authorization", {"retried": True}, "有多次检查或下载"),
             ("authorization", {"submit_refused": True}, "阶段「系统域提交」"),
             ("authorization", {"prompts": True}, "阶段「自定义授权项」"),
             ("authorization", {"loses_owner": True}, "归属不是 root"),
@@ -603,6 +627,36 @@ class RefusalTests(unittest.TestCase):
 
 
 class ObservationTests(unittest.TestCase):
+    def test_unrelated_sparkle_processes_are_neither_evidence_nor_cleanup_targets(self):
+        host = acceptance.Host("/unused", "/candidate/AgentDeck.app")
+        world = World()
+        ctx = acceptance.Context("/unused", SimulatedFeed(world), None, host, clock=world)
+        others = [{"pid": pid, "ppid": 1, "uid": uid, "path": "/other/" + name}
+                  for pid, uid, name in [(81, os.getuid(), "Updater"), (82, os.getuid(), "Autoupdate"), (83, 0, "Autoupdate")]]
+        host.processes = lambda: others
+        signals = []
+        host.signal = signals.append
+        host.log = lambda *_: others
+        self.assertEqual(host.sparkle_log(0), [])
+        self.assertEqual(host.updaters(), [])
+        ctx.quit_if_running()
+        self.assertEqual(signals, [])
+        packets = acceptance.parse_packets("\n".join(
+            f"1000.1 (proc {Path(p['path']).name}:{p['pid']}, out) IP 192.168.1.5.50900 > 93.184.216.34.443: Flags [S], seq 1, length 0"
+            for p in others))
+        self.assertEqual(acceptance.outside_targets(packets, set()), [])
+        self.assertTrue(acceptance.outside_targets(packets, {81}))
+        own = dict(others[2], pid=84, path="/candidate/AgentDeck.app/Contents/Frameworks/Sparkle.framework/Autoupdate")
+        others.append(own)
+        self.assertEqual(host.updaters(), [own])
+        self.assertEqual(host.sparkle_log(0), [own])
+        with self.assertRaisesRegex(Failure, "安装器没有退出"):
+            ctx.quit_if_running()
+        others.append(dict(own, pid=85, path="/candidate/AgentDeck.app/Contents/MacOS/AgentDeck"))
+        with self.assertRaisesRegex(Failure, "拒绝结束本场景未启动的 App"):
+            ctx.quit_if_running()
+        self.assertEqual(signals, [])
+
     CAPTURE = "\n".join([
         "1700000000.100000 (proc AgentDeck:501, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.8000: Flags [S], seq 1, length 0",
         "1700000000.200000 (proc AgentDeck:501, out) IP6 ::1.50001 > ::1.8000: Flags [S], seq 1, length 0",

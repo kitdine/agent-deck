@@ -193,34 +193,176 @@ private final class AppUpdaterUserDriverDelegate: NSObject, SPUStandardUserDrive
 	}
 }
 
+/// Sparkle reads the merged defaults search list. Only the host application's
+/// persistent domain can answer on behalf of this installation.
+@MainActor
+final class SparkleUpdatePolicy: NSObject, SPUUpdaterDelegate {
+	enum Startup { case standard, manualOnly, prompt, blocked }
+
+	private let defaults: UserDefaults
+	private let domain: String
+	private let forced: (String) -> Bool
+	let feed: String
+	let profileKeys: [String] = []
+
+	init(defaults: UserDefaults, domain: String, feed: String, forced: ((String) -> Bool)? = nil) {
+		self.defaults = defaults
+		self.domain = domain
+		self.feed = feed
+		self.forced = forced ?? { defaults.objectIsForced(forKey: $0) }
+	}
+
+	private var managed: Bool {
+		forced("SUEnableAutomaticChecks") || forced("SUAutomaticallyUpdate")
+	}
+
+	private func answer(_ key: String) -> Bool? {
+		let value = defaults.persistentDomain(forName: domain)?[key]
+		return (value as? NSNumber)?.boolValue ?? (value as? NSString)?.boolValue
+	}
+
+	func prepare() -> Startup {
+		guard !managed else { return .blocked }
+		// The standard prompt also reads this value to preselect its checkbox.
+		if answer("SUAutomaticallyUpdate") == nil && defaults.bool(forKey: "SUAutomaticallyUpdate") {
+			defaults.set(false, forKey: "SUAutomaticallyUpdate")
+		}
+		guard answer("SUEnableAutomaticChecks") == nil else { return .standard }
+		let launched = answer("SUHasLaunchedBefore") == true
+		if defaults.object(forKey: "SUEnableAutomaticChecks") != nil {
+			// SPUUpdater checks for a non-nil answer *before* asking the delegate
+			// whether to prompt. Use the same standard user driver in this case.
+			if !launched { defaults.set(true, forKey: "SUHasLaunchedBefore") }
+			return launched ? .prompt : .manualOnly
+		}
+		if !launched && defaults.bool(forKey: "SUHasLaunchedBefore") {
+			defaults.set(false, forKey: "SUHasLaunchedBefore")
+		}
+		return .standard
+	}
+
+	func allowsCheck(manual: Bool, downloading: Bool) -> Bool {
+		guard !managed else { return false }
+		if manual { return true }
+		return answer("SUEnableAutomaticChecks") == true && (!downloading || answer("SUAutomaticallyUpdate") == true)
+	}
+
+	func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+		guard allowsCheck(manual: updateCheck == .updates, downloading: updater.automaticallyDownloadsUpdates) else {
+			throw CocoaError(.userCancelled)
+		}
+	}
+
+	func feedURLString(for updater: SPUUpdater) -> String? { feed }
+	func allowedSystemProfileKeys(for updater: SPUUpdater) -> [String]? { profileKeys }
+}
+
+/// Settings and Sparkle's nonmodal permission window can answer the same question.
+@MainActor
+final class SparkleUpdateSession {
+	private(set) var startup: SparkleUpdatePolicy.Startup
+	private let save: (Bool, Bool?) -> Void
+	private let dismiss: () -> Void
+	private let start: () -> Void
+
+	init(
+		startup: SparkleUpdatePolicy.Startup,
+		save: @escaping (Bool, Bool?) -> Void,
+		dismiss: @escaping () -> Void,
+		start: @escaping () -> Void
+	) {
+		self.startup = startup
+		self.save = save
+		self.dismiss = dismiss
+		self.start = start
+	}
+
+	func setChecks(_ enabled: Bool) {
+		guard startup != .blocked else { return }
+		commit(checks: enabled, downloads: nil, closePrompt: startup == .prompt)
+	}
+
+	func reply(checks: Bool, downloads: Bool?) {
+		guard startup == .prompt else { return }
+		commit(checks: checks, downloads: downloads, closePrompt: false)
+	}
+
+	private func commit(checks: Bool, downloads: Bool?, closePrompt: Bool) {
+		let needsStart = startup != .standard
+		// Retire the pending reply before KVO or window teardown can reenter.
+		startup = .standard
+		save(checks, downloads)
+		if closePrompt { dismiss() }
+		if needsStart { start() }
+	}
+
+	func checkForUpdates(focus: () -> Void, check: () -> Void) {
+		switch startup {
+		case .blocked: return
+		case .prompt: focus()
+		case .manualOnly:
+			startup = .standard
+			start()
+			check()
+		case .standard: check()
+		}
+	}
+}
+
 @MainActor
 private final class SparkleUpdaterController: UpdaterControlling {
 	private let controller: SPUStandardUpdaterController
+	private let policy: SparkleUpdatePolicy
+	private let session: SparkleUpdateSession
 
 	init(userDriverDelegate: (any SPUStandardUserDriverDelegate)?) {
-		controller = SPUStandardUpdaterController(
-			startingUpdater: true,
-			updaterDelegate: nil,
+		let bundle = Bundle.main
+		let policy = SparkleUpdatePolicy(
+			defaults: .standard, domain: bundle.bundleIdentifier ?? "",
+			feed: bundle.infoDictionary?[AppUpdater.feedURLInfoKey] as? String ?? ""
+		)
+		self.policy = policy
+		let startup = policy.prepare()
+		let controller = SPUStandardUpdaterController(
+			startingUpdater: startup == .standard,
+			updaterDelegate: policy,
 			userDriverDelegate: userDriverDelegate
 		)
+		self.controller = controller
+		session = SparkleUpdateSession(
+			startup: startup,
+			save: { checks, downloads in
+				controller.updater.automaticallyChecksForUpdates = checks
+				if let downloads {
+					controller.updater.automaticallyDownloadsUpdates = downloads
+				}
+			},
+			dismiss: { controller.userDriver.dismissUpdateInstallation() },
+			start: { controller.startUpdater() }
+		)
+		if startup == .prompt {
+			controller.userDriver.show(SPUUpdatePermissionRequest(systemProfile: [])) { [weak session] response in
+				session?.reply(checks: response.automaticUpdateChecks, downloads: response.automaticUpdateDownloading?.boolValue)
+			}
+		}
 	}
 
 	var canCheckForUpdates: Bool {
-		controller.updater.canCheckForUpdates
+		session.startup == .manualOnly || session.startup == .prompt || controller.updater.canCheckForUpdates
 	}
 
 	var automaticallyChecksForUpdates: Bool {
-		get { controller.updater.automaticallyChecksForUpdates }
-		set { controller.updater.automaticallyChecksForUpdates = newValue }
+		get { policy.allowsCheck(manual: false, downloading: false) && controller.updater.automaticallyChecksForUpdates }
+		set { session.setChecks(newValue) }
 	}
 
 	var automaticallyDownloadsUpdates: Bool {
-		get { controller.updater.automaticallyDownloadsUpdates }
-		set { controller.updater.automaticallyDownloadsUpdates = newValue }
+		get { policy.allowsCheck(manual: false, downloading: true) && controller.updater.automaticallyDownloadsUpdates }
+		set { if allowsAutomaticUpdates { controller.updater.automaticallyDownloadsUpdates = newValue } }
 	}
 
 	var allowsAutomaticUpdates: Bool {
-		controller.updater.allowsAutomaticUpdates
+		automaticallyChecksForUpdates && controller.updater.allowsAutomaticUpdates
 	}
 
 	var lastUpdateCheckDate: Date? {
@@ -228,7 +370,11 @@ private final class SparkleUpdaterController: UpdaterControlling {
 	}
 
 	func checkForUpdates() {
-		controller.checkForUpdates(nil)
+		guard policy.allowsCheck(manual: true, downloading: false) else { return }
+		session.checkForUpdates(
+			focus: { controller.userDriver.showUpdateInFocus() },
+			check: { controller.checkForUpdates(nil) }
+		)
 	}
 
 	func observeChanges(
