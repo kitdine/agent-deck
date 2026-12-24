@@ -24,7 +24,7 @@ updated: 2026-12-19
 | 1. `scan-metrics` | [x] | [x] |
 | 2. `checkpoint-upgrade` | [x] | [x] |
 | 3. `usage-plan` | [x] | [x] |
-| 4. `session-plan` | [ ] | [ ] |
+| 4. `session-plan` | [x] | [x] |
 | 5. `change-set` | [ ] | [ ] |
 | 6. `usage-coverage` | [ ] | [ ] |
 | 7. `session-coverage` | [ ] | [ ] |
