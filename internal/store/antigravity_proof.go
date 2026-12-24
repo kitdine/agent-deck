@@ -434,6 +434,10 @@ func reserveProofRound(ctx context.Context, root string, local ingest.Antigravit
 	if ctx.Err() != nil || !filepath.IsAbs(root) {
 		return nil
 	}
+	root, err := platform.GuardStateRoot(root)
+	if err != nil {
+		return nil
+	}
 	entry, state, err := readLockFile(filepath.Join(root, "scan.lock"))
 	if err != nil || state != lockFileOK || !entry.owned || LockOwnedByCurrentProcess(filepath.Join(root, "state.lock")) {
 		return nil
