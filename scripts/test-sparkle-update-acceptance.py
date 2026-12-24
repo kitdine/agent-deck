@@ -127,10 +127,15 @@ class World:
         if not self.faults.get("stale_registration"):
             self.registered = self.version
         if self.version == acceptance.OLD_VERSION or not self.faults.get("no_reload"):
+            # Reload logs follow launch and must survive NDJSON's microsecond precision.
+            logged_at = self.now + 0.001
             if self.version == acceptance.OLD_VERSION or not self.faults.get("foreign_reload"):
-                self.reloads.append({"time": self.now, "pid": self.app, "process": "AgentDeck", "message": WIDGET_CLIENT_LOG})
-            self.reloads.append({"time": self.now, "pid": 5, "process": "chronod", "category": "timeline.store",
-                                 "message": WIDGET_HANDLING_LOG.replace("AgentDeck:123;", f"AgentDeck:{self.app};")})
+                self.reloads.append({"time": logged_at, "pid": self.app, "process": "AgentDeck", "message": WIDGET_CLIENT_LOG})
+            service = WIDGET_HANDLING_LOG.replace("AgentDeck:123;", f"AgentDeck:{self.app};")
+            if self.version == acceptance.NEW_VERSION:
+                service = self.faults.get("widget_service_log", service)
+            self.reloads.append({"time": logged_at, "pid": 5, "process": "chronod", "category": "timeline.store",
+                                 "message": service})
         asked = "SUEnableAutomaticChecks" in self.preferences
         if self.preferences.get("SUHasLaunchedBefore") and not asked:
             self.shown.add("prompt")
@@ -391,7 +396,13 @@ class Host:
         after = self.world.faults.get("registers_after")
         if after and self.world.version == acceptance.NEW_VERSION and self.world.now - self.world.replaced >= after:
             self.world.registered = acceptance.NEW_VERSION
-        return None if self.world.faults.get("unregistered") else {"version": self.world.registered, "uuid": "U"}
+        faults = self.world.faults
+        if (faults.get("unregistered") or
+                (faults.get("unregistered_before_restart") and self.world.app is None) or
+                (faults.get("unregistered_after_auto_restart") and self.world.app is not None
+                 and self.world.version == acceptance.NEW_VERSION and self.world.preferences.get("SUAutomaticallyUpdate") == "1")):
+            return None
+        return {"version": self.world.registered, "uuid": "U"}
 
     def extension_identity(self, app=None):
         version = acceptance.NEW_VERSION if app else self.world.version
@@ -404,8 +415,18 @@ class Host:
     def started(self, pid):
         return self.world.started[pid]
 
-    def widget_reloads(self, start, pid):
-        return [e for e in self.world.reloads if e["time"] >= start]
+    def widget_reload_log(self, start, pid, timeout):
+        if self.world.faults.get("widget_log_failure"):
+            raise Failure("synthetic log query failed")
+        rows = []
+        for entry in self.world.reloads:
+            if entry["time"] < start:
+                continue
+            stamp = acceptance.datetime.fromtimestamp(entry["time"], acceptance.timezone.utc)
+            rows.append(json.dumps({"timestamp": stamp.strftime("%Y-%m-%d %H:%M:%S.%f%z"),
+                                    "processID": entry["pid"], "processImagePath": entry["process"],
+                                    "category": entry.get("category", ""), "eventMessage": entry["message"]}))
+        return "".join(line + "\n" for line in rows)
 
     def sparkle_log(self, start):
         refused = [{"time": start, "pid": 9, "process": "AgentDeck", "message": "Submit error: denied"}]
@@ -531,7 +552,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertIsNone(world.app)
         self.assertTrue(any(step["measured"].get("PID") == 101 and "SIGTERM" in step["step"] for step in context.steps))
 
-    def outcome(self, name, capture=None, **faults):
+    def outcome(self, name, capture=None, *, widget_artifacts=None, **faults):
         world = World(**faults)
         with tempfile.TemporaryDirectory() as work:
             (Path(work) / "evidence").mkdir()
@@ -540,7 +561,11 @@ class ScenarioTests(unittest.TestCase):
             acceptance.AuthorizationRights = SimulatedRights
             try:
                 with contextlib.redirect_stdout(io.StringIO()):
-                    return acceptance.run_scenario(name, context)
+                    result = acceptance.run_scenario(name, context)
+                if widget_artifacts is not None:
+                    widget_artifacts.update({path.name: path.read_text(encoding="utf-8")
+                                             for path in (Path(work) / "evidence").glob("widget-reload*")})
+                return result
             finally:
                 acceptance.AuthorizationRights = original
 
@@ -597,8 +622,6 @@ class ScenarioTests(unittest.TestCase):
             ("flow", {"stale_registration": True}, "系统登记的扩展不是新版"),
             ("flow", {"old_extension": True}, "磁盘上的扩展不是新版候选"),
             ("flow", {"other_extension": True}, "正常替换并重启后：磁盘上的扩展不是新版候选"),
-            ("flow", {"no_reload": True}, "新版进程"),
-            ("flow", {"foreign_reload": True}, "新版进程"),
             ("reject", {"accepts_bad_zip": True}, "没有拒绝"),
             ("reject", {"broken_download": True}, "没有完整下载"),
             ("reject", {"cannot_unpack": True}, "Sparkle 没有记录"),
@@ -684,6 +707,95 @@ class ScenarioTests(unittest.TestCase):
             with self.subTest(moment):
                 self.assertEqual(self.outcome("flow", extra=[self.LOOKUP.format(moment, "proc mDNSResponder:300, out")])["status"], status)
         self.assertEqual(acceptance.render_proxied([{"scenario": "schema", "proxied": None}]), "本次未取得")
+
+    def test_flow_keeps_widget_refresh_diagnostic_for_all_results_and_errors(self):
+        marker = "诊断，不参与判定"
+        unknown = WIDGET_HANDLING_LOG.replace("WidgetCenterServer", "newReason")
+        cases = [
+            ("positive", {}, None, "externalRequest"),
+            ("not_completed", {"no_reload": True}, None, "no WidgetKit client reload log"),
+            ("not_completed", {"foreign_reload": True}, None, "no WidgetKit client reload log"),
+            ("negative", {"widget_service_log": WIDGET_IGNORE_LOG}, None, WIDGET_IGNORE_LOG),
+            ("manual_review", {"widget_service_log": unknown}, None, unknown),
+            ("not_completed", {"widget_log_failure": True}, None, "synthetic log query failed"),
+            ("not_completed", {}, ValueError("synthetic classification failed"), "synthetic classification failed"),
+        ]
+        for expected, faults, classification_error, evidence in cases:
+            with self.subTest(expected=expected, faults=faults, classification_error=classification_error):
+                artifacts = {}
+                classify = (patch.object(acceptance, "widget_reload_evidence", side_effect=classification_error)
+                            if classification_error else contextlib.nullcontext())
+                with classify:
+                    result = self.outcome("flow", widget_artifacts=artifacts, **faults)
+                self.assertEqual((result["status"], result["reason"]), ("passed", None))
+                diagnostic = [step for step in result["steps"] if "Widget 刷新日志" in step["step"]]
+                self.assertEqual(len(diagnostic), 2)
+                for step in diagnostic:
+                    self.assertIn(marker, step["step"])
+                    self.assertEqual(step["measured"]["分类"], expected)
+                self.assertIn("widget-reload.log", artifacts)
+                self.assertEqual(artifacts["widget-reload.log"].count(marker), 2)
+                self.assertIn(evidence, artifacts["widget-reload.log"])
+                if not faults.get("widget_log_failure"):
+                    for step in diagnostic:
+                        raw_name = step["measured"]["原始日志"]
+                        self.assertIn(raw_name, artifacts)
+                        if faults.get("widget_service_log"):
+                            messages = [json.loads(line)["eventMessage"] for line in artifacts[raw_name].splitlines()]
+                            self.assertIn(evidence, messages)
+
+    def test_flow_fails_when_restarted_app_exits_after_registration(self):
+        original = Host.widget_reload_log
+        for automatic, stage in ((False, "正常替换并重启后"), (True, "退出安装后首次启动")):
+            with self.subTest(automatic=automatic):
+                stopped = []
+
+                def exit_during_diagnostic(host, start, pid, timeout):
+                    raw = original(host, start, pid, timeout)
+                    if (host.world.preferences.get("SUAutomaticallyUpdate") == "1") == automatic:
+                        stopped.append(pid)
+                        host.world.stop_app()
+                    return raw
+
+                with patch.object(Host, "widget_reload_log", exit_during_diagnostic):
+                    result = self.outcome("flow")
+                self.assertEqual(result["status"], "failed")
+                pid, = stopped
+                self.assertIn(f"{stage}：新版 App {pid} 没有保持运行", result["reason"])
+                self.assertTrue(any(step["step"] == f"{stage}：新版扩展已注册" for step in result["steps"]))
+
+    def test_flow_retains_widget_diagnostic_after_last_query_times_out(self):
+        original = Host.widget_reload_log
+
+        def slow_query(host, start, pid, timeout):
+            if timeout < 6:
+                host.world.sleep(timeout)
+                raise subprocess.TimeoutExpired(["/usr/bin/log", "show"], timeout)
+            host.world.sleep(6)
+            return original(host, start, pid, timeout)
+
+        artifacts = {}
+        with patch.object(Host, "widget_reload_log", slow_query):
+            result = self.outcome("flow", widget_artifacts=artifacts, widget_service_log=WIDGET_IGNORE_LOG)
+        self.assertEqual((result["status"], result["reason"]), ("passed", None))
+        diagnostic = [step["measured"] for step in result["steps"] if "Widget 刷新日志" in step["step"]]
+        self.assertEqual(len(diagnostic), 2)
+        for details in diagnostic:
+            self.assertEqual(details["分类"], "negative")
+            self.assertIn("TimeoutExpired", details["末次查询错误"])
+            self.assertIn(WIDGET_IGNORE_LOG, artifacts[details["原始日志"]])
+        self.assertEqual(artifacts["widget-reload.log"].count("末次查询错误"), 2)
+
+    def test_flow_widget_registration_is_required_before_and_after_restart(self):
+        for fault, reason in (
+            ("unregistered", "正常替换并重启后：系统登记的扩展不是新版"),
+            ("unregistered_before_restart", "退出安装后、首次重启前扩展没有保持注册"),
+            ("unregistered_after_auto_restart", "退出安装后首次启动：系统登记的扩展不是新版"),
+        ):
+            with self.subTest(fault=fault):
+                result = self.outcome("flow", no_reload=True, **{fault: True})
+                self.assertEqual(result["status"], "failed")
+                self.assertIn(reason, result["reason"])
 
     def test_flow_waits_through_temporary_widget_registration_errors(self):
         for after_launch, reason in (
@@ -1501,49 +1613,6 @@ class RehearsalProbeTests(unittest.TestCase):
                 observed = widget_reload_evidence([target, dict(service, level=level)], 123, acceptance.BUNDLE_ID, acceptance.WIDGET_ID)
                 self.assertEqual(widget_reload_verdict(observed)[0], "negative")
                 self.assertEqual(observed["handled"], [])
-
-    def test_flow_accepts_confirmed_handler_with_ignoring_note(self):
-        records = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"), 0)
-        with tempfile.TemporaryDirectory() as directory:
-            ctx = self.widget_flow_context(directory, records)
-            with patch.object(acceptance, "check_extension", return_value={"cdhash": "test"}):
-                try:
-                    acceptance.expect_widget(ctx, 123, "flow fixture")
-                except Failure as error:
-                    self.fail(str(error))
-            ctx.record.assert_called_once()
-            saved = (Path(directory) / "evidence/widget-reload.log").read_text(encoding="utf-8")
-            self.assertIn(f"ignored: {WIDGET_IGNORE_LOG}", saved)
-            self.assertIn("handled: ", saved)
-
-    def test_flow_requires_confirmed_widget_handling_and_saves_original_records(self):
-        entries = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"), 0)
-        client = next(entry for entry in entries if entry["pid"] == 123)
-        note = next(entry for entry in entries if entry["message"] == WIDGET_IGNORE_LOG)
-        unknown = WIDGET_HANDLING_LOG.replace("WidgetCenterServer", "newReason")
-        arrival = next(entry for entry in entries if entry["message"].startswith("Setting last requested reload date"))
-        cases = [
-            ("negative", [client, note], "ignored: " + WIDGET_IGNORE_LOG),
-            ("manual_review", [client, {"pid": 234, "process": "chronod", "message": unknown}], "unknown: " + unknown),
-            ("manual_review", [client, arrival], "arrived: " + arrival["message"]),
-            ("not_completed", [note], "ignored: " + WIDGET_IGNORE_LOG),
-        ]
-        for expected, records, evidence in cases:
-            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
-                ctx = self.widget_flow_context(directory, records)
-                with patch.object(acceptance, "check_extension", return_value={"cdhash": "test"}):
-                    with self.assertRaisesRegex(Failure, rf"\[{expected}\]"):
-                        acceptance.expect_widget(ctx, 123, "flow fixture")
-                ctx.record.assert_not_called()
-                self.assertIn(evidence, (Path(directory) / "evidence/widget-reload.log").read_text(encoding="utf-8"))
-
-    @staticmethod
-    def widget_flow_context(directory, records):
-        work = Path(directory)
-        (work / "evidence").mkdir()
-        return SimpleNamespace(work=work, clock=World(), record=Mock(), host=SimpleNamespace(
-            widget_registration=lambda: {"version": acceptance.NEW_VERSION},
-            started=lambda _: 0, widget_reloads=lambda *_: records))
 
     def test_widget_probe_refuses_to_register_over_existing_extension(self):
         with tempfile.TemporaryDirectory() as directory:

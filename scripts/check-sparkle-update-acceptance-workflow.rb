@@ -373,6 +373,7 @@ class SparkleAcceptanceWorkflowCheck
       check_import
       check_keychain_removal
       check_scenarios
+      check_acceptance_summary
     end
   end
 
@@ -424,10 +425,11 @@ class SparkleAcceptanceWorkflowCheck
     @runs = @runs.to_i + 1
     temporary = File.join(@directory, "run-#{@runs}")
     FileUtils.mkdir_p(temporary)
-    files.each do |file|
+    files = files.to_h { |file| [file, "stand-in"] } if files.is_a?(Array)
+    files.each do |file, body|
       path = File.join(temporary, file)
       FileUtils.mkdir_p(File.dirname(path))
-      File.write(path, "stand-in")
+      File.write(path, body)
     end
     script, outputs, summary, log = %w[step.sh outputs summary log].map { |file| File.join(temporary, ".#{file}") }
     File.write(script, step(job, name)["run"])
@@ -534,6 +536,17 @@ class SparkleAcceptanceWorkflowCheck
     end
     require_that(!perform("acceptance", name, { "STAND_IN_FAIL" => "delete-keychain" }, files: [keychain]).status,
                  "a keychain left after the cleanup must fail the job")
+  end
+
+  def check_acceptance_summary
+    evidence = "sparkle-update-acceptance/evidence"
+    summary = "| flow | 通过 | — |\nWidget 刷新日志（诊断，不参与判定）：not_completed，日志查询失败\n"
+    report = perform("acceptance", "Write the acceptance summary", {}, files: {
+      "#{evidence}/summary.md" => summary,
+      "#{evidence}/widget-reload.log" => "Widget 刷新日志（诊断，不参与判定）\n采集错误：日志查询失败\n",
+    })
+    require_that(report.status && report.summary == summary && report.log.empty?,
+                 "the acceptance summary must forward the scenario verdict and the informational Widget diagnostic unchanged")
   end
 
   def check_scenarios

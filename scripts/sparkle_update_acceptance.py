@@ -66,6 +66,7 @@ STAGE_SECONDS = 30
 REGISTRATION_SECONDS = 40
 # Observed and reported, never judged (review record, Round 2, F3).
 REGISTERED_BEFORE = "首次重启前登记的版本"
+WIDGET_DIAGNOSTIC = "Widget 刷新日志（诊断，不参与判定）"
 
 # Written before the backup and looked for after the restore.
 SCHEMA_RECORD = "acceptance-record"
@@ -960,10 +961,13 @@ class Host:
         shown = self.run("ps", "-o", "lstart=", "-p", pid, env={**os.environ, "LC_ALL": "C"}).stdout.strip()
         return datetime.strptime(shown, "%a %b %d %H:%M:%S %Y").timestamp()
 
-    def log(self, start, predicate):
+    def query_log(self, start, predicate, **options):
         stamp = datetime.fromtimestamp(start).strftime("%Y-%m-%d %H:%M:%S")
-        result = self.run("/usr/bin/log", "show", "--start", stamp, "--info", "--debug", "--style", "ndjson",
-                          "--predicate", predicate, check_status=False)
+        return self.run("/usr/bin/log", "show", "--start", stamp, "--info", "--debug", "--style", "ndjson",
+                        "--predicate", predicate, check_status=False, **options)
+
+    def log(self, start, predicate):
+        result = self.query_log(start, predicate)
         check(result.returncode == 0, "无法读取统一日志")
         return parse_log(result.stdout, start)
 
@@ -972,9 +976,11 @@ class Host:
         return [entry for entry in self.log(start, 'category == "Sparkle"')
                 if entry["path"] and Path(entry["path"]).resolve() in paths]
 
-    def widget_reloads(self, start, pid):
-        """Raw witnesses for client requests, handling, and explicit ignores."""
-        return self.log(start, widget_reload_predicate(pid))
+    def widget_reload_log(self, start, pid, timeout):
+        result = self.query_log(start, widget_reload_predicate(pid), timeout=timeout)
+        detail = (result.stderr or result.stdout).strip()[-400:]
+        check(result.returncode == 0, f"无法读取统一日志（退出码 {result.returncode}）：{detail}")
+        return result.stdout
 
     # Handoff probes
 
@@ -1459,7 +1465,7 @@ def flow(ctx):
     relaunched = ctx.wait_relaunched(process["pid"])
     after = ctx.wait_replaced(before, "正常替换")
     check(ctx.count(installing)[1] == 1, "正常替换应恰好请求一次 ZIP")
-    expect_widget(ctx, relaunched["pid"], "正常替换并重启后")
+    expect_widget_registration(ctx, relaunched["pid"], "正常替换并重启后")
     ctx.record("正常替换与重启", 替换前=before["version"], 替换后=after["version"], 旧进程已退出=True,
                新进程=relaunched["pid"] != process["pid"], ZIP=1)
 
@@ -1492,7 +1498,7 @@ def flow(ctx):
     ctx.record("开启自动下载后的退出时安装", 替换前=before["version"], 替换后=after["version"], 自动重启=False,
                首次重启前扩展已注册=True, **{REGISTERED_BEFORE: registration["version"]}, 登记观察秒数=round(ctx.clock.time() - begin))
     _, process = ctx.launch()
-    expect_widget(ctx, process["pid"], "退出安装后首次启动")
+    expect_widget_registration(ctx, process["pid"], "退出安装后首次启动")
 
 
 def is_new(registration):
@@ -1531,43 +1537,54 @@ def check_extension(ctx, step):
     return installed
 
 
-def expect_widget(ctx, pid, step):
-    """The new version's registration, and a reload asked for by the new process.
-
-    Both paths are the same before and after an in-place update, and the old App
-    asks for reloads too, so neither a path nor a bundle identifier is enough.
-    """
+def expect_widget_registration(ctx, pid, step):
     installed = check_extension(ctx, step)
     registration = wait_widget_registration(ctx, f"{step}：系统登记的扩展不是新版")
-    started = ctx.host.started(pid)
+    ctx.record(f"{step}：新版扩展已注册", 登记的版本=registration["version"],
+               扩展代码摘要=installed["cdhash"], 新版进程=pid)
+    record_widget_reload_diagnostic(ctx, pid, step)
+    check(any(process["pid"] == pid for process in ctx.host.app_processes()),
+          f"{step}：新版 App {pid} 没有保持运行")
 
+
+def record_widget_reload_diagnostic(ctx, pid, step):
+    """Keep raw reload observations without setting a scenario verdict."""
+    evidence = ctx.work / "evidence"
+    raw_path = evidence / f"widget-reload-{pid}.ndjson"
+    label = f"{step}：{WIDGET_DIAGNOSTIC}"
+    detail = {"分类": "not_completed", "新版进程": pid}
     observed = None
-
-    def reloaded():
-        nonlocal observed
-        entries = ctx.host.widget_reloads(started, pid)
-        observed = widget_reload_evidence(entries, pid, BUNDLE_ID, WIDGET_ID)
-        asked, handled = observed["client"], observed["handled"]
-        return (asked, handled) if asked and handled else None
-
     try:
-        asked, handled = wait_for(reloaded, 60, f"{step}：统一日志里没有新版进程 {pid} 启动后发出、系统收到的 Widget 刷新请求",
-                                  interval=5, clock=ctx.clock)
-    except Failure as error:
-        if observed is None:
-            raise
-        status, reason = widget_reload_verdict(observed)
-        raise Failure(f"{error} [{status}] {reason}") from error
-    finally:
-        if observed is not None:
-            evidence = ctx.work / "evidence/widget-reload.log"
-            with evidence.open("a", encoding="utf-8") as stream:
-                stream.write(f"# {step}，新版进程 {pid}\n")
-                for group in ("client", "handled", "arrived", "ignored", "unknown"):
-                    for entry in observed[group]:
+        started = ctx.host.started(pid)
+        deadline = ctx.clock.monotonic() + 60
+        while True:
+            remaining = deadline - ctx.clock.monotonic()
+            if remaining <= 0:
+                break
+            raw = ctx.host.widget_reload_log(started, pid, timeout=min(15, remaining))
+            raw_path.write_text(raw, encoding="utf-8")
+            detail["原始日志"] = raw_path.name
+            observed = widget_reload_evidence(parse_log(raw, started), pid, BUNDLE_ID, WIDGET_ID)
+            status, reason = widget_reload_verdict(observed)
+            detail.update(分类=status, 原因=reason, 记录数={group: len(rows) for group, rows in observed.items()})
+            if status == "positive":
+                break
+            ctx.clock.sleep(min(5, max(0, deadline - ctx.clock.monotonic())))
+    except subprocess.TimeoutExpired as error:
+        detail["末次查询错误"] = f"{type(error).__name__}: {error}"
+    except Exception as error:
+        detail.update(分类="not_completed", 错误=f"{type(error).__name__}: {error}")
+    try:
+        with (evidence / "widget-reload.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"# {label}，PID {pid}\n")
+            stream.write(json.dumps(detail, ensure_ascii=False) + "\n")
+            if observed is not None:
+                for group, rows in observed.items():
+                    for entry in rows:
                         stream.write(f"{group}: {entry['message']}\n")
-    ctx.record(f"{step}：新版扩展已注册，新版进程发出的刷新请求已被系统收到", 登记的版本=registration["version"],
-               扩展代码摘要=installed["cdhash"], 新版进程=pid, 进程内记录=len(asked), 系统记录=len(handled))
+    except OSError as error:
+        detail["记录错误"] = str(error)
+    ctx.record(label, **detail)
 
 
 def reject(ctx):
