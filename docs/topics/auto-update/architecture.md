@@ -253,9 +253,9 @@ H2 保留给 AgentDeck 自己的安装器；Sparkle 安装器不取 `ownership.l
 - **如何调试。** 文件合入后，从分支触发会使用该分支上的工作流版本（[GitHub 文档](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflows)），所以工作流与脚本的改动都能先在分支上演练。演练用 ad-hoc 签名，检查打包、appcast 与反例生成、回环服务、`pktap` 对照、授权策略的改写与恢复，并编译 UI 测试。演练不做真实替换，诊断和既有对照分开记录，均不算验收证据。诊断证据包含步骤错误、清理结果和 Widget 原始日志。
 
   - **系统域提交。** 在两项规则读回放行后，用普通用户进程按 Sparkle 2.11.0 的顺序申请自定义授权，并给一次性 label 提交 `/usr/bin/id -u`。记录授权与提交结果、新出现的 SecurityAgent 和任务实际 UID。结束时移除专用任务并读回确认，再恢复授权规则。能否无交互提交是可用的诊断信号。它不覆盖 root 执行包内 `Autoupdate` 的签名、公证和隔离检查，也不覆盖 Sparkle XPC、真实替换和属主恢复。
-  - **零 Widget 实例的重载日志。** 在空白 runner 上先核对既有 AgentDeck 扩展登记。本作业工作区或临时目录下的构建副本可按精确路径注销并读回确认，其他路径使探测停止并记录。ad-hoc 加 Hardened Runtime 加载不了 `Sparkle.framework`，所以把候选复制到 `/Applications` 下的独立路径，仅对复制包去掉 Hardened Runtime 并由内向外重签，保留 entitlements。登记并读回扩展后，只执行现有的 `--reload-widget-timelines`，按验收的同一谓词查客户端和 `chronod`，保存原始日志。该参数在常规 App 初始化之前退出。结束时先注销扩展再删除复制包。此探测不覆盖带 Team ID 的扩展登记、`chronod` 对 Developer ID 候选的接纳、App Group 访问和 Hardened Runtime 加载。
+  - **零 Widget 实例的重载日志。** 在空白 runner 上先核对既有 AgentDeck 扩展登记。本作业工作区或临时目录下的构建副本可按精确路径注销并读回确认，其他路径使探测停止并记录。ad-hoc 加 Hardened Runtime 加载不了 `Sparkle.framework`，所以把候选复制到 `/Applications` 下的独立路径，仅对复制包去掉 Hardened Runtime 并由内向外重签，保留 entitlements。登记并读回扩展后，最多等待 10 秒，核对本次登记之后 `chronod` 对同一扩展的 `Added extensions`。观察到后重新取时间戳，再执行现有的 `--reload-widget-timelines`。按验收的同一判据核对客户端和 `chronod`，分别保存发现与重载原始日志。该参数在常规 App 初始化之前退出。结束时先注销扩展再删除复制包。此探测不覆盖带 Team ID 的扩展登记、`chronod` 对 Developer ID 候选的接纳、App Group 访问和 Hardened Runtime 加载。
 
-  `acceptance` 的 `flow` 也按同一范围注销构建副本。磁盘上的实际安装与其扩展登记不会被注销，旧版与新版阶段仍须分别核实登记唯一且位于安装路径。
+  `acceptance` 的 `flow` 也按同一范围注销构建副本。磁盘上的实际安装与其扩展登记不会被注销，旧版与新版阶段仍须分别核实登记唯一且位于安装路径。验收保留 Release App 的正常启动路径，继续核实该进程的重载与服务端处理。
 
   **判读顺序。** 先查探测清理。若任一探测清理失败且兜底也失败，先解决清理，再申请真实运行。作业摘要显示每个探测的结论取值和关键原始行。以下信号仅用于决定后续动作。
 
@@ -270,19 +270,32 @@ H2 保留给 AgentDeck 自己的安装器；Sparkle 安装器不取 `ownership.l
   | 某步仅有 `begin`，无 `result` | 该调用超时，结论未完成 |
   | `SMJobRemove 6` | 未找到上一次任务，属正常。最终清理单独读回 |
 
-  Widget 的 `positive` 仍需打开 `widget-reload-matches.ndjson`，确认 `chronod` 原始行实际处理了重载请求。若正文只是扩展登记引发的刷新，按 Widget 阴性处置。客户端有记录而 `chronod` 无匹配时为阴性。客户端缺失、运行失败或主查询无法完成时为未完成。
+  | Widget 观测 | 结论 | 后续动作 |
+  | --- | --- | --- |
+  | 新进程记录 `reloadTimelines(ofKind:)`，`chronod` 非错误日志中有本扩展、本次 AgentDeck PID 的 `Reload with configuration [externalRequest(… reason: WidgetCenterServer)` | 阳性，已观察到本次请求被处理 | 授权也为阳性时可申请真实运行 |
+  | 只有具体 kind 的 `Setting last requested reload date`（含错误形式），没有上述处理记录 | 需人工判读。请求已到达服务，尚无实例处理证据 | 由用户裁决零实例判据 |
+  | 客户端有请求，`chronod` 只有 `Ignoring restricted or unknown extension` 或无相关记录 | 阴性，窗口内未取得处理证据。`Ignoring` 只作旁证 | 由用户裁决 Widget 判据 |
+  | 客户端有请求，服务端仅有 `kind=all`、`extensionChanged` 等登记副作用 | 阴性 | 由用户裁决 Widget 判据 |
+  | 未等到本次登记的 `Added extensions`，或客户端日志、命令、主查询未完成 | 未完成 | 检查登记或探测失败点 |
+  | 其余无法确认来源、原因或处理结果的 `chronod` 重载记录 | 需人工判读 | 查看 `widget-reload-matches.ndjson`，必要时对照 `widget-chronod-by-bundle.ndjson` |
+
+  补充日志查询超时会单独记录，主查询已得出的结论仍有效。
 
   | 授权 | Widget | 主控后续动作 |
   | --- | --- | --- |
   | 阳性 | 阳性且原文确认为重载处理 | 申请真实运行 |
   | 阳性 | 阴性（含只有扩展登记刷新） | 先由用户裁决 Widget 判据，再申请真实运行 |
   | 阳性 | 未完成 | 修复探测后重跑。有外部登记时先解决登记来源 |
+  | 阳性 | 需人工判读 | 先复核 `chronod` 原文，确认客户端请求的处理形态后再决定是否申请真实运行 |
   | 阴性 | 阳性 | 先查授权途径，暂缓完整真实运行 |
   | 阴性 | 阴性 | 查授权途径，同时由用户裁决 Widget 判据 |
   | 阴性 | 未完成 | 先查授权，修复探测后一起重跑 |
+  | 阴性 | 需人工判读 | 先查授权，同时复核 Widget 原始记录 |
   | 未完成 | 任意 | 从 `authorization-steps.txt` 查停止点，修复后重跑。Widget 若为阴性，可同时由用户裁决判据 |
 
-  Widget 判据的选择为保留双信号并另找可以放置小组件的环境，或在零实例时接受新版扩展登记和客户端重载，系统记录仅在出现时保存。后者会降低现行通过要求，须由用户决定。
+  正式签名版的样本显示，处理记录按时间线实例产生，且可与 `Ignoring` 同时出现。零实例 runner 是否仅有到达记录仍待演练。保留双信号时，可另找能放置小组件的环境。另一选择是在零实例时接受新版扩展登记、客户端请求与具体 kind 的服务端到达记录。后者降低现行要求，须由用户决定，当前 `flow` 仍只接受阳性。
+
+  演练 run `51561150587` 已观察到无交互的 `SMJobSubmit 0` 和 UID 0。包内 `Autoupdate` 的签名、公证、隔离检查、Sparkle XPC、真实替换和属主恢复仍须真实验收。Release App 的重载可能早于 `chronod` 发现扩展，是否影响真实 `flow` 须看 runner 时序。Widget 判据依赖 Apple 未公开的日志正文。系统版本变化导致形态无法确认时，探测保留原文供人工判读，真实 `flow` 判失败。
 
   工作流改动经 PR 合入 `main` 后才对 `acceptance` 生效。
 - **与装配门禁相容。** A7 的装配候选只要已推送到本仓库分支，就能作为 `target_sha` 传入，不必先合入 `main`。

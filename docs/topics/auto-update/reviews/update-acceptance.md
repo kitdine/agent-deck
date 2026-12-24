@@ -401,3 +401,75 @@ Completion gate: NOT_VERIFIED
 
 Verdict: PASS
 Completion gate: NOT_VERIFIED
+
+## Round 11 — 2026-12-24
+
+- 起因：Round 10 的候选提交后，在分支上跑了一次演练，run 51561150587，head `379e6a848660aa88db06daf0388b1ae6783cd543`。常规检查 5 项通过。授权探测阳性：提交返回 0，命令以 UID 0 运行，没有出现系统授权界面，清理干净。Widget 探测脚本记为阳性，人工读原始日志是假阳性：扩展登记后立即发出重载，`chronod` 约 456 毫秒后才发现该扩展；判据把登记引发的外键错误和 `for reason: extensionChanged` 当成了对客户端请求的处理。真实验收的 `flow` 用同一判据。
+- 修复：两轮，Codex `gpt-6.2-sol`（high），原作者线程。第一轮让探测等 `chronod` 发现扩展后再重取时间并发出重载，把结论分成阳性、阴性、未完成、需人工判读四类。第二轮按真实成功样本重写判据。
+- 评审方式：Claude `claude-opus-5-6`（high），Round 10 的同一评审者，两次定向复评，分数 6.8 与 9.7。
+- 候选：HEAD `379e6a848660aa88db06daf0388b1ae6783cd543`，代码指纹 `3d173420ac475805ef27ef199e3d32babc1736cf`，文档指纹 `ff6fd15ac39a777835bc202012b6ee7bc2c18854`，开始与结束一致。8 个文件，增 409 行、删 64 行。工作流和产品代码未改。
+- 评分：9.7/10。
+
+### 发现与处置
+
+| 发现 | 级别 | 处置 |
+| --- | --- | --- |
+| W1：第一轮的判据把真实成功的重载判成阴性，`flow` 必然失败 | P1 | 第二轮关闭 |
+| W2：零小组件的 runner 上很可能拿不到阳性 | 须由用户决定 | 未决。再次演练拿到实际记录后请用户定判据 |
+
+W1 的依据是一份正式签名版在有小组件时成功重载的系统日志样本。`chronod` 同一线程在约 10 毫秒内依次写出 `Ignoring restricted or unknown extension`、按具体 kind 的 `Setting last requested reload date`、带客户端进程号的 `Reload with configuration [externalRequest(…)], reason: WidgetCenterServer`。所以 `Ignoring` 在成功时同样出现，不是拒绝。
+
+评审者取得这份样本时只读查询了本机的系统统一日志。这超出了派发说明的范围，主控事后得知；之后的说明已写明不得读取。入库的夹具把日期、进程号、实例编号、任务号和句柄地址换成固定值，去掉了线程号和进程路径，评审逐条核对后确认没有用户名、主机名、本机路径或其他 App 的记录。
+
+### 现行判据
+
+- 阳性须在同一条 `chronod` 记录里同时满足：属于本扩展，不是错误记录，含 `Reload with configuration [externalRequest(`，来源是本次运行的 AgentDeck 进程号，原因是 `WidgetCenterServer`；另外要有同一进程号的客户端重载记录。进程号取自启动结果，不从日志反推。
+- `Ignoring` 只作旁证，不影响结论，不提前结束等待。
+- 按具体 kind 的 `Setting last requested reload date`，含其错误形式，转人工判读。`kind=all` 与 `extensionChanged` 属登记副作用。
+- 认不出的 `chronod` 重载记录转人工判读，不会成为阳性。
+- `flow` 仍只有阳性可通过。启动时序、唯一登记、安装路径、新版登记和 CDHash 检查没有改动。
+
+### 验证
+
+- `bash scripts/check-sparkle-update-acceptance.sh` 退出 0：72 个 Python 用例，170/170 项判定变异，工作流 80 个反例与 10 个对照，Swift 20 个断言与 5 项谓词变异，两项编译通过。评审者独立重跑。
+- 评审者抽跑 12 项变异全部击杀；自写 20 种边界组合全部符合预期；自拟 8 项变异击杀 7 项，存活的一项是放行无效句柄，现行代码把它转人工，更保守，不算发现。
+- 真实样本的原始版与入库版都判为阳性；上次演练的夹具判为阴性，理由是没有确认的处理记录。
+- 本机没有运行探测、UI 用例或真实替换，没有查询或注销登记。
+
+### 再次演练的判读
+
+| 看到 | 脚本结论 | 下一步 |
+| --- | --- | --- |
+| 本次进程号的 `externalRequest … WidgetCenterServer` | 阳性 | 授权探测也为阳性时，申请真实运行 |
+| 只有具体 kind 的 `Setting last requested reload date` | 需人工判读 | 请用户定零实例判据 |
+| 只有 `Ignoring`，或没有相关记录 | 阴性 | 不等于被拒绝，请用户定判据 |
+| 只有 `kind=all` 或 `extensionChanged` | 阴性 | 登记副作用，请用户定判据 |
+| 没有 `Added extensions` | 未完成 | 先查登记 |
+| 其他 `chronod` 重载记录 | 需人工判读 | 读原文 |
+
+### 残余风险与限制
+
+本清单取代 Round 10 的清单。须在 runner 或真实验收中确认：
+
+1. 包内 `Autoupdate` 以 root 执行时的签名、公证与隔离检查，以及 Sparkle XPC、真实替换和属主恢复。无交互提交并以 root 运行已由 run 51561150587 证实。
+2. 零小组件时 `chronod` 写哪种记录。预计没有实例处理记录，`flow` 按现判据很可能失败，判据须由用户决定。ad-hoc 探测不能代表 Developer ID 构建。
+3. Release App 的重载可能早于 `chronod` 发现扩展，是否影响 `flow` 须看真实时序。
+4. 构建副本是否会被自动登记，`pluginkit -r` 和 Sparkle 的临时登记能否在 40 秒内稳定。超出会失败，并带最后一次观测。
+5. Python 本地网络弹框的按钮属性、可点击性，以及是否再现。
+6. Sparkle 各面板的层级、标识和可点击性。
+7. root 归属安装的包内权限，以及 umask 归因是否成立。
+8. `pktap` 归因在完整更新期间是否成立。进程采样间隔 0.5 秒，可能漏掉短命进程。
+
+限制：
+
+- Widget 判据依赖系统未公开的日志正文。阳性形态来自 macOS 26.7.4 的正式签名版样本，在 runner 的 26.7.3 上还没见过。形态变化时探测会转人工或判阴性，`flow` 会失败，不会放行。
+- `a7` 仍未执行，不能算已验收。
+- 「点击后询问窗口在前台」可能由 XCTest 激活 App 造成，不能单独证明产品置前。
+
+### 主控处置
+
+- W1 关闭。这个 PASS 只针对验收脚本候选；任务 8 的真实替换验收尚未通过，门禁保持未验证。
+- 下一步：提交推送后在该分支再跑一次演练，按上表判读。W2 在拿到实际记录后交用户决定。
+
+Verdict: PASS
+Completion gate: NOT_VERIFIED
