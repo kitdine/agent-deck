@@ -245,6 +245,7 @@ func (r *Registry) ClientRevision(client string, domain Domain) Revision {
 const (
 	FormatCodexRollout          = "codex-rollout/v1"
 	FormatClaudeProjectJSONL    = "claude-project-jsonl/v1"
+	FormatClaudeModelCalls      = "claude_model_calls"
 	FormatAntigravityTranscript = "antigravity-transcript/v1"
 	FormatCodexOTel             = "codex-otel/v1"
 )
@@ -301,6 +302,15 @@ func builtinFormats() []Format {
 				DomainSession: {Current: 6, CompatibleSince: 6},
 			},
 			Category: formatIssueCategory, Display: formatIssueDisplay,
+			Gone: transcriptGone(string(sourceid.Claude)),
+		},
+		{
+			// A sent record and its return can span two reads, so any change
+			// reads the file from the start.
+			ID: FormatClaudeModelCalls, Client: sourceid.Claude, Kind: sourceid.Sidecar,
+			Domains: []Domain{DomainUsage}, FullOnChange: true,
+			Revisions: map[Domain]Revision{DomainUsage: {Current: 1, CompatibleSince: 1}},
+			Category:  formatIssueCategory, Display: formatIssueDisplay,
 			Gone: transcriptGone(string(sourceid.Claude)),
 		},
 		{

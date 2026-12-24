@@ -36,6 +36,12 @@ func acceptDomainInventory(ctx context.Context, db *store.Store, id string, sour
 	if err != nil {
 		return err
 	}
+	domain := ingest.DomainUsage
+	if sessions {
+		domain = ingest.DomainSession
+	}
+	// A domain never commits a checkpoint for a source it is not served.
+	sources = ingest.SourcesFor(domain, sources)
 	marks := make([]store.InventorySource, 0, len(sources))
 	for _, source := range sources {
 		marks = append(marks, store.InventorySource{Path: source.Path, Identity: source.Identity, End: source.Size})

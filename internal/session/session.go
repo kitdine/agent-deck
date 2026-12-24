@@ -547,6 +547,9 @@ func sessionSourcesWithUnreadablePaths(home string, prepared []ingest.Source, un
 	if unreadable == nil {
 		unreadable = UnreadableSourcePaths(prepared)
 	}
+	// The protection above keeps every observation; only formats that serve
+	// the session domain are read.
+	prepared = ingest.SourcesFor(ingest.DomainSession, prepared)
 	paths := make([]source, 0, len(prepared))
 	for _, item := range prepared {
 		paths = append(paths, source{client: item.Client, path: item.Path, home: home, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native, unreadablePaths: unreadable})

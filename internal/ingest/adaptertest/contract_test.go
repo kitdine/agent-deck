@@ -247,12 +247,18 @@ func TestAdapterRecordProofConformance(t *testing.T) {
 }
 
 func TestSidecarReplayInterfaceConformance(t *testing.T) {
+	for _, formatID := range []string{sidecarFormat, ingest.FormatClaudeModelCalls} {
+		t.Run(formatID, func(t *testing.T) { sidecarReplayConformance(t, formatID) })
+	}
+}
+
+func sidecarReplayConformance(t *testing.T, formatID string) {
 	registry := ingest.MustRegistry(append(ingest.DefaultRegistry().Formats(),
 		fixtureFormat(sourceid.Claude, sourceid.Sidecar, sidecarFormat))...)
 	main := ingest.SourceRow{Key: sourceid.PathKey(sourceid.Claude, sourceid.Transcript, "/synthetic/conformance/A.jsonl"),
 		FormatID: ingest.FormatClaudeProjectJSONL, Session: "A", Revision: 16}
 	sidecar := ingest.SourceRow{Key: sourceid.PathKey(sourceid.Claude, sourceid.Sidecar, "/synthetic/conformance/A/calls.jsonl"),
-		FormatID: sidecarFormat, Session: "A", Revision: 1}
+		FormatID: formatID, Session: "A", Revision: 1}
 	t.Run("OnlyUsageAndLateEvidenceClosure", func(t *testing.T) {
 		unrelated := main
 		unrelated.Key.Stored, unrelated.Session = "/synthetic/conformance/B.jsonl", "B"
