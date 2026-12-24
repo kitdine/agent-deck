@@ -419,3 +419,44 @@ Completion gate: VERIFIED
 - **`II-R2-F2`、`II-R3-F3` · CLOSED**。第 78–90 行保留已证独立项、上界续读和多候选逐项处置。
 - **`II-R3-F4` · CLOSED**。第 62–68、80 行保留仅剩未决证据的依赖、跨批前置、冷写及发布前放行，T8 装配仍须复验。
 - **`II-R1-F1`、`II-R1-F2`、`II-R1-F3`、`II-R1-F4`、`II-R1-F8`、`II-R2-F3`、`II-R2-F4` · CLOSED**。第 19–38、76–80、94–107、121–157 行保留身份和覆盖、留存、双端版本、结算投影、维护与取消边界，未见回归。
+
+## Round 7 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：HEAD `549acab9435c53408e6fe5cda08ead7bcbaf87b2`，`docs/topics/incremental-ingest/architecture.md` blob `ddeb4110a2a178f7b569d01fd80777dbb838dab0`。
+- 起因。`opencode-support` 的设计修订定稿后，本文档同步了逻辑记录分页入账、当前对账投影、OpenCode 导入让出时的请求交接和回执义务。Round 6 通过的其余内容未改。
+- 评审者与方法。执笔为 Codex `gpt-6.2-sol`，`high`。评审为 Claude `claude-opus-5-6`，`high`，与执笔不同 harness，此前评过 `opencode-support` 的设计修订。三次核对同步差异，分数 8、8、9.5，第三次通过。对照 `internal/scanruntime` 源码和 `docs/specs/cli-design.md` 推演，只读，未运行产品测试。
+- 发现及处置。
+  - **SYNC-R1-F1（P2）：CLOSED**。请求交接原先没有定义义务起止。现写明含用量域的请求只等接受后首个冻结的历史扫描代完成或真实失败，之后不延长。
+  - **SYNC-R1-F3（P3）：CLOSED**。确认缺席时保留原事件键和来源，只改当前可见性并进入留存，与 `versioned-client-adapters` 一致。
+  - **SYNC-R2-F1（P2）：CLOSED**。原文要求一次写入里既转移请求又写原轮终态，而会话域要等 `usageDone` 才有结果，两边互等。现拆成两次写入：第一次只转移请求并先于 `usageDone` 持久化，原轮按现有次序收尾后第二次写入其余回执与整轮终态。两次之间退出时按持久归属和 `Observation` 顺序恢复，三个退出时刻都有唯一去向。
+  - **SYNC-R2-F2（P2）：CLOSED**。转轮后进度序号原先从零开始。现按订阅严格递增，转轮不发旧轮的 `completed` 和后继轮的 `waiting`，与 NDJSON 约定和 Swift 端检查一致。计数按当轮清单计算，可以回落。
+  - **SYNC-R2-F3（P3）：CLOSED**。缺库、不可读或结构不支持等清单失败按实际结果结束，不等冻结代，也不续排。
+  - **SYNC-R2-F4（P3）：CLOSED**。等待期间的进度表现已写明，手册交接见任务记录。
+- 主控裁定。回执保持统一等待：含用量域的请求一律等一整轮，不按客户端隔离，也不限时返回部分结果。依据是现行规则本来就是一次请求等一整轮并覆盖全部客户端，新客户端沿用既有规则，首次导入是一次性的。这不是用户决定，可被推翻。
+- 残余限制。
+  - OpenCode 首次导入期间，任何含用量域的请求都可能等数分钟，包括只查 Codex 或 Claude 的请求，没有固定上限。12 万条约 5 分钟、50 万条约 15 至 25 分钟都是推算，须由任务 9 和 `opencode-support` 的任务 3a 实测。
+  - 导入期间 App 整次刷新和 Widget 更新会推迟。菜单栏仍有发布，转轮时可能晚一小段，因为转移后的订阅收不到原轮最后一次发布。
+  - 转轮后计数和 App 进度条会回落，大会话完成前数字可能停住。界面不说明正在等 OpenCode，只在手册说明。
+  - `usage signals` 没有 `--no-scan`，导入期间只能等待。
+  - 导入期间会话被删或库被替换时，该次请求以部分结果结束，由后续扫描补齐。
+- 给任务 9、10 的提示。「没有剩余 CLI 义务」沿用现行口径：单域结果已落盘而整轮未结束的 CLI 回执仍算未完成义务，现有 `TestScopedTerminalReceiptRetainsGlobalRecoveryObligation` 不得为此改动。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
+- 范围限制。两次写入与跨轮进度由源码推演确认，没有可执行复现。未核对 `claude-compact-usage`、I3、`quota-stability` 的文档是否需要同步新的迁移次序。
