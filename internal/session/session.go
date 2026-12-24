@@ -370,15 +370,15 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 		observed[filepath.Clean(p.path)] = p
 	}
 	changedPaths := map[string]bool{}
-	registeredRows, err := executor.QueryContext(ctx, "SELECT source_path,identity,size,modified_at,changed_at,priority,parser_version FROM session_sources")
+	registeredRows, err := executor.QueryContext(ctx, "SELECT source_path,identity,size,cursor,modified_at,changed_at,priority,parser_version FROM session_sources")
 	if err != nil {
 		return ScanResult{}, err
 	}
 	for registeredRows.Next() {
 		var path string
 		var identity string
-		var size, modified, changed, priority, parser int64
-		if err := registeredRows.Scan(&path, &identity, &size, &modified, &changed, &priority, &parser); err != nil {
+		var size, cursor, modified, changed, priority, parser int64
+		if err := registeredRows.Scan(&path, &identity, &size, &cursor, &modified, &changed, &priority, &parser); err != nil {
 			registeredRows.Close()
 			return ScanResult{}, err
 		}
@@ -389,7 +389,8 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 		}
 		registeredIdentities[identity] = append(registeredIdentities[identity], path)
 		p, found := observed[path]
-		if (!found && fullSet) || (found && (!p.stable || p.identity != identity || p.size != size || p.modifiedAt != modified || p.changedAt != changed || int64(p.priority) != priority || parser != sourceParserVersion(p.client))) {
+		state := sourceState{path: path, identity: identity, size: size, cursor: cursor, modifiedAt: modified, changedAt: changed, priority: priority, parserVersion: parser}
+		if (!found && fullSet) || (found && !observedUnchanged(p, state, path)) {
 			changedPaths[path] = true
 		}
 	}
@@ -605,9 +606,13 @@ func PlanForCoordinatorWithUnreadablePaths(ctx context.Context, db *sql.DB, home
 }
 
 // observedUnchanged reports whether src's captured observation matches the
-// committed checkpoint; planning skips exactly these sources.
+// committed checkpoint. A native cursor stops at the last complete line.
+// Reuse also requires the native cursor key and a current observation.
 func observedUnchanged(src source, state sourceState, path string) bool {
-	return state.path == path && src.stable && state.identity == src.identity && state.parserVersion == sourceParserVersion(src.client) && src.size == state.size && state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt && state.priority == int64(src.priority)
+	return state.path == path && src.readError == nil && src.stable && src.changedAt != 0 &&
+		(state.cursor == src.size || ingest.CompressedIdentity(src.identity) ||
+			(src.native != nil && state.cursor >= 0 && state.cursor < src.size)) &&
+		state.identity == src.identity && state.parserVersion == sourceParserVersion(src.client) && src.size == state.size && state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt && state.priority == int64(src.priority)
 }
 
 func plannedReadRange(ctx context.Context, executor sessionExecutor, src source) (ingest.ReadRange, bool, error) {
@@ -928,7 +933,9 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 			state.path = path
 		}
 	}
-	unchangedMetadata := found && update.movedFrom == "" && stable && state.identity == identity && state.parserVersion == sourceParserVersion(src.client) && info.Size() == state.size && state.modifiedAt == info.ModTime().UnixNano() && state.changedAt == changedAt && state.priority == int64(src.priority)
+	unchangedMetadata := found && update.movedFrom == "" && stable && changedAt != 0 && state.cursor == info.Size() &&
+		state.identity == identity && state.parserVersion == sourceParserVersion(src.client) && info.Size() == state.size &&
+		state.modifiedAt == info.ModTime().UnixNano() && state.changedAt == changedAt && state.priority == int64(src.priority)
 	if unchangedMetadata {
 		if coordinator != nil {
 			coordinator.Discard(path, ingest.ConsumerSession)
