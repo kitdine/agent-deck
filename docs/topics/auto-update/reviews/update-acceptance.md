@@ -253,3 +253,64 @@ Completion gate: NOT_VERIFIED
 
 Verdict: PASS
 Completion gate: NOT_VERIFIED
+
+## Round 7 — 2026-12-24
+
+- 起因：合入 main 的 PR 上，针对 head `f23ffcccbf9d37546f530f80f9237c40040b82a0` 的评审评论提出四项 P2 与一条后续改进：全局默认域的值被当作用户同意且可能带上画像参数；验收脚本按名称查找并结束同名进程；「服务不可达时后台不打扰」的判据可能伪通过；「需授权时不弹框不安装」的判据可能伪通过；旧线以 latest=false 发布时仍提交 stable 的 Formula 与 Cask 更新。
+- 修复：Codex gpt-6.3-astra（high）。同意只认 App 自身域的值，画像允许键清空；验收脚本只跟踪并结束自己启动的进程；两条判据改为要求正面证据；旧线发布不再更新 stable 渠道。八个文件。
+- 评审方式：独立冷会话复核，Codex gpt-6.2-sol（high），与修复作者同 harness 不同模型的新冷会话；其他 harness 当时的剩余额度留给在跑的实现线。
+- 候选：HEAD `f23ffcccbf9d37546f530f80f9237c40040b82a0`，指纹 `986f680c60c06963386ad897560611291660134f`，开始与结束一致。
+- 评分：8.8/10。
+
+### 判定
+
+| 项目 | 结果 |
+| --- | --- |
+| 四项 P2 | 全部关闭 |
+| 旧线发布 | 关闭 |
+| 变异 | 9 个，全部检出 |
+
+### 发现
+
+| 编号 | 级别 | 内容 |
+| --- | --- | --- |
+| AU-T8-R7-F1 | P3 | 补充权限询问出现后，在设置里切换「自动检查更新」的选择被静默丢弃。 |
+
+### 主控处置
+
+- AU-T8-R7-F1 发回作者修复。
+- 评审临时副本里 Widget 时间线用例报缺夹具，要求下一轮在完整工作树核实。
+
+Verdict: FAIL
+Completion gate: NOT_VERIFIED
+
+## Round 8 — 2026-12-24
+
+- 修复：Codex gpt-6.3-astra（high），原作者线程。设置开关与权限询问窗共用一次提交：设置先答时先让旧回调失效，再保存选择、关闭窗口并启动 Sparkle 一次。两个文件，`AppUpdater.swift` 增 75 行删 29 行，`AppUpdaterTests.swift` 增 81 行。
+- 评审方式：Round 7 评审者复评，Codex gpt-6.2-sol（high）。只读源码复核，对照锁定的 Sparkle 2.11.0 源码追踪，完整工作树上隔离运行定向 XCTest，纯副本变异。
+- 候选：HEAD `f23ffcccbf9d37546f530f80f9237c40040b82a0`，指纹 `b39fadc09820653d98a1b3c37ec3a15ffcb34707`，开始与结束一致；累计八个文件，增 465 行、删 36 行。把两份 Swift 文件退回上一轮内容可复原上一轮指纹，本轮增量仅此两份。
+- 评分：9.6/10。
+
+### 判定
+
+| 项目 | 结果 | 依据 |
+| --- | --- | --- |
+| AU-T8-R7-F1 | 关闭 | 设置先答、权限窗先答、关窗时同步重入、保存中重入、迟到回调五种顺序下，选择都正确保存且 Sparkle 只启动一次。 |
+| 联网规则 | 保持 | 后台请求仍要求 App 自身域已同意；画像允许键为空；自动下载安装须 App 自身域允许；开发与测试构建不创建更新器；受管偏好强制时暂停后台与手动请求。 |
+| 上轮已关闭项 | 保持 | 其余六份文件与上一轮逐字节一致。 |
+| Widget 夹具 | 无缺陷 | 上一轮报缺的夹具是仓库已跟踪文件，属评审临时副本漏拷；完整工作树 35 项全部通过。 |
+
+### 验证
+
+- AppUpdaterTests 15/15，WidgetTimelineTests 35/35。
+- `scripts/check-sparkle-update-acceptance.sh` 退出 0：判据测试 43 项，工作流变异 74 项拒绝加 10 项对照，判据变异 120/120。
+- `scripts/check-release-workflow.rb`、`scripts/test-release-distribution.sh`、`make vet`、`git diff --check` 均退出 0。
+- 评审独立变异 5 个，全部由具名用例的失败行检出，无编译失败。
+
+### 主控处置
+
+- 无发现。
+- 未执行：CI 演练、真实替换验收、整机断网、A7。提交推送后在新 head 上重跑演练；真实替换验收在合入 main 后由 CI 机器执行。
+
+Verdict: PASS
+Completion gate: NOT_VERIFIED
