@@ -351,6 +351,9 @@ type InventoryEntry struct {
 	readError           error
 	native              *ingest.AntigravitySource
 	needsSourceIdentity bool
+	forceReplay         bool
+	replaySession       string
+	plannedReplay       *ingest.UsageReplayCapture
 }
 
 type Inventory struct {
@@ -365,6 +368,8 @@ type Inventory struct {
 	// hidden lists the stored sources that could not be seen and are not proven
 	// gone.
 	hidden []string
+	// Only slices of a captured plan carry the round's recovery decisions.
+	plannedBatch bool
 }
 
 // ScanProgress is the source-file progress for one scan or rebuild operation.
@@ -704,6 +709,9 @@ func (s *Service) failureCache(ctx context.Context) (*ingest.FailureCache, error
 }
 
 func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progress ScanProgressReporter) (map[string]int, error) {
+	if inventory.plannedBatch && !s.CoverageBatch {
+		return nil, errors.New("usage batch requires batched coverage")
+	}
 	failures, err := s.failureCache(ctx)
 	if err != nil {
 		return nil, err
@@ -733,9 +741,13 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 		removed = append(removed, path)
 	}
 	inventory.Removed = removed
-	recovering, recoveryCandidates, err := s.orphanRecoveryCandidates(ctx, inventory.Entries, inventory.Removed, inventory.PendingMissing)
-	if err != nil {
-		return nil, err
+	var recovering bool
+	var recoveryCandidates map[string]bool
+	if !inventory.plannedBatch {
+		recovering, recoveryCandidates, err = s.orphanRecoveryCandidates(ctx, inventory.Entries, inventory.Removed, inventory.PendingMissing)
+		if err != nil {
+			return nil, err
+		}
 	}
 	changed := make(map[string]bool, len(inventory.Added)+len(inventory.Appended)+len(inventory.Mutated))
 	for _, paths := range [][]string{inventory.Added, inventory.Appended, inventory.Mutated} {
@@ -744,7 +756,7 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 		}
 	}
 	forceRebuild := func(entry InventoryEntry) bool {
-		return recoveryCandidates[entry.Path] || failures.NeedsReplay(entry.Path)
+		return entry.forceReplay || recoveryCandidates[entry.Path] || failures.NeedsReplay(entry.Path)
 	}
 	// Partition once. A failed coverage observation belongs to this
 	// inventory's issues, and must not be read again as fresh work.
@@ -936,200 +948,6 @@ func (s *Service) InventoryFingerprint() (string, error) {
 		return "", err
 	}
 	return inventoryFingerprint(entries), nil
-}
-
-func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
-	entries, err := s.inventoryEntries(ctx)
-	if err != nil {
-		return Inventory{}, err
-	}
-	inventory := Inventory{Entries: entries, Fingerprint: inventoryFingerprint(entries)}
-	rows, err := s.Store.DB.QueryContext(ctx, `SELECT path,identity,size,cursor,modified_at,changed_at,parser_version,
-		CASE WHEN identity GLOB 'agy:*' THEN COALESCE(turn_id,'') ELSE '' END,
-		NULLIF(client,'') IS NULL OR source_kind='',
-		(SELECT json_group_array(DISTINCT p.client) FROM usage_replay_pending p WHERE p.domain='usage'
-		  AND (NULLIF(usage_source_files.client,'') IS NULL OR p.client=usage_source_files.client)
-		  AND ((p.target_kind='source' AND p.target_key=usage_source_files.path)
-		    OR (p.target_kind='session' AND p.target_key=usage_source_files.session_id
-		      AND NOT EXISTS(SELECT 1 FROM json_each(p.completed_sources) WHERE value=usage_source_files.path))))
-		FROM usage_source_files`)
-	if err != nil {
-		return Inventory{}, err
-	}
-	defer rows.Close()
-	type storedEntry struct {
-		identity, nativeCursorKey         string
-		size, cursor, modified, changedAt int64
-		parserVersion                     int
-		needsIdentity                     bool
-		replayClients                     []string
-	}
-	stored := map[string]storedEntry{}
-	for rows.Next() {
-		var path string
-		var item storedEntry
-		var nativeTurn, replayClients string
-		if err = rows.Scan(&path, &item.identity, &item.size, &item.cursor, &item.modified, &item.changedAt, &item.parserVersion, &nativeTurn, &item.needsIdentity, &replayClients); err != nil {
-			return Inventory{}, err
-		}
-		if replayClients != "[]" {
-			if err := json.Unmarshal([]byte(replayClients), &item.replayClients); err != nil {
-				return Inventory{}, err
-			}
-		}
-		if nativeTurn != "" {
-			item.nativeCursorKey, _, _ = decodeAntigravityCursor(nativeTurn)
-		}
-		stored[path] = item
-	}
-	if err = rows.Err(); err != nil {
-		return Inventory{}, err
-	}
-	parserVersionRereads := 0
-	unreadable := map[string]bool{}
-	for i, entry := range inventory.Entries {
-		unreadable[entry.Path] = entry.readError != nil
-		previous, found := stored[entry.Path]
-		if readset.Enabled {
-			inventory.Entries[i].trace = readset.Why(found, usageParserOutdated(entry.Client, previous.parserVersion), previous.parserVersion == replayParserVersion && found || slices.Contains(previous.replayClients, entry.Client), false, 0)
-		}
-		delete(stored, entry.Path)
-		inventory.Entries[i].needsSourceIdentity = previous.needsIdentity
-		switch {
-		case !found:
-			inventory.Added = append(inventory.Added, entry.Path)
-		case entry.readError != nil:
-			inventory.Mutated = append(inventory.Mutated, entry.Path)
-			inventory.hidden = append(inventory.hidden, entry.Path)
-		case slices.Contains(previous.replayClients, entry.Client):
-			inventory.Mutated = append(inventory.Mutated, entry.Path)
-		case usageParserOutdated(entry.Client, previous.parserVersion):
-			inventory.Mutated = append(inventory.Mutated, entry.Path)
-			if previous.parserVersion != replayParserVersion && entry.Stable && previous.identity == entry.Identity && previous.size == entry.Size && previous.modified == entry.ModifiedAt && previous.changedAt == entry.ChangedAt {
-				parserVersionRereads++
-			}
-		case entry.native != nil && previous.nativeCursorKey != entry.native.SessionCursorKey(previous.nativeCursorKey):
-			// The selected log or its owner changed, or this source still has
-			// a legacy native checkpoint without a continuation proof.
-			inventory.Mutated = append(inventory.Mutated, entry.Path)
-		case entry.Stable && previous.identity == entry.Identity && previous.size == entry.Size && previous.modified == entry.ModifiedAt && previous.changedAt == entry.ChangedAt:
-		case previous.identity == entry.Identity && entry.Size > previous.size && entry.Size >= previous.cursor:
-			inventory.Appended = append(inventory.Appended, entry.Path)
-		default:
-			inventory.Mutated = append(inventory.Mutated, entry.Path)
-		}
-	}
-	for path, previous := range stored {
-		inventory.PendingMissing = inventory.PendingMissing || previous.changedAt == -1
-		if previous.changedAt < 0 || s.CoverageBatch {
-			continue
-		}
-		if ingest.DiscoveredSourceGone(s.Home, path, unreadable, s.stat) {
-			inventory.Removed = append(inventory.Removed, path)
-		} else {
-			inventory.hidden = append(inventory.hidden, path)
-		}
-	}
-	inventory.ParserVersionReread = parserVersionRereads > 0 && len(inventory.Added) == 0 && len(inventory.Appended) == 0 && len(inventory.Mutated) == parserVersionRereads
-	sort.Strings(inventory.Removed)
-	return inventory, nil
-}
-
-// PlanForCoordinator completes usage eligibility before any shared body reader
-// is admitted. It returns the exact inventory consumed by ScanInventory so a
-// later scan cannot silently replace the sealed plan with a second discovery.
-func (s *Service) PlanForCoordinator(ctx context.Context, coordinator *ingest.Coordinator, removed ...string) (Inventory, error) {
-	if coordinator == nil {
-		return Inventory{}, errors.New("shared ingestion coordinator is required")
-	}
-	inventory, err := s.Inventory(ctx)
-	if err != nil {
-		return Inventory{}, err
-	}
-	_, recoveryCandidates, err := s.orphanRecoveryCandidates(ctx, inventory.Entries, append(removed, inventory.Removed...), inventory.PendingMissing)
-	if err != nil {
-		return Inventory{}, err
-	}
-	changed := make(map[string]bool, len(inventory.Added)+len(inventory.Appended)+len(inventory.Mutated))
-	appended := make(map[string]bool, len(inventory.Appended))
-	for _, paths := range [][]string{inventory.Added, inventory.Appended, inventory.Mutated} {
-		for _, path := range paths {
-			changed[path] = true
-		}
-	}
-	for _, path := range inventory.Appended {
-		appended[path] = true
-	}
-	for _, entry := range inventory.Entries {
-		replay := recoveryCandidates[entry.Path] || s.Failures.NeedsReplay(entry.Path)
-		if !replay && !changed[entry.Path] {
-			coordinator.Skip(entry.Path, ingest.ConsumerUsage)
-			continue
-		}
-		standalone := entry.readError != nil || entry.native != nil || ingest.CompressedIdentity(entry.Identity)
-		if !standalone && entry.Client == "codex" {
-			checkpoint, err := readUsageCheckpoint(ctx, s.Store.DB, entry.Path, s.Store.AntigravityProofProjection())
-			if err != nil {
-				return Inventory{}, err
-			}
-			standalone = standaloneRollout(entry, checkpoint)
-		}
-		if standalone {
-			coordinator.Skip(entry.Path, ingest.ConsumerUsage)
-			continue
-		}
-		start := int64(0)
-		if appended[entry.Path] && !replay {
-			start, err = s.plannedAppendStart(ctx, entry)
-			if err != nil {
-				return Inventory{}, err
-			}
-		}
-		plan := ingest.ReadRange{Start: start, End: entry.Size}
-		if readset.Enabled {
-			plan.Trace = entry.trace
-			if replay || start > 0 {
-				plan.Trace = readset.Why(true, false, replay, false, start)
-			}
-		}
-		if err = coordinator.Plan(entry.Path, ingest.ConsumerUsage, plan); err != nil {
-			return Inventory{}, err
-		}
-	}
-	if err = coordinator.Seal(ingest.ConsumerUsage); err != nil {
-		return Inventory{}, err
-	}
-	return inventory, nil
-}
-
-func (s *Service) plannedAppendStart(ctx context.Context, entry InventoryEntry) (int64, error) {
-	var cursor int64
-	var identity, prefix string
-	var parserVersion int
-	err := s.Store.DB.QueryRowContext(ctx, "SELECT cursor,identity,prefix_hash,parser_version FROM usage_source_files WHERE path=?", entry.Path).Scan(&cursor, &identity, &prefix, &parserVersion)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	if identity != entry.Identity || usageParserOutdated(entry.Client, parserVersion) || cursor <= 0 || cursor >= entry.Size {
-		return 0, nil
-	}
-	file, err := s.open(entry.Path)
-	if err != nil {
-		return 0, nil
-	}
-	defer file.Close()
-	anchorStart := max(int64(0), cursor-4096)
-	anchor := make([]byte, cursor-anchorStart)
-	if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, anchorStart, int64(len(anchor))), "usage", entry.Path, "prefix_verify", "cursor_anchor"), anchor); err != nil {
-		return 0, nil
-	}
-	if oldAnchor, _, _ := ingest.UnpackPrefix(prefix); hash(anchor) != oldAnchor {
-		return 0, nil
-	}
-	return cursor, nil
 }
 
 // Sources lists the sources a standalone scan observes.
@@ -1414,6 +1232,9 @@ func readUsageCheckpoint(ctx context.Context, q usageQueryer, path, proof string
 func (p *preparedSource) captureReplay(ctx context.Context, q usageQueryer, session string) error {
 	var err error
 	p.pendingReplay, err = ingest.CaptureUsageReplay(ctx, q, p.entry.sourceKey(), session)
+	if err == nil && p.entry.plannedReplay != nil && *p.entry.plannedReplay != p.pendingReplay {
+		return ingest.SourceFailure(p.entry.source(), ingest.ErrSourceChanged)
+	}
 	p.forceRebuild = p.forceRebuild || p.pendingReplay.Pending()
 	return err
 }
@@ -1435,6 +1256,11 @@ func (s *Service) checkpointCurrent(ctx context.Context, tx *sql.Tx, p *prepared
 	current, err := loadUsageCheckpoint(ctx, tx, p.entry.Path)
 	if err != nil {
 		return false, err
+	}
+	if p.unchanged || p.entry.plannedReplay != nil {
+		if err := verifyUsageReplay(ctx, tx, p.entry, p.pendingReplay); err != nil {
+			return false, err
+		}
 	}
 	if p.checkpoint.turnIndexRead {
 		current.turnIndexRead = true
@@ -2325,6 +2151,19 @@ func (s *Service) commitUnchangedSourcesCoverage(ctx context.Context, entries []
 	}
 }
 
+// A replay registered after planning must not be acknowledged by a stale
+// skip. Check both the member and its session in the coverage transaction.
+func verifyUsageReplay(ctx context.Context, tx *sql.Tx, entry InventoryEntry, expected ingest.UsageReplayCapture) error {
+	actual, err := ingest.CaptureUsageReplay(ctx, tx, entry.sourceKey(), expected.Session)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return ingest.SourceFailure(entry.source(), ingest.ErrSourceChanged)
+	}
+	return nil
+}
+
 func (s *Service) commitUnchangedCoverageBlock(ctx context.Context, entries []InventoryEntry, failures *ingest.FailureCache) error {
 	w := usageWriter{s: s, ctx: ctx, failures: failures}
 	if err := w.begin(); err != nil {
@@ -2340,9 +2179,26 @@ func (s *Service) commitUnchangedCoverageBlock(ctx context.Context, entries []In
 		}
 	}
 	var issues error
+	// Avoid a lookup per unchanged member when this transaction has no marks.
+	var pending bool
+	if err := w.tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM usage_replay_pending WHERE domain='usage')").Scan(&pending); err != nil {
+		return err
+	}
 	confirmed := make([]InventoryEntry, 0, len(entries))
 	for _, entry := range entries {
-		if err := s.commitUnchangedCoverageTx(ctx, w.tx, entry); err == nil {
+		var checkErr error
+		if entry.native == nil && entry.Stable {
+			if err := ingest.Validate(entry.source()); err != nil {
+				checkErr = ingest.SourceFailure(entry.source(), err)
+			}
+		}
+		if checkErr == nil && pending {
+			checkErr = verifyUsageReplay(ctx, w.tx, entry, ingest.UsageReplayCapture{Session: entry.replaySession})
+		}
+		if checkErr == nil {
+			checkErr = s.commitUnchangedCoverageTx(ctx, w.tx, entry)
+		}
+		if err := checkErr; err == nil {
 			confirmed = append(confirmed, entry)
 		} else {
 			if !ingest.IsSourceReadError(err) {
