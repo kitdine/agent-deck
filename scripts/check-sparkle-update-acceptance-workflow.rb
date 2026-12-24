@@ -27,6 +27,7 @@ class SparkleAcceptanceWorkflowCheck
   CERTIFICATE_SECRETS = %w[UPDATE_ACCEPTANCE_CERTIFICATE UPDATE_ACCEPTANCE_CERTIFICATE_PASSWORD].freeze
   WORKFLOW_REF = "kitdine/agent-deck/.github/workflows/sparkle-update-acceptance.yml@refs/heads/main"
   ALWAYS = "always()"
+  PROBE_CLEANUP = "Clean up interrupted rehearsal probes"
   RESTORE = "Restore authorization rights a stopped run left open"
   # Every step in order, with the condition it may have.
   STEPS = {
@@ -37,8 +38,10 @@ class SparkleAcceptanceWorkflowCheck
       "Select the pinned Xcode" => nil,
       "Set up Go" => nil,
       "Rehearse without replacing anything" => nil,
+      PROBE_CLEANUP => ALWAYS,
       RESTORE => ALWAYS,
       "Write the rehearsal summary" => ALWAYS,
+      "Keep the rehearsal diagnostics" => ALWAYS,
     },
     "identity" => {
       "Require the main workflow definition and a full candidate commit" => nil,
@@ -67,6 +70,7 @@ class SparkleAcceptanceWorkflowCheck
   USES = {
     ["rehearsal", "Check out the dispatched commit"] => "actions/checkout@v4",
     ["rehearsal", "Set up Go"] => "actions/setup-go@v5",
+    ["rehearsal", "Keep the rehearsal diagnostics"] => "actions/upload-artifact@v4",
     ["identity", "Check out main with every branch of this repository"] => "actions/checkout@v4",
     ["acceptance", "Check out the candidate"] => "actions/checkout@v4",
     ["acceptance", "Set up Go"] => "actions/setup-go@v5",
@@ -283,7 +287,7 @@ class SparkleAcceptanceWorkflowCheck
                  "#{label} must check out only #{ref} of this repository, with full history and no kept credentials")
   end
 
-  # The step table allows one upload; these are its parameters.
+  # The step table declares the evidence uploads; both use the same limits.
   def check_upload(entry)
     given = entry["with"].to_h
     require_that(given["path"].to_s.strip == "${{ runner.temp }}/sparkle-update-acceptance/evidence/" && given["retention-days"] == 30,
@@ -544,6 +548,16 @@ class SparkleAcceptanceWorkflowCheck
       require_that(outcome.status && outcome.log == expected.(outcome), "#{job} step \"#{name}\" must only call the acceptance script")
       require_that(!perform(job, name, environment.merge("STAND_IN_STATUS" => "1")).status, "#{job} step \"#{name}\" must fail with the script")
     end
+    %w[job widget].each do |probe|
+      marker = "sparkle-update-acceptance/rehearsal/#{probe}.json"
+      partial = perform("rehearsal", PROBE_CLEANUP, {}, files: [marker])
+      require_that(partial.status && partial.log == "entry restore-rehearsal #{work.(partial)}\n",
+                   "rehearsal must clean up an interrupted #{probe} probe")
+      failed = perform("rehearsal", PROBE_CLEANUP, { "STAND_IN_STATUS" => "1" }, files: [marker])
+      require_that(!failed.status, "a failed probe cleanup must fail the rehearsal job")
+    end
+    clean_probes = perform("rehearsal", PROBE_CLEANUP)
+    require_that(clean_probes.status && clean_probes.log.empty?, "rehearsal must leave untouched probes alone")
     %w[rehearsal acceptance].each do |job|
       state = "sparkle-update-acceptance/authorization/originals.json"
       open_rights = perform(job, RESTORE, {}, files: [state])

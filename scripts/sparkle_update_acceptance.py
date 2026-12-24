@@ -31,8 +31,15 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from functools import partial
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
+
+from sparkle_rehearsal_probes import (
+    ProbeError, RehearsalProbes, clear_job_widget_registrations, widget_registration_paths,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 BUNDLE_ID = "com.kitdine.agentdeck"
@@ -68,11 +75,14 @@ PERMISSION_TEXT = "Check for updates automatically?"
 DECLINE_BUTTON = "Don’t Check"
 ACCEPT_BUTTON = "Check Automatically"
 ALERT_WINDOW = "SUUpdateAlert"
+STATUS_WINDOW = "SUStatus"
 INSTALL_BUTTON = "SPUUserUpdateChoiceInstall"
 SKIP_BUTTON = "SPUUserUpdateChoiceSkip"
 LATER_BUTTON = "SPUUserUpdateChoiceDismiss"
 RELAUNCH_BUTTON = "SUStatusInstallAndRelaunch"
 ERROR_TEXT = "Update Error!"
+ERROR_BUTTON = "Cancel Update"
+SETTINGS_PANE = "General"
 CHECK_TOGGLE = "Automatically check for updates"
 DOWNLOAD_TOGGLE = "Automatically download and install"
 
@@ -185,6 +195,14 @@ def wait_for(predicate, timeout, message, interval=0.5, clock=time):
 
 # --- Loopback feed ---------------------------------------------------------
 
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind calls getfqdn() even on numeric addresses.
+        # Neither HTTP handler needs reverse DNS or macOS local-network access.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class Feed:
     """Serves one named variant of the feed and records every request.
 
@@ -238,12 +256,16 @@ class Feed:
             def log_message(self, *_):
                 pass
 
-        class IPv6Server(ThreadingHTTPServer):
+        class IPv6Server(LoopbackHTTPServer):
             address_family = socket.AF_INET6
 
-        self.servers = [ThreadingHTTPServer(("127.0.0.1", self.port), Handler)]
+        self.servers = [LoopbackHTTPServer(("127.0.0.1", self.port), Handler)]
         self.port = self.servers[0].server_address[1]
-        self.servers.append(IPv6Server(("::1", self.port), Handler))
+        try:
+            self.servers.append(IPv6Server(("::1", self.port), Handler))
+        except OSError:
+            self.servers.pop().server_close()
+            raise
         for server in self.servers:
             server.daemon_threads = True
             threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
@@ -535,7 +557,8 @@ class Capture:
                 result = self.run(["sudo", "--version"], capture_output=True, text=True, errors="replace", timeout=5)
                 if result.returncode == 0 and result.stdout:
                     version = result.stdout.splitlines()[0]
-            print(f"tcpdump stop: {elapsed:.3f}s, sudo: {version}, log tail: {tail!r}", flush=True)
+            print(f"tcpdump stop: {elapsed:.3f}s, own sudo launcher PID: {self.process.pid}, "
+                  f"exit: {self.process.returncode}, sudo: {version}, log tail: {tail!r}", flush=True)
         check(self.process.returncode == 0, f"抓包没有正常结束（退出码 {self.process.returncode}）")
         dropped = re.search(rb"(\d+) packets? dropped by kernel", self.path.with_suffix(".log").read_bytes())
         check(dropped, "抓包没有给出丢包统计，不能证明记录完整")
@@ -704,6 +727,7 @@ class Bridge:
 
     def __init__(self):
         self.commands, self.answers, self.counter = queue.Queue(), queue.Queue(), 0
+        self.events = []
         bridge = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -728,7 +752,7 @@ class Bridge:
             def log_message(self, *_):
                 pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -744,6 +768,7 @@ class Bridge:
             except queue.Empty:
                 raise Failure(f"界面操作没有回应：{action} {arguments}") from None
             # A late answer to a command that already timed out is not this one.
+            self.events.extend({"command": answer.get("id"), "event": event} for event in answer.get("events", []))
             if answer.get("id") == identifier:
                 break
         check(answer.get("ok"), f"界面操作失败：{action} {arguments}：{answer.get('error')}")
@@ -826,6 +851,51 @@ class Host:
         self.run("defaults", "delete", BUNDLE_ID, "SULastCheckTime", check_status=False)
         check(self.preference("SULastCheckTime") is None, "SULastCheckTime 没有删除")
 
+    def make_check_recent(self):
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000")
+        self.run("defaults", "write", BUNDLE_ID, "SULastCheckTime", "-date", stamp)
+
+    def bundle_access(self, app):
+        """Audit every physical entry, without traversing directory symlinks."""
+        paths = (
+            ".", "Contents", "Contents/Info.plist", "Contents/_CodeSignature/CodeResources",
+            "Contents/MacOS/AgentDeck", "Contents/Helpers/agentdeck",
+            "Contents/PlugIns/AgentDeckWidget.appex/Contents/Info.plist",
+            "Contents/Frameworks/Sparkle.framework/Sparkle",
+            "Contents/Frameworks/Sparkle.framework/Autoupdate",
+            "Contents/Frameworks/Sparkle.framework/Updater.app/Contents/MacOS/Updater",
+        )
+        def inspect(path, executable=False):
+            try:
+                status = path.stat()
+            except OSError as error:
+                return {"errno": error.errno}
+            return {"mode": f"{stat.S_IMODE(status.st_mode):04o}",
+                    "owner": f"{status.st_uid}:{status.st_gid}",
+                    "accessible": os.access(path, os.R_OK | (os.X_OK if executable or stat.S_ISDIR(status.st_mode) else 0))}
+
+        key = {relative: inspect(app / relative, relative not in (".", "Contents")
+                                 and Path(relative).name not in ("Info.plist", "CodeResources")) for relative in paths}
+        inaccessible_count, inspected = 0, 0
+        examples, unscanned = {}, {}
+        pending = [app]
+        while pending:
+            path = pending.pop()
+            relative = str(path.relative_to(app))
+            details = inspect(path)
+            inspected += 1
+            if not details.get("accessible"):
+                inaccessible_count += 1
+                if len(examples) < 10:
+                    examples[relative] = details
+            if not path.is_symlink() and path.is_dir():
+                try:
+                    pending.extend(sorted(path.iterdir(), reverse=True))
+                except OSError as error:
+                    unscanned[relative] = error.errno
+        return {"key": key, "inspected": inspected, "inaccessible_count": inaccessible_count,
+                "inaccessible_examples": examples, "unscanned": unscanned}
+
     def identity(self):
         """Version, build, code directory hash, team, and owner on disk."""
         with contextlib.suppress(OSError, plistlib.InvalidFileException, KeyError):
@@ -844,7 +914,11 @@ class Host:
         return bool(self.installed.stat().st_flags & stat.UF_IMMUTABLE)
 
     def signature_valid(self):
-        return self.run("codesign", "--verify", "--deep", "--strict", self.installed, check_status=False).returncode == 0
+        return self.signature_report()["exit"] == 0
+
+    def signature_report(self):
+        result = self.run("codesign", "--verify", "--deep", "--strict", self.installed, check_status=False)
+        return {"exit": result.returncode, "stdout": result.stdout.strip(), "stderr": result.stderr.strip()}
 
     def extension_identity(self, app=None):
         """Version and code directory hash of the extension inside one App."""
@@ -858,10 +932,27 @@ class Host:
 
     def widget_registration(self):
         """The one registration at the installed path, with the version it was made for."""
-        single = self.run("bash", ROOT / "scripts/check-macos-widget-registration.sh", self.installed, check_status=False)
-        if single.returncode != 0:
+        expected = str(self.installed / "Contents/PlugIns/AgentDeckWidget.appex")
+        snapshot = ""
+
+        def read_paths():
+            nonlocal snapshot
+            snapshot = self.run("/usr/bin/pluginkit", "-m", "-A", "-D", "-vv", "-i", WIDGET_ID).stdout
+            return widget_registration_paths(snapshot)
+
+        def unregister(path):
+            result = self.run("/usr/bin/pluginkit", "-r", path, check_status=False)
+            with (self.work / "evidence/widget-registration-cleanup.log").open("a", encoding="utf-8") as evidence:
+                evidence.write(f"pluginkit -r {path}: exit={result.returncode}\n{result.stdout}{result.stderr}\n")
+
+        try:
+            paths = clear_job_widget_registrations(read_paths(), read_paths, unregister, self.work, keep=expected)
+        except ProbeError as error:
+            raise Failure(str(error)) from error
+        if paths != [expected]:
             return None
-        return parse_registration(self.run("pluginkit", "-m", "-A", "-D", "-vv", "-i", WIDGET_ID).stdout)
+        single = self.run("bash", ROOT / "scripts/check-macos-widget-registration.sh", self.installed, check_status=False)
+        return parse_registration(snapshot) if single.returncode == 0 else None
 
     def started(self, pid):
         """When a process started, to the second."""
@@ -882,9 +973,7 @@ class Host:
 
     def widget_reloads(self, start, pid):
         """(requests logged inside that process, handling by the widget service)."""
-        entries = self.log(start, 'eventMessage CONTAINS[c] "reload" AND ('
-                           f'(subsystem == "com.apple.chrono" AND processID == {int(pid)}) OR '
-                           f'(process == "chronod" AND eventMessage CONTAINS "{BUNDLE_ID}"))')
+        entries = self.log(start, widget_reload_predicate(pid))
         return [e for e in entries if e["pid"] == pid], [e for e in entries if e["process"] == "chronod"]
 
     # Handoff probes
@@ -921,7 +1010,13 @@ class Host:
         return {int(line[1:]) for line in shown.splitlines() if re.fullmatch(r"p\d+", line)}
 
     def system_job(self):
-        return self.run("sudo", "-n", "launchctl", "print", f"system/{UPDATER_LABEL}", check_status=False).returncode == 0
+        result = self.run("sudo", "-n", "launchctl", "print", f"system/{UPDATER_LABEL}", check_status=False)
+        if result.returncode != 0:
+            check(f'Could not find service "{UPDATER_LABEL}"' in result.stderr + result.stdout,
+                  f"无法查询系统域任务：{(result.stderr or result.stdout).strip()[-300:]}")
+            return None
+        match = re.search(r"^\s*pid = (\d+)$", result.stdout, re.MULTILINE)
+        return int(match[1]) if match else 0
 
     def authorization_prompts(self):
         """The system process behind the dialog. It can outlive an earlier one."""
@@ -933,6 +1028,12 @@ def parse_registration(text):
     entries = re.findall(rf"^\W*{re.escape(WIDGET_ID)}\(([^)]*)\)", text, re.MULTILINE)
     uuids = re.findall(r"^\s*UUID = (\S+)", text, re.MULTILINE)
     return {"version": entries[0], "uuid": uuids[0]} if len(entries) == 1 and len(uuids) == 1 else None
+
+
+def widget_reload_predicate(pid):
+    return ('eventMessage CONTAINS[c] "reload" AND ('
+            f'(subsystem == "com.apple.chrono" AND processID == {int(pid)}) OR '
+            f'(process == "chronod" AND eventMessage CONTAINS "{BUNDLE_ID}"))')
 
 
 def parse_log(text, start):
@@ -969,6 +1070,7 @@ class Context:
         self.images, self.claim = [], None
         # Every run of the App: its PID, its start, and its end once it is gone.
         self.processes = []
+        self.relaunch_requested = None
         # What system proxies sent during the capture; None without one.
         self.proxied = None
         self.sampler_stop = threading.Event()
@@ -980,7 +1082,7 @@ class Context:
         print(f"  ok  {step} {json.dumps(measured, ensure_ascii=False)}", flush=True)
 
     def sample_processes(self):
-        """Remembers every PID ever seen below the App."""
+        """Observe the installed App and its installers independently of cleanup ownership."""
         while not self.sampler_stop.is_set():
             with contextlib.suppress(Failure, OSError):
                 roots = {p["pid"] for p in self.host.app_processes()} | {p["pid"] for p in self.host.updaters()}
@@ -994,6 +1096,11 @@ class Context:
         self.pids.add(pid)
         self.processes.append(process)
 
+    def own_process(self, pid):
+        active = next((p for p in self.processes if p["pid"] == pid and p["end"] is None), None)
+        check(active and active["start"] == self.host.started(pid), "拒绝结束本场景未启动的 App")
+        return active
+
     def close_ended(self):
         alive = {p["pid"] for p in self.host.app_processes()}
         for process in self.processes:
@@ -1006,7 +1113,20 @@ class Context:
         """Clean preferences and a freshly installed old version."""
         self.quit_if_running()
         self.feed.variant, self.feed.delay = "good", 0.0
-        self.host.install(self.work / "candidates/old/AgentDeck.app", owner)
+        source = self.work / "candidates/old/AgentDeck.app"
+        if owner:
+            self.record("赋予 root 归属前候选包权限", 候选=self.host.bundle_access(source))
+        self.host.install(source, owner)
+        if owner:
+            access = self.host.bundle_access(self.host.installed)
+            self.record("赋予 root 归属后安装包权限", 当前用户=os.getuid(), 安装包=access)
+            identity, signature = self.host.identity(), self.host.signature_report()
+            self.record("root 归属后的身份读取与独立签名验证", 身份=identity, 签名验证=signature)
+            check(not access["inaccessible_count"] and not access["unscanned"] and all(
+                entry.get("accessible") for entry in access["key"].values()), "普通用户不能读取或执行 root 归属候选的包内容")
+        else:
+            identity = self.host.identity()
+            signature = {"exit": 0 if self.host.signature_valid() else 1}
         self.host.reset_preferences()
         if checks is not None:
             # An answered prompt and an earlier launch, as a settled install has.
@@ -1014,39 +1134,47 @@ class Context:
             self.host.set_preference("SUEnableAutomaticChecks", checks)
         if downloads is not None:
             self.host.set_preference("SUAutomaticallyUpdate", downloads)
-        identity = self.host.identity()
-        check(identity and identity["version"] == OLD_VERSION and identity["build"] == OLD_BUILD and self.host.signature_valid(),
+        check(identity and identity["version"] == OLD_VERSION and identity["build"] == OLD_BUILD and signature["exit"] == 0,
               "重新安装的旧版身份或签名不符")
         return identity
 
     def launch(self):
+        check(not self.host.app_processes(), "拒绝在现有 App 进程上启动")
         start = self.clock.time()
-        self.bridge.call("launch", path=str(self.host.installed), arguments=["-AppleLanguages", "(en)", "-AppleLocale", "en_US"])
+        pid = self.bridge.call("launch", path=str(self.host.installed), arguments=["-AppleLanguages", "(en)", "-AppleLocale", "en_US"])
         running = wait_for(self.host.app_processes, 20, "App 没有启动", clock=self.clock)
-        check(len(running) == 1, "同时存在多个 App 进程")
-        self.identify(running[0]["pid"])
+        check(len(running) == 1 and running[0]["pid"] == pid, "运行的 App 不对应本场景的 XCUITest 启动")
+        self.identify(pid)
+        self.record("登记本场景启动的 App", PID=pid, 启动时间=self.processes[-1]["start"], 路径=running[0]["path"])
+        self.bridge.call("status-item")
         return start, running[0]
 
-    def quit(self, choose=True):
+    def quit(self):
         """The user's own quit, through the menu."""
         running = self.host.app_processes()
         check(len(running) == 1, "退出前应恰有一个 App 进程")
-        if choose:
-            self.bridge.call("menu", choose="Quit AgentDeck")
-        else:
-            self.stop_app(running[0]["pid"])
-        wait_for(lambda: not self.host.app_processes(), 40, "App 没有退出", clock=self.clock)
-        self.close_ended()
+        pid = running[0]["pid"]
+        self.own_process(pid)
+        self.bridge.call("menu", choose="Quit AgentDeck")
+        self.wait_app_exit(pid, 40, "状态栏菜单")
         self.settle_claim()
 
     def stop_app(self, pid):
-        check(any(p["pid"] == pid and p["end"] is None and p["start"] == self.host.started(pid)
-                  for p in self.processes), "拒绝结束本场景未启动的 App")
+        process = self.own_process(pid)
         self.host.signal(pid)
+        self.record("仅向本场景已登记的 App 发送 SIGTERM", PID=pid, 启动时间=process["start"])
+        self.wait_app_exit(pid, 40, "SIGTERM")
+
+    def wait_app_exit(self, pid, timeout, method):
+        wait_for(lambda: not self.host.alive(pid), timeout, f"App {pid} 没有退出", clock=self.clock)
+        self.close_ended()
+        self.record("已观察到 App PID 退出", PID=pid, 方式=method)
 
     def quit_if_running(self):
-        for process in self.host.app_processes():
-            self.stop_app(process["pid"])
+        running = self.host.app_processes()
+        check(len(running) <= 1, "清理前发现多个 App 进程")
+        if running:
+            self.stop_app(running[0]["pid"])
         wait_for(lambda: not self.host.app_processes(), 40, "上一个场景的 App 没有退出", clock=self.clock)
         self.close_ended()
         # Sparkle launches independent jobs. Never signal them by name or path.
@@ -1090,7 +1218,10 @@ class Context:
         start = self.clock.time()
         self.bridge.call("menu", choose=CHECK_ITEM)
         self.bridge.call("wait", window=ALERT_WINDOW)
-        self.dismiss_alert()
+        # Sparkle hides Remind Me Later when automatic checks are off. The
+        # window's close button is also Dismiss, without recording a skip.
+        self.bridge.call("close", window=ALERT_WINDOW)
+        self.bridge.call("absent", window=ALERT_WINDOW)
         observed = self.clock.time()
         self.clock.sleep(OBSERVE_SECONDS)
         appcast, archive = self.count(start)
@@ -1101,7 +1232,7 @@ class Context:
         self.record(step, 之后观察秒数=round(self.clock.time() - observed), appcast=1, ZIP=0, 自动检查开关=actual or "未作答")
 
     def dismiss_alert(self, button=LATER_BUTTON):
-        self.bridge.call("click", button=button)
+        self.bridge.call("click", window=ALERT_WINDOW, button=button)
         self.bridge.call("absent", window=ALERT_WINDOW)
 
     def screenshot(self, name):
@@ -1116,10 +1247,16 @@ class Context:
 
     def start_install(self):
         self.bridge.call("menu", choose=CHECK_ITEM)
-        self.bridge.call("click", button=INSTALL_BUTTON)
+        self.bridge.call("click", window=ALERT_WINDOW, button=INSTALL_BUTTON)
 
     def ready_to_relaunch(self):
         self.bridge.call("wait", button=RELAUNCH_BUTTON, timeout=UPDATE_TIMEOUT)
+
+    def install_and_relaunch(self, old_pid):
+        self.own_process(old_pid)
+        self.relaunch_requested = (old_pid, int(self.clock.time()))
+        self.bridge.call("click", window=STATUS_WINDOW, button=RELAUNCH_BUTTON)
+        self.wait_app_exit(old_pid, UPDATE_TIMEOUT, "Sparkle 安装并重启")
 
     def wait_replaced(self, before, step):
         def replaced():
@@ -1137,8 +1274,13 @@ class Context:
         process = wait_for(relaunched, UPDATE_TIMEOUT, "新版没有启动", clock=self.clock)
         self.clock.sleep(5)
         check([p["pid"] for p in self.host.app_processes()] == [process["pid"]], "新版启动后没有保持运行")
+        if expected is None:
+            check(self.relaunch_requested and self.relaunch_requested[0] == old_pid
+                  and self.host.started(process["pid"]) >= self.relaunch_requested[1],
+                  "新进程不是本场景请求安装后启动的 App")
         self.close_ended()
         self.identify(process["pid"], expected)
+        self.record("登记 Sparkle 重启的 App", 旧PID=old_pid, 新PID=process["pid"], 启动时间=self.processes[-1]["start"])
         return process
 
     def sparkle_says(self, start, *expected, process=None, timeout=40):
@@ -1203,7 +1345,7 @@ def privacy(ctx):
     check(ctx.count(start) == (0, 0), "询问窗口已显示时点击「检查更新…」产生了请求")
     ctx.record("询问窗口已显示时点击「检查更新…」", appcast=0, ZIP=0, 点击前="其他 App 在前台", 点击后="询问窗口在前台")
     start = ctx.clock.time()
-    ctx.bridge.call("click", button=DECLINE_BUTTON)
+    ctx.bridge.call("click", text=PERMISSION_TEXT, button=DECLINE_BUTTON)
     ctx.expect_silence(start, "拒绝询问之后")
     check(ctx.host.preference("SUEnableAutomaticChecks") == "0", "拒绝询问没有写入关闭")
     start, _ = ctx.relaunch_due()
@@ -1224,7 +1366,7 @@ def privacy(ctx):
     # Consent, then a change of mind in Settings.
     ctx.settle_claim()
     start = ctx.clock.time()
-    ctx.bridge.call("click", button=ACCEPT_BUTTON)
+    ctx.bridge.call("click", text=PERMISSION_TEXT, button=ACCEPT_BUTTON)
     wait_for(lambda: ctx.count(start)[0], OBSERVE_SECONDS, "同意后没有发生定时检查", clock=ctx.clock)
     ctx.clock.sleep(5)
     appcast, archive = ctx.count(start)
@@ -1234,26 +1376,30 @@ def privacy(ctx):
     ctx.quit()
     ctx.launch()
     ctx.bridge.call("menu", choose="Settings…")
-    ctx.bridge.call("toggle", label=CHECK_TOGGLE, on=False)
+    ctx.bridge.call("toggle", window=SETTINGS_PANE, label=CHECK_TOGGLE, on=False)
     wait_for(lambda: ctx.host.preference("SUEnableAutomaticChecks") == "0", 10, "设置中的关闭没有生效", clock=ctx.clock)
     start, _ = ctx.relaunch_due()
     ctx.expect_silence(start, "同意后在设置中关闭，再重启")
 
 
 def flow(ctx):
-    before = ctx.begin(checks=False)
+    before = ctx.begin(checks=True)
+    # Remind Me Later is only offered with automatic checks enabled. Keep the
+    # scheduled check out of the way until we've exercised Later and Skip.
+    ctx.host.make_check_recent()
     ctx.launch()
     ctx.bridge.call("menu", choose=CHECK_ITEM)
     ctx.bridge.call("wait", window=ALERT_WINDOW)
     ctx.screenshot("update-alert")
     ctx.dismiss_alert()
+    checked_again = ctx.clock.time()
     ctx.bridge.call("menu", choose=CHECK_ITEM)
     ctx.bridge.call("wait", window=ALERT_WINDOW)
-    ctx.record("稍后提醒后再次检查仍提供同一更新")
+    check(ctx.count(checked_again) == (1, 0), "稍后提醒后手动再查没有恰好请求一次 appcast")
+    ctx.record("稍后提醒后再次检查仍提供同一更新", appcast=1, ZIP=0)
 
     ctx.dismiss_alert(SKIP_BUTTON)
     ctx.quit()
-    ctx.host.set_preference("SUEnableAutomaticChecks", True)
     ctx.host.make_check_due()
     ctx.feed.delay = 5
     start, _ = ctx.launch()
@@ -1269,17 +1415,18 @@ def flow(ctx):
     ctx.host.reset_preferences()
     ctx.host.set_preference("SUHasLaunchedBefore", True)
     ctx.host.set_preference("SUEnableAutomaticChecks", True)
+    ctx.host.make_check_due()
     ctx.feed.stop()
     try:
         start, process = ctx.launch()
         background = ctx.connection_failure(start, process["pid"], "后台")
-        ctx.clock.sleep(20)
-        ctx.bridge.call("absent", text=ERROR_TEXT)
+        ctx.bridge.call("absent", text=ERROR_TEXT, window=ALERT_WINDOW, duration=20)
         manual_start = ctx.clock.time()
         ctx.bridge.call("menu", choose=CHECK_ITEM)
         ctx.bridge.call("wait", text=ERROR_TEXT)
         ctx.screenshot("update-service-unreachable")
-        ctx.bridge.call("key", key="return")
+        ctx.bridge.call("click", text=ERROR_TEXT, button=ERROR_BUTTON)
+        ctx.bridge.call("absent", text=ERROR_TEXT)
         manual = ctx.connection_failure(manual_start, process["pid"], "手动")
         ctx.expect_unchanged(before, "更新服务不可达")
     finally:
@@ -1304,12 +1451,12 @@ def flow(ctx):
     # Normal replacement and relaunch.
     ctx.feed.delay = 0
     installing = ctx.clock.time()
-    ctx.bridge.call("click", button=INSTALL_BUTTON)
+    ctx.bridge.call("click", window=ALERT_WINDOW, button=INSTALL_BUTTON)
     ctx.ready_to_relaunch()
     ctx.screenshot("ready-to-relaunch")
-    ctx.bridge.call("click", button=RELAUNCH_BUTTON)
-    after = ctx.wait_replaced(before, "正常替换")
+    ctx.install_and_relaunch(process["pid"])
     relaunched = ctx.wait_relaunched(process["pid"])
+    after = ctx.wait_replaced(before, "正常替换")
     check(ctx.count(installing)[1] == 1, "正常替换应恰好请求一次 ZIP")
     expect_widget(ctx, relaunched["pid"], "正常替换并重启后")
     ctx.record("正常替换与重启", 替换前=before["version"], 替换后=after["version"], 旧进程已退出=True,
@@ -1317,10 +1464,11 @@ def flow(ctx):
 
     # Automatic download, installed when the user quits.
     before = ctx.begin(checks=False)
+    ctx.host.make_check_recent()
     ctx.launch()
     ctx.bridge.call("menu", choose="Settings…")
-    ctx.bridge.call("toggle", label=CHECK_TOGGLE, on=True)
-    ctx.bridge.call("toggle", label=DOWNLOAD_TOGGLE, on=True)
+    ctx.bridge.call("toggle", window=SETTINGS_PANE, label=CHECK_TOGGLE, on=True)
+    ctx.bridge.call("toggle", window=SETTINGS_PANE, label=DOWNLOAD_TOGGLE, on=True)
     ctx.screenshot("settings-app-updates")
     wait_for(lambda: ctx.host.preference("SUAutomaticallyUpdate") == "1", 10, "自动下载没有开启", clock=ctx.clock)
     start, _ = ctx.relaunch_due()
@@ -1336,11 +1484,9 @@ def flow(ctx):
     # The system may keep the entry it made for the old version until the new
     # App registers itself, so the entry's version is recorded, not judged.
     # It gets the same time to change as after a launch before it is noted.
-    begin, registration = ctx.clock.time(), ctx.host.widget_registration()
-    while not is_new(registration) and ctx.clock.time() - begin < REGISTRATION_SECONDS:
-        ctx.clock.sleep(2)
-        registration = ctx.host.widget_registration()
-    check(registration, "退出安装后、首次重启前扩展没有保持注册")
+    begin = ctx.clock.time()
+    registration = wait_widget_registration(ctx, "退出安装后、首次重启前扩展没有保持注册",
+                                            interval=2, allow_existing=True)
     check_extension(ctx, "退出安装后、首次重启前")
     ctx.record("开启自动下载后的退出时安装", 替换前=before["version"], 替换后=after["version"], 自动重启=False,
                首次重启前扩展已注册=True, **{REGISTERED_BEFORE: registration["version"]}, 登记观察秒数=round(ctx.clock.time() - begin))
@@ -1350,6 +1496,29 @@ def flow(ctx):
 
 def is_new(registration):
     return bool(registration) and registration["version"] in (NEW_VERSION, NEW_BUILD)
+
+
+def wait_widget_registration(ctx, message, *, interval=0.5, allow_existing=False):
+    """Allow the registry to settle, retaining the final observation for diagnostics."""
+    registration = last = None
+
+    def registered():
+        nonlocal registration, last
+        try:
+            registration = last = ctx.host.widget_registration()
+        except Failure as error:
+            registration = None
+            last = str(error)
+        return registration if is_new(registration) else None
+
+    try:
+        return wait_for(registered, REGISTRATION_SECONDS, message, interval, ctx.clock)
+    except Failure as error:
+        # Before first launch only, a still-valid registration for the old
+        # extension is evidence that registration survived the replacement.
+        if allow_existing and registration:
+            return registration
+        raise Failure(f"{error}，最后一次为 {last}") from None
 
 
 def check_extension(ctx, step):
@@ -1367,15 +1536,8 @@ def expect_widget(ctx, pid, step):
     Both paths are the same before and after an in-place update, and the old App
     asks for reloads too, so neither a path nor a bundle identifier is enough.
     """
-    installed, seen = check_extension(ctx, step), []
-
-    def registered():
-        seen.append(ctx.host.widget_registration())
-        return seen[-1] if is_new(seen[-1]) else None
-    try:
-        registration = wait_for(registered, REGISTRATION_SECONDS, f"{step}：系统登记的扩展不是新版", clock=ctx.clock)
-    except Failure as error:
-        raise Failure(f"{error}，最后一次为 {seen[-1]}") from None
+    installed = check_extension(ctx, step)
+    registration = wait_widget_registration(ctx, f"{step}：系统登记的扩展不是新版")
     started = ctx.host.started(pid)
 
     def reloaded():
@@ -1407,7 +1569,8 @@ def reject(ctx):
         earlier = [line for line in said if any(text in line for text in EARLIER_STAGES)]
         check(not earlier, f"{label}：在下载或解包阶段就已失败：{earlier[:2]}")
         ctx.screenshot(f"rejected-{variant}")
-        ctx.bridge.call("key", key="return")
+        ctx.bridge.call("click", text=ERROR_TEXT, button=ERROR_BUTTON)
+        ctx.bridge.call("absent", text=ERROR_TEXT)
         ctx.quit()
         ctx.clock.sleep(15)
         ctx.expect_unchanged(before, label)
@@ -1423,9 +1586,7 @@ def failure(ctx):
     ctx.host.run("chflags", "uchg", ctx.host.installed)
     try:
         check(ctx.host.immutable(), "受控标志没有加上")
-        ctx.bridge.call("click", button=RELAUNCH_BUTTON)
-        wait_for(lambda: process["pid"] not in {p["pid"] for p in ctx.host.app_processes()}, UPDATE_TIMEOUT,
-                 "旧版没有为安装退出", clock=ctx.clock)
+        ctx.install_and_relaunch(process["pid"])
         wait_for(lambda: not any(Path(p["path"]).name == "Autoupdate" for p in ctx.host.updaters()), UPDATE_TIMEOUT,
                  "安装器没有在失败后结束", clock=ctx.clock)
         ctx.expect_unchanged(before, "可控安装失败")
@@ -1444,22 +1605,42 @@ def failure(ctx):
     _, process = ctx.launch()
     ctx.start_install()
     ctx.ready_to_relaunch()
-    ctx.bridge.call("click", button=RELAUNCH_BUTTON)
-    after = ctx.wait_replaced(before, "失败后再次更新")
+    ctx.install_and_relaunch(process["pid"])
     ctx.wait_relaunched(process["pid"])
+    after = ctx.wait_replaced(before, "失败后再次更新")
     ctx.record("旧版仍可用，再次更新成功", 替换前=before["version"], 替换后=after["version"])
 
 
 def authorization(ctx):
     # Before any policy is changed: without interaction Sparkle must defer.
+    ctx.record("新版候选包权限", 候选=ctx.host.bundle_access(ctx.work / "candidates/new/AgentDeck.app"))
     before = ctx.begin(checks=True, downloads=True, owner="root:wheel")
     check(before["owner"] == "0:0", "未验证授权延迟：旧版不属于 root")
     ctx.host.make_check_due()
     prompts = ctx.host.authorization_prompts()
+    check(ctx.host.system_job() is None, "授权对照开始前已经存在系统域任务")
     start, process = ctx.launch()
-    check(process["uid"] == os.getuid(), "App 应以普通用户运行")
-    wait_for(lambda: downloads(ctx.feed.since(start)), UPDATE_TIMEOUT, "未验证授权延迟：ZIP 没有完整传输", clock=ctx.clock)
-    ctx.clock.sleep(STAGE_SECONDS)
+    check(process["uid"] == os.getuid() != 0, "App 应以普通用户运行")
+
+    def no_interaction():
+        check(ctx.host.authorization_prompts() <= prompts, "不允许交互时弹出了授权窗口")
+        check(ctx.host.system_job() is None, "不允许交互时提交了系统域安装")
+
+    def downloaded_without_interaction():
+        no_interaction()
+        return downloads(ctx.feed.since(start))
+
+    def quiet_for(seconds):
+        deadline = ctx.clock.monotonic() + seconds
+
+        def quiet():
+            no_interaction()
+            return ctx.clock.monotonic() >= deadline
+
+        wait_for(quiet, seconds, "授权静默观察未完成", interval=1, clock=ctx.clock)
+
+    wait_for(downloaded_without_interaction, UPDATE_TIMEOUT, "未验证授权延迟：ZIP 没有完整传输", clock=ctx.clock)
+    quiet_for(STAGE_SECONDS)
     # Sparkle 2.11 SPUCoreBasedUpdateDriver.m:235-247 retains the downloaded
     # update only on AuthorizeLater. The immediate reminder must be in the
     # downloaded stage (ready title, but still Install Update, not Install and
@@ -1472,22 +1653,25 @@ def authorization(ctx):
     except Failure as error:
         raise Failure(f"未验证授权延迟：没有观察到保留的已下载更新：{error}") from None
     check(ctx.count(start) == (1, 1), "未验证授权延迟：有多次检查或下载")
-    check(ctx.host.authorization_prompts() <= prompts, "不允许交互时弹出了授权窗口")
-    check(not ctx.host.system_job(), "不允许交互时提交了系统域安装")
+    ctx.bridge.call("absent", button=RELAUNCH_BUTTON)
+    no_interaction()
     ctx.quit()
-    ctx.clock.sleep(20)
+    quiet_for(20)
     ctx.expect_unchanged(before, "不允许弹框时")
     ctx.record("需要授权且不允许弹框：不安装", ZIP="完整", 延迟依据="同次下载后恢复到已下载、未安装的提示",
-               系统域任务="未提交", 版本=before["version"], 归属=before["owner"])
+               系统域任务="未观察到", 授权窗口="未观察到新增 SecurityAgent", 安装前观察秒数=STAGE_SECONDS,
+               退出后观察秒数=20, 版本=before["version"], 归属=before["owner"])
 
     stage = "改写授权策略"
     with AuthorizationRights(ctx.work / "authorization"):
         ctx.record("两个授权项已放行", 授权项=list(AUTHORIZATION_RIGHTS))
         before = ctx.begin(checks=False, owner="root:wheel")
-        start, process = ctx.launch()
-        ctx.start_install()
+        check(before["owner"] == "0:0" and ctx.host.system_job() is None, "授权安装前没有干净的 root 归属旧版")
         try:
+            start, process = ctx.launch()
+            check(process["uid"] == os.getuid() != 0, "App 应以普通用户运行")
             stage = "自定义授权项"
+            ctx.start_install()
             # Submission happens before the ZIP is extracted, so watch the job
             # and the prompt together with the button.
             def observed():
@@ -1498,17 +1682,23 @@ def authorization(ctx):
                 if any("Submit error" in line for line in log):
                     stage = "系统域提交"
                     raise Failure("SMJobSubmit 被拒绝")
-                submitted = ctx.host.system_job()
-                installer_root = any(
-                    p["uid"] == 0 and Path(p["path"]).name == "Autoupdate" for p in ctx.host.updaters())
-                return submitted and installer_root
-            wait_for(observed, UPDATE_TIMEOUT, "没有观察到以 root 运行的系统域安装器", interval=1, clock=ctx.clock)
+                job_pid = ctx.host.system_job()
+                if job_pid is not None:
+                    stage = "系统域提交"
+                return next((p for p in ctx.host.updaters() if p["pid"] == job_pid and p["uid"] == 0
+                             and Path(p["path"]).name == "Autoupdate"), None)
+            installer = wait_for(observed, UPDATE_TIMEOUT, "没有观察到以 root 运行的系统域安装器", interval=1, clock=ctx.clock)
+            ctx.record("观察到系统域任务与 root 安装器是同一进程", 任务=UPDATER_LABEL, PID=installer["pid"], 路径=installer["path"])
             stage = "安装与替换"
             ctx.ready_to_relaunch()
-            ctx.bridge.call("click", button=RELAUNCH_BUTTON)
-            after = ctx.wait_replaced(before, "授权后替换")
+            ctx.install_and_relaunch(process["pid"])
+            try:
+                relaunched = ctx.wait_relaunched(process["pid"])
+                after = ctx.wait_replaced(before, "授权后替换")
+            finally:
+                ctx.record("尝试替换后的安装包权限与签名", 安装包=ctx.host.bundle_access(ctx.host.installed),
+                           身份=ctx.host.identity(), 签名验证=ctx.host.signature_report())
             check(after["owner"] == "0:0", f"替换后归属不是 root：{after['owner']}")
-            relaunched = ctx.wait_relaunched(process["pid"])
             check(relaunched["uid"] == os.getuid(), "新版不是以普通用户运行")
         except Failure as error:
             raise Failure(f"授权后替换失败，阶段「{stage}」：{error}") from None
@@ -1749,7 +1939,7 @@ def a7(ctx):
         # The record starts before the restart is asked for.
         wait_for(lambda: errors or handoff.held_before and handoff.children and calls, 60,
                  "触发重启前没有同时观察到旧宿主的所有权、子进程与 CLI 调用", clock=ctx.clock)
-        ctx.bridge.call("click", button=RELAUNCH_BUTTON)
+        ctx.bridge.call("click", window=STATUS_WINDOW, button=RELAUNCH_BUTTON)
         wait_for(lambda: errors or handoff.held_after, UPDATE_TIMEOUT, "没有观察到新宿主取得 ownership.lock", clock=ctx.clock)
         ctx.clock.sleep(10)
     finally:
@@ -1991,23 +2181,33 @@ def missing_images(directory, names):
 
 def run_with_ui(name, work, feed, host):
     """One UI test session per scenario. Its xcresult must show one real pass."""
-    if name in ("schema",) or (name == "a7" and a7_blocked()):
-        return run_scenario(name, Context(work, feed, None, host))
-    bridge, evidence = Bridge(), work / "evidence"
+    evidence = work / "evidence"
+    if name == "schema" or (name == "a7" and a7_blocked()):
+        ctx = Context(work, feed, None, host)
+        result = run_scenario(name, ctx)
+        if result["status"] == "failed":
+            collect_failure_state(name, ctx, evidence, "without-ui", ui=False)
+        return result
+    bridge = Bridge()
     result_bundle = work / f"{name}.xcresult"
+    ctx = Context(work, feed, bridge, host)
+    result = {"scenario": name, "status": "passed", "reason": None, "steps": ctx.steps}
     environment = {**os.environ,
                    "TEST_RUNNER_GITHUB_ACTIONS": os.environ["GITHUB_ACTIONS"],
                    "TEST_RUNNER_RUNNER_ENVIRONMENT": os.environ["RUNNER_ENVIRONMENT"],
                    "TEST_RUNNER_AGENTDECK_ACCEPTANCE_BRIDGE": f"http://127.0.0.1:{bridge.port}/"}
-    with (evidence / f"{name}-ui.log").open("wb") as log:
-        tests = subprocess.Popen(
-            ["xcodebuild", "test-without-building", "-project", str(ROOT / "apps/macos/AgentDeck.xcodeproj"),
-             "-scheme", "AgentDeckUpdateAcceptance", "-destination", "platform=macOS",
-             "-derivedDataPath", str(work / "ui-derived-data"), "-resultBundlePath", str(result_bundle)],
-            env=environment, stdout=log, stderr=log)
-        try:
+    tests = None
+    cleanup_attempted = False
+    try:
+        with (evidence / f"{name}-ui.log").open("wb") as log:
+            tests = subprocess.Popen(
+                ["xcodebuild", "test-without-building", "-project", str(ROOT / "apps/macos/AgentDeck.xcodeproj"),
+                 "-scheme", "AgentDeckUpdateAcceptance", "-destination", "platform=macOS",
+                 "-derivedDataPath", str(work / "ui-derived-data"), "-resultBundlePath", str(result_bundle)],
+                env=environment, stdout=log, stderr=log)
+            print(f"  launched xcodebuild PID {tests.pid}", flush=True)
             with Capture(work / f"{name}.pcapng") as capture:
-                ctx = Context(work, feed, bridge, host, capture)
+                ctx.capture = capture
                 try:
                     # Every capture carries its own controls: this one for other
                     # hosts, and the App's own feed requests in run_scenario.
@@ -2016,11 +2216,16 @@ def run_with_ui(name, work, feed, host):
                     result = run_scenario(name, ctx)
                 except Failure as error:
                     result = {"scenario": name, "status": "failed", "reason": str(error), "steps": ctx.steps}
-                with contextlib.suppress(Failure):
-                    if result["status"] == "failed":
-                        bridge.call("screenshot", name=f"failed-{name}", timeout=20)
-                with contextlib.suppress(Failure):
-                    ctx.quit_if_running()
+                except Interrupted:
+                    # Leave no active candidate that this session can prove it
+                    # owns, even if cancellation lands during a UI command.
+                    try:
+                        ctx.quit_if_running()
+                    except Failure as error:
+                        print(f"  interrupted cleanup: {error}", flush=True)
+                    raise
+                cleanup_attempted = True
+                finish_scenario(name, ctx, evidence, result)
                 with contextlib.suppress(Failure):
                     bridge.call("finish", timeout=20)
             try:
@@ -2028,19 +2233,80 @@ def run_with_ui(name, work, feed, host):
             except subprocess.TimeoutExpired:
                 tests.terminate()
                 tests.wait(30)
-        finally:
-            if tests.poll() is None:
+            print(f"  observed own xcodebuild PID {tests.pid} exit {tests.returncode}", flush=True)
+    except Exception as error:
+        detail = f"取证中断：{type(error).__name__}: {error}"
+        reason = result.get("reason")
+        result.update(status="failed", reason=f"{reason}；{detail}" if reason else detail)
+        if cleanup_attempted or not ctx.processes:
+            collect_failure_state(name, ctx, evidence, "infrastructure", ui=False)
+        else:
+            finish_scenario(name, ctx, evidence, result, ui=False)
+    finally:
+        try:
+            if tests is not None and tests.poll() is None:
                 tests.kill()
+                tests.wait(30)
+        finally:
             bridge.close()
+        if bridge.events:
+            (evidence / f"{name}-system-dialogs.json").write_text(json.dumps(bridge.events, indent=2), encoding="utf-8")
+            ctx.record("runner 系统弹框处理", 事件=bridge.events)
+    if tests is None:
+        return result
     counts = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(result_bundle)],
                             capture_output=True, text=True)
-    passed = json.loads(counts.stdout).get("passedTests", 0) if counts.returncode == 0 else 0
+    passed = 0
+    if counts.returncode == 0:
+        try:
+            passed = json.loads(counts.stdout)["passedTests"]
+        except (ValueError, TypeError, KeyError) as error:
+            print(f"  invalid UI summary for {name}: {error}", flush=True)
     if result["status"] == "passed" and (tests.returncode != 0 or passed != 1):
         result.update(status="failed", reason=f"UI 测试没有恰好通过一个用例（退出码 {tests.returncode}，通过 {passed}）")
     images = evidence / f"{name}-screenshots"
     exported = subprocess.run(["xcrun", "xcresulttool", "export", "attachments", "--path", str(result_bundle),
-                               "--output-path", str(images)], capture_output=True)
-    return require_images(result, exported.returncode, images, ctx.images)
+                               "--output-path", str(images)], capture_output=True, text=True)
+    result = require_images(result, exported.returncode, images, ctx.images)
+    if result["status"] == "failed" and not (evidence / f"{name}-processes.jsonl").exists():
+        collect_failure_state(name, ctx, evidence, "after-ui", ui=False)
+    if result["status"] == "failed":
+        problems = [f"{label} (exit {tool.returncode}): {tool.stderr.strip()}"
+                    for label, tool in (("test-results summary", counts), ("attachment export", exported))
+                    if tool.returncode != 0]
+        if problems:
+            (evidence / f"{name}-xcresulttool-errors.log").write_text("\n".join(problems) + "\n", encoding="utf-8")
+    return result
+
+
+def finish_scenario(name, ctx, evidence, result, *, ui=True):
+    if result["status"] == "failed":
+        collect_failure_state(name, ctx, evidence, "before-cleanup", ui=ui)
+    try:
+        ctx.quit_if_running()
+    except Exception as error:
+        reason = result.get("reason")
+        result.update(status="failed", reason=f"{reason}；清理：{error}" if reason else f"清理：{error}")
+        collect_failure_state(name, ctx, evidence, "cleanup", ui=ui)
+
+
+def collect_failure_state(name, ctx, evidence, stage, *, ui=True):
+    """Diagnostics never replace the original failure or signal any process."""
+    snapshot = {"stage": stage, "registered": ctx.processes, "sampled_pids": sorted(ctx.pids)}
+    try:
+        snapshot["processes"] = ctx.host.processes()  # pid, ppid, uid, path; no command arguments
+    except Exception as error:
+        snapshot["process_error"] = f"{type(error).__name__}: {error}"
+    if ui:
+        try:
+            ctx.bridge.call("screenshot", name=f"failed-{name}-{stage}", timeout=20)
+        except Exception as error:
+            snapshot["diagnostic_error"] = f"{type(error).__name__}: {error}"
+    try:
+        with (evidence / f"{name}-processes.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(snapshot, ensure_ascii=False) + "\n")
+    except OSError as error:
+        print(f"  could not save {name} {stage} diagnostics: {error}", flush=True)
 
 
 def require_images(result, status, directory, names):
@@ -2065,13 +2331,18 @@ def command_counterexample(options):
 
 
 def command_rehearse(options):
-    """Everything around a replacement that needs neither the App nor a certificate."""
+    """Runs the rehearsal controls and separately reports two diagnostics."""
     work = Path(options.work_dir).resolve()
     evidence = work / "evidence"
     evidence.mkdir(exist_ok=True)
     build = json.loads((work / "build.json").read_text(encoding="utf-8"))
     steps, status = [], 0
     feed = Feed(work / "feed", int(build["port"]))
+    probes = RehearsalProbes(work, shielded)
+    diagnostics = {}
+
+    def incomplete(error):
+        return {"status": "not_completed", "reason": str(error), "cleanup": "not_needed"}
 
     def served():
         for variant in ("good", "bad-signature", "bad-code"):
@@ -2087,12 +2358,40 @@ def command_rehearse(options):
         check(down.returncode == 7, "停止后的回环服务仍可连接")
 
     def rights():
-        with AuthorizationRights(work / "authorization"):
-            pass
-        # The cleanup path: another process restores what this one left open.
-        AuthorizationRights(work / "authorization").open()
-        check(subprocess.run([sys.executable, "-B", __file__, "restore", "--work-dir", str(work)]).returncode == 0,
-              "兜底清理没有恢复授权项")
+        try:
+            probes.build_authorization()
+        except Exception as error:
+            diagnostics["authorization"] = incomplete(error)
+        rights = AuthorizationRights(work / "authorization", run=partial(subprocess.run, timeout=15))
+        opened = False
+        try:
+            with rights:
+                opened = True
+                if "authorization" not in diagnostics:
+                    try:
+                        diagnostics["authorization"] = probes.authorization()
+                    except Exception as error:
+                        diagnostics["authorization"] = incomplete(error)
+        except (Failure, OSError, subprocess.TimeoutExpired) as error:
+            diagnostics.setdefault("authorization", incomplete(error))
+            raise Failure(str(error)) from error
+        finally:
+            record = evidence / "authorization-probe.json"
+            result = diagnostics.get("authorization")
+            if result is None and record.is_file():
+                result = json.loads(record.read_text(encoding="utf-8"))
+            if result:
+                result["rights"] = ("restore_pending" if rights.state.exists() else
+                                    "restored_and_read_back" if opened else "setup_incomplete_no_pending_state")
+                probes.save(record.name, json.dumps(result, indent=2) + "\n")
+
+        # A separate process still exercises the existing recovery path.
+        try:
+            rights.open()
+            restored = subprocess.run([sys.executable, "-B", __file__, "restore", "--work-dir", str(work)], timeout=90)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise Failure(f"兜底清理未完成：{error}") from error
+        check(restored.returncode == 0, "兜底清理没有恢复授权项")
 
     try:
         feed.start()
@@ -2107,10 +2406,27 @@ def command_rehearse(options):
                 status = 1
     finally:
         feed.stop()
-    lines = ["## 演练结果", "", "ad-hoc 签名，不启动 App，不做替换。**不是验收证据。**", "",
+    try:
+        diagnostics["widget"] = probes.widget(BUNDLE_ID, WIDGET_ID, widget_reload_predicate, parse_log)
+    except Exception as error:
+        diagnostics["widget"] = incomplete(error)
+    probes.save("rehearsal-diagnostics.json", json.dumps(diagnostics, indent=2) + "\n")
+    lines = ["## 演练结果", "", "ad-hoc 签名，只运行复制包的 Widget 重载命令，不启动常规 App 或执行替换。**不是验收证据。**", "",
              f"候选提交 `{build['commit']}`", "", "| 检查 | 结果 |", "| --- | --- |",
              "| 两个候选、appcast 与反例 ZIP | 通过 |", "| UI 测试编译 | 通过 |"]
     lines += [f"| {title} | {cell(outcome)} |" for title, outcome in steps]
+    labels = {"positive": "观察到", "negative": "阴性", "not_completed": "未完成"}
+    lines += ["", "### 诊断探测（独立记录）", "", "| 探测 | 结论 | 原因 | 清理 |", "| --- | --- | --- | --- |"]
+    for name, result in diagnostics.items():
+        value = result["status"]
+        lines.append(f"| {name} | {labels[value]} (`{value}`) | {cell(result.get('reason', '—'))} | {result['cleanup']} |")
+    for name, result in diagnostics.items():
+        witnesses = result.get("key_lines", [])
+        if result.get("broad_log_error"):
+            witnesses = [*witnesses, f"chronod 补充日志查询失败：{result['broad_log_error']}"]
+        if witnesses:
+            lines += ["", f"#### {name} 关键原始行", "",
+                      "<pre>" + escape("\n".join(line[:500] for line in witnesses[:12])) + "</pre>"]
     (evidence / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
     return status
@@ -2120,6 +2436,25 @@ def command_restore(options):
     """The workflow's fallback after a run that could not restore by itself."""
     restored = AuthorizationRights(Path(options.work_dir).resolve() / "authorization").restore()
     print("两个授权项已恢复并读回一致" if restored else "没有需要恢复的授权项")
+    return 0
+
+
+def command_restore_rehearsal(options):
+    probes = RehearsalProbes(Path(options.work_dir).resolve(), shielded)
+    results = {}
+    problems = []
+    with shielded() as received:
+        for name, cleanup in (("authorization", probes.cleanup_job), ("widget", lambda: probes.cleanup_widget(WIDGET_ID))):
+            try:
+                results[name] = cleanup()
+            except Exception as error:
+                results[name] = f"failed: {error}"
+                problems.append(results[name])
+        probes.evidence.mkdir(parents=True, exist_ok=True)
+        probes.save("rehearsal-fallback-cleanup.json", json.dumps(results, indent=2) + "\n")
+    if received:
+        raise Interrupted(received[0], "；".join(problems))
+    check(not problems, "；".join(problems))
     return 0
 
 
@@ -2141,6 +2476,9 @@ def main(arguments, environment):
     restore = commands.add_parser("restore")
     restore.add_argument("--work-dir", required=True)
     restore.set_defaults(action=command_restore)
+    cleanup = commands.add_parser("restore-rehearsal")
+    cleanup.add_argument("--work-dir", required=True)
+    cleanup.set_defaults(action=command_restore_rehearsal)
     port = commands.add_parser("port")
     port.set_defaults(action=lambda _: print(free_port()) or 0)
     counterexample = commands.add_parser("counterexample")

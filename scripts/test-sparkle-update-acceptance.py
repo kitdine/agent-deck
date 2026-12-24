@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import plistlib
 import signal
 import socket
@@ -22,9 +23,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import sparkle_update_acceptance as acceptance
 from sparkle_update_acceptance import Failure, Interrupted
+from sparkle_rehearsal_probes import ProbeError, RehearsalProbes
 
 HOSTED = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
 AGENT = f"AgentDeck/{acceptance.OLD_VERSION} Sparkle/2.11.0"
@@ -43,6 +46,11 @@ class World:
         self.port, self.variant, self.delay = 8000, "good", 0.0
         self.front, self.registered, self.started = None, None, {}
         self.reloads, self.sparkle, self.replaced = [], [], None
+        self.background_failed_at = self.downloaded_at = self.stopped_at = None
+        self.used_later = False
+
+    def briefly_after(self, start):
+        return start is not None and 8 <= self.now - start < 9
 
     # clock
     def time(self):
@@ -78,6 +86,10 @@ class World:
             port = 9999 if self.faults.get("other_port") else self.port
             self.sparkle.append({"time": self.now, "pid": pid, "process": "AgentDeck",
                                  "message": f"Error: Could not connect to the server. (null) (URL http://localhost:{port}/appcast.xml)"})
+            if background:
+                self.background_failed_at = self.now
+                if self.faults.get("noisy_background"):
+                    self.shown.add("error")
         return self.reachable
 
     def scheduled_check(self):
@@ -89,6 +101,7 @@ class World:
             self.staged = self.owner != "0:0" or self.faults.get("installs_without_interaction", False)
             if self.owner == "0:0" and not self.faults.get("unarchive_failed"):
                 self.shown.add("downloaded")
+                self.downloaded_at = self.now
                 if self.faults.get("retried"):
                     self.fetch()
         elif self.delay > 3:
@@ -137,6 +150,7 @@ class World:
         if self.faults.get("requests_on_quit") and "SULastCheckTime" in self.preferences:
             self.fetch()
         self.app = None
+        self.stopped_at = self.now
         self.due_at = None
         if self.staged:
             self.staged = False
@@ -149,10 +163,12 @@ class Bridge:
 
     def call(self, action, **arguments):
         self.world.sleep(0.2)
-        return getattr(self, action)(**arguments)
+        return getattr(self, action.replace("-", "_"))(**arguments)
 
     def visible(self, window=None, text=None, button=None, **_):
         shown = self.world.shown
+        if self.world.faults.get("transient_background_error") and self.world.briefly_after(self.world.background_failed_at):
+            shown = shown | {"error"}
         if "downloaded" in shown:
             if text == "A new version of AgentDeck is ready to install!" and not self.world.faults.get("not_downloaded"):
                 return "text"
@@ -162,7 +178,10 @@ class Bridge:
             return "text"
         if window and "alert" in shown:
             return "window"
-        return "button" if button and "ready" in shown else None
+        if button == acceptance.RELAUNCH_BUTTON and (
+                "ready" in shown or "downloaded" in shown and self.world.faults.get("premature_relaunch")):
+            return "button"
+        return None
 
     def wait(self, **target):
         kind = self.visible(**target)
@@ -179,23 +198,35 @@ class Bridge:
     def frontmost(self):
         return self.world.front
 
-    def absent(self, **target):
-        if self.visible(**target):
-            raise Failure(f"still present {target}")
+    def absent(self, duration=0, **target):
+        deadline = self.world.monotonic() + duration
+        while True:
+            if self.visible(**target):
+                raise Failure(f"still present {target}")
+            remaining = deadline - self.world.monotonic()
+            if remaining <= 0:
+                return
+            self.world.sleep(min(0.25, remaining))
+
+    def status_item(self):
+        assert self.world.app is not None
 
     def launch(self, path, arguments):
         assert "-SU" not in " ".join(arguments), "a Sparkle preference must not come from the command line"
         self.world.launch()
+        return self.world.app
 
     def screenshot(self, name):
         pass
 
-    def toggle(self, label, on):
+    def toggle(self, label, on, window):
+        assert window == acceptance.SETTINGS_PANE
         key = "SUEnableAutomaticChecks" if label == acceptance.CHECK_TOGGLE else "SUAutomaticallyUpdate"
         self.world.preferences[key] = "1" if on else "0"
 
-    def key(self, key):
-        self.world.shown.discard("error")
+    def close(self, window):
+        assert window == acceptance.ALERT_WINDOW
+        self.world.shown.discard("alert")
 
     def menu(self, choose=None, screenshot=None):
         world = self.world
@@ -218,20 +249,32 @@ class Bridge:
                 world.preferences["SUEnableAutomaticChecks"] = "1"
             world.preferences["SULastCheckTime"] = "now"
             world.shown.add("alert" if world.fetch() else "error")
+            if world.used_later and world.faults.get("duplicate_after_later"):
+                world.fetch()
+            world.used_later = False
             if world.faults.get("late_request"):
                 world.due_at = world.now + 20
         return titles
 
-    def click(self, button):
+    def click(self, button, window=None, text=None):
         world = self.world
-        if button == acceptance.DECLINE_BUTTON:
+        if button == acceptance.ERROR_BUTTON:
+            assert text == acceptance.ERROR_TEXT
+            world.shown.discard("error")
+        elif button == acceptance.DECLINE_BUTTON:
+            assert text == acceptance.PERMISSION_TEXT
             world.shown.discard("prompt")
             world.preferences["SUEnableAutomaticChecks"] = "0"
         elif button == acceptance.ACCEPT_BUTTON:
+            assert text == acceptance.PERMISSION_TEXT
             world.shown.discard("prompt")
             world.preferences["SUEnableAutomaticChecks"] = "1"
             world.due_at = world.now + 1
         elif button == acceptance.LATER_BUTTON:
+            if world.preferences.get("SUEnableAutomaticChecks") != "1":
+                raise Failure("Remind Me Later is hidden")
+            assert window == acceptance.ALERT_WINDOW
+            world.used_later = True
             world.shown.discard("alert")
         elif button == acceptance.SKIP_BUTTON:
             world.shown.discard("alert")
@@ -261,6 +304,8 @@ class Bridge:
             world.replace()
             if world.version == acceptance.NEW_VERSION:
                 world.launch()
+                if world.faults.get("unrelated_relaunch"):
+                    world.started[world.app] -= 3600
 
 
 class Host:
@@ -279,6 +324,9 @@ class Host:
     def signal(self, pid, value=None):
         if pid == self.world.app:
             self.world.stop_app()
+
+    def alive(self, pid):
+        return self.world.app == pid
 
     def tree(self, roots):
         return set(roots)
@@ -301,18 +349,34 @@ class Host:
     def make_check_due(self):
         self.world.preferences.pop("SULastCheckTime", None)
 
+    def make_check_recent(self):
+        self.world.preferences["SULastCheckTime"] = "now"
+
+    def bundle_access(self, app):
+        inaccessible = self.world.owner == "0:0" and self.world.faults.get("unreadable")
+        return {"key": {".": {"mode": "0755", "owner": self.world.owner, "accessible": True}},
+                "inspected": 2, "inaccessible_count": int(bool(inaccessible)),
+                "inaccessible_examples": {"Contents/unreadable": {"accessible": False}} if inaccessible else {},
+                "unscanned": {}}
+
     def identity(self):
         old = self.world.version == acceptance.OLD_VERSION
         return {"version": self.world.version, "build": acceptance.OLD_BUILD if old else acceptance.NEW_BUILD,
                 "team": "TEAM", "owner": self.world.owner, "inode": 1 if old else 2}
 
+    def signature_report(self):
+        return {"exit": 0, "stdout": "", "stderr": ""}
+
     def signature_valid(self):
-        return True
+        return self.signature_report()["exit"] == 0
 
     def immutable(self):
         return self.world.flagged
 
     def widget_registration(self):
+        failure = self.world.faults.get("widget_registration_failure")
+        if failure and (reason := failure(self.world)):
+            raise Failure(reason)
         after = self.world.faults.get("registers_after")
         if after and self.world.version == acceptance.NEW_VERSION and self.world.now - self.world.replaced >= after:
             self.world.registered = acceptance.NEW_VERSION
@@ -338,10 +402,20 @@ class Host:
         return [e for e in self.world.sparkle if e["time"] >= start] + (refused if self.world.faults.get("submit_refused") else [])
 
     def system_job(self):
-        return self.world.job
+        if self.world.faults.get("preexisting_job") and not self.world.started:
+            return 0
+        if self.world.faults.get("job_during_download_window") and self.world.briefly_after(self.world.downloaded_at):
+            return 0
+        if self.world.faults.get("premature_job") and self.world.owner == "0:0" and "downloaded" in self.world.shown:
+            return 0  # launchd knows the job even if there is no running PID.
+        return (81 if self.world.faults.get("unrelated_job") else 9) if self.world.job else None
 
     def authorization_prompts(self):
-        return {77} if self.world.faults.get("prompts") and self.world.job else set()
+        if self.world.faults.get("prompt_after_quit") and self.world.app is None and self.world.briefly_after(self.world.stopped_at):
+            return {77}
+        prompt = (self.world.faults.get("prompts") and self.world.job
+                  or self.world.faults.get("silent_path_prompts") and "downloaded" in self.world.shown)
+        return {77} if prompt else set()
 
     def run(self, *command, **_):
         if command[0] == "chflags":
@@ -407,6 +481,7 @@ class ScenarioTests(unittest.TestCase):
         world = World()
         context = acceptance.Context("/unused", SimulatedFeed(world), Bridge(world), Host(world), clock=world)
         began, _ = context.launch()
+        self.assertEqual(context.processes, [{"pid": 100, "start": began + 0.2, "end": None}])
         world.sleep(5)
         context.quit()
         ended = world.now
@@ -414,7 +489,37 @@ class ScenarioTests(unittest.TestCase):
         again, _ = context.launch()
         # The simulated App starts as soon as it is asked to.
         self.assertEqual(context.processes, [{"pid": 100, "start": began + 0.2, "end": ended},
-                                             {"pid": 101, "start": again + 0.2, "end": None}])
+                                              {"pid": 101, "start": again + 0.2, "end": None}])
+
+    def test_an_unowned_or_reused_pid_never_receives_a_quit_or_signal(self):
+        world = World()
+        bridge, host = Bridge(world), Host(world)
+        context = acceptance.Context("/unused", SimulatedFeed(world), bridge, host, clock=world)
+        def mismatched_launch(*_args, **_kwargs):
+            world.launch()
+            world.started[999] = world.now
+            return 999
+
+        with patch.object(bridge, "launch", side_effect=mismatched_launch):
+            with self.assertRaisesRegex(Failure, "不对应本场景"):
+                context.launch()
+        self.assertEqual(context.processes, [])
+        with self.assertRaisesRegex(Failure, "拒绝结束"):
+            context.quit()
+        with self.assertRaisesRegex(Failure, "拒绝结束"):
+            context.quit_if_running()
+        self.assertEqual(world.app, 100)
+
+        world.stop_app()
+        context.launch()
+        world.started[world.app] += 1
+        with self.assertRaisesRegex(Failure, "拒绝结束"):
+            context.quit_if_running()
+        self.assertEqual(world.app, 101)
+        world.started[world.app] -= 1
+        context.quit_if_running()
+        self.assertIsNone(world.app)
+        self.assertTrue(any(step["measured"].get("PID") == 101 and "SIGTERM" in step["step"] for step in context.steps))
 
     def outcome(self, name, capture=None, **faults):
         world = World(**faults)
@@ -471,6 +576,10 @@ class ScenarioTests(unittest.TestCase):
             ("flow", {"forgets_skip": True}, "跳过的版本仍被后台提示"),
             ("flow", {"keeps_pending": True}, "菜单项没有复原"),
             ("flow", {"missing_background": True}, "后台检查连接回环服务失败"),
+            ("flow", {"noisy_background": True}, "still present"),
+            ("flow", {"transient_background_error": True}, "still present"),
+            ("flow", {"duplicate_after_later": True}, "稍后提醒后手动再查"),
+            ("flow", {"unrelated_relaunch": True}, "新进程不是本场景请求安装后启动"),
             ("flow", {"other_connection": True}, "后台检查连接回环服务失败"),
             ("flow", {"other_port": True}, "后台检查连接回环服务失败"),
             ("flow", {"missing_manual": True}, "手动检查连接回环服务失败"),
@@ -495,6 +604,14 @@ class ScenarioTests(unittest.TestCase):
             ("authorization", {"retried": True}, "有多次检查或下载"),
             ("authorization", {"submit_refused": True}, "阶段「系统域提交」"),
             ("authorization", {"prompts": True}, "阶段「自定义授权项」"),
+            ("authorization", {"silent_path_prompts": True}, "不允许交互时弹出了授权窗口"),
+            ("authorization", {"premature_job": True}, "不允许交互时提交了系统域安装"),
+            ("authorization", {"job_during_download_window": True}, "不允许交互时提交了系统域安装"),
+            ("authorization", {"prompt_after_quit": True}, "不允许交互时弹出了授权窗口"),
+            ("authorization", {"premature_relaunch": True}, "still present"),
+            ("authorization", {"preexisting_job": True}, "授权对照开始前已经存在系统域任务"),
+            ("authorization", {"unrelated_job": True}, "没有观察到以 root 运行的系统域安装器"),
+            ("authorization", {"unreadable": True}, "普通用户不能读取或执行"),
             ("authorization", {"loses_owner": True}, "归属不是 root"),
         ]
         for name, faults, reason in cases:
@@ -558,6 +675,46 @@ class ScenarioTests(unittest.TestCase):
                 self.assertEqual(self.outcome("flow", extra=[self.LOOKUP.format(moment, "proc mDNSResponder:300, out")])["status"], status)
         self.assertEqual(acceptance.render_proxied([{"scenario": "schema", "proxied": None}]), "本次未取得")
 
+    def test_flow_waits_through_temporary_widget_registration_errors(self):
+        for after_launch, reason in (
+            (True, "命令失败：pluginkit：connection interrupted"),
+            (False, "Widget registrations remain after job cleanup: /runner/build/AgentDeck.app/Contents/PlugIns/AgentDeckWidget.appex"),
+        ):
+            with self.subTest(after_launch=after_launch):
+                calls = []
+
+                def temporary_failure(world):
+                    if bool(world.app) != after_launch:
+                        return None
+                    calls.append(world.now)
+                    return reason if world.now - calls[0] < 4 else None
+
+                result = self.outcome("flow", widget_registration_failure=temporary_failure)
+                self.assertEqual((result["status"], result["reason"]), ("passed", None))
+                self.assertGreaterEqual(calls[-1] - calls[0], 4)
+
+    def test_flow_reports_persistent_widget_registration_errors_after_the_wait(self):
+        path = "/Applications/Other.app/Contents/PlugIns/AgentDeckWidget.appex"
+        for after_launch in (True, False):
+            with self.subTest(after_launch=after_launch):
+                calls = []
+
+                def persistent_failure(world):
+                    if bool(world.app) != after_launch:
+                        return None
+                    calls.append(world.now)
+                    # If the diagnostic accidentally keeps the first error, it
+                    # won't include the foreign path seen on the later queries.
+                    return ("命令失败：pluginkit：connection interrupted" if len(calls) == 1
+                            else f"Widget registrations outside this job: {path}")
+
+                result = self.outcome("flow", widget_registration_failure=persistent_failure)
+                self.assertEqual(result["status"], "failed")
+                expected = "系统登记的扩展不是新版" if after_launch else "退出安装后、首次重启前扩展没有保持注册"
+                self.assertIn(expected, result["reason"])
+                self.assertIn(path, result["reason"])
+                self.assertAlmostEqual(calls[-1] - calls[0], acceptance.REGISTRATION_SECONDS)
+
     def test_the_version_registered_before_the_first_launch_is_observed_not_judged(self):
         for faults, version, seconds in (({}, acceptance.OLD_VERSION, 40), ({"registers_after": 30}, acceptance.NEW_VERSION, 16)):
             with self.subTest(faults):
@@ -566,6 +723,25 @@ class ScenarioTests(unittest.TestCase):
                 step, = [s["measured"] for s in result["steps"] if acceptance.REGISTERED_BEFORE in s["measured"]]
                 self.assertEqual(step[acceptance.REGISTERED_BEFORE], version)
                 self.assertLessEqual(step["登记观察秒数"], seconds + 2)
+
+    def test_flow_does_not_reuse_old_widget_registration_after_a_late_error(self):
+        path = "/Applications/Other.app/Contents/PlugIns/AgentDeckWidget.appex"
+        queries = []
+
+        def late_failure(world):
+            if world.app is not None:
+                return None
+            queries.append((world.now, world.registered))
+            if world.now - queries[0][0] >= 30:
+                return f"Widget registrations outside this job: {path}"
+            return None
+
+        result = self.outcome("flow", widget_registration_failure=late_failure)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("退出安装后、首次重启前扩展没有保持注册", result["reason"])
+        self.assertIn(path, result["reason"])
+        self.assertEqual(queries[0][1], acceptance.OLD_VERSION)
+        self.assertAlmostEqual(queries[-1][0] - queries[0][0], acceptance.REGISTRATION_SECONDS)
 
     def test_a_scenario_without_any_request_has_no_control(self):
         original = acceptance.RUNNERS["flow"]
@@ -627,6 +803,22 @@ class RefusalTests(unittest.TestCase):
 
 
 class ObservationTests(unittest.TestCase):
+    def test_both_http_services_bind_only_loopback_without_reverse_dns(self):
+        with patch.object(socket, "getfqdn", return_value="reverse-dns-was-called") as reverse:
+            feed = acceptance.Feed("/unused", 0)
+            feed.start()
+            try:
+                bridge = acceptance.Bridge()
+                try:
+                    self.assertEqual([s.socket.getsockname()[0] for s in feed.servers], ["127.0.0.1", "::1"])
+                    self.assertEqual(bridge.server.socket.getsockname()[0], "127.0.0.1")
+                    self.assertTrue(all(s.socket.getsockname()[1] == feed.port for s in feed.servers))
+                    reverse.assert_not_called()
+                finally:
+                    bridge.close()
+            finally:
+                feed.stop()
+
     def test_unrelated_sparkle_processes_are_neither_evidence_nor_cleanup_targets(self):
         host = acceptance.Host("/unused", "/candidate/AgentDeck.app")
         world = World()
@@ -656,6 +848,36 @@ class ObservationTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "拒绝结束本场景未启动的 App"):
             ctx.quit_if_running()
         self.assertEqual(signals, [])
+
+    def test_sampling_keeps_installers_and_unregistered_app_descendants_in_the_network_verdict(self):
+        host = acceptance.Host("/unused", "/candidate/AgentDeck.app")
+        ctx = acceptance.Context("/unused", None, None, host)
+        # First only an installer remains after the old App exits. Next the
+        # new App and its short-lived child appear before registration.
+        snapshots = [
+            [(81, 1, "/candidate/AgentDeck.app/Contents/Frameworks/Sparkle.framework/Autoupdate"), (82, 81, "/child")],
+            [(83, 1, "/candidate/AgentDeck.app/Contents/MacOS/AgentDeck"), (84, 83, "/child")],
+            [(85, 1, "/other/Autoupdate")],
+        ]
+        index = 0
+
+        def processes():
+            return [{"pid": pid, "ppid": parent, "uid": 501, "path": path} for pid, parent, path in snapshots[index]]
+
+        def next_sample(_):
+            nonlocal index
+            index += 1
+
+        host.processes = processes
+        ctx.sampler_stop = SimpleNamespace(is_set=lambda: index >= len(snapshots), wait=next_sample)
+        ctx.sample_processes()
+        self.assertEqual(ctx.processes, [])
+        self.assertEqual(ctx.pids, {81, 82, 83, 84})
+        for pid, name in [(81, "Autoupdate"), (82, "InstallerChild"), (84, "AppChild"), (85, "Autoupdate")]:
+            with self.subTest(pid=pid):
+                packet = acceptance.parse_packets(
+                    f"1000.5 (proc {name}:{pid}, out) IP 192.168.1.5.50900 > 93.184.216.34.443: Flags [.], length 0")
+                self.assertEqual(acceptance.outside_targets(packet, ctx.pids), ["93.184.216.34:443"] if pid != 85 else [])
 
     CAPTURE = "\n".join([
         "1700000000.100000 (proc AgentDeck:501, svc BE, out) IP 127.0.0.1.50000 > 127.0.0.1.8000: Flags [S], seq 1, length 0",
@@ -962,6 +1184,8 @@ class RunTests(unittest.TestCase):
         def run_with_ui(name, *_):
             if name == "reject" and broken:
                 raise broken
+            if name == "a7":
+                return {"scenario": name, "status": "not_executed", "reason": "T4 未装配", "steps": []}
             return {"scenario": name, "status": "passed", "reason": None, "steps": []}
         original = acceptance.prove_capture, acceptance.run_with_ui
         with tempfile.TemporaryDirectory() as work, contextlib.redirect_stdout(io.StringIO()):
@@ -981,7 +1205,9 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.results()[0], 0)
         for error in (Failure("tcpdump 没有开始记录"), OSError("x")):
             status, results = self.results(broken=error)
-            self.assertEqual((status, results["privacy"], results["reject"], results["a7"]), (1, "passed", "failed", "passed"))
+            self.assertEqual(status, 1)
+            self.assertEqual(results, {name: {"reject": "failed", "a7": "not_executed"}.get(name, "passed")
+                                       for name in acceptance.SCENARIOS})
 
         def refuse(*_):
             raise Failure("x")
@@ -991,6 +1217,271 @@ class RunTests(unittest.TestCase):
     def test_an_interrupted_run_still_writes_its_record(self):
         status, results = self.results(broken=Interrupted(signal.SIGTERM))
         self.assertEqual((status, results), ("interrupted", {"privacy": "passed", "flow": "passed", "reject": "failed"}))
+
+
+class RehearsalProbeTests(unittest.TestCase):
+    def probes(self, directory):
+        work = Path(directory)
+        (work / "evidence").mkdir()
+        return RehearsalProbes(work, acceptance.shielded)
+
+    def test_authorization_reports_root_denial_and_unfinished_and_removes_owned_job(self):
+        submitted = "result AuthorizationCopyRights 0\nresult SMJobRemove 6\nresult SMJobSubmit 0\n"
+        cases = [
+            ("positive", submitted, 0, True, b"0\n", set(), "ran as root"),
+            ("positive", submitted, 0, False, b"0\n", set(), "ran as root"),
+            ("not_completed", submitted, 0, False, None, set(), "no readable UID"),
+            ("negative", submitted, 0, False, b"501\n", set(), "UID was not root"),
+            ("negative", "result AuthorizationCopyRights 0\nresult SMJobSubmit 4\n", 1, False, None, set(), "authorization failed (4)"),
+            ("negative", "result AuthorizationCopyRights -60005\n", 1, False, None, set(), "denied or cancelled"),
+            ("negative", "begin AuthorizationCopyRights\n", 1, False, None, {101}, "SecurityAgent"),
+            ("not_completed", "begin AuthorizationCopyRights\n", -signal.SIGALRM, False, None, set(), "timed out: AuthorizationCopyRights"),
+        ]
+        for expected, phases, exit_code, registered, uid, agents, reason in cases:
+            with self.subTest(expected=expected, reason=reason, registered=registered), tempfile.TemporaryDirectory() as directory:
+                probes = self.probes(directory)
+
+                def launch(argv, stdout, stderr):
+                    self.assertEqual(Path(argv[0]).name, "authorization-probe")
+                    stdout.write(phases)
+                    stdout.flush()
+                    if uid is not None:
+                        Path(argv[2]).write_bytes(uid)
+                    return contextlib.nullcontext(SimpleNamespace(poll=lambda: exit_code, wait=lambda timeout: exit_code))
+
+                with (patch("sparkle_rehearsal_probes.os.geteuid", return_value=501),
+                      patch("sparkle_rehearsal_probes.subprocess.Popen", side_effect=launch),
+                      patch("sparkle_rehearsal_probes.time.monotonic", side_effect=[0, 0, 11]),
+                      patch("sparkle_rehearsal_probes.time.sleep"),
+                      patch.object(probes, "system_agent_pids", side_effect=[set(), agents]),
+                      patch.object(probes, "job", side_effect=[False, registered, registered, False]),
+                      patch.object(probes, "run") as run):
+                    result = probes.authorization()
+                self.assertEqual((result["status"], result["cleanup"]), (expected, "verified_absent"))
+                self.assertIn(reason, result["reason"])
+                self.assertEqual(result["registered_after"], registered)
+                self.assertFalse(probes.job_state.exists())
+                if uid is not None:
+                    self.assertEqual(result["uid"], int(uid))
+                    archived = probes.evidence / "authorization-uid.txt"
+                    self.assertTrue(archived.is_file())
+                    self.assertEqual(archived.read_bytes(), uid)
+                if registered:
+                    run.assert_called_once_with("/usr/bin/sudo", "-n", "/bin/launchctl", "bootout", f"system/{result['label']}",
+                                                artifact="authorization-bootout.txt", required=False)
+                else:
+                    run.assert_not_called()
+
+    def test_native_authorization_source_submits_only_the_bounded_id_fixture(self):
+        source = Path(__file__).with_name("sparkle-rehearsal-authorization.m").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'@"ProgramArguments"\s*:\s*@\[([^\]]*)\]', source), ['@"/usr/bin/id", @"-u"'])
+        self.assertNotRegex(source, r'@"Program"\s*:')
+        self.assertRegex(source, r'if \(!\[label hasPrefix:@"com\.kitdine\.agentdeck\.rehearsal-auth\."\]\) \{\s*return 3;')
+        self.assertIn('@"Label": label', source)
+        self.assertIn('@"LaunchOnlyOnce": @YES', source)
+        self.assertRegex(source, r'static void phase\(const char \*name\) \{[^}]*alarm\(8\);')
+        self.assertRegex(source, r'static void result\(const char \*name, long status\) \{[^}]*alarm\(0\);')
+        for api in ("AuthorizationCreate", "AuthorizationCopyRights", "SMJobRemove", "SMJobSubmit", "AuthorizationFree"):
+            with self.subTest(api=api):
+                self.assertEqual(len(re.findall(rf"\b{api}\(", source)), 1)
+                self.assertRegex(source, rf'phase\("{api}"\);\s*[^\n]*\b{api}\(')
+
+    def test_unremoved_system_job_keeps_its_marker_for_the_workflow_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            probes = self.probes(directory)
+            label = probes.LABEL_PREFIX + "1" * 32
+            probes.state(probes.job_state, label)
+            with patch.object(probes, "job", return_value=True), patch.object(probes, "run"):
+                with self.assertRaisesRegex(ProbeError, "remains registered"):
+                    probes.cleanup_job()
+            self.assertEqual(json.loads(probes.job_state.read_text()), label)
+            with patch.object(probes, "job", return_value=False), patch.object(probes, "run") as run:
+                self.assertEqual(probes.cleanup_job(), "verified_absent")
+            run.assert_not_called()
+            self.assertFalse(probes.job_state.exists())
+
+    def test_widget_uses_only_the_reload_argument_and_keeps_raw_logs_and_cleanup(self):
+        pid = 123
+        cases = [("positive", True, True, False), ("negative", True, False, False),
+                 ("not_completed", False, True, False), ("positive", True, True, True)]
+        for expected, client, chronod, wide_timeout in cases:
+            with self.subTest(expected=expected, wide_timeout=wide_timeout), tempfile.TemporaryDirectory() as directory:
+                probes = self.probes(directory)
+                probes.APPLICATIONS = Path(directory) / "Applications"
+                probes.APPLICATIONS.mkdir()
+                staged = str(Path(directory) / "dist/AgentDeck.app/Contents/PlugIns/AgentDeckWidget.appex")
+                registrations = [staged]
+                commands = []
+                log_timeouts = []
+                raw_entries = []
+
+                def run(*args, **options):
+                    commands.append(args)
+                    if args[0] == "/usr/bin/codesign":
+                        return SimpleNamespace(stderr="Signature=adhoc")
+                    if args[0] == "/usr/bin/ditto":
+                        app = args[-1]
+                        (app / "Contents/PlugIns/AgentDeckWidget.appex").mkdir(parents=True)
+                    if args[:2] == ("/usr/bin/pluginkit", "-a"):
+                        registrations.append(str(args[2]))
+                    if args[:2] == ("/usr/bin/pluginkit", "-r"):
+                        registrations.remove(str(args[2]))
+                    if args[0] == "/usr/bin/log":
+                        log_timeouts.append(options["timeout"])
+                        if "processID" in args[-1]:
+                            self.assertEqual(args[-1], acceptance.widget_reload_predicate(pid))
+                            return SimpleNamespace(stdout="".join(raw_entries))
+                        self.assertIn(acceptance.BUNDLE_ID, args[-1])
+                        if wide_timeout:
+                            raise subprocess.TimeoutExpired(args, options["timeout"])
+                        return SimpleNamespace(stdout="original broad chronod log\n")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                def launch(args, **_):
+                    self.assertEqual(args[1:], ["--reload-widget-timelines"])
+                    self.assertEqual(Path(args[0]).parents[3], probes.APPLICATIONS)
+                    stamp = acceptance.datetime.now(acceptance.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f%z")
+                    for include, process_id, name in [(client, pid, "AgentDeck"), (chronod, 234, "chronod")]:
+                        if include:
+                            raw_entries.append(json.dumps({"timestamp": stamp, "processID": process_id, "processImagePath": "/" + name,
+                                                           "eventMessage": "reload"}) + "\n")
+                    return contextlib.nullcontext(SimpleNamespace(pid=pid, wait=lambda timeout: 0, poll=lambda: 0))
+
+                with (patch.object(probes, "run", side_effect=run), patch.object(probes, "sign_widget_copy") as sign,
+                      patch.object(probes, "widget_registration", side_effect=lambda *_: registrations.copy()),
+                      patch("sparkle_rehearsal_probes.subprocess.Popen", side_effect=launch),
+                      patch("sparkle_rehearsal_probes.time.monotonic", side_effect=[0, 26])):
+                    result = probes.widget(acceptance.BUNDLE_ID, acceptance.WIDGET_ID,
+                                           acceptance.widget_reload_predicate, acceptance.parse_log)
+                sign.assert_called_once()
+                self.assertEqual((result["status"], result["cleanup"]), (expected, "verified_unregistered_and_removed"))
+                self.assertEqual((registrations, list(probes.APPLICATIONS.iterdir())), ([], []))
+                self.assertFalse(probes.widget_state.exists())
+                self.assertEqual((probes.evidence / "widget-reload-matches.ndjson").read_text(), "".join(raw_entries))
+                self.assertEqual(log_timeouts, [45, 45])
+                self.assertIn(("/usr/bin/pluginkit", "-r", staged), commands)
+                if wide_timeout:
+                    self.assertIn("timed out", result["broad_log_error"])
+                    self.assertTrue((probes.evidence / "widget-chronod-query-error.txt").is_file())
+                    self.assertFalse((probes.evidence / "widget-chronod-by-bundle.ndjson").exists())
+                else:
+                    self.assertEqual((probes.evidence / "widget-chronod-by-bundle.ndjson").read_text(), "original broad chronod log\n")
+                if client or chronod:
+                    self.assertIn("reload", " ".join(result["key_lines"]))
+                matched, broad = [args for args in commands if args[0] == "/usr/bin/log"]
+                self.assertEqual(matched[:-1], broad[:-1])
+
+    def test_widget_probe_refuses_to_register_over_existing_extension(self):
+        with tempfile.TemporaryDirectory() as directory:
+            probes = self.probes(directory)
+            probes.APPLICATIONS = Path(directory)
+            signed = SimpleNamespace(stderr="Signature=adhoc")
+            with (patch.object(probes, "run", return_value=signed) as run,
+                  patch.object(probes, "widget_registration", return_value=[
+                      str(Path(directory) / "dist/Stage.app/Contents/PlugIns/AgentDeckWidget.appex"),
+                      "/Applications/Existing.app/Contents/PlugIns/AgentDeckWidget.appex",
+                  ])):
+                result = probes.widget(acceptance.BUNDLE_ID, acceptance.WIDGET_ID,
+                                       acceptance.widget_reload_predicate, acceptance.parse_log)
+            self.assertEqual(result["status"], "not_completed")
+            self.assertIn("/Applications/Existing.app/Contents/PlugIns/AgentDeckWidget.appex", result["reason"])
+            run.assert_called_once()
+            self.assertFalse(probes.widget_state.exists())
+
+    def test_acceptance_clears_only_job_widget_duplicates_and_requires_a_unique_installed_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "evidence").mkdir()
+            host = acceptance.Host(work)
+            installed = str(host.installed / "Contents/PlugIns/AgentDeckWidget.appex")
+            staged = str(work / "build/AgentDeck.app/Contents/PlugIns/AgentDeckWidget.appex")
+            foreign = "/Applications/Other.app/Contents/PlugIns/AgentDeckWidget.appex"
+
+            def show(paths):
+                return "".join(f"     {acceptance.WIDGET_ID}(0.11.2)\n        Path = {path}\n        UUID = uuid-{i}\n"
+                               for i, path in enumerate(paths))
+
+            for seen, removed, verdict in (
+                ([installed, staged], [staged], "0.11.2"),
+                ([installed, installed], [], None),
+                ([installed, foreign, staged], [], "foreign"),
+            ):
+                with self.subTest(verdict=verdict):
+                    paths, commands = seen.copy(), []
+
+                    def run(*args, **options):
+                        commands.append(args)
+                        if args[1] == "-r":
+                            paths.remove(args[2])
+                        output = show(paths) if args[1] == "-m" else ""
+                        return SimpleNamespace(returncode=0, stdout=output, stderr="")
+
+                    with patch.object(host, "run", side_effect=run):
+                        if verdict == "foreign":
+                            with self.assertRaisesRegex(Failure, "Other.app"):
+                                host.widget_registration()
+                        else:
+                            result = host.widget_registration()
+                            self.assertEqual(result["version"] if result else None, verdict)
+                    self.assertEqual([args[2] for args in commands if args[1] == "-r"], removed)
+                    self.assertEqual(sum(args[0] == "bash" for args in commands), int(verdict == "0.11.2"))
+
+    def test_widget_cleanup_scope_refuses_an_owned_path_whose_symlink_leaves_the_job(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            work = Path(directory)
+            (work / "link").symlink_to(outside, target_is_directory=True)
+            escaped = str(work / "link/External.app/Contents/PlugIns/AgentDeckWidget.appex")
+            unregister = Mock()
+            with self.assertRaisesRegex(ProbeError, "outside this job"):
+                acceptance.clear_job_widget_registrations([escaped], Mock(return_value=[]), unregister, work)
+            unregister.assert_not_called()
+
+    def test_cleanup_marker_never_overwrites_existing_job_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            probes = self.probes(directory)
+            first = probes.LABEL_PREFIX + "1" * 32
+            other = probes.LABEL_PREFIX + "2" * 32
+            probes.state(probes.job_state, first)
+            with self.assertRaises(FileExistsError):
+                probes.state(probes.job_state, other)
+            self.assertEqual(json.loads(probes.job_state.read_text()), first)
+
+    def test_probe_verdicts_do_not_change_existing_rehearsal_exit_status(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            work = Path(directory)
+            (work / "build.json").write_text('{"commit":"fixture","port":8000}', encoding="utf-8")
+            archive = f"AgentDeck_v{acceptance.NEW_VERSION}_universal.zip"
+            for variant in ("good", "bad-signature", "bad-code"):
+                parent = work / "feed" / variant
+                parent.mkdir(parents=True)
+                for name in ("appcast.xml", archive):
+                    (parent / name).write_bytes(b"rehearsal fixture")
+            feed = Mock(port=8000)
+            rights = MagicMock(state=work / "originals.json")
+
+            def run(command, **_):
+                return SimpleNamespace(returncode=7 if command[0] == "curl" and command[1] == "-sf"
+                                       and feed.stop.called and feed.start.call_count == 1 else 0, stdout=b"rehearsal fixture")
+
+            with (patch.object(acceptance, "Feed", return_value=feed), patch.object(acceptance, "prove_capture"),
+                  patch.object(acceptance, "AuthorizationRights", return_value=rights),
+                  patch.object(acceptance.subprocess, "run", side_effect=run),
+                  patch.object(RehearsalProbes, "build_authorization"),
+                  patch.object(RehearsalProbes, "authorization", return_value={
+                      "status": "negative", "cleanup": "verified_absent", "key_lines": ["result SMJobSubmit 4"],
+                  }),
+                  patch.object(RehearsalProbes, "widget", return_value={
+                      "status": "not_completed", "cleanup": "not_needed", "key_lines": ["chronod: reload <fixture>"],
+                  })):
+                status = acceptance.command_rehearse(SimpleNamespace(work_dir=work))
+            self.assertEqual(status, 0)
+            summary = (work / "evidence/summary.md").read_text()
+            self.assertIn("阴性 (`negative`)", summary)
+            self.assertIn("未完成 (`not_completed`)", summary)
+            self.assertIn("result SMJobSubmit 4", summary)
+            self.assertIn("chronod: reload &lt;fixture&gt;", summary)
+            result = json.loads((work / "evidence/rehearsal-diagnostics.json").read_text())
+            self.assertEqual((result["authorization"]["status"], result["widget"]["status"]), ("negative", "not_completed"))
 
 
 class EvidenceTests(unittest.TestCase):
@@ -1022,6 +1513,28 @@ class EvidenceTests(unittest.TestCase):
             (directory / "settings-app-updates.png").write_bytes(b"png")
             self.assertEqual(judge()["status"], "passed")
             self.assertEqual(judge(status=1)["status"], "failed")
+
+    def test_cleanup_failure_fails_the_scenario_and_preserves_prior_diagnostics(self):
+        failure = Failure("安装器没有退出")
+        for initial in (None, "最初界面操作失败"):
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory() as work:
+                directory = Path(work)
+                world = World()
+                ctx = acceptance.Context(directory, None, Bridge(world), Host(world), clock=world)
+                ctx.pids.add(81)
+                rows = [{"pid": 81, "ppid": 1, "uid": 0, "path": "/simulated/Autoupdate"}]
+                ctx.host.processes = lambda: rows
+                result = {"status": "failed" if initial else "passed", "reason": initial}
+                with patch.object(ctx, "quit_if_running", side_effect=failure), patch.object(ctx.bridge, "screenshot") as screenshot:
+                    acceptance.finish_scenario("reject", ctx, directory, result)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["reason"], f"{initial}；清理：{failure}" if initial else f"清理：{failure}")
+                stages = ["before-cleanup", "cleanup"] if initial else ["cleanup"]
+                saved = [json.loads(line) for line in (directory / "reject-processes.jsonl").read_text().splitlines()]
+                self.assertEqual([item["stage"] for item in saved], stages)
+                self.assertTrue(all(item["processes"] == rows and item["sampled_pids"] == [81] for item in saved))
+                self.assertEqual([call.kwargs["name"] for call in screenshot.call_args_list],
+                                 [f"failed-reject-{stage}" for stage in stages])
 
     def test_scenarios_ask_for_every_documented_screenshot(self):
         source = (acceptance.ROOT / "scripts/sparkle_update_acceptance.py").read_text(encoding="utf-8")
@@ -1199,10 +1712,12 @@ class HandoffTests(unittest.TestCase):
 
             class Bridge:
                 def call(self, action, **_):
+                    if action == "status-item":
+                        return True
                     if action == "launch":
                         world.started[old] = int(time.time())
                         state.hosts = {old}
-                        return
+                        return old
                     acceptance.check(all(seen.values()), "restart asked for before every observer had started")
                     threading.Thread(target=exchange, daemon=True).start()
 
@@ -1220,10 +1735,12 @@ class HandoffTests(unittest.TestCase):
             def signal_app(pid):
                 self.signals.append(pid)
                 state.hosts.discard(pid)
+                state.alive.discard(pid)
 
             host = SimpleNamespace(
                 installed=installed, run=lambda *_, **__: SimpleNamespace(returncode=0), alive=lambda pid: pid in state.alive,
-                app_processes=lambda: [{"pid": pid, "uid": 0} for pid in state.hosts], lock_owners=lambda: set(state.holders),
+                app_processes=lambda: [{"pid": pid, "uid": 0, "path": str(installed)} for pid in state.hosts],
+                lock_owners=lambda: set(state.holders),
                 started=world.started.__getitem__, signal=signal_app, identity=Host(world).identity, signature_valid=lambda: True,
                 service_processes=lambda _: {child} & state.alive, tree=set, orphans=set, updaters=list,
                 bundle_inode=lambda: acceptance.Host.bundle_inode(host))
@@ -1269,6 +1786,59 @@ class HandoffTests(unittest.TestCase):
 
 
 class BuildTests(unittest.TestCase):
+    def test_candidate_permission_evidence_reports_modes_and_inaccessible_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = Path(root) / "AgentDeck.app"
+            contents = app / "Contents"
+            contents.mkdir(parents=True)
+            metadata = contents / "Info.plist"
+            metadata.touch()
+            app.chmod(0o755)
+            contents.chmod(0o700)
+            metadata.chmod(0o600)
+            host = acceptance.Host(root, app)
+            record = host.bundle_access(app)
+            self.assertEqual([record["key"][path]["mode"] for path in (".", "Contents", "Contents/Info.plist")],
+                             ["0755", "0700", "0600"])
+            self.assertEqual(record["key"]["Contents/Helpers/agentdeck"], {"errno": 2})
+            self.assertEqual((record["inspected"], record["inaccessible_count"]), (3, 0))
+
+            resources = contents / "Resources"
+            resources.mkdir()
+            for index in range(14):
+                (resources / f"item-{index:02}").touch()
+            (contents / "alias").symlink_to(resources, target_is_directory=True)
+            with patch.object(os, "access", side_effect=lambda path, _: Path(path).parent != resources):
+                inaccessible = host.bundle_access(app)
+            self.assertEqual((inaccessible["inspected"], inaccessible["inaccessible_count"]), (19, 14))
+            self.assertIn("Contents/Resources/item-00", inaccessible["inaccessible_examples"])
+            self.assertEqual(len(inaccessible["inaccessible_examples"]), 10)
+
+    def test_bundle_permission_report_marks_directories_it_could_not_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = Path(root) / "AgentDeck.app"
+            (app / "Contents").mkdir(parents=True)
+            list_entries = Path.iterdir
+
+            def deny_contents(path):
+                if path.name == "Contents":
+                    raise PermissionError(13, "fixture denies listing")
+                return list_entries(path)
+
+            with patch.object(Path, "iterdir", deny_contents):
+                report = acceptance.Host(root, app).bundle_access(app)
+            self.assertEqual((report["inspected"], report["unscanned"]), (2, {"Contents": 13}))
+
+    def test_bundle_signature_evidence_keeps_codesign_error(self):
+        with tempfile.TemporaryDirectory() as root:
+            app = Path(root) / "AgentDeck.app"
+            host = acceptance.Host(root, app)
+            stderr = "AgentDeck.app: a sealed resource is missing"
+            with patch.object(host, "run", return_value=SimpleNamespace(returncode=1, stdout="", stderr=stderr)) as run:
+                self.assertEqual(host.signature_report(), {"exit": 1, "stdout": "", "stderr": stderr})
+                run.assert_called_once_with("codesign", "--verify", "--deep", "--strict", app, check_status=False)
+                self.assertFalse(host.signature_valid())
+
     def test_counterexample_changes_only_signature_and_length(self):
         signature = base64.b64encode(bytes(range(64))).decode()
         source_text = (f'<rss xmlns:sparkle="{acceptance.SPARKLE_NS}"><channel><item><sparkle:version>110299</sparkle:version>'
@@ -1304,6 +1874,20 @@ class BuildTests(unittest.TestCase):
 
 
 class AuthorizationTests(unittest.TestCase):
+    def test_system_job_distinguishes_absent_stopped_running_and_failed_query(self):
+        host = acceptance.Host("/unused")
+        with patch.object(host, "run") as run:
+            label = acceptance.UPDATER_LABEL
+            run.return_value = SimpleNamespace(returncode=113, stdout="", stderr=f'Could not find service "{label}" in domain for system')
+            self.assertIsNone(host.system_job())
+            run.return_value = SimpleNamespace(returncode=0, stdout=f"system/{label} = {{\n\tstate = waiting\n}}", stderr="")
+            self.assertEqual(host.system_job(), 0)
+            run.return_value = SimpleNamespace(returncode=0, stdout=f"system/{label} = {{\n\tpid = 42\n}}", stderr="")
+            self.assertEqual(host.system_job(), 42)
+            run.return_value = SimpleNamespace(returncode=1, stdout="", stderr="sudo: a password is required")
+            with self.assertRaisesRegex(Failure, "无法查询"):
+                host.system_job()
+
     """The rights are a dictionary here; no real policy is read or written."""
 
     def setUp(self):
