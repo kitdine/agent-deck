@@ -37,7 +37,7 @@ updated: 2026-12-24
 | --- | --- | --- |
 | 1. `source-snapshot` | [x] | [x] |
 | 2. `native-token-records` | [x] | [x] |
-| 3. `retained-scan-and-replay` | [ ] | [ ] |
+| 3. `retained-scan-and-replay` | [x] | [x] |
 | 3a. `segmented-capture` | [ ] | [ ] |
 | 4. `reconcile-projection` | [ ] | [ ] |
 | 5. `combined-usage` | [ ] | [ ] |
