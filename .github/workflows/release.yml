@@ -202,6 +202,16 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: homebrew-tap
           fetch-depth: 0
+      - name: Reject manual stable formula downgrades
+        if: github.event_name == 'workflow_dispatch' && steps.formula.outputs.name == 'agentdeck'
+        run: |
+          set -euo pipefail
+          ruby -rrubygems -e '
+            versions = File.read("homebrew-tap/Formula/agentdeck.rb").scan(/^\s*version "(\d+\.\d+\.\d+)"\s*$/).flatten
+            abort "Cannot determine stable tap version" unless versions.one?
+            target = ENV.fetch("RELEASE_TAG").delete_prefix("v")
+            abort "Refusing stable formula downgrade" if Gem::Version.new(target) < Gem::Version.new(versions.first)
+          '
       - name: Open formula update pull request
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}

@@ -522,8 +522,20 @@ class Capture:
 
     def finish(self):
         """Ends the capture and returns its packets."""
-        check(self.process.poll() is None, "抓包在场景结束前已经退出，之后的出站没有记录")
-        self.stop()
+        started = time.monotonic()
+        try:
+            check(self.process.poll() is None, "抓包在场景结束前已经退出，之后的出站没有记录")
+            self.stop()
+        finally:
+            elapsed = time.monotonic() - started
+            tail = version = "unavailable"
+            with contextlib.suppress(OSError):
+                tail = self.path.with_suffix(".log").read_bytes()[-512:].decode(errors="replace").strip()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                result = self.run(["sudo", "--version"], capture_output=True, text=True, errors="replace", timeout=5)
+                if result.returncode == 0 and result.stdout:
+                    version = result.stdout.splitlines()[0]
+            print(f"tcpdump stop: {elapsed:.3f}s, sudo: {version}, log tail: {tail!r}", flush=True)
         check(self.process.returncode == 0, f"抓包没有正常结束（退出码 {self.process.returncode}）")
         dropped = re.search(rb"(\d+) packets? dropped by kernel", self.path.with_suffix(".log").read_bytes())
         check(dropped, "抓包没有给出丢包统计，不能证明记录完整")
@@ -975,9 +987,12 @@ class Context:
                 self.pids |= self.host.tree(roots)
             self.sampler_stop.wait(0.5)
 
-    def identify(self, pid):
+    def identify(self, pid, expected=None):
+        process = {"pid": pid, "start": self.host.started(pid), "end": None}
+        if expected is not None:
+            check((pid, process["start"]) == expected, "当前进程不是交接时观察到的新宿主")
         self.pids.add(pid)
-        self.processes.append({"pid": pid, "start": self.host.started(pid), "end": None})
+        self.processes.append(process)
 
     def close_ended(self):
         alive = {p["pid"] for p in self.host.app_processes()}
@@ -1115,7 +1130,7 @@ class Context:
         check(after["team"] == before["team"], f"{step}：新旧版本的 Team ID 不同")
         return after
 
-    def wait_relaunched(self, old_pid):
+    def wait_relaunched(self, old_pid, *, expected=None):
         def relaunched():
             running = self.host.app_processes()
             return running[0] if len(running) == 1 and running[0]["pid"] != old_pid else None
@@ -1123,7 +1138,7 @@ class Context:
         self.clock.sleep(5)
         check([p["pid"] for p in self.host.app_processes()] == [process["pid"]], "新版启动后没有保持运行")
         self.close_ended()
-        self.identify(process["pid"])
+        self.identify(process["pid"], expected)
         return process
 
     def sparkle_says(self, start, *expected, process=None, timeout=40):
@@ -1600,7 +1615,7 @@ class Handoff:
         self.probes, self.pid, self.inode, self.clock = probes, pid, inode, clock
         self.children, self.ended = set(), {}
         self.drained = self.exited = self.changed = self.replaced = self.relaunched = self.fresh = None
-        self.intact = None
+        self.intact = self.fresh_started = None
         self.between = self.early = self.held_before = self.held_after = self.held_together = False
         self.orphans, self.together = set(), 0
 
@@ -1639,6 +1654,7 @@ class Handoff:
         fresh = hosts - {self.pid}
         if fresh and self.relaunched is None:
             self.fresh, self.relaunched = next(iter(fresh)), self.clock.time()
+            self.fresh_started = self.probes.started(self.fresh)
         if self.exited is not None:
             self.orphans |= self.probes.orphans()
         holders = self.probes.lock_owners()
@@ -1743,6 +1759,9 @@ def a7(ctx):
     check(not errors, f"交接观测中断：{errors[:2]}")
     after = ctx.wait_replaced(before, "联合验收")
     measured = handoff.verdict()
+    # Bind cleanup and packet attribution to the same post-exchange host
+    # observed taking ownership, even if another instance appears at that path.
+    ctx.wait_relaunched(process["pid"], expected=(handoff.fresh, handoff.fresh_started))
     outcomes = judge_calls(calls, handoff)
     ctx.record("Sparkle 退出走 H1，排空并退出后才更换 bundle", **measured, CLI结果=outcomes, 替换后=after["version"],
                交接模拟="通过", 命中路径缺失窗口=any("path_missing" in name for name in outcomes))

@@ -141,6 +141,22 @@ end
 tap_checkout = step(homebrew, "Check out Homebrew tap")
 raise "tap checkout must use HOMEBREW_TAP_TOKEN" unless tap_checkout.dig("with", "token") == "${{ secrets.HOMEBREW_TAP_TOKEN }}"
 raise "tap checkout must fetch full history for safe branch reuse" unless tap_checkout.dig("with", "fetch-depth") == 0
+guard_step = step(homebrew, "Reject manual stable formula downgrades")
+steps = homebrew.fetch("steps")
+abort "manual stable formula guard must run after checkout and before the PR" unless
+  steps.index(tap_checkout) < steps.index(guard_step) && steps.index(guard_step) < steps.index(step(homebrew, "Open formula update pull request"))
+abort "manual stable formula guard must cover manual stable dispatch" unless
+  condition(guard_step["if"]) == "github.event_name == 'workflow_dispatch' && steps.formula.outputs.name == 'agentdeck'"
+require_strict_shell(guard_step)
+require_run(guard_step, <<~'SH', "manual stable formula guard")
+  set -euo pipefail
+  ruby -rrubygems -e '
+    versions = File.read("homebrew-tap/Formula/agentdeck.rb").scan(/^\s*version "(\d+\.\d+\.\d+)"\s*$/).flatten
+    abort "Cannot determine stable tap version" unless versions.one?
+    target = ENV.fetch("RELEASE_TAG").delete_prefix("v")
+    abort "Refusing stable formula downgrade" if Gem::Version.new(target) < Gem::Version.new(versions.first)
+  '
+SH
 update_run = step(homebrew, "Open formula update pull request").fetch("run")
 require_text(update_run, "scripts/update-homebrew-tap-pr.sh", "tap PR update")
 require_text(update_run, "steps.formula.outputs.name", "tap PR update")

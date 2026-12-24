@@ -818,6 +818,8 @@ class CaptureTests(unittest.TestCase):
             return state
 
         def run(command, **_):
+            if command == ["sudo", "--version"]:
+                return subprocess.CompletedProcess(command, 0, "Sudo version fixture\nsecond line\n", "")
             if "kill" in command:
                 # Model non-pty sudo ignoring SIGINT on macOS. SIGKILL only
                 # kills sudo, so tcpdump never reports a clean shutdown.
@@ -846,6 +848,15 @@ class CaptureTests(unittest.TestCase):
                 capture.stop()
                 self.assertEqual(capture.process.returncode, 0)
                 self.assertIn(self.END.format(0), capture.path.with_suffix(".log").read_text())
+
+    def test_capture_reports_stop_diagnostics_even_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.capture(directory, status=1) as capture, contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaisesRegex(Failure, "没有正常结束"):
+                    capture.finish()
+            self.assertRegex(output.getvalue(), r"tcpdump stop: \d+\.\d{3}s")
+            self.assertIn("sudo: Sudo version fixture", output.getvalue())
+            self.assertIn("0 packets dropped by kernel", output.getvalue())
 
     def test_an_incomplete_or_unreadable_capture_is_never_empty(self):
         line = ObservationTests.CAPTURE.splitlines()[0]
@@ -1074,6 +1085,7 @@ class HandoffTests(unittest.TestCase):
         clock = SimpleNamespace(time=lambda: now.value)
         probes = SimpleNamespace(
             alive=lambda pid: pid in now.state[0], bundle_inode=lambda: now.state[1],
+            started=lambda pid: now.value,
             app_processes=lambda: [{"pid": pid} for pid in now.state[2]], lock_owners=lambda: now.state[3],
             service_processes=lambda _: {self.CHILD} & now.state[0], orphans=lambda: now.state[4])
         handoff = acceptance.Handoff(probes, self.OLD, 1, clock)
@@ -1131,7 +1143,7 @@ class HandoffTests(unittest.TestCase):
             with self.subTest(reason=reason), self.assertRaisesRegex(Failure, reason):
                 acceptance.judge_calls(calls, handoff)
 
-    def scenario(self, handoff=True):
+    def scenario(self, handoff=True, foreign=None):
         """The whole a7 scenario with real threads and a directory for the App."""
         with tempfile.TemporaryDirectory() as root:
             installed, fresh = Path(root) / "AgentDeck.app", Path(root) / "new.app"
@@ -1142,7 +1154,10 @@ class HandoffTests(unittest.TestCase):
                 # by its interpreter after the bundle has moved.
                 helper.symlink_to("/usr/bin/true")
             old, child, new = self.OLD, self.CHILD, self.NEW
-            state = SimpleNamespace(alive={old, child}, hosts={old}, holders={old, child})
+            world = World()
+            world.version = acceptance.OLD_VERSION
+            self.signals = []
+            state = SimpleNamespace(alive={old, child}, hosts=set(), holders={old, child})
             seen = {"fast": 0, "slow": 0, "cli": 0}
 
             def sampled():
@@ -1173,24 +1188,50 @@ class HandoffTests(unittest.TestCase):
                     installed.rename(Path(root) / "old.app")
                     fresh.rename(installed)
                 sampled()
+                world.version = acceptance.NEW_VERSION
+                world.now = time.time()
+                world.started[new] = int(world.now)
+                world.app = new
+                world.request("/appcast.xml")
+                if foreign == "packet":
+                    world.requests[-1]["pid"] = new + 1
                 state.alive, state.hosts, state.holders = {new}, {new}, {new}
 
             class Bridge:
                 def call(self, action, **_):
+                    if action == "launch":
+                        world.started[old] = int(time.time())
+                        state.hosts = {old}
+                        return
                     acceptance.check(all(seen.values()), "restart asked for before every observer had started")
                     threading.Thread(target=exchange, daemon=True).start()
+
+            def sleep(seconds):
+                if seconds != 10:
+                    return time.sleep(min(seconds, 0.05))
+                sampled()
+                # A different instance takes the same path after the handoff.
+                if foreign == "pid":
+                    world.started[new + 1] = int(time.time())
+                    state.hosts = {new + 1}
+                elif foreign == "reused":
+                    world.started[new] += 1
+
+            def signal_app(pid):
+                self.signals.append(pid)
+                state.hosts.discard(pid)
 
             host = SimpleNamespace(
                 installed=installed, run=lambda *_, **__: SimpleNamespace(returncode=0), alive=lambda pid: pid in state.alive,
                 app_processes=lambda: [{"pid": pid, "uid": 0} for pid in state.hosts], lock_owners=lambda: set(state.holders),
+                started=world.started.__getitem__, signal=signal_app, identity=Host(world).identity, signature_valid=lambda: True,
                 service_processes=lambda _: {child} & state.alive, tree=set, orphans=set, updaters=list,
                 bundle_inode=lambda: acceptance.Host.bundle_inode(host))
-            clock = SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=lambda seconds: sampled() if seconds == 10 else time.sleep(min(seconds, 0.05)))
-            context = acceptance.Context(root, SimpleNamespace(since=lambda *_: []), Bridge(), host, clock=clock)
-            context.begin = lambda **_: {"inode": installed.stat().st_ino}
-            context.launch = lambda: (0, {"pid": old})
+            clock = SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=sleep)
+            context = acceptance.Context(root, SimulatedFeed(world), Bridge(), host, SimulatedCapture(world), clock)
+            self.context = context
+            context.begin = lambda **_: {**host.identity(), "inode": installed.stat().st_ino}
             context.start_install = context.ready_to_relaunch = lambda: None
-            context.wait_replaced = lambda *_: {"version": acceptance.NEW_VERSION}
             original, classify, observer = acceptance.a7_blocked, acceptance.classify_cli, acceptance.Handoff
             acceptance.a7_blocked, acceptance.classify_cli, acceptance.Handoff = lambda: None, classified, Observed
             try:
@@ -1202,7 +1243,29 @@ class HandoffTests(unittest.TestCase):
     def test_the_scenario_observes_from_before_the_restart(self):
         result = self.scenario()
         self.assertEqual((result["status"], result["reason"]), ("passed", None))
+        self.assertEqual(self.signals, [self.NEW])
+        self.assertEqual([p["pid"] for p in self.context.processes], [self.OLD, self.NEW])
+        self.assertTrue(all(p["end"] is not None for p in self.context.processes))
+        self.assertIn("1 个回环请求全部归到 App", str(result["steps"]))
         self.assertIn("更换的时点", str(self.scenario(handoff=False)["reason"]))
+
+    def test_a7_never_adopts_a_different_process_or_its_request(self):
+        for foreign in ("pid", "reused"):
+            with self.subTest(foreign):
+                result = self.scenario(foreign=foreign)
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("交接时观察到的新宿主", result["reason"])
+                self.assertEqual([p["pid"] for p in self.context.processes], [self.OLD])
+                with self.assertRaisesRegex(Failure, "拒绝结束本场景未启动的 App"):
+                    self.context.quit_if_running()
+                self.assertEqual(self.signals, [])
+        result = self.scenario(foreign="packet")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("回环请求归到 App", result["reason"])
+        self.assertEqual(self.signals, [self.NEW])
+        with self.assertRaisesRegex(Failure, "拒绝结束本场景未启动的 App"):
+            self.context.stop_app(self.NEW + 1)
+        self.assertEqual(self.signals, [self.NEW])
 
 
 class BuildTests(unittest.TestCase):

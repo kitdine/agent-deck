@@ -180,6 +180,12 @@ MUTATIONS = [
     ("A08", "不要求看到退出与更换之间", 'check(self.between', 'check(True', ORDER),
     ("A09", "不核对残留子进程", 'check(not left', 'check(True', ORDER),
     ("A10", "允许两个宿主", 'check(self.together <= 1 and not self.held_together', 'check(True', ORDER),
+    ("A11", "交接后不登记新宿主", '    ctx.wait_relaunched(process["pid"], expected=(handoff.fresh, handoff.fresh_started))',
+     '', "HandoffTests.test_the_scenario_observes_from_before_the_restart"),
+    ("A12", "交接后只看 PID 不看启动时刻", '(pid, process["start"]) == expected', 'pid == expected[0]',
+     "HandoffTests.test_a7_never_adopts_a_different_process_or_its_request"),
+    ("A13", "交接后接纳同路径的其他宿主", '(pid, process["start"]) == expected', 'True',
+     "HandoffTests.test_a7_never_adopts_a_different_process_or_its_request"),
 ]
 
 

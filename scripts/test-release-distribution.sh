@@ -328,6 +328,7 @@ workflow, temporary = ARGV
 jobs = YAML.safe_load(File.read(workflow), aliases: true).fetch("jobs")
 {
   "publish-release" => ["release", "Publish GitHub Release"],
+  "manual-stable" => ["homebrew", "Reject manual stable formula downgrades"],
   "asset-inventory" => ["desktop", "Classify desktop release assets"],
   "verify-checksums" => ["desktop", "Verify existing desktop checksums"],
   "upload-assets" => ["desktop", "Upload desktop assets"],
@@ -340,6 +341,26 @@ jobs = YAML.safe_load(File.read(workflow), aliases: true).fetch("jobs")
   File.write(File.join(temporary, "#{file}.sh"), step.fetch("run"))
 end
 RUBY
+
+(
+  cd "$temporary"
+  mkdir -p homebrew-tap/Formula
+  cp "$formula" homebrew-tap/Formula/agentdeck.rb
+  RELEASE_TAG=v1.2.3 bash manual-stable.sh
+  RELEASE_TAG=v1.10.0 bash manual-stable.sh
+  if RELEASE_TAG=v1.2.2 bash manual-stable.sh >older.log 2>&1; then
+    echo "FAIL: dispatch accepted a stable formula downgrade" >&2
+    exit 1
+  fi
+  grep -Fq "Refusing stable formula downgrade" older.log
+  echo 'version "unreadable"' >homebrew-tap/Formula/agentdeck.rb
+  if RELEASE_TAG=v1.2.3 bash manual-stable.sh >unknown.log 2>&1; then
+    echo "FAIL: dispatch accepted an unknown stable formula version" >&2
+    exit 1
+  fi
+  grep -Fq "Cannot determine stable tap version" unknown.log
+)
+echo "ok - manual stable dispatch accepts equal or newer versions and rejects older or unknown versions"
 
 release_bin="$temporary/release-bin"
 mkdir "$release_bin"
@@ -641,6 +662,8 @@ ruby -ryaml -ropen3 - "$root/scripts/check-release-workflow.rb" "$workflow" "$te
 checker, workflow, temporary = ARGV
 source = File.read(workflow)
 mutations = [
+  ["manual stable downgrade allowed", "Gem::Version.new(target) <", "Gem::Version.new(target) >", "manual stable formula guard"],
+  ["manual guard skips stable", "steps.formula.outputs.name == 'agentdeck'", "steps.formula.outputs.name == 'agentdeck-rc'", "manual stable formula guard"],
   ["latest without pagination", "gh api --paginate --slurp", "gh api --slurp", "release latest selection"],
   ["latest includes draft releases", '!release.fetch("draft") && ', "", "release latest selection"],
   ["latest includes prereleases", '!release.fetch("prerelease") && ', "", "release latest selection"],
