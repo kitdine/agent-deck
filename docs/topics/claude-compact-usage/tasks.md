@@ -25,7 +25,7 @@ updated: 2026-12-19
 | --- | --- | --- |
 | 1. `model-call-parser` | [x] | [x] |
 | 2. `model-call-discovery` | [x] | [x] |
-| 3. `claude-request-index` | [ ] | [ ] |
+| 3. `claude-request-index` | [x] | [x] |
 | 4. `compact-admission` | [ ] | [ ] |
 | 5. `compact-history-upgrade` | [ ] | [ ] |
 | 6. `compact-acceptance` | [ ] | [ ] |
