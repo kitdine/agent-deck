@@ -32,7 +32,7 @@ created: 2026-12-19
 | 7. `format-recognition` | [x] | [x] |
 | 8. `health-unrecognized-copy` | [x] | [x] |
 | 9. `adapter-conformance` | [x] | [x] |
-| 9a. `opencode-conformance` | [ ] | [ ] |
+| 9a. `opencode-conformance` | [x] | [x] |
 | 10. `corpus-reconciliation` | [ ] | [ ] |
 | 11. `contract-reconciliation` | [ ] | [ ] |
 
