@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import sparkle_update_acceptance as acceptance
+from sparkle_acceptance_log import LogBoundary, LogBoundaryError, MARKER_CATEGORY, MARKER_SUBSYSTEM, mark_log_boundary
 from sparkle_update_acceptance import Failure, Interrupted
 from sparkle_rehearsal_probes import ProbeError, RehearsalProbes, widget_reload_evidence, widget_reload_verdict
 
@@ -41,6 +42,20 @@ WIDGET_DISCOVERY_LOG = f"Added extensions: [<WidgetExtension - identifier: {WIDG
 WIDGET_IGNORE_LOG = f"Ignoring restricted or unknown extension {acceptance.BUNDLE_ID}"
 WIDGET_RUN_LOG = Path(__file__).with_name("testdata") / "sparkle-widget-rehearsal-51561150587.ndjson"
 WIDGET_SUCCESS_LOG = WIDGET_RUN_LOG.with_name("sparkle-widget-real-success.ndjson")
+WIDGET_SKEW_LOG = WIDGET_RUN_LOG.with_name("sparkle-widget-rehearsal-51583355661.ndjson")
+LOG_BOOT = "00000000-0000-0000-0000-000000000001"
+
+
+def simulated_boundary(now):
+    return LogBoundary(now, LOG_BOOT, round(now * 1_000_000))
+
+
+def log_row(timestamp, pid, process, message, **fields):
+    stamp = acceptance.datetime.fromtimestamp(timestamp, acceptance.timezone.utc)
+    return {"timestamp": stamp.strftime("%Y-%m-%d %H:%M:%S.%f%z"), "processID": pid,
+            "processImagePath": process, "eventMessage": message,
+            "bootUUID": LOG_BOOT, "machTimestamp": round(timestamp * 1_000_000), **fields}
+
 
 
 
@@ -415,22 +430,19 @@ class Host:
     def started(self, pid):
         return self.world.started[pid]
 
-    def widget_reload_log(self, start, pid, timeout):
+    def log_boundary(self):
+        return simulated_boundary(self.world.now)
+
+    def widget_reload_log(self, boundary, pid, timeout):
         if self.world.faults.get("widget_log_failure"):
             raise Failure("synthetic log query failed")
-        rows = []
-        for entry in self.world.reloads:
-            if entry["time"] < start:
-                continue
-            stamp = acceptance.datetime.fromtimestamp(entry["time"], acceptance.timezone.utc)
-            rows.append(json.dumps({"timestamp": stamp.strftime("%Y-%m-%d %H:%M:%S.%f%z"),
-                                    "processID": entry["pid"], "processImagePath": entry["process"],
-                                    "category": entry.get("category", ""), "eventMessage": entry["message"]}))
-        return "".join(line + "\n" for line in rows)
+        return "".join(json.dumps(log_row(entry["time"], entry["pid"], entry["process"], entry["message"],
+                                           category=entry.get("category", ""))) + "\n" for entry in self.world.reloads)
 
-    def sparkle_log(self, start):
-        refused = [{"time": start, "pid": 9, "process": "AgentDeck", "message": "Submit error: denied"}]
-        return [e for e in self.world.sparkle if e["time"] >= start] + (refused if self.world.faults.get("submit_refused") else [])
+    def sparkle_log(self, boundary):
+        refused = [{"time": boundary.wall_time, "pid": 9, "process": "AgentDeck", "message": "Submit error: denied"}]
+        return ([e for e in self.world.sparkle if e["time"] >= boundary.wall_time]
+                + (refused if self.world.faults.get("submit_refused") else []))
 
     def system_job(self):
         if self.world.faults.get("preexisting_job") and not self.world.started:
@@ -743,6 +755,47 @@ class ScenarioTests(unittest.TestCase):
                         if faults.get("widget_service_log"):
                             messages = [json.loads(line)["eventMessage"] for line in artifacts[raw_name].splitlines()]
                             self.assertIn(evidence, messages)
+
+    def test_required_log_boundary_failure_fails_acceptance_scenario(self):
+        original = Host.log_boundary
+        for scenario, occurrence, step in (
+            ("flow", 1, "background connection failure"),
+            ("flow", 2, "manual connection failure"),
+            ("reject", 1, "bad signature rejection"),
+            ("reject", 2, "bad code rejection"),
+            ("failure", 1, "controlled installation failure"),
+            ("authorization", 1, "authorized installation"),
+        ):
+            with self.subTest(scenario=scenario, step=step):
+                calls = []
+                reason = f"synthetic missing marker for {step}"
+
+                def boundary(host):
+                    calls.append(host.world.now)
+                    if len(calls) == occurrence:
+                        raise LogBoundaryError(reason)
+                    return original(host)
+
+                with patch.object(Host, "log_boundary", boundary):
+                    result = self.outcome(scenario)
+                self.assertEqual(result["status"], "failed")
+                self.assertIn(reason, result["reason"])
+                self.assertEqual(len(calls), occurrence)
+
+    def test_missing_widget_log_boundary_is_only_a_flow_diagnostic(self):
+        original = Host.log_boundary
+
+        def boundary(host):
+            if host.world.reachable:
+                raise LogBoundaryError("synthetic missing Widget marker")
+            return original(host)
+
+        artifacts = {}
+        with patch.object(Host, "log_boundary", boundary):
+            result = self.outcome("flow", widget_artifacts=artifacts)
+        self.assertEqual((result["status"], result["reason"]), ("passed", None))
+        self.assertEqual(artifacts["widget-reload.log"].count("synthetic missing Widget marker"), 2)
+        self.assertEqual(set(artifacts), {"widget-reload.log"})
 
     def test_flow_fails_when_restarted_app_exits_after_registration(self):
         original = Host.widget_reload_log
@@ -1442,9 +1495,7 @@ class RehearsalProbeTests(unittest.TestCase):
                 registration_time = clock.now + 0.25
 
                 def entry(process_id, name, message, category, now):
-                    stamp = acceptance.datetime.fromtimestamp(now, acceptance.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f%z")
-                    return json.dumps({"timestamp": stamp, "processID": process_id, "processImagePath": name,
-                                       "category": category, "eventMessage": message}) + "\n"
+                    return json.dumps(log_row(now, process_id, name, message, category=category)) + "\n"
 
                 def run(*args, **options):
                     commands.append(args)
@@ -1480,15 +1531,16 @@ class RehearsalProbeTests(unittest.TestCase):
                     self.assertEqual(Path(args[0]).parents[3], probes.APPLICATIONS)
                     self.assertGreaterEqual(clock.now, registration_time)
                     if client:
-                        raw_entries.append(entry(pid, "AgentDeck", WIDGET_CLIENT_LOG, "widget", clock.now))
+                        raw_entries.append(entry(pid, "AgentDeck", WIDGET_CLIENT_LOG, "widget", clock.now + 0.001))
                     if early_note:
-                        raw_entries.append(entry(234, "chronod", WIDGET_IGNORE_LOG, "extensions", clock.now))
+                        raw_entries.append(entry(234, "chronod", WIDGET_IGNORE_LOG, "extensions", clock.now + 0.001))
                     if service:
-                        raw_entries.append(entry(234, "chronod", service, "timeline.store", clock.now + (3 if early_note else 0)))
+                        raw_entries.append(entry(234, "chronod", service, "timeline.store", clock.now + (3 if early_note else 0.001)))
                     return contextlib.nullcontext(SimpleNamespace(pid=pid, wait=lambda timeout: 0, poll=lambda: 0))
 
                 with (patch.object(probes, "run", side_effect=run), patch.object(probes, "sign_widget_copy") as sign,
                       patch.object(probes, "widget_registration", side_effect=lambda *_: registrations.copy()),
+                      patch.object(probes, "log_boundary", side_effect=lambda: simulated_boundary(clock.now)),
                       patch("sparkle_rehearsal_probes.subprocess.Popen", side_effect=launch),
                       patch("sparkle_rehearsal_probes.time", clock)):
                     result = probes.widget(acceptance.BUNDLE_ID, acceptance.WIDGET_ID,
@@ -1534,12 +1586,11 @@ class RehearsalProbeTests(unittest.TestCase):
                 if args[:2] == ("/usr/bin/pluginkit", "-r"):
                     registrations.remove(str(args[2]))
                 # The old query matched a timeline refresh without discovery.
-                stamp = acceptance.datetime.fromtimestamp(clock.now, acceptance.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f%z")
-                return SimpleNamespace(stdout=json.dumps({"timestamp": stamp, "processID": 234, "processImagePath": "chronod",
-                                                          "eventMessage": WIDGET_HANDLING_LOG}))
+                return SimpleNamespace(stdout=json.dumps(log_row(clock.now, 234, "chronod", WIDGET_HANDLING_LOG)))
 
             with (patch.object(probes, "run", side_effect=run), patch.object(probes, "sign_widget_copy"),
                   patch.object(probes, "widget_registration", side_effect=lambda *_: registrations.copy()),
+                  patch.object(probes, "log_boundary", side_effect=lambda: simulated_boundary(clock.now)),
                   patch("sparkle_rehearsal_probes.subprocess.Popen") as launch,
                   patch("sparkle_rehearsal_probes.time", clock)):
                 result = probes.widget(acceptance.BUNDLE_ID, acceptance.WIDGET_ID,
@@ -1552,8 +1603,7 @@ class RehearsalProbeTests(unittest.TestCase):
 
     def test_rehearsal_51561150587_registration_logs_do_not_prove_client_handling(self):
         raw = WIDGET_RUN_LOG.read_text(encoding="utf-8")
-        start = acceptance.datetime.fromisoformat("2026-12-24T10:11:55.096729+00:00").timestamp()
-        entries = acceptance.parse_log(raw, start)
+        entries = acceptance.parse_log(raw)
         # The old predicate saw six client messages and three daemon matches.
         old_chronod = [row for row in entries if row["process"] == "chronod" and "reload" in row["message"].casefold()]
         self.assertEqual(len(old_chronod), 3)
@@ -1574,7 +1624,7 @@ class RehearsalProbeTests(unittest.TestCase):
             self.assertFalse(observed["handled"] or observed["arrived"] or observed["unknown"])
 
     def test_formal_install_external_request_proves_processing_despite_ignoring_note(self):
-        entries = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"), 0)
+        entries = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"))
         observed = widget_reload_evidence(entries, 123, acceptance.BUNDLE_ID, acceptance.WIDGET_ID)
         self.assertEqual(widget_reload_verdict(observed)[0], "positive")
         self.assertEqual(len(observed["client"]), 1)
@@ -1591,7 +1641,7 @@ class RehearsalProbeTests(unittest.TestCase):
                 self.assertEqual(widget_reload_verdict(observed)[0], "manual_review")
 
     def test_kind_specific_reload_date_is_manual_review_but_all_is_registration_noise(self):
-        rows = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"), 0)
+        rows = acceptance.parse_log(WIDGET_SUCCESS_LOG.read_text(encoding="utf-8"))
         client, = [entry for entry in rows if entry["pid"] == 123]
         dated, = [entry for entry in rows if entry["message"].startswith("Setting last requested reload date")]
         for kind, expected in ((f"{acceptance.WIDGET_ID}.clientComparison", "manual_review"), ("all", "negative")):
@@ -1734,11 +1784,129 @@ class EvidenceTests(unittest.TestCase):
         self.assertIsNone(acceptance.parse_registration(entry.format("0.11.0", 1) + entry.format("0.11.2", 2)))
         self.assertIsNone(acceptance.parse_registration(" (no matches)\n"))
 
-    def test_log_entries_before_the_start_are_dropped(self):
-        line = '{{"timestamp":"2026-12-23 10:00:00.{}-0800","processID":{},"processImagePath":"/a/chronod","eventMessage":"reload"}}'
-        start = acceptance.datetime.fromisoformat("2026-12-23T10:00:00.500000-08:00").timestamp()
-        text = "\n".join([line.format("400000", 1), line.format("600000", 2), '{"count":2,"finished":1}'])
-        self.assertEqual([(e["pid"], e["process"]) for e in acceptance.parse_log(text, start)], [(2, "chronod")])
+    def test_log_entries_before_the_start_are_dropped_despite_wall_clock_order(self):
+        boundary = simulated_boundary(1000)
+        old = log_row(1000.05, 123, "AgentDeck", WIDGET_CLIENT_LOG)
+        old["machTimestamp"] = boundary.ticks - 1
+        wrong_boot = log_row(1000.05, 123, "AgentDeck", WIDGET_CLIENT_LOG)
+        wrong_boot["bootUUID"] = "00000000-0000-0000-0000-000000000002"
+        current = log_row(999.88, 123, "AgentDeck", WIDGET_CLIENT_LOG)
+        current["machTimestamp"] = boundary.ticks + 1
+        raw = "\n".join(map(json.dumps, (old, wrong_boot, current)))
+        entries = acceptance.parse_log(raw, boundary)
+        self.assertEqual([entry["time"] for entry in entries], [999.88])
+
+    def test_rehearsal_clock_skew_fixture_keeps_all_current_widget_records(self):
+        epoch = acceptance.datetime.fromisoformat("2000-01-02T00:00:00.872039+00:00").timestamp()
+        boundary = LogBoundary(epoch, LOG_BOOT, 10000000)
+        raw = WIDGET_SKEW_LOG.read_text(encoding="utf-8")
+        entries = acceptance.parse_log(raw, boundary)
+        self.assertEqual(len(entries), 12)
+        offsets = [round(epoch - row["time"], 3) for row in entries]
+        self.assertEqual((min(offsets), max(offsets)), (0.160, 0.167))
+        observed = widget_reload_evidence(entries, 123, acceptance.BUNDLE_ID, acceptance.WIDGET_ID)
+        self.assertEqual((len(observed["client"]), len(observed["ignored"])), (6, 6))
+        self.assertEqual(widget_reload_verdict(observed)[0], "negative")
+
+    def test_log_boundary_waits_for_its_own_unified_log_marker(self):
+        clock = World()
+        token = []
+        polls = []
+
+        def run(*args, **_):
+            if args[0] == "/usr/bin/log":
+                polls.append(args)
+                self.assertIn(token[0], args[-1])
+                earlier = log_row(clock.now, 42, "log-boundary", "a" * 32, subsystem=MARKER_SUBSYSTEM, category=MARKER_CATEGORY)
+                current = dict(earlier, eventMessage=token[0], machTimestamp=earlier["machTimestamp"] + 1)
+                rows = [earlier, current] if len(polls) > 1 else [earlier]
+                return SimpleNamespace(stdout="\n".join(map(json.dumps, rows)))
+            token.append(args[1])
+            return SimpleNamespace(stdout="")
+
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "evidence"
+            evidence.mkdir()
+            boundary = mark_log_boundary(directory, run, clock)
+            self.assertEqual(len(polls), 2)
+            self.assertEqual(boundary, LogBoundary(1000, LOG_BOOT, 1_000_250_001))
+            self.assertLessEqual(boundary.query_start, 999)
+            saved = json.loads((evidence / "log-boundaries.jsonl").read_text(encoding="utf-8"))
+            self.assertEqual(saved, {"marker": token[0], "wall_time": 1000.0, "bootUUID": LOG_BOOT,
+                                     "machTimestamp": 1_000_250_001, "wait_seconds": 0.25})
+            host = acceptance.Host(directory)
+            with patch.object(host, "run", return_value=SimpleNamespace(returncode=0, stdout="")) as mocked:
+                host.log(boundary, 'category == "Sparkle"')
+            self.assertEqual(mocked.call_args.args[3], acceptance.datetime.fromtimestamp(boundary.query_start).strftime("%Y-%m-%d %H:%M:%S"))
+
+    def test_log_boundary_refuses_missing_monotonic_metadata(self):
+        clock = World()
+        token = []
+
+        def run(*args, **_):
+            if args[0] != "/usr/bin/log":
+                token.append(args[1])
+                return SimpleNamespace(stdout="")
+            entry = log_row(1000, 42, "log-boundary", token[0], subsystem=MARKER_SUBSYSTEM, category=MARKER_CATEGORY)
+            entry.pop("machTimestamp")
+            return SimpleNamespace(stdout=json.dumps(entry))
+
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "evidence").mkdir()
+            with self.assertRaisesRegex(LogBoundaryError, "missing its boot UUID or machTimestamp"):
+                mark_log_boundary(directory, run, clock)
+
+    def test_log_boundary_fails_if_marker_never_appears(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(directory) / "evidence"
+            evidence.mkdir()
+            clock = World()
+            run = Mock(return_value=SimpleNamespace(stdout=""))
+            with self.assertRaisesRegex(LogBoundaryError, "boundary marker did not appear"):
+                mark_log_boundary(directory, run, clock)
+            self.assertAlmostEqual(clock.now, 1010)
+            saved = json.loads((evidence / "log-boundaries.jsonl").read_text(encoding="utf-8"))
+            self.assertIsNone(saved["machTimestamp"])
+            self.assertEqual(saved["wait_seconds"], 10)
+            self.assertIn("boundary marker did not appear", saved["error"])
+
+    def test_log_boundary_preserves_helper_refusal_in_both_runner_paths(self):
+        reason = "log-boundary: requires a GitHub-hosted Actions runner"
+        for factory, error in ((acceptance.Host, Failure),
+                               (lambda path: RehearsalProbes(path, acceptance.shielded), ProbeError)):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                evidence = Path(directory) / "evidence"
+                evidence.mkdir()
+                host = factory(directory)
+                refusal = SimpleNamespace(returncode=3, stdout="", stderr=reason)
+                with patch.object(subprocess, "run", return_value=refusal) as run:
+                    with self.assertRaisesRegex(error, re.escape(reason)):
+                        host.log_boundary()
+                run.assert_called_once()
+                self.assertEqual(Path(run.call_args.args[0][0]).name, "log-boundary")
+                saved = json.loads((evidence / "log-boundaries.jsonl").read_text(encoding="utf-8"))
+                self.assertIn(reason, saved["error"])
+                self.assertIsNone(saved["machTimestamp"])
+                self.assertGreaterEqual(saved["wait_seconds"], 0)
+
+    def test_connection_failure_uses_marker_with_same_pid_and_url(self):
+        boundary = simulated_boundary(1000)
+        message = "Could not connect to the server. (URL http://localhost:8080/appcast.xml)"
+        with tempfile.TemporaryDirectory() as directory:
+            host = acceptance.Host(directory)
+            path = str(host.installed / "Contents/MacOS/AgentDeck")
+            old = log_row(1000.05, 123, path, message + " old")
+            old["machTimestamp"] = boundary.ticks - 1
+            fresh = log_row(999.88, 123, path, message + " current")
+            fresh["machTimestamp"] = boundary.ticks + 1
+            ctx = acceptance.Context(directory, SimpleNamespace(port=8080), None, host, clock=World())
+            with patch.object(host, "query_log", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(old))):
+                with self.assertRaisesRegex(Failure, "本次手动检查"):
+                    ctx.connection_failure(boundary, 123, "手动")
+            raw = json.dumps(old) + "\n" + json.dumps(fresh)
+            with patch.object(host, "query_log", return_value=SimpleNamespace(returncode=0, stdout=raw)):
+                observed = ctx.connection_failure(boundary, 123, "手动")
+            self.assertEqual(observed["message"], message + " current")
 
     def test_a_missing_screenshot_fails_a_passed_scenario(self):
         with tempfile.TemporaryDirectory() as root:

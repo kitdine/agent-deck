@@ -37,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import TCPServer
 
+from sparkle_acceptance_log import log_command, mark_log_boundary, parse_log
 from sparkle_rehearsal_probes import (
     ProbeError, RehearsalProbes, clear_job_widget_registrations, widget_registration_paths,
     widget_reload_evidence, widget_reload_verdict,
@@ -961,23 +962,24 @@ class Host:
         shown = self.run("ps", "-o", "lstart=", "-p", pid, env={**os.environ, "LC_ALL": "C"}).stdout.strip()
         return datetime.strptime(shown, "%a %b %d %H:%M:%S %Y").timestamp()
 
-    def query_log(self, start, predicate, **options):
-        stamp = datetime.fromtimestamp(start).strftime("%Y-%m-%d %H:%M:%S")
-        return self.run("/usr/bin/log", "show", "--start", stamp, "--info", "--debug", "--style", "ndjson",
-                        "--predicate", predicate, check_status=False, **options)
+    def log_boundary(self):
+        return mark_log_boundary(self.work, self.run)
 
-    def log(self, start, predicate):
-        result = self.query_log(start, predicate)
+    def query_log(self, boundary, predicate, **options):
+        return self.run(*log_command(boundary.query_start, predicate), check_status=False, **options)
+
+    def log(self, boundary, predicate):
+        result = self.query_log(boundary, predicate)
         check(result.returncode == 0, "无法读取统一日志")
-        return parse_log(result.stdout, start)
+        return parse_log(result.stdout, boundary)
 
-    def sparkle_log(self, start):
+    def sparkle_log(self, boundary):
         paths = self.updater_paths() | {(self.installed / "Contents/MacOS/AgentDeck").resolve()}
-        return [entry for entry in self.log(start, 'category == "Sparkle"')
+        return [entry for entry in self.log(boundary, 'category == "Sparkle"')
                 if entry["path"] and Path(entry["path"]).resolve() in paths]
 
-    def widget_reload_log(self, start, pid, timeout):
-        result = self.query_log(start, widget_reload_predicate(pid), timeout=timeout)
+    def widget_reload_log(self, boundary, pid, timeout):
+        result = self.query_log(boundary, widget_reload_predicate(pid), timeout=timeout)
         detail = (result.stderr or result.stdout).strip()[-400:]
         check(result.returncode == 0, f"无法读取统一日志（退出码 {result.returncode}）：{detail}")
         return result.stdout
@@ -1040,22 +1042,6 @@ def widget_reload_predicate(pid):
     return (f'(subsystem == "com.apple.chrono" AND processID == {int(pid)} AND eventMessage CONTAINS[c] "reload") OR '
             f'(process == "chronod" AND eventMessage CONTAINS "{BUNDLE_ID}" AND '
             '(eventMessage CONTAINS[c] "reload" OR eventMessage BEGINSWITH "Ignoring restricted or unknown extension"))')
-
-
-def parse_log(text, start):
-    entries = []
-    for line in text.splitlines():
-        entry = json.loads(line) if line.startswith("{") else {}
-        if entry.get("eventMessage") is None:
-            continue
-        logged = datetime.strptime(entry["timestamp"], "%Y-%m-%d %H:%M:%S.%f%z").timestamp()
-        # --start has whole seconds; an earlier line of that second is not ours.
-        if logged >= start:
-            entries.append({"time": logged, "pid": entry["processID"], "message": entry["eventMessage"],
-                            "path": entry.get("processImagePath", ""),
-                            "process": Path(entry.get("processImagePath", "")).name,
-                            "category": entry.get("category", ""), "level": entry.get("messageType", "")})
-    return entries
 
 
 def json_error_code(result):
@@ -1290,20 +1276,20 @@ class Context:
         self.record("登记 Sparkle 重启的 App", 旧PID=old_pid, 新PID=process["pid"], 启动时间=self.processes[-1]["start"])
         return process
 
-    def sparkle_says(self, start, *expected, process=None, timeout=40):
+    def sparkle_says(self, boundary, *expected, process=None, timeout=40):
         """Waits until Sparkle has logged every expected text; returns its log."""
         def logged():
-            entries = self.host.sparkle_log(start)
+            entries = self.host.sparkle_log(boundary)
             said = [e["message"] for e in entries if process is None or e["process"] == process]
             return [e["message"] for e in entries] if all(any(text in line for line in said) for text in expected) else None
         return wait_for(logged, timeout, f"Sparkle 没有记录：{'、'.join(expected)}", interval=3, clock=self.clock)
 
-    def connection_failure(self, start, pid, kind):
+    def connection_failure(self, boundary, pid, kind):
         # SULog+NSError.m logs the underlying URL error with its failing URL.
         url = f"(URL http://localhost:{self.feed.port}/appcast.xml)"
 
         def failed():
-            return next((e for e in self.host.sparkle_log(start)
+            return next((e for e in self.host.sparkle_log(boundary)
                          if e["pid"] == pid and url in e["message"]
                          and re.search(r"could(?: not|n['’]t) connect to the server", e["message"], re.I)), None)
 
@@ -1425,10 +1411,11 @@ def flow(ctx):
     ctx.host.make_check_due()
     ctx.feed.stop()
     try:
-        start, process = ctx.launch()
-        background = ctx.connection_failure(start, process["pid"], "后台")
+        background_start = ctx.host.log_boundary()
+        _, process = ctx.launch()
+        background = ctx.connection_failure(background_start, process["pid"], "后台")
         ctx.bridge.call("absent", text=ERROR_TEXT, window=ALERT_WINDOW, duration=20)
-        manual_start = ctx.clock.time()
+        manual_start = ctx.host.log_boundary()
         ctx.bridge.call("menu", choose=CHECK_ITEM)
         ctx.bridge.call("wait", text=ERROR_TEXT)
         ctx.screenshot("update-service-unreachable")
@@ -1461,11 +1448,12 @@ def flow(ctx):
     ctx.bridge.call("click", window=ALERT_WINDOW, button=INSTALL_BUTTON)
     ctx.ready_to_relaunch()
     ctx.screenshot("ready-to-relaunch")
+    widget_boundary = widget_diagnostic_boundary(ctx.host)
     ctx.install_and_relaunch(process["pid"])
     relaunched = ctx.wait_relaunched(process["pid"])
     after = ctx.wait_replaced(before, "正常替换")
     check(ctx.count(installing)[1] == 1, "正常替换应恰好请求一次 ZIP")
-    expect_widget_registration(ctx, relaunched["pid"], "正常替换并重启后")
+    expect_widget_registration(ctx, relaunched["pid"], "正常替换并重启后", widget_boundary)
     ctx.record("正常替换与重启", 替换前=before["version"], 替换后=after["version"], 旧进程已退出=True,
                新进程=relaunched["pid"] != process["pid"], ZIP=1)
 
@@ -1497,8 +1485,9 @@ def flow(ctx):
     check_extension(ctx, "退出安装后、首次重启前")
     ctx.record("开启自动下载后的退出时安装", 替换前=before["version"], 替换后=after["version"], 自动重启=False,
                首次重启前扩展已注册=True, **{REGISTERED_BEFORE: registration["version"]}, 登记观察秒数=round(ctx.clock.time() - begin))
+    widget_boundary = widget_diagnostic_boundary(ctx.host)
     _, process = ctx.launch()
-    expect_widget_registration(ctx, process["pid"], "退出安装后首次启动")
+    expect_widget_registration(ctx, process["pid"], "退出安装后首次启动", widget_boundary)
 
 
 def is_new(registration):
@@ -1537,17 +1526,24 @@ def check_extension(ctx, step):
     return installed
 
 
-def expect_widget_registration(ctx, pid, step):
+def widget_diagnostic_boundary(host):
+    try:
+        return host.log_boundary()
+    except Exception as error:
+        return error
+
+
+def expect_widget_registration(ctx, pid, step, boundary):
     installed = check_extension(ctx, step)
     registration = wait_widget_registration(ctx, f"{step}：系统登记的扩展不是新版")
     ctx.record(f"{step}：新版扩展已注册", 登记的版本=registration["version"],
                扩展代码摘要=installed["cdhash"], 新版进程=pid)
-    record_widget_reload_diagnostic(ctx, pid, step)
+    record_widget_reload_diagnostic(ctx, pid, step, boundary)
     check(any(process["pid"] == pid for process in ctx.host.app_processes()),
           f"{step}：新版 App {pid} 没有保持运行")
 
 
-def record_widget_reload_diagnostic(ctx, pid, step):
+def record_widget_reload_diagnostic(ctx, pid, step, boundary):
     """Keep raw reload observations without setting a scenario verdict."""
     evidence = ctx.work / "evidence"
     raw_path = evidence / f"widget-reload-{pid}.ndjson"
@@ -1555,16 +1551,17 @@ def record_widget_reload_diagnostic(ctx, pid, step):
     detail = {"分类": "not_completed", "新版进程": pid}
     observed = None
     try:
-        started = ctx.host.started(pid)
+        if isinstance(boundary, Exception):
+            raise boundary
         deadline = ctx.clock.monotonic() + 60
         while True:
             remaining = deadline - ctx.clock.monotonic()
             if remaining <= 0:
                 break
-            raw = ctx.host.widget_reload_log(started, pid, timeout=min(15, remaining))
+            raw = ctx.host.widget_reload_log(boundary, pid, timeout=min(15, remaining))
             raw_path.write_text(raw, encoding="utf-8")
             detail["原始日志"] = raw_path.name
-            observed = widget_reload_evidence(parse_log(raw, started), pid, BUNDLE_ID, WIDGET_ID)
+            observed = widget_reload_evidence(parse_log(raw, boundary), pid, BUNDLE_ID, WIDGET_ID)
             status, reason = widget_reload_verdict(observed)
             detail.update(分类=status, 原因=reason, 记录数={group: len(rows) for group, rows in observed.items()})
             if status == "positive":
@@ -1592,6 +1589,7 @@ def reject(ctx):
                                    ("bad-code", "ZIP 签名有效但内部代码签名损坏", REJECTED_CODE)):
         before = ctx.begin(checks=False)
         ctx.feed.variant = variant
+        boundary = ctx.host.log_boundary()
         start, _ = ctx.launch()
         ctx.start_install()
         # Reaching the relaunch button would mean validation accepted the ZIP.
@@ -1600,7 +1598,7 @@ def reject(ctx):
         # The same window reports a broken download, so the stage comes from
         # the feed (the whole ZIP went out) and from the installer's own log.
         check(downloads(ctx.feed.since(start)), f"{label}：反例 ZIP 没有完整下载，拒绝结论不成立")
-        said = ctx.sparkle_says(start, VALIDATION_FAILED, reason, process="Autoupdate")
+        said = ctx.sparkle_says(boundary, VALIDATION_FAILED, reason, process="Autoupdate")
         earlier = [line for line in said if any(text in line for text in EARLIER_STAGES)]
         check(not earlier, f"{label}：在下载或解包阶段就已失败：{earlier[:2]}")
         ctx.screenshot(f"rejected-{variant}")
@@ -1615,7 +1613,8 @@ def reject(ctx):
 
 def failure(ctx):
     before = ctx.begin(checks=False)
-    start, process = ctx.launch()
+    boundary = ctx.host.log_boundary()
+    _, process = ctx.launch()
     ctx.start_install()
     ctx.ready_to_relaunch()
     ctx.host.run("chflags", "uchg", ctx.host.installed)
@@ -1627,7 +1626,7 @@ def failure(ctx):
         ctx.expect_unchanged(before, "可控安装失败")
         # The final stage is where the bundle is exchanged. Both ways to do it
         # must have been tried on the flagged bundle and refused for the flag.
-        said = ctx.sparkle_says(start, FINAL_STAGE_FAILED, SWAP_FAILED, f"{MOVE_FAILED} {ctx.host.installed}",
+        said = ctx.sparkle_says(boundary, FINAL_STAGE_FAILED, SWAP_FAILED, f"{MOVE_FAILED} {ctx.host.installed}",
                                 process="Autoupdate")
         check(any(NOT_PERMITTED.search(line) for line in said if SWAP_FAILED in line),
               "替换失败的原因不是受控标志（EPERM）")
@@ -1703,7 +1702,8 @@ def authorization(ctx):
         before = ctx.begin(checks=False, owner="root:wheel")
         check(before["owner"] == "0:0" and ctx.host.system_job() is None, "授权安装前没有干净的 root 归属旧版")
         try:
-            start, process = ctx.launch()
+            boundary = ctx.host.log_boundary()
+            _, process = ctx.launch()
             check(process["uid"] == os.getuid() != 0, "App 应以普通用户运行")
             stage = "自定义授权项"
             ctx.start_install()
@@ -1712,7 +1712,7 @@ def authorization(ctx):
             def observed():
                 nonlocal stage
                 check(ctx.host.authorization_prompts() <= prompts, "出现了授权弹框")
-                log = [entry["message"] for entry in ctx.host.sparkle_log(start)]
+                log = [entry["message"] for entry in ctx.host.sparkle_log(boundary)]
                 check(not any("Failed copying system domain rights" in line for line in log), "Sparkle 没有取得自定义授权项")
                 if any("Submit error" in line for line in log):
                     stage = "系统域提交"

@@ -6,9 +6,10 @@ import shutil
 import signal
 import subprocess
 import time
-from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
+
+from sparkle_acceptance_log import LogBoundaryError, log_command, mark_log_boundary
 
 
 class ProbeError(Exception):
@@ -334,20 +335,21 @@ class RehearsalProbes:
             if "Signature=adhoc" not in signed or re.search(r"flags=[^\n]*\bruntime\b", signed):
                 raise ProbeError(f"Widget probe {name} is not ad-hoc without Hardened Runtime")
 
-    def wait_for_widget_discovery(self, start, bundle_id, widget_id, parse_log):
-        stamp = datetime.fromtimestamp(start).strftime("%Y-%m-%d %H:%M:%S")
+    def log_boundary(self):
+        return mark_log_boundary(self.work, self.run, clock=time)
+
+    def wait_for_widget_discovery(self, boundary, bundle_id, widget_id, parse_log):
         identifier = f"<WidgetExtension - identifier: {bundle_id}::{widget_id},"
         predicate = ('process == "chronod" AND eventMessage BEGINSWITH "Added extensions:" '
                      f'AND eventMessage CONTAINS "{identifier}"')
         deadline = time.monotonic() + 10
         while (remaining := deadline - time.monotonic()) > 0:
             try:
-                raw = self.run("/usr/bin/log", "show", "--start", stamp, "--info", "--debug", "--style", "ndjson",
-                               "--predicate", predicate, timeout=remaining).stdout
+                raw = self.run(*log_command(boundary.query_start, predicate), timeout=remaining).stdout
             except subprocess.TimeoutExpired:
                 break
             self.save("widget-chronod-discovery.ndjson", raw)
-            for entry in parse_log(raw, start):
+            for entry in parse_log(raw, boundary):
                 if (entry["process"] == "chronod" and entry["message"].startswith("Added extensions:")
                         and identifier in entry["message"]):
                     return entry
@@ -374,7 +376,7 @@ class RehearsalProbes:
             self.state(self.widget_state, str(app))
             self.run("/usr/bin/ditto", source, app, timeout=35, artifact="widget-copy.txt")
             self.sign_widget_copy(app)
-            registering = time.time()
+            registering = self.log_boundary()
             self.run("/usr/bin/pluginkit", "-a", extension, artifact="widget-register.txt")
             if self.widget_registration(widget_id, "widget-registration-after.txt") != [str(extension)]:
                 raise ProbeError("Widget extension was not registered uniquely at the copied path")
@@ -382,8 +384,8 @@ class RehearsalProbes:
             discovery = self.wait_for_widget_discovery(registering, bundle_id, widget_id, parse_log)
             result["registration_seen_at"] = discovery["time"]
             result["key_lines"] = [f'chronod discovery: {discovery["message"]}']
-            start = time.time()
-            result["started_at"] = start
+            reload_boundary = self.log_boundary()
+            result["started_at"] = time.time()
             with (self.evidence / "widget-reload-command.txt").open("w") as output:
                 with subprocess.Popen([str(app / "Contents/MacOS/AgentDeck"), "--reload-widget-timelines"],
                                       stdout=output, stderr=output) as process:
@@ -398,14 +400,12 @@ class RehearsalProbes:
                 raise ProbeError(f"Widget reload executable exited {result['exit']}")
 
             pid = result["pid"]
-            stamp = datetime.fromtimestamp(start).strftime("%Y-%m-%d %H:%M:%S")
             deadline = time.monotonic() + 25
             while True:
-                end = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S")
-                log = ("/usr/bin/log", "show", "--start", stamp, "--end", end, "--info", "--debug", "--style", "ndjson", "--predicate")
-                raw = self.run(*log, reload_predicate(pid), timeout=45).stdout
+                log = log_command(reload_boundary.query_start, reload_predicate(pid))
+                raw = self.run(*log, timeout=45).stdout
                 self.save("widget-reload-matches.ndjson", raw)
-                observed = widget_reload_evidence(parse_log(raw, start), pid, bundle_id, widget_id)
+                observed = widget_reload_evidence(parse_log(raw, reload_boundary), pid, bundle_id, widget_id)
                 status, reason = widget_reload_verdict(observed)
                 if status == "positive" or time.monotonic() >= deadline:
                     break
@@ -418,12 +418,13 @@ class RehearsalProbes:
                                  ("unknown", "chronod unrecognized")):
                 result["key_lines"].extend(f'{label}: {entry["message"]}' for entry in observed[group][:3])
             try:
-                broad = self.run(*log, f'process == "chronod" AND eventMessage CONTAINS "{bundle_id}"', timeout=45)
+                broad = self.run(*log_command(reload_boundary.query_start,
+                                              f'process == "chronod" AND eventMessage CONTAINS "{bundle_id}"'), timeout=45)
                 self.save("widget-chronod-by-bundle.ndjson", broad.stdout)
             except (OSError, ProbeError, subprocess.TimeoutExpired) as error:
                 result["broad_log_error"] = str(error)
                 self.save("widget-chronod-query-error.txt", f"{error}\n")
-        except (OSError, ValueError, ProbeError, subprocess.TimeoutExpired) as error:
+        except (OSError, ValueError, ProbeError, LogBoundaryError, subprocess.TimeoutExpired) as error:
             result["reason"] = str(error)
         finally:
             received = self.finish(result, lambda: self.cleanup_widget(widget_id), "widget-cleanup.txt")

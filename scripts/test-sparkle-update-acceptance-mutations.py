@@ -11,15 +11,18 @@ Usage: test-sparkle-update-acceptance-mutations.py [ID ...]
 import subprocess
 import sys
 import tempfile
+from textwrap import indent
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
 MODULE, TESTS = "sparkle_update_acceptance.py", "test-sparkle-update-acceptance.py"
 PROBES = "sparkle_rehearsal_probes.py"
+LOG = "sparkle_acceptance_log.py"
 AUTH_SOURCE = "sparkle-rehearsal-authorization.m"
-COPIED = (MODULE, TESTS, PROBES, AUTH_SOURCE, "sparkle-update-acceptance-record.md",
-          "testdata/sparkle-widget-rehearsal-51561150587.ndjson", "testdata/sparkle-widget-real-success.ndjson")
+COPIED = (MODULE, TESTS, PROBES, LOG, AUTH_SOURCE, "sparkle-update-acceptance-record.md",
+          "testdata/sparkle-widget-rehearsal-51561150587.ndjson", "testdata/sparkle-widget-real-success.ndjson",
+          "testdata/sparkle-widget-rehearsal-51583355661.ndjson")
 
 FAULTS = "ScenarioTests.test_each_misbehaviour_fails_its_scenario"
 FLOWS = "ObservationTests.test_lines_and_flows_that_cannot_be_attributed_are_failures"
@@ -43,7 +46,20 @@ WIDGET_SUCCESS = REHEARSAL + "test_formal_install_external_request_proves_proces
 WIDGET_ARRIVAL = REHEARSAL + "test_kind_specific_reload_date_is_manual_review_but_all_is_registration_noise"
 OTHER_FILES = {**dict.fromkeys(("Q01", "Q02", "Q03", "Q04", "Q05", "Q09", "Q10", "Q11", "Q12", "Q13", "Q15", "Q17",
                               "Q18", "Q19", "Q20", "Q21", "Q22"), PROBES),
-               **dict.fromkeys(("Q06", "Q07", "Q08"), AUTH_SOURCE)}
+               **dict.fromkeys(("Q06", "Q07", "Q08"), AUTH_SOURCE),
+               **dict.fromkeys(("H05", "H20", "H21", "H22", "H23", "H25"), LOG)}
+
+REQUIRED_MARKER = "ScenarioTests.test_required_log_boundary_failure_fails_acceptance_scenario"
+
+
+def allow_without_marker(variable, padding):
+    return indent(
+        f"try:\n    {variable} = ctx.host.log_boundary()\n"
+        f"except Exception:\n    from types import SimpleNamespace\n"
+        f"    {variable} = SimpleNamespace(wall_time=0, query_start=0, includes=lambda entry: True)\n",
+        padding,
+    )
+
 
 # (id, what is weakened, text, replacement, test that must fail)
 MUTATIONS = [
@@ -53,7 +69,7 @@ MUTATIONS = [
      "ObservationTests.test_unrelated_sparkle_processes_are_neither_evidence_nor_cleanup_targets"),
     ("U03", "后台连接失败不核对进程", 'if e["pid"] == pid and url in e["message"]', 'if url in e["message"]', FAULTS),
     ("U04", "后台连接失败不核对端点", 'and url in e["message"]', '', FAULTS),
-    ("U05", "手动复用后台失败", 'ctx.connection_failure(manual_start,', 'ctx.connection_failure(start,', FAULTS),
+    ("U05", "手动复用后台失败", 'ctx.connection_failure(manual_start,', 'ctx.connection_failure(background_start,', FAULTS),
     ("U06", "授权延迟只看请求数", 'return downloads(ctx.feed.since(start))', 'return ctx.count(start)[1]', FAULTS),
     ("U07", "已进入安装也算授权延迟", 'ctx.bridge.call("wait", button="Install Update")', 'pass', FAULTS),
     ("U08", "多次检查可拼成授权延迟", 'check(ctx.count(start) == (1, 1), "未验证授权延迟', 'check(True, "未验证授权延迟', FAULTS),
@@ -154,9 +170,9 @@ MUTATIONS = [
 
     # Rejection, failure, and authorization stages.
     ("G01", "拒绝不要求 ZIP 完整下载", 'check(downloads(ctx.feed.since(start))', 'check(True', FAULTS),
-    ("G02", "拒绝不要求对应的校验原因", 'ctx.sparkle_says(start, VALIDATION_FAILED, reason, process="Autoupdate")', 'ctx.sparkle_says(start, process="Autoupdate")', FAULTS),
+    ("G02", "拒绝不要求对应的校验原因", 'ctx.sparkle_says(boundary, VALIDATION_FAILED, reason, process="Autoupdate")', 'ctx.sparkle_says(boundary, process="Autoupdate")', FAULTS),
     ("G03", "替换失败不核对 EPERM", 'check(any(NOT_PERMITTED.search(line) for line in said if SWAP_FAILED in line)', 'check(True', FAULTS),
-    ("G04", "替换失败不要求到达最终阶段", 'ctx.sparkle_says(start, FINAL_STAGE_FAILED, SWAP_FAILED, f"{MOVE_FAILED} {ctx.host.installed}",\n                                process="Autoupdate")',
+    ("G04", "替换失败不要求到达最终阶段", 'ctx.sparkle_says(boundary, FINAL_STAGE_FAILED, SWAP_FAILED, f"{MOVE_FAILED} {ctx.host.installed}",\n                                process="Autoupdate")',
      '[f"{SWAP_FAILED} NSPOSIXErrorDomain Code=1"]', FAULTS),
     ("G05", "授权安装不核对归属", 'check(after["owner"] == "0:0"', 'check(True', FAULTS),
 
@@ -164,7 +180,38 @@ MUTATIONS = [
     ("H01", "扩展只核对版本、不核对代码摘要", 'installed == expected and installed["version"]', 'installed["version"]', FAULTS),
     ("H02", "更换后不核对磁盘上的扩展", 'installed = check_extension(ctx, step)', 'installed = ctx.host.extension_identity()', FAULTS),
     ("H03", "登记的扩展可以是旧版", 'return registration if is_new(registration) else None', 'return registration', FAULTS),
-    ("H05", "日志可以早于起点", '        if logged >= start:', '        if True:', "EvidenceTests.test_log_entries_before_the_start_are_dropped"),
+    ("H05", "把同次操作前的旧记录算进来", 'entry["machTimestamp"] > self.ticks', 'entry["machTimestamp"] > 0',
+     "EvidenceTests.test_log_entries_before_the_start_are_dropped_despite_wall_clock_order"),
+    ("H20", "用墙钟过滤本次日志", 'entry["machTimestamp"] > self.ticks',
+     'datetime.strptime(entry["timestamp"], "%Y-%m-%d %H:%M:%S.%f%z").timestamp() >= self.wall_time',
+     "EvidenceTests.test_rehearsal_clock_skew_fixture_keeps_all_current_widget_records"),
+    ("H21", "计入其他启动会话的日志", 'entry.get("bootUUID") == self.boot and ', '',
+     "EvidenceTests.test_log_entries_before_the_start_are_dropped_despite_wall_clock_order"),
+    ("H22", "接受同类旧日志标记", 'entry["eventMessage"] == token and ', '',
+     "EvidenceTests.test_log_boundary_waits_for_its_own_unified_log_marker"),
+    ("H23", "查询统一日志时没有秒级余量", 'return self.wall_time - QUERY_MARGIN', 'return self.wall_time',
+     "EvidenceTests.test_log_boundary_waits_for_its_own_unified_log_marker"),
+    ("H24", "诊断日志标记失败则退出真实 flow",
+     '    try:\n        return host.log_boundary()\n    except Exception as error:\n        return error',
+     '    return host.log_boundary()',
+     "ScenarioTests.test_missing_widget_log_boundary_is_only_a_flow_diagnostic"),
+    ("H25", "标记始终未出现也放行",
+     'raise LogBoundaryError("the acceptance boundary marker did not appear in the unified log")',
+     'from types import SimpleNamespace\n        return SimpleNamespace(wall_time=0, query_start=0, includes=lambda entry: True)',
+     "EvidenceTests.test_log_boundary_fails_if_marker_never_appears"),
+    ("H26", "后台断网检查吞掉缺标记",
+     '        background_start = ctx.host.log_boundary()\n', allow_without_marker("background_start", "        "), REQUIRED_MARKER),
+    ("H27", "手动断网检查吞掉缺标记",
+     '        manual_start = ctx.host.log_boundary()\n', allow_without_marker("manual_start", "        "), REQUIRED_MARKER),
+    ("H28", "拒绝反例场景吞掉缺标记",
+     '        boundary = ctx.host.log_boundary()\n        start, _ = ctx.launch()',
+     allow_without_marker("boundary", "        ") + '        start, _ = ctx.launch()', REQUIRED_MARKER),
+    ("H29", "安装失败场景吞掉缺标记",
+     '    boundary = ctx.host.log_boundary()\n    _, process = ctx.launch()',
+     allow_without_marker("boundary", "    ") + '    _, process = ctx.launch()', REQUIRED_MARKER),
+    ("H30", "授权场景吞掉缺标记",
+     '            boundary = ctx.host.log_boundary()\n            _, process = ctx.launch()',
+     allow_without_marker("boundary", "            ") + '            _, process = ctx.launch()', REQUIRED_MARKER),
     ("H06", "首次重启前的登记版本不等待", 'return wait_for(registered, REGISTRATION_SECONDS,',
      'return wait_for(registered, 0 if allow_existing else REGISTRATION_SECONDS,', OBSERVED),
     ("H07", "首次重启前的登记版本成为判据", 'if allow_existing and registration:', 'if allow_existing and is_new(registration):', OBSERVED),
@@ -298,11 +345,11 @@ MUTATIONS = [
      r' reason: WidgetCenterServer\)', r' reason: [^)]+\)', WIDGET_SUCCESS),
     ("Q13", "未等 chronod 发现扩展就启动探测",
      'discovery = self.wait_for_widget_discovery(registering, bundle_id, widget_id, parse_log)',
-     'discovery = {"time": registering, "message": "skipped discovery"}', WIDGET_DIAGNOSTIC),
+     'discovery = {"time": registering.wall_time, "message": "skipped discovery"}', WIDGET_DIAGNOSTIC),
     ("Q14", "日志谓词漏掉 Ignoring 附带记录",
      ' OR eventMessage BEGINSWITH "Ignoring restricted or unknown extension"', '', WIDGET_RUN),
     ("Q15", "把登记调用前的 chronod 发现当成本轮证据",
-     'for entry in parse_log(raw, start):', 'for entry in parse_log(raw, start - 1):', WIDGET_DIAGNOSTIC),
+     'for entry in parse_log(raw, boundary):', 'for entry in parse_log(raw):', WIDGET_DIAGNOSTIC),
     ("Q17", "把错误级别的处理形态当成阳性",
      'entry.get("level", "").casefold() in {"error", "fault"}', 'False',
      REHEARSAL + "test_error_level_service_log_cannot_confirm_widget_reload"),

@@ -186,6 +186,9 @@ bash "$root/scripts/render-appcast.sh" --verify "$new_tag" "$bad_zip" "$work_dir
 # The private key has no further use; no scenario can reach it.
 rm -rf "$keys"
 
+# The runner writes unique markers into the same log as Sparkle and WidgetKit.
+xcrun clang -Wall -Wextra -Werror "$root/scripts/sparkle-acceptance-log-boundary.c" -o "$work_dir/log-boundary"
+
 # Ad-hoc is enough for the test runner: it is not a candidate.
 xcodebuild build-for-testing -project "$root/apps/macos/AgentDeck.xcodeproj" -scheme AgentDeckUpdateAcceptance \
   -destination platform=macOS -derivedDataPath "$work_dir/ui-derived-data" CODE_SIGN_IDENTITY=-

@@ -65,7 +65,8 @@ echo "ok - refuses outside a GitHub-hosted runner and leaves nothing behind"
 
 if grep -nE 'MACOS_(CERTIFICATE|SIGN|NOTARY|KEYCHAIN)|SPARKLE_ED_PRIVATE_KEY|UPDATE_ACCEPTANCE_CERTIFICATE' \
   "$entry" "$root/scripts/sparkle_update_acceptance.py" "$root/scripts/sparkle_rehearsal_probes.py" \
-  "$root/scripts/sparkle-rehearsal-authorization.m" "$root"/apps/macos/AgentDeckUpdateAcceptanceTests/*.swift; then
+  "$root/scripts/sparkle-rehearsal-authorization.m" "$root/scripts/sparkle-acceptance-log-boundary.c" \
+  "$root/scripts/sparkle_acceptance_log.py" "$root"/apps/macos/AgentDeckUpdateAcceptanceTests/*.swift; then
   echo "acceptance scripts must not read a certificate or a production key" >&2
   exit 1
 fi
@@ -93,6 +94,9 @@ dialogs=$!
 xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Security -framework ServiceManagement \
   "$root/scripts/sparkle-rehearsal-authorization.m" -o "$temporary/authorization-probe" >"$temporary/authorization.log" 2>&1 &
 authorization=$!
+xcrun clang -Wall -Wextra -Werror "$root/scripts/sparkle-acceptance-log-boundary.c" \
+  -o "$temporary/log-boundary" >"$temporary/log-boundary.log" 2>&1 &
+log_boundary=$!
 xcodebuild build-for-testing -project "$project" -scheme AgentDeckUpdateAcceptance -destination platform=macOS \
   -derivedDataPath "$temporary/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
   >"$temporary/xcodebuild.log" 2>&1 &
@@ -111,6 +115,12 @@ if wait "$authorization"; then
 else
   status=1
   cat "$temporary/authorization.log" >&2
+fi
+if wait "$log_boundary"; then
+  echo "ok - unified-log boundary helper compiles"
+else
+  status=1
+  cat "$temporary/log-boundary.log" >&2
 fi
 if wait "$compile" && [[ -d $(find "$temporary/DerivedData/Build/Products" -name 'AgentDeckUpdateAcceptanceTests.xctest' -print -quit) ]]; then
   echo "ok - the UI tests compile"
