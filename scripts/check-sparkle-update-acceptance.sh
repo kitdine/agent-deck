@@ -25,7 +25,10 @@ elif [[ $# -ne 0 ]]; then
   exit 2
 fi
 
-ruby "$root/scripts/check-sparkle-update-acceptance-workflow.rb" "$workflow"
+# The macOS workflow stand-ins use tools from PATH under an empty environment.
+# Use macOS's own tools so local shims or wrappers cannot affect the simulation.
+workflow_path=/usr/bin:/bin:/usr/sbin:/sbin
+PATH="$workflow_path" ruby "$root/scripts/check-sparkle-update-acceptance-workflow.rb" "$workflow"
 if (( workflow_only )); then
   exit 0
 fi
@@ -56,11 +59,14 @@ for environment in "" "GITHUB_ACTIONS=true" "RUNNER_ENVIRONMENT=github-hosted" "
   expect_refusal run --work-dir "$temporary/work"
   expect_refusal rehearse --work-dir "$temporary/work"
   expect_refusal restore --work-dir "$temporary/work"
+  expect_refusal restore-rehearsal --work-dir "$temporary/work"
 done
 echo "ok - refuses outside a GitHub-hosted runner and leaves nothing behind"
 
 if grep -nE 'MACOS_(CERTIFICATE|SIGN|NOTARY|KEYCHAIN)|SPARKLE_ED_PRIVATE_KEY|UPDATE_ACCEPTANCE_CERTIFICATE' \
-  "$entry" "$root/scripts/sparkle_update_acceptance.py" "$root"/apps/macos/AgentDeckUpdateAcceptanceTests/*.swift; then
+  "$entry" "$root/scripts/sparkle_update_acceptance.py" "$root/scripts/sparkle_rehearsal_probes.py" \
+  "$root/scripts/sparkle-rehearsal-authorization.m" "$root/scripts/sparkle-acceptance-log-boundary.c" \
+  "$root/scripts/sparkle_acceptance_log.py" "$root"/apps/macos/AgentDeckUpdateAcceptanceTests/*.swift; then
   echo "acceptance scripts must not read a certificate or a production key" >&2
   exit 1
 fi
@@ -75,14 +81,22 @@ fi
 grep -q AgentDeckUpdateAcceptanceTests "$schemes/AgentDeckUpdateAcceptance.xcscheme"
 echo "ok - the UI tests are outside the AgentDeck scheme"
 
-# The four slow parts do not depend on each other. The UI tests are compiled
+# The slow checks do not depend on each other. The UI tests are compiled
 # only: unsigned products in a private directory cannot be launched.
-ruby "$root/scripts/test-sparkle-update-acceptance-workflow.rb" >"$temporary/mutations.log" 2>&1 &
+PATH="$workflow_path" ruby "$root/scripts/test-sparkle-update-acceptance-workflow.rb" >"$temporary/mutations.log" 2>&1 &
 mutations=$!
 python3 -B "$root/scripts/test-sparkle-update-acceptance.py" >"$temporary/unit.log" 2>&1 &
 unit=$!
 python3 -B "$root/scripts/test-sparkle-update-acceptance-mutations.py" >"$temporary/judgement.log" 2>&1 &
 judgement=$!
+python3 -B "$root/scripts/test-sparkle-update-dialog-predicates.py" >"$temporary/dialog-predicates.log" 2>&1 &
+dialogs=$!
+xcrun clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Security -framework ServiceManagement \
+  "$root/scripts/sparkle-rehearsal-authorization.m" -o "$temporary/authorization-probe" >"$temporary/authorization.log" 2>&1 &
+authorization=$!
+xcrun clang -Wall -Wextra -Werror "$root/scripts/sparkle-acceptance-log-boundary.c" \
+  -o "$temporary/log-boundary" >"$temporary/log-boundary.log" 2>&1 &
+log_boundary=$!
 xcodebuild build-for-testing -project "$project" -scheme AgentDeckUpdateAcceptance -destination platform=macOS \
   -derivedDataPath "$temporary/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
   >"$temporary/xcodebuild.log" 2>&1 &
@@ -94,6 +108,20 @@ wait "$unit" || status=1
 cat "$temporary/unit.log"
 wait "$judgement" || status=1
 cat "$temporary/judgement.log"
+wait "$dialogs" || status=1
+cat "$temporary/dialog-predicates.log"
+if wait "$authorization"; then
+  echo "ok - authorization diagnostic compiles"
+else
+  status=1
+  cat "$temporary/authorization.log" >&2
+fi
+if wait "$log_boundary"; then
+  echo "ok - unified-log boundary helper compiles"
+else
+  status=1
+  cat "$temporary/log-boundary.log" >&2
+fi
 if wait "$compile" && [[ -d $(find "$temporary/DerivedData/Build/Products" -name 'AgentDeckUpdateAcceptanceTests.xctest' -print -quit) ]]; then
   echo "ok - the UI tests compile"
 else

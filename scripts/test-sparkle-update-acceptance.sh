@@ -8,7 +8,8 @@ set +x
 #   build     packages two Developer ID signed candidates and the counterexample
 #             ZIPs. The workflow deletes the certificate keychain afterwards.
 #   run       replaces the installed App for real, one scenario after another.
-#   rehearse  the ad-hoc dry run: no App is started and nothing is replaced.
+#   rehearse  the ad-hoc controls and diagnostics on a disposable runner.
+#   restore-rehearsal  removes an interrupted diagnostic job or copied App.
 #   restore   puts back the authorization rights a stopped run left open. The
 #             workflow always calls it when such a record exists.
 #
@@ -26,6 +27,7 @@ usage: test-sparkle-update-acceptance.sh build --work-dir <dir> --sign-identity 
        test-sparkle-update-acceptance.sh run --work-dir <dir> [--scenario <name>]
        test-sparkle-update-acceptance.sh rehearse --work-dir <dir>
        test-sparkle-update-acceptance.sh restore --work-dir <dir>
+       test-sparkle-update-acceptance.sh restore-rehearsal --work-dir <dir>
 USAGE
   exit 2
 }
@@ -39,7 +41,7 @@ scenario=
 while [[ $# -gt 0 ]]; do
   [[ $# -ge 2 && -n $2 ]] || usage
   case "$mode:$1" in
-  build:--work-dir | run:--work-dir | rehearse:--work-dir | restore:--work-dir) work_dir=$2 ;;
+  build:--work-dir | run:--work-dir | rehearse:--work-dir | restore:--work-dir | restore-rehearsal:--work-dir) work_dir=$2 ;;
   build:--sign-identity) identity=$2 ;;
   run:--scenario) scenario=$2 ;;
   *) usage ;;
@@ -54,7 +56,7 @@ build)
   [[ -n $identity && $identity != - ]] || usage
   ;;
 rehearse) identity=- ;;
-run | restore) ;;
+run | restore | restore-rehearsal) ;;
 *) usage ;;
 esac
 
@@ -63,8 +65,8 @@ helper="$root/scripts/sparkle_update_acceptance.py"
 old_tag=v0.11.0
 new_tag=v0.11.2
 
-if [[ $mode == restore ]]; then
-  exec python3 -B "$helper" restore --work-dir "$work_dir"
+if [[ $mode == restore || $mode == restore-rehearsal ]]; then
+  exec python3 -B "$helper" "$mode" --work-dir "$work_dir"
 fi
 if [[ $mode == run ]]; then
   [[ -f $work_dir/build.json ]] || { echo "run needs a completed build in $work_dir" >&2; exit 1; }
@@ -131,7 +133,10 @@ commit=$(git -C "$root" rev-parse HEAD)
 
 # The same build and packaging path as a release, in its test mode. Only the
 # version, the loopback feed, and the test key differ; it is not notarized.
-package_candidate() {
+package_candidate() (
+  # A candidate will also run as a regular user after being assigned to root.
+  # Keep the outer work and key directories private, not the bundle contents.
+  umask 022
   local tag=$1 slot=$2 dist="$work_dir/dist-$2"
   make -C "$root" build-macos-release VERSION="$tag" COMMIT="$commit" BRANCH=update-acceptance \
     APP_VERSION="${tag#v}" APP_BUILD_NUMBER="$(bash "$root/scripts/macos-build-number.sh" "$tag")" DIST_DIR="$dist"
@@ -142,7 +147,7 @@ package_candidate() {
     make -C "$root" package-macos-app VERSION="$tag" DIST_DIR="$dist"
   ditto -x -k "$dist/sparkle-test/AgentDeck_${tag}_universal.zip" "$work_dir/candidates/$slot"
   codesign --verify --deep --strict "$work_dir/candidates/$slot/AgentDeck.app"
-}
+)
 package_candidate "$old_tag" old
 package_candidate "$new_tag" new
 
@@ -180,6 +185,9 @@ bash "$root/scripts/render-appcast.sh" --verify "$new_tag" "$bad_zip" "$work_dir
 
 # The private key has no further use; no scenario can reach it.
 rm -rf "$keys"
+
+# The runner writes unique markers into the same log as Sparkle and WidgetKit.
+xcrun clang -Wall -Wextra -Werror "$root/scripts/sparkle-acceptance-log-boundary.c" -o "$work_dir/log-boundary"
 
 # Ad-hoc is enough for the test runner: it is not a candidate.
 xcodebuild build-for-testing -project "$root/apps/macos/AgentDeck.xcodeproj" -scheme AgentDeckUpdateAcceptance \

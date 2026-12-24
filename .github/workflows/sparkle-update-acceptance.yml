@@ -3,8 +3,9 @@ name: Sparkle update acceptance
 # The only place a real Sparkle replacement of AgentDeck.app is exercised.
 #
 # rehearsal   runs from any branch on that branch's own commit. It signs ad-hoc,
-#             names no environment, reads no secret, starts no App, and replaces
-#             nothing, so it is not acceptance evidence.
+#             names no environment, reads no secret, and replaces nothing. The
+#             system-domain and Widget reload probes are diagnostics only.
+#             The rehearsal is not acceptance evidence.
 # acceptance  runs only from main. The workflow definition comes from main; the
 #             candidate is the target_sha input. The identity job proves which
 #             run, which workflow, and which candidate the owner is approving
@@ -19,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: rehearsal signs ad-hoc and replaces nothing; acceptance performs the real replacement
+        description: rehearsal signs ad-hoc and gathers diagnostics; acceptance performs the real replacement
         required: true
         default: rehearsal
         type: choice
@@ -103,8 +104,17 @@ jobs:
 
       - name: Rehearse without replacing anything
         # exec: a cancellation signals this process, which must be the one that
-        # restores the authorization rights.
+        # cleans up the probes and restores authorization rights.
         run: exec bash scripts/test-sparkle-update-acceptance.sh rehearse --work-dir "$RUNNER_TEMP/sparkle-update-acceptance"
+
+      - name: Clean up interrupted rehearsal probes
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sparkle-update-acceptance"
+          if [[ -e $work/rehearsal/job.json || -e $work/rehearsal/widget.json ]]; then
+            bash scripts/test-sparkle-update-acceptance.sh restore-rehearsal --work-dir "$work"
+          fi
 
       - name: Restore authorization rights a stopped run left open
         if: ${{ always() }}
@@ -124,6 +134,15 @@ jobs:
           else
             echo "The rehearsal stopped before it wrote a summary." >>"$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Keep the rehearsal diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sparkle-update-rehearsal-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sparkle-update-acceptance/evidence/
+          if-no-files-found: warn
+          retention-days: 30
 
   identity:
     # Runs on Linux without a certificate, an environment, or candidate code.
