@@ -4984,7 +4984,7 @@ func TestOnlyWritingCommandsUpgradeOldState(t *testing.T) {
 			}
 			want := [3]int{42, 1, 1}
 			if tc.upgrades {
-				want = [3]int{43, 2, 2}
+				want = [3]int{44, 2, 2}
 				if strings.HasPrefix(tc.args, "session purge-index") {
 					want[2] = -1
 				}
@@ -5013,7 +5013,7 @@ func TestOnlyWritingCommandsUpgradeOldState(t *testing.T) {
 				waitForDetachedScanCleanup(t, state)
 			}
 			got := stateVersions(t, state)
-			if purged := strings.HasPrefix(tc.args, "session purge-index") && got == [3]int{43, 2, -1}; !purged && got != [3]int{43, 2, 2} && got != [3]int{-1, -1, 1} {
+			if purged := strings.HasPrefix(tc.args, "session purge-index") && got == [3]int{44, 2, -1}; !purged && got != [3]int{44, 2, 2} && got != [3]int{-1, -1, 1} {
 				t.Errorf("state versions %v: %v\n%s", got, err, out.String())
 			}
 		})
@@ -5088,7 +5088,7 @@ func TestRepeatedRequestsLeaveOldStateAlone(t *testing.T) {
 	t.Cleanup(func() { quotaExecutable = executable })
 	quotaExecutable = func() (string, error) { return "/new/agentdeck", nil }
 	answer(t, done, "desktop quota-statusline enable --format json")
-	if versions := stateVersions(t, done); versions != [3]int{43, 2, 2} || !strings.Contains(claudeStatusLineCommand(t, home), "/new/agentdeck") {
+	if versions := stateVersions(t, done); versions != [3]int{44, 2, 2} || !strings.Contains(claudeStatusLineCommand(t, home), "/new/agentdeck") {
 		t.Fatalf("state versions %v, status line %q", versions, claudeStatusLineCommand(t, home))
 	}
 }
@@ -5218,7 +5218,7 @@ func TestWritersRefuseAPairThatCannotBeUpgraded(t *testing.T) {
 			if (err == nil) != tc.purge {
 				t.Fatalf("purge: %v", err)
 			}
-			if tc.purge && stateVersions(t, state) != [3]int{43, 2, -1} {
+			if tc.purge && stateVersions(t, state) != [3]int{44, 2, -1} {
 				t.Fatalf("state versions after the purge: %v", stateVersions(t, state))
 			}
 			if !tc.purge && contents() != before {
@@ -5300,7 +5300,7 @@ func TestUsageOnlyWatchUpgradesOnceAndThenLeavesTheSessionsAlone(t *testing.T) {
 	template := oldState(t)
 	current := copyState(t, template)
 	watchRounds(t, current)
-	if got := stateVersions(t, current); got != [3]int{43, 2, 2} {
+	if got := stateVersions(t, current); got != [3]int{44, 2, 2} {
 		t.Fatalf("state versions after the first watch: %v", got)
 	}
 	contents := func(t *testing.T, state string) (all string) {
@@ -5364,7 +5364,7 @@ func TestUsageOnlyWatchUpgradesOnceAndThenLeavesTheSessionsAlone(t *testing.T) {
 		if err := run([]string{"--state-dir", state, "watch", "--domains", "usage"}, bytes.NewReader(nil), io.Discard); err == nil {
 			t.Fatal("watched half an upgrade")
 		}
-		if got := stateVersions(t, state); got != [3]int{43, 2, 1} {
+		if got := stateVersions(t, state); got != [3]int{44, 2, 1} {
 			t.Fatalf("state versions %v", got)
 		}
 		if older, err := store.CoreMigrationPending(t.Context(), state); err != nil || !older {
@@ -5376,7 +5376,7 @@ func TestUsageOnlyWatchUpgradesOnceAndThenLeavesTheSessionsAlone(t *testing.T) {
 	t.Run("index without a core", func(t *testing.T) {
 		state := indexWithoutCore(t)
 		watchRounds(t, state)
-		if got := stateVersions(t, state); got != [3]int{43, 2, 2} {
+		if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
 			t.Fatalf("state versions after the first watch: %v", got)
 		}
 		untouched(t, state)
@@ -5386,7 +5386,7 @@ func TestUsageOnlyWatchUpgradesOnceAndThenLeavesTheSessionsAlone(t *testing.T) {
 		execState(t, state, "sessions.sqlite3", stopHookProcess)
 		interruptHook(t, state, home, `{"session_id":"s1","hook_event_name":"SessionEnd"}`, "claude")
 		watchRounds(t, state)
-		if got := stateVersions(t, state); got != [3]int{43, 2, 2} {
+		if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
 			t.Fatalf("state versions after the watch: %v", got)
 		}
 		untouched(t, state)
@@ -5395,7 +5395,7 @@ func TestUsageOnlyWatchUpgradesOnceAndThenLeavesTheSessionsAlone(t *testing.T) {
 		state := filepath.Join(t.TempDir(), "state")
 		for range 2 {
 			watchRounds(t, state)
-			if got := stateVersions(t, state); got != [3]int{43, 2, -1} {
+			if got := stateVersions(t, state); got != [3]int{44, 2, -1} {
 				t.Fatalf("state versions %v", got)
 			}
 		}
@@ -5416,7 +5416,7 @@ func TestUsageOnlyWatchUpgradesOnceAndThenLeavesTheSessionsAlone(t *testing.T) {
 			}
 			// Reading the version would settle the log, so the watch comes first.
 			watchRounds(t, state)
-			if got := stateVersions(t, state); got != [3]int{43, 2, 2} {
+			if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
 				t.Fatalf("state versions after the watch: %v", got)
 			}
 			untouched(t, state)
@@ -5450,7 +5450,7 @@ func TestBackupCommandsNeverUpgradeTheirSourceOrTarget(t *testing.T) {
 	if _, err := backupRun(target, "restore", archive); err != nil {
 		t.Fatal(err)
 	}
-	if got := stateVersions(t, target); got != [3]int{43, 2, 2} {
+	if got := stateVersions(t, target); got != [3]int{44, 2, 2} {
 		t.Fatalf("restored state versions %v", got)
 	}
 
@@ -5463,7 +5463,7 @@ func TestBackupCommandsNeverUpgradeTheirSourceOrTarget(t *testing.T) {
 	if _, err := os.Stat(refused); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a refused backup left an archive: %v", err)
 	}
-	if got := stateVersions(t, mixed); got != [3]int{43, 2, 1} {
+	if got := stateVersions(t, mixed); got != [3]int{44, 2, 1} {
 		t.Fatalf("the refused backup changed its source: %v", got)
 	}
 
@@ -5573,7 +5573,7 @@ func failOnce(t *testing.T, state, event string) {
 	t.Helper()
 	execState(t, state, "sessions.sqlite3", stopSessionUpgrade)
 	sendHook(t, state, "codex", event)
-	if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{43, 2, 1} || rows != [2]int{} {
+	if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 1} || rows != [2]int{} {
 		t.Fatalf("after the failure: state versions %v, observations and routes %v", got, rows)
 	}
 	if left := leftLocks(t, state); left != nil {
@@ -5607,7 +5607,7 @@ func TestHookEventUpgradesOldStateFirst(t *testing.T) {
 			state := copyState(t, template)
 			prepare(t, state)
 			sendHook(t, state, "codex", event)
-			if got := stateVersions(t, state); got != [3]int{43, 2, 2} {
+			if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
 				t.Fatalf("state versions %v", got)
 			}
 			if got := hookRows(t, state); got != [2]int{1, 1} {
@@ -5621,7 +5621,7 @@ func TestHookEventUpgradesOldStateFirst(t *testing.T) {
 	t.Run("index without a core", func(t *testing.T) {
 		state := indexWithoutCore(t)
 		sendHook(t, state, "codex", event)
-		if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{43, 2, 2} || rows[0] != 1 {
+		if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 2} || rows[0] != 1 {
 			t.Fatalf("state versions %v, observations and routes %v", got, rows)
 		}
 	})
@@ -5764,7 +5764,7 @@ func TestHookEventWaitsForOtherProgramsWithinItsLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-done
-		if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{43, 2, 2} || rows != [2]int{1, 1} {
+		if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 2} || rows != [2]int{1, 1} {
 			t.Fatalf("state versions %v, observations and routes %v", got, rows)
 		}
 		release()
@@ -5780,7 +5780,7 @@ func TestHookEventWaitsForOtherProgramsWithinItsLimit(t *testing.T) {
 		}
 		release()
 		<-done
-		if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{43, 2, 2} || rows != [2]int{1, 1} {
+		if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 2} || rows != [2]int{1, 1} {
 			t.Fatalf("state versions %v, observations and routes %v", got, rows)
 		}
 	})
@@ -5839,7 +5839,7 @@ func TestHookEventResumesAnUpgradeTheClientEnded(t *testing.T) {
 		t.Fatal(err)
 	}
 	template := oldState(t)
-	for database, want := range map[string][3]int{"agentdeck.sqlite3": {42, 1, 1}, "sessions.sqlite3": {43, 2, 1}} {
+	for database, want := range map[string][3]int{"agentdeck.sqlite3": {42, 1, 1}, "sessions.sqlite3": {44, 2, 1}} {
 		t.Run(database, func(t *testing.T) {
 			state := copyState(t, template)
 			execState(t, state, database, stopHookProcess)
@@ -5858,7 +5858,7 @@ func TestHookEventResumesAnUpgradeTheClientEnded(t *testing.T) {
 				t.Fatalf("state versions after the interruption %v, want %v", got, want)
 			}
 			sendHook(t, state, "codex", event)
-			if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{43, 2, 2} || rows != [2]int{1, 1} {
+			if got, rows := stateVersions(t, state), hookRows(t, state); got != [3]int{44, 2, 2} || rows != [2]int{1, 1} {
 				t.Fatalf("state versions %v, observations and routes %v", got, rows)
 			}
 			if left := leftLocks(t, state); left != nil {
@@ -5894,7 +5894,7 @@ func scanWorkerUpgrades(t *testing.T, state string) {
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if got := stateVersions(t, state); got != [3]int{43, 2, 2} {
+	if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
 		t.Fatalf("state versions %v", got)
 	}
 }

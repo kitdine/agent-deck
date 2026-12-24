@@ -15,9 +15,18 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
-// The pre-registry comparisons, kept verbatim as the equivalence oracle.
+// The pre-registry comparisons, kept as the equivalence oracle. Only Claude
+// has moved since, to 17, without making 9 through 16 outdated.
 func legacyUsageParserOutdated(client string, version int) bool {
-	return version != 16 && (client == "codex" || version < 9 || version >= 16)
+	current := legacyUsageRevision(client)
+	return version != current && (client == "codex" || version < 9 || version >= current)
+}
+
+func legacyUsageRevision(client string) int {
+	if client == "claude" {
+		return 17
+	}
+	return 16
 }
 
 func legacyFactsOnlyUpgrade(client string, version int) bool {
@@ -32,10 +41,10 @@ func TestFormatRegistryParserVersionEquivalence(t *testing.T) {
 	}
 	outdated, factsOnly := 0, 0
 	for _, client := range append(formatRegistryClients, "opencode") {
-		if currentUsageRevision(client) != ParserVersion {
-			t.Errorf("%q records usage revision %d, want %d", client, currentUsageRevision(client), ParserVersion)
+		if currentUsageRevision(client) != legacyUsageRevision(client) {
+			t.Errorf("%q records usage revision %d, want %d", client, currentUsageRevision(client), legacyUsageRevision(client))
 		}
-		for version := -1; version <= 17; version++ {
+		for version := -1; version <= 18; version++ {
 			if got, want := usageParserOutdated(client, version), legacyUsageParserOutdated(client, version); got != want {
 				t.Errorf("usageParserOutdated(%q, %d) = %t, want %t", client, version, got, want)
 			} else if got {
@@ -48,15 +57,16 @@ func TestFormatRegistryParserVersionEquivalence(t *testing.T) {
 			}
 		}
 	}
-	// 5 clients x 19 versions: Codex outdates all but 16; the others 10 below 9 and 17.
-	if outdated != 18+4*11 || factsOnly != 2+1+1+1 {
+	// 5 clients x 20 versions: Codex outdates all but 16; the others the 10
+	// below 9 and those above their own revision.
+	if outdated != 19+3*12+11 || factsOnly != 2+1+1+1 {
 		t.Fatalf("compared %d outdated and %d facts-only decisions", outdated, factsOnly)
 	}
 }
 
 func TestFormatRegistryReplayForMatchesLegacyUsageDecisions(t *testing.T) {
 	for _, client := range formatRegistryClients {
-		for version := -1; version <= 17; version++ {
+		for version := -1; version <= 18; version++ {
 			row := ingest.SourceRow{Key: sourceid.Key{Client: sourceid.Client(client)}, Revision: version}
 			plan := ingest.ReplayFor(row, ingest.DomainUsage, ingest.ReplayInputs{Content: ingest.ContentUnchanged})
 			want := ingest.ReplayNone

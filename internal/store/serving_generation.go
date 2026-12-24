@@ -231,9 +231,26 @@ func requireColumns(ctx context.Context, db sqliteRowQueryer, table, want string
 	return nil
 }
 
+type snapshotBeginner interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}
+
+// inReadSnapshot runs read on one state of the database, so an upgrade that
+// another process commits meanwhile is seen entirely or not at all. The
+// snapshot is released before it returns.
+func inReadSnapshot(ctx context.Context, db snapshotBeginner, read func(sqliteRowQueryer) error) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return read(tx)
+}
+
 // servingStorageVersion returns the recorded version after checking that the
 // tables have that version's layout. It returns 0 only when none of the tables
 // exists, so a damaged database is never taken for one that predates them.
+// The caller reads it in one transaction.
 func servingStorageVersion(ctx context.Context, db sqliteRowQueryer) (int, error) {
 	var tables int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table'
@@ -283,17 +300,22 @@ func validateSessionLogicalStorage(ctx context.Context, db sqliteRowQueryer) err
 // whose coverage storage contradicts its schema version, and with SchemaAhead
 // for a newer layout.
 func (s *Store) StorageVersion(ctx context.Context) (int, error) {
-	version, err := servingStorageVersion(ctx, s.DB)
-	if err != nil {
-		return 0, err
-	}
-	if s.isSessionIndex() {
-		if version == ServingStorageVersion {
-			err = validateSessionLogicalStorage(ctx, s.DB)
+	var version, schema int
+	err := inReadSnapshot(ctx, s.DB, func(db sqliteRowQueryer) (err error) {
+		if version, err = servingStorageVersion(ctx, db); err != nil {
+			return err
 		}
+		if !s.isSessionIndex() {
+			return db.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&schema)
+		}
+		if version == ServingStorageVersion {
+			err = validateSessionLogicalStorage(ctx, db)
+		}
+		return err
+	})
+	if s.isSessionIndex() {
 		return version, err
 	}
-	schema, err := s.SchemaVersion(ctx)
 	if err != nil {
 		return 0, err
 	}

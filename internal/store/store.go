@@ -35,7 +35,8 @@ const (
 	AntigravityProofSchemaVersion    = AntigravitySchemaVersion + 1
 	SourceRowIdentitySchemaVersion   = AntigravityProofSchemaVersion + 1
 	IncrementalIngestSchemaVersion   = SourceRowIdentitySchemaVersion + 1
-	CurrentSchemaVersion             = IncrementalIngestSchemaVersion
+	ClaudeRequestIndexSchemaVersion  = IncrementalIngestSchemaVersion + 1
+	CurrentSchemaVersion             = ClaudeRequestIndexSchemaVersion
 	CodeProviderNotFound             = "provider_not_found"
 	CodeCredentialNotFound           = "credential_not_found"
 )
@@ -221,6 +222,15 @@ func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 		  AND (SELECT count(*)=3 FROM sqlite_master WHERE type='table' AND name IN ('inventory_containers','logical_container_registrations','logical_container_lineages'))
 		  AND (SELECT count(*)=2 FROM pragma_table_xinfo('source_domain_checkpoints') WHERE name IN ('bound_kind','captured_token'))`, ServingStorageVersion).Scan(&ready); err != nil {
 			return 0, fmt.Errorf("%w: %v", ErrUnknownSchema, err)
+		}
+		if !ready {
+			return 0, ErrUnknownSchema
+		}
+	}
+	if version >= ClaudeRequestIndexSchemaVersion {
+		var ready bool
+		if err := db.QueryRowContext(ctx, `SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('usage_claude_requests','usage_claude_request_sources')`).Scan(&ready); err != nil {
+			return 0, err
 		}
 		if !ready {
 			return 0, ErrUnknownSchema
@@ -829,17 +839,17 @@ func openAtExistingRootBefore(ctx context.Context, stateRoot string, acquire loc
 // admitSessionStorage runs on a new writable connection before it changes
 // anything. An index with sources but older coverage storage is upgraded only
 // by a process that may migrate this root.
-func admitSessionStorage(ctx context.Context, db sqliteRowQueryer, stateRoot string) error {
-	version, err := servingStorageVersion(ctx, db)
-	if err != nil || version == ServingStorageVersion {
-		return err
-	}
+func admitSessionStorage(ctx context.Context, db snapshotBeginner, stateRoot string) error {
+	var version int
 	var sources bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_sources')`).Scan(&sources); err != nil {
+	err := inReadSnapshot(ctx, db, func(db sqliteRowQueryer) (err error) {
+		if version, err = servingStorageVersion(ctx, db); err != nil {
+			return err
+		}
+		return db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_sources')`).Scan(&sources)
+	})
+	if err != nil || version == ServingStorageVersion || !sources {
 		return err
-	}
-	if !sources {
-		return nil
 	}
 	if !platform.StateMigrationAdmitted(stateRoot) {
 		return ErrMigrationRequired
@@ -863,15 +873,17 @@ func admitSessionPeer(ctx context.Context, stateRoot string) error {
 	if err == nil && !info.Mode().IsRegular() {
 		err = errors.New("it is not a regular file")
 	}
-	var version int
 	if err == nil {
 		var db *sql.DB
 		if db, err = openPeek(path); err == nil {
 			defer db.Close()
-			version, err = servingStorageVersion(ctx, db)
-		}
-		if err == nil && version == ServingStorageVersion {
-			err = validateSessionLogicalStorage(ctx, db)
+			err = inReadSnapshot(ctx, db, func(db sqliteRowQueryer) error {
+				version, err := servingStorageVersion(ctx, db)
+				if err == nil && version == ServingStorageVersion {
+					err = validateSessionLogicalStorage(ctx, db)
+				}
+				return err
+			})
 		}
 	}
 	var sqliteErr *sqlite.Error

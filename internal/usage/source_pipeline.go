@@ -46,6 +46,9 @@ type usageWriter struct {
 	// A failed savepoint may leave earlier successful writes open. Failure
 	// registration can wait for a loan, so drain it only after releasing SQL.
 	deferred []func()
+	// unread holds the failures of transcripts that were read only to check
+	// the requests of other sources.
+	unread error
 }
 
 // Keep only the observations and counters until the real commit, not the
@@ -253,6 +256,9 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 				return false, err
 			}
 		}
+		if err := w.checkClaudeRequests(p); err != nil {
+			return false, err
+		}
 		err := w.beginSource(p)
 		if err == nil && p.touchesAntigravity() {
 			err = w.mark(p.entry.Path)
@@ -315,6 +321,32 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 		}
 		*p = *retry
 	}
+}
+
+// checkClaudeRequests runs before p's transaction. Earlier sources are
+// committed first when a transcript must be read, and what they recorded
+// counts, so that each transcript is read once however many sources need it.
+func (w *usageWriter) checkClaudeRequests(p *preparedSource) error {
+	if len(p.claudeCaptured) == 0 {
+		return nil
+	}
+	var paths []string
+	var err error
+	if w.tx != nil {
+		paths, err = uncheckedClaudeSources(w.ctx, w.tx, p)
+	} else {
+		paths, err = uncheckedClaudeSources(w.ctx, w.s.Store.DB, p)
+	}
+	if err != nil || len(paths) == 0 {
+		return err
+	}
+	if err := w.commit(); err != nil {
+		return err
+	}
+	return w.s.checkClaudeRequests(w.ctx, p, paths, func(entry InventoryEntry, failure error) {
+		w.rememberFailure(entry, failure, false)
+		w.unread = errors.Join(w.unread, failure)
+	})
 }
 
 func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed bool, err error) {
@@ -396,6 +428,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 	if err := w.commit(); err != nil {
 		return err
 	}
+	checked := false
 	for len(p.events)+len(p.tools) > writeTxRows {
 		events := p.events[:min(len(p.events), writeTxRows)]
 		tools := p.tools[:min(len(p.tools), writeTxRows-len(events))]
@@ -412,6 +445,29 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 		if err := w.validatePrefix(p); err != nil {
 			w.abort()
 			return err
+		}
+		if !checked {
+			// What this finds about older events is undone here. It commits
+			// with p's checkpoint only, never with a prefix.
+			if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
+				return err
+			}
+			whole, err := p.mayRepeatClaudeRequest(w.ctx, w.tx)
+			if err == nil {
+				err = w.savepoint("ROLLBACK TO usage_source")
+			}
+			if err != nil {
+				w.abort()
+				return err
+			}
+			if whole {
+				return nil // The caller ends the savepoint.
+			}
+			if err := w.savepoint("RELEASE usage_source"); err != nil {
+				w.abort()
+				return err
+			}
+			checked = true
 		}
 		if p.entry.Client == "codex" && p.thread.Valid {
 			batch, err := store.BeginRolloutSettlement(w.ctx, w.tx, p.thread.String)
@@ -568,7 +624,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 	if err != nil {
 		return err
 	}
-	return sourceErrors
+	return errors.Join(sourceErrors, writer.unread)
 }
 
 // commitUnchangedCoverageTx is commitUnchangedSourcesCoverage for one entry

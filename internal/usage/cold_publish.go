@@ -38,6 +38,9 @@ func publishColdSource(ctx context.Context, tx *sql.Tx, path string, events []Ev
 			return false, 0, 0, checkErr
 		}
 	}
+	if overlap, err := claudeRequestsOverlap(ctx, tx, events); err != nil || overlap {
+		return false, 0, 0, err
+	}
 
 	// Keep first-insertion order and the reference's logical-change counts even
 	// when a provider reports the same event more than once in one source.
@@ -116,6 +119,18 @@ func publishColdSource(ctx context.Context, tx *sql.Tx, path string, events []Ev
 	for _, row := range finalEvents {
 		if row.facts.Valid {
 			if err = batch.add(ctx, row.Key, row.facts.String); err != nil {
+				return true, 0, 0, err
+			}
+		}
+	}
+	if err = batch.flush(ctx); err != nil {
+		return true, 0, 0, err
+	}
+	requestPrefix, requestSuffix, _ := strings.Cut(registerClaudeRequestSQL, "VALUES(?,?,?,?)")
+	batch = coldSQLBatch{tx: tx, columns: 4, prefix: requestPrefix + "VALUES", suffix: requestSuffix}
+	for _, row := range finalEvents {
+		if row.Client == "claude" && row.RequestID != "" {
+			if err = batch.add(ctx, claudeRequestValues(row.Event)...); err != nil {
 				return true, 0, 0, err
 			}
 		}

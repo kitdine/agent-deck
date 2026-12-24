@@ -1978,7 +1978,7 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 43
+	public static let maximumSupportedCoreSchema = 44
 	/// Both state databases must use this coverage storage. Snapshots of an
 	/// older pair are rebuilt after the upgrade, never reused.
 	public static let supportedSessionSchema = 2
@@ -1995,6 +1995,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 41 only adds checkpoint proof, absent from the projection.
 	// Schema 42 changes usage ownership and needs a same-version publication.
 	// Schema 43 moves both databases to coverage storage 2; nothing older is retained.
+	// Schema 44 adds the Claude request index and needs a same-version publication.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {
 		guard stored > 0, current <= maximumSupportedCoreSchema else { return false }

@@ -43,7 +43,7 @@ func TestFormatRegistryOwnsNestedCollections(t *testing.T) {
 				}
 				current, _ := registry.Format(FormatClaudeProjectJSONL)
 				revision := current.Revisions[DomainUsage]
-				if !current.Serves(DomainUsage) || revision.Current != 16 || !revision.FactsOnly(7) {
+				if !current.Serves(DomainUsage) || revision.Current != 17 || !revision.FactsOnly(7) {
 					t.Fatalf("caller changed registry: domains = %v, usage revision = %+v", current.Domains, revision)
 				}
 			})
@@ -103,7 +103,7 @@ func TestFormatRegistryBuiltinRevisionsAreThePreRegistryValues(t *testing.T) {
 		FormatCodexRollout: {sourceid.Codex, sourceid.Transcript, []Domain{DomainUsage, DomainSession},
 			&Revision{Current: 16, CompatibleSince: 16}, Revision{Current: 7, CompatibleSince: 7}, nil, true, true, false},
 		FormatClaudeProjectJSONL: {sourceid.Claude, sourceid.Transcript, []Domain{DomainUsage, DomainSession},
-			&Revision{Current: 16, CompatibleSince: 9}, Revision{Current: 6, CompatibleSince: 6}, []int{7, 8}, true, true, false},
+			&Revision{Current: 17, CompatibleSince: 9}, Revision{Current: 6, CompatibleSince: 6}, []int{7, 8}, true, true, false},
 		FormatClaudeModelCalls: {sourceid.Claude, sourceid.Sidecar, []Domain{DomainUsage},
 			&Revision{Current: 1, CompatibleSince: 1}, Revision{}, nil, false, true, true},
 		FormatAntigravityTranscript: {sourceid.Antigravity, sourceid.Conversation, []Domain{DomainUsage, DomainSession},
@@ -240,7 +240,7 @@ func TestFormatRegistryRaisingOneFormatInOneDomainChangesNothingElse(t *testing.
 		domain   Domain
 		revision Revision
 	}{
-		{"claude usage", FormatClaudeProjectJSONL, "claude", DomainUsage, Revision{Current: 17, CompatibleSince: 17, Steps: []ReplayStep{{FromMin: 9, FromMax: 16, Class: ReplayFull}}}},
+		{"claude usage", FormatClaudeProjectJSONL, "claude", DomainUsage, Revision{Current: 18, CompatibleSince: 18, Steps: []ReplayStep{{FromMin: 9, FromMax: 17, Class: ReplayFull}}}},
 		{"claude session", FormatClaudeProjectJSONL, "claude", DomainSession, Revision{Current: 7, CompatibleSince: 7}},
 		{"codex usage", FormatCodexRollout, "codex", DomainUsage, Revision{Current: 17, CompatibleSince: 17}},
 		{"antigravity session", FormatAntigravityTranscript, "antigravity", DomainSession, Revision{Current: 7, CompatibleSince: 7}},

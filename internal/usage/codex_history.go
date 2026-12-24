@@ -72,7 +72,7 @@ func mergeCodexHistory(ctx context.Context, tx *sql.Tx, digest string, previous 
 			continue
 		}
 		if shouldDetach(row) && !strings.HasPrefix(row.path, "detached:") && !codexChargeStillPresent(row, active) {
-			if err := detachUsageFact(ctx, tx, sourceid.Codex, row.key, row.path, row.session, "codex_response", row.offset); err != nil {
+			if err := detachUsageFact(ctx, tx, sourceid.Codex, row.key, row.path, row.session, "codex_response", row.offset, 0); err != nil {
 				return codexReplayMerge{}, err
 			}
 		}

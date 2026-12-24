@@ -68,7 +68,8 @@ func TestBackupStatesActualStorageAndRestoresUpgradedPair(t *testing.T) {
 		name, core, sessions string
 		schema, claim        int
 	}{
-		{"current", "", "", 43, 2},
+		{"current", "", "", 44, 2},
+		{"before the Claude request index", storetest.CoreSchema43, "", 43, 2},
 		{"previous", storetest.CoreSchema42, storetest.SessionStorage1, 42, 1},
 		{"index before coverage", storetest.CoreSchema42, storetest.SessionStorage1, 42, 1},
 	} {
@@ -108,8 +109,8 @@ func TestBackupStatesActualStorageAndRestoresUpgradedPair(t *testing.T) {
 			target := restoreInto(t, archive)
 			core, sessions := openRaw(t, filepath.Join(target, coreName)), openRaw(t, filepath.Join(target, sessionsName))
 			if got := [3]int{scalar[int](t, core, `SELECT version FROM schema_metadata`), scalar[int](t, core, `SELECT schema_version FROM serving_generation`),
-				scalar[int](t, sessions, `SELECT schema_version FROM serving_generation`)}; got != [3]int{43, 2, 2} {
-				t.Fatalf("restored versions %v, want 43/2/2", got)
+				scalar[int](t, sessions, `SELECT schema_version FROM serving_generation`)}; got != [3]int{44, 2, 2} {
+				t.Fatalf("restored versions %v, want 44/2/2", got)
 			}
 			if scalar[int](t, core, `SELECT sum(input_tokens) FROM usage_events`) != 42 || scalar[string](t, core, pairCoverage) != coverage ||
 				scalar[string](t, sessions, `SELECT text FROM session_documents`) != "portable text" {
@@ -119,7 +120,7 @@ func TestBackupStatesActualStorageAndRestoresUpgradedPair(t *testing.T) {
 				t.Fatal("the restore changed the session coverage history")
 			}
 			// The same read without the startup budget, which a loaded run can miss.
-			if generation, err := store.VerifyServingGeneration(t.Context(), target); err != nil || generation.CoreSchema != 43 || generation.SessionSchema != 2 {
+			if generation, err := store.VerifyServingGeneration(t.Context(), target); err != nil || generation.CoreSchema != 44 || generation.SessionSchema != 2 {
 				t.Fatalf("restored generation %+v, %v", generation, err)
 			}
 		})
@@ -195,18 +196,18 @@ func TestRestoreRejectsMismatchedStorageClaims(t *testing.T) {
 		core, sessions int
 		cause          error
 	}{
-		{"current stated as previous", current, 43, 1, nil},
+		{"current stated as previous", current, 44, 1, nil},
 		{"previous stated as current", previous, 42, 2, nil},
-		{"unknown statement", current, 43, 3, nil},
-		{"no statement", current, 43, 0, nil},
-		{"upgraded core only", pair(current, previous), 43, 1, store.ErrMigrationRequired},
-		{"upgraded core only, denied", pair(current, previous), 43, 2, store.ErrMigrationRequired},
+		{"unknown statement", current, 44, 3, nil},
+		{"no statement", current, 44, 0, nil},
+		{"upgraded core only", pair(current, previous), 44, 1, store.ErrMigrationRequired},
+		{"upgraded core only, denied", pair(current, previous), 44, 2, store.ErrMigrationRequired},
 		{"upgraded sessions only", pair(previous, current), 42, 2, store.ErrMigrationRequired},
 		{"upgraded sessions only, denied", pair(previous, current), 42, 1, store.ErrMigrationRequired},
-		{"newer sessions", changed("", `UPDATE serving_generation SET schema_version=3`), 43, 3, store.ErrSchemaAhead},
-		{"damaged sessions", changed("", `DROP TABLE inventory_containers`), 43, 2, store.ErrUnknownSchema},
-		{"sessions without cursors", changed("", `DROP TABLE session_logical_cursors`), 43, 2, store.ErrUnknownSchema},
-		{"core storage contradicts its schema", changed(`UPDATE serving_generation SET schema_version=1`, ""), 43, 2, nil},
+		{"newer sessions", changed("", `UPDATE serving_generation SET schema_version=3`), 44, 3, store.ErrSchemaAhead},
+		{"damaged sessions", changed("", `DROP TABLE inventory_containers`), 44, 2, store.ErrUnknownSchema},
+		{"sessions without cursors", changed("", `DROP TABLE session_logical_cursors`), 44, 2, store.ErrUnknownSchema},
+		{"core storage contradicts its schema", changed(`UPDATE serving_generation SET schema_version=1`, ""), 44, 2, nil},
 		{"old core schema on new storage", changed(`UPDATE schema_metadata SET version=42`, ""), 42, 2, store.ErrUnknownSchema},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -317,7 +318,7 @@ func TestBackupKeepsLineagesWithoutLocalProofs(t *testing.T) {
 	// Restore scrubs on its own: this archive still has the source's proofs.
 	execAll(t, core, flushWAL)
 	execAll(t, source.sessions.DB, flushWAL)
-	for name, path := range map[string]string{"exported": archive, "unscrubbed": pairArchive(t, source.entries(t, true), 43, 2)} {
+	for name, path := range map[string]string{"exported": archive, "unscrubbed": pairArchive(t, source.entries(t, true), 44, 2)} {
 		t.Run(name, func(t *testing.T) {
 			target := restoreInto(t, path)
 			if bytes.Contains(proofFile(t, filepath.Join(target, coreName)), []byte(marker)) {
@@ -337,7 +338,7 @@ func TestBackupKeepsLineagesWithoutLocalProofs(t *testing.T) {
 		})
 	}
 	execAll(t, core, `DELETE FROM logical_container_lineages`, flushWAL)
-	invalid := pairArchive(t, source.entries(t, true), 43, 2)
+	invalid := pairArchive(t, source.entries(t, true), 44, 2)
 	target := filepath.Join(filepath.Dir(invalid), "target")
 	if _, err := Restore(t.Context(), invalid, target, "passphrase", syntheticMachineIdentity("target")); !errors.Is(err, ErrInvalidArchive) {
 		t.Fatalf("a registration without its lineage was restored: %v", err)

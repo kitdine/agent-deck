@@ -506,7 +506,8 @@ func TestUpgradeBackfillResumes(t *testing.T) {
 		t.Fatalf("backfill did not stop: %v", err)
 	}
 	s.Progress = nil
-	current := `SELECT count(*) FROM usage_source_files WHERE parser_version=` + fmt.Sprint(ParserVersion)
+	current := fmt.Sprintf(`SELECT count(*) FROM usage_source_files WHERE parser_version=CASE client WHEN 'claude' THEN %d ELSE %d END`,
+		currentUsageRevision("claude"), ParserVersion)
 	done := identityCount(t, s, current)
 	if done == 0 || done == count || len(storedFacts(t, s)) != done || !reflect.DeepEqual(storedUsage(t, s), before) {
 		t.Fatalf("stopped after %d sources with %d facts", done, len(storedFacts(t, s)))

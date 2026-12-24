@@ -11,8 +11,15 @@ DROP TABLE inventory_containers;
 UPDATE serving_generation SET schema_version=1;
 `
 
-// CoreSchema42 undoes core migration 43.
-const CoreSchema42 = coverageStorageV1 + `
+// CoreSchema43 undoes core migration 44.
+const CoreSchema43 = `
+DROP TABLE usage_claude_requests;
+DROP TABLE usage_claude_request_sources;
+UPDATE schema_metadata SET version=43;
+`
+
+// CoreSchema42 undoes core migrations 44 and 43.
+const CoreSchema42 = CoreSchema43 + coverageStorageV1 + `
 DROP TABLE logical_container_registrations;
 DROP TABLE logical_container_lineages;
 UPDATE schema_metadata SET version=42;

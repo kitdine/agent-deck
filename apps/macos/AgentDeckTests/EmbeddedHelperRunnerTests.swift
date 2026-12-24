@@ -1008,7 +1008,7 @@ private actor OriginOwnershipProbe: EmbeddedHelperProcess {
 extension EmbeddedHelperRunnerTests {
 	/// One helper `desktop snapshot --wire-version 2` line whose publication
 	/// carries sparse health: a summary without rows, checks set to `checks`.
-	private func sparseHealthServingLine(checks: Any, coreSchema: Int = 43, sessionSchema: Int = 2) throws -> Data {
+	private func sparseHealthServingLine(checks: Any, coreSchema: Int = 44, sessionSchema: Int = 2) throws -> Data {
 		let generatedAt = "2026-08-13T10:00:00Z"
 		var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? [String: Any])
 		payload["generated_at"] = generatedAt
@@ -1044,8 +1044,8 @@ extension EmbeddedHelperRunnerTests {
 		addTeardownBlock { try? FileManager.default.removeItem(at: home) }
 		XCTAssertTrue(FileManager.default.createFile(atPath: stateRoot.appendingPathComponent("agentdeck.sqlite3").path, contents: Data()))
 		let bundle = try makeEmbeddedHelperBundle(in: home.appendingPathComponent("bundle"))
-		let pairs = [(43, 1), (42, 1), (43, 3), (44, 2), (43, 0)]
-		let process = RecordingHelperProcess(behaviors: try (pairs + [(43, 2)]).map { core, session in
+		let pairs = [(44, 1), (43, 1), (44, 3), (45, 2), (44, 0)]
+		let process = RecordingHelperProcess(behaviors: try (pairs + [(44, 2)]).map { core, session in
 			.output(HelperProcessOutput(exitStatus: 0, stdout: try sparseHealthServingLine(checks: [Any](), coreSchema: core, sessionSchema: session)))
 		})
 		let runner = EmbeddedHelperRunner(appBundleURL: bundle, process: process, environment: ["HOME": home.path])
@@ -1058,7 +1058,7 @@ extension EmbeddedHelperRunnerTests {
 			} catch {}
 		}
 		let current = try await runner.readServingSnapshot()
-		XCTAssertEqual(current.header.generation.coreSchema, 43)
+		XCTAssertEqual(current.header.generation.coreSchema, 44)
 		XCTAssertEqual(current.header.generation.sessionSchema, 2)
 	}
 
@@ -1439,7 +1439,8 @@ extension EmbeddedHelperRunnerTests {
 				stdout = usageRoundStream(scan: scan, session: "failed", partial: true, failure: "unknown_schema")
 				stderr = usageRoundFailure(scan: scan)
 			}
-			let snapshot = try servingCoordinatorFixture(id: "retry", full: true, generationChanges: ["core_schema": 42])
+			let snapshot = try servingCoordinatorFixture(id: "retry", full: true,
+				generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema])
 			let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 			let prefix = scan ? Data() : try usageRoundPublication(snapshot)
 			let retry = prefix + usageRoundStream(scan: scan, count: "0", round: "retry")

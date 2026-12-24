@@ -9,9 +9,9 @@ final class DesktopWireTests: XCTestCase {
 			32: [31], 33: [31, 32], 34: [31, 32, 33], 35: [31, 32, 33, 34],
 			36: [31, 32, 33, 34, 35], 38: [37], 39: [37, 38], 41: [40],
 		]
-		for current in 0...44 {
-			for stored in 0...44 {
-				let expected = (stored == current && (1...43).contains(current))
+		for current in 0...45 {
+			for stored in 0...45 {
+				let expected = (stored == current && (1...44).contains(current))
 					|| predecessors[current]?.contains(stored) == true
 				XCTAssertEqual(DesktopServingGenerationV2.compatibleCoreSchema(stored: stored, current: current),
 					expected, "stored \(stored), current \(current)")
@@ -22,7 +22,7 @@ final class DesktopWireTests: XCTestCase {
 	func testServingSchemaRequiresValidatedHelperEnvelope() throws {
 		typealias Object = [String: Any]
 		let encoder = JSONEncoder()
-		for schema in [40, 41, 42, 43] {
+		for schema in [40, 41, 42, 43, 44] {
 			let valid = try servingCoordinatorFixture(id: "full-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
 			let encoded = try encoder.encode(valid)
@@ -46,7 +46,7 @@ final class DesktopWireTests: XCTestCase {
 				XCTAssertThrowsError(try decodeDesktopServingSnapshotV2(bytes), key)
 			}
 			for (key, value) in ["state_identity": "", "core_epoch": 0, "session_epoch": 0,
-				"core_schema": 44, "session_schema": 3, "usage_revision": -1, "session_revision": -1] as Object {
+				"core_schema": 45, "session_schema": 3, "usage_revision": -1, "session_revision": -1] as Object {
 				var changed = header
 				changed["generation"] = generation.merging([key: value]) { _, new in new }
 				let bytes = try JSONSerialization.data(withJSONObject: ["header": changed, "payload": payload])
@@ -58,7 +58,7 @@ final class DesktopWireTests: XCTestCase {
 		}
 		// Only the session schema differs: the coverage storage of both databases
 		// must be the current one, whatever the core schema is.
-		for schema in [31, 42, 43] {
+		for schema in [31, 42, 43, 44] {
 			for session in [0, 1, 2, 3] {
 				let build = { try servingCoordinatorFixture(id: "storage-\(session)", full: true,
 					generationChanges: ["core_schema": schema, "session_schema": session]) }
@@ -430,7 +430,7 @@ final class DesktopWireTests: XCTestCase {
         XCTAssertTrue(envelope.warnings.contains("sessions_unavailable"))
         let schema = try XCTUnwrap(envelope.data.health.checks.first { $0.code == "schema_ahead" })
         XCTAssertEqual(schema.count, 99)
-        XCTAssertEqual(schema.supportedCount, 43)
+        XCTAssertEqual(schema.supportedCount, 44)
         XCTAssertNil(schema.recoveryCommand)
         let hook = try XCTUnwrap(envelope.data.health.checks.first { $0.code == "hook_deliveries_dropped" })
         XCTAssertEqual(hook.count, 2)

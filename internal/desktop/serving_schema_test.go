@@ -10,9 +10,9 @@ import (
 )
 
 func TestServingCoreSchemaCompatibility(t *testing.T) {
-	for current := 0; current <= 44; current++ {
-		for stored := 0; stored <= 44; stored++ {
-			want := (stored == current && current > 0 && current <= 43) ||
+	for current := 0; current <= 45; current++ {
+		for stored := 0; stored <= 45; stored++ {
+			want := (stored == current && current > 0 && current <= 44) ||
 				(current >= 32 && current <= 36 && stored >= 31 && stored < current) ||
 				(stored == 37 && current == 38) ||
 				((stored == 37 || stored == 38) && current == 39) ||
@@ -116,12 +116,12 @@ func TestServingIncrementalIngestSchemaRequiresSameVersionPublication(t *testing
 		t.Fatal(err)
 	}
 	read, err := s.ReadServingSnapshot(ctx)
-	if err != nil || read.Header.Generation.CoreSchema != 43 || read.Header.Generation.SessionSchema != 2 ||
+	if err != nil || read.Header.Generation.CoreSchema != 44 || read.Header.Generation.SessionSchema != 2 ||
 		read.Header.PublicationID != full.Header.PublicationID || !read.Header.SessionPrepared ||
 		!read.Payload.Data.Usage.Available || !read.Payload.Data.Sessions.Available {
-		t.Fatalf("schema 43 publication did not serve both domains: %+v, %v", read.Header, err)
+		t.Fatalf("schema 44 publication did not serve both domains: %+v, %v", read.Header, err)
 	}
-	for _, stored := range []struct{ core, session int }{{44, 2}, {42, 2}, {41, 2}, {40, 1}, {43, 1}, {43, 3}, {42, 1}} {
+	for _, stored := range []struct{ core, session int }{{45, 2}, {43, 2}, {42, 2}, {41, 2}, {40, 1}, {44, 1}, {44, 3}, {43, 1}} {
 		full.Header.Generation.CoreSchema, full.Header.Generation.SessionSchema = stored.core, stored.session
 		data, err := encodeServingSnapshot(full)
 		if err != nil {
@@ -131,19 +131,19 @@ func TestServingIncrementalIngestSchemaRequiresSameVersionPublication(t *testing
 			t.Fatal(err)
 		}
 		if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
-			t.Fatalf("stored %+v was accepted by core 43: %v", stored, err)
+			t.Fatalf("stored %+v was accepted by core 44: %v", stored, err)
 		}
 	}
 	bootstrap, err := s.ReadOrBootstrapServingSnapshot(ctx, request)
-	if err != nil || bootstrap.Header.Generation.CoreSchema != 43 || bootstrap.Header.PublicationID == full.Header.PublicationID ||
+	if err != nil || bootstrap.Header.Generation.CoreSchema != 44 || bootstrap.Header.PublicationID == full.Header.PublicationID ||
 		!bootstrap.Payload.Data.Usage.Available {
-		t.Fatalf("bootstrap kept the schema 42 publication: %+v, %v", bootstrap.Header, err)
+		t.Fatalf("bootstrap kept an older publication: %+v, %v", bootstrap.Header, err)
 	}
 	for _, ahead := range []struct {
 		db              *store.Store
 		newer, restored string
 	}{
-		{core, `UPDATE schema_metadata SET version=44`, `UPDATE schema_metadata SET version=43`},
+		{core, `UPDATE schema_metadata SET version=45`, `UPDATE schema_metadata SET version=44`},
 		{sessions, `UPDATE serving_generation SET schema_version=3`, `UPDATE serving_generation SET schema_version=2`},
 	} {
 		projectionSQL(t, ahead.db, ahead.newer)

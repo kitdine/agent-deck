@@ -242,7 +242,7 @@ func migrationAccount(t *testing.T) (ownershiptest.Fixture, string) {
 	return f, program
 }
 
-var upgradedState = migrationState{Core: 43, CoreStorage: 2, SessionStorage: 2, Tokens: 37, CoreCoverage: "done/ai10-10completedone", SessionCoverage: "done/ai10-10completedone"}
+var upgradedState = migrationState{Core: 44, CoreStorage: 2, SessionStorage: 2, Tokens: 37, CoreCoverage: "done/ai10-10completedone", SessionCoverage: "done/ai10-10completedone"}
 
 func TestStateMigrationWaitsForOldProgramAndResumes(t *testing.T) {
 	f, program := migrationAccount(t)
