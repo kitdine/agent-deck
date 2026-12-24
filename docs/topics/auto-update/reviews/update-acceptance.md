@@ -314,3 +314,34 @@ Completion gate: NOT_VERIFIED
 
 Verdict: PASS
 Completion gate: NOT_VERIFIED
+
+## Round 9 — 2026-12-24
+
+- 起因：合入 main 的 PR 上，针对 head `d88e74b9ae37edb02e58bf46b6217de5babc2b55` 的评审评论确认 Round 7 的四项已修，并提出一项 P2 回归：A7 场景在 Sparkle 安装并重启后，新 App 的进程没有登记到本场景允许清理的集合，脚本会拒绝结束它，其回环请求也无法归因；现有 A7 模拟替换了启动与等待步骤，走不到真实的清理与归因。另有一条非阻塞后续项：手动触发 stable Formula 更新时可指定旧版本。同日第四次 CI 演练在该 head 上通过，五项检查全过；Round 7 改动的三条判据与发布工作流不在演练模式的覆盖范围内。
+- 修复：Codex gpt-6.3-astra（high），原作者线程。A7 在核对候选身份、旧宿主已退出、新进程号与启动时刻之后登记新进程；手动 stable Formula 提案拒绝降级与无法判定现有版本的情形，等版补发与升级放行；抓包收尾补打印停止耗时、日志尾部与 `sudo` 版本，不改判定。六个文件，增 151 行、删 14 行。
+- 评审方式：Round 7 评审者复评，Codex gpt-6.2-sol（high）。
+- 候选：HEAD `d88e74b9ae37edb02e58bf46b6217de5babc2b55`，指纹 `642ede1ac22047ddf17b4809c7af2cc513a2b422`，开始与结束一致。
+- 评分：9.6/10。
+
+### 判定
+
+| 项目 | 结果 |
+| --- | --- |
+| A7 重启后的进程登记 | 关闭。清理与回环归因仍按进程号和启动时间核对，进程边界未放宽。 |
+| 其余场景 | 无同类遗漏。 |
+| 手动 stable Formula 提案 | 降级与无法判定现有版本时拒绝。 |
+| 诊断输出 | 只加输出，不改判定。 |
+| Round 8 已通过内容 | 保持。 |
+
+### 验证
+
+- 验收判据测试 45 项通过；内置变异 123 项与评审独立变异 7 项全部检出。
+- `scripts/check-release-workflow.rb`、`scripts/test-release-distribution.sh`、`make vet`、`git diff --check` 均退出 0。
+
+### 主控处置
+
+- 无发现。
+- A7 仍未执行，等待其依赖就绪。未执行：真实替换验收、整机断网。提交推送后在新 head 上重跑演练。
+
+Verdict: PASS
+Completion gate: NOT_VERIFIED
