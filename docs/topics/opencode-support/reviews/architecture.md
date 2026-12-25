@@ -683,3 +683,32 @@ Completion gate: VERIFIED
 - 对其他专题。执笔者提出的两处澄清经评审判断都不必改：`versioned-client-adapters` 那句讲的是读取接口，任务 3 确实在用；`incremental-ingest` 那句的「两项」指 6a、6b，仍然正确。两个专题的已交付文档不重开。
 - 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh opencode-support`、`git diff --check` 均退出 0。
 - 范围限制。未评审任务 3 的代码候选。6a、6b、3a 尚未实现，3a 门槛的可执行性只按文字和命令选择器判断。
+
+## Round 14 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：10/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：分支 `t3/opencode-usage-design`，HEAD `a5ffe535981ecbc1cdea5033da7cbf1a4ace9d68`，`docs/topics/opencode-support/architecture.md` blob `a7d2ca1d7e6e48b7354a1937b549e3b590272869`。
+- 起因。让文档与已通过评审的 `usage-coverage` 实现一致：逐笔入口只接受带原生稳定主键的记录，完整键清单必填。
+- 评审者与方法。执笔为 Claude `claude-opus-5-6`，`low`，发现后的措辞由主控按评审给出的替换原文改入。评审为 Codex `gpt-6.2-sol`，`low`，独立会话，与执笔不同 harness。只读，对照实现源码核对，未运行产品测试。首次核对未通过，修订后窄复核全部通过。
+- 发现及处置。
+  - **COV-R1-F4（P2）：CLOSED**。引用了实现里已不存在的 `correct`。改为描述事务行为。
+  - **COV-R1-F5（P3）：CLOSED**。把 `LogicalRecord` 的字段描述得过宽。已写明同键更正字段与历史页的专用写入口。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh opencode-support`、`git diff --check` 均退出 0。
+- 范围限制。只评审本次改动的语句，此前通过的其余内容未改。
