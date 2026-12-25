@@ -760,3 +760,136 @@ Completion gate: NOT_VERIFIED
 
 Verdict: PASS
 Completion gate: NOT_VERIFIED
+
+## Round 18 — 2026-12-25 · 真实验收
+
+- 起因：[PR #160](https://github.com/kitdine/agent-deck/pull/160) 经 Round 17 复评通过后合并为 `main` 的 `75d34b1c14a9c3c43c84524f5b6d2b05ba0c53e6`。合并前在 PR 头 `8b00c376` 上演练通过（对照与静置检查通过）；该提交是合并提交的第二父提交，与合并提交在 `scripts`、`.github`、`apps` 下没有差异。随后从 `main` 发起第三次真实验收。
+- 方式：真实替换，GitHub 托管 macOS runner，两个 Developer ID 签名候选，验收专用回环 feed 与运行中生成的测试密钥。区别于演练：演练为 ad-hoc 签名、不替换。
+
+### 运行身份
+
+| 项目 | 值 |
+| --- | --- |
+| 事件类型 | `workflow_dispatch`，发起人为仓库所有者 |
+| 运行编号、次数与日期 | 51730490993，第 1 次，2026-12-25（身份作业 05:16:03 UTC 开始，验收作业 05:51:59 UTC 完成） |
+| 运行引用与提交 | `refs/heads/main` `75d34b1c14a9c3c43c84524f5b6d2b05ba0c53e6` |
+| 工作流路径与引用 | `kitdine/agent-deck/.github/workflows/sparkle-update-acceptance.yml@refs/heads/main` |
+| 工作流提交 | `75d34b1c14a9c3c43c84524f5b6d2b05ba0c53e6` |
+| 场景参数 | `all` |
+
+### 候选身份
+
+| 项目 | 值 |
+| --- | --- |
+| 输入的 `target_sha` | `75d34b1c14a9c3c43c84524f5b6d2b05ba0c53e6` |
+| 检出后 `git rev-parse HEAD` | `75d34b1c14a9c3c43c84524f5b6d2b05ba0c53e6` |
+| 所在分支 | `main` |
+| 关联的 PR | #160 |
+
+### 批准
+
+| 项目 | 值 |
+| --- | --- |
+| 批准人与批准时间 | 仓库所有者，environment `update-acceptance`，2026-12-25 05:17:59 UTC（部署状态由 waiting 转为 queued 的时刻；身份作业 05:16:14 完成，验收作业 05:23:01 开始） |
+| 批准前核对的结论 | 身份作业写出的核对项与上表一致：事件为 `workflow_dispatch`，运行与工作流均为 `main` 上同一提交，候选为该提交、位于 `main`、关联 PR #160，场景 `all` |
+
+### 环境与候选
+
+| 项目 | 值 |
+| --- | --- |
+| macOS、镜像与 Xcode | 26.7.3（arm64）；macos26 20261215.0569.1；Xcode 26.6（17F113） |
+| Sparkle | 2.11.0 |
+| 旧版 | 0.11.0，构建号 110099，ZIP SHA-256 `98b2ad702ae5866ed4e4d3c66287ed4687f9ba6991884153f29eadce9ec9a34f`，cdhash `06a5fbb8bf87e70e303eed8b038f2ad98ee59b70` |
+| 新版 | 0.11.2，构建号 110299，ZIP SHA-256 `80b23b5ac7e4c6bb5f343baa64fa164cb10069cdb922336f8bee95e0f0e50810`，cdhash `46fbe36bc023849c0849f4725f00716ffa75f9c8`，Widget 扩展 cdhash `da1f98f06974c0081a9d22ebaa5852aeb2fbf6d6` |
+| 签名身份的 Team ID | `N2FZ2FNRTU` |
+| 证书处理 | 构建后、场景开始前删除证书钥匙串，并断言 `.p12` 不存在；日志中的令牌与证书均被屏蔽 |
+
+### 结果
+
+| 场景 | 结论 | 输入与操作 | 实测值 |
+| --- | --- | --- | --- |
+| `privacy` | 通过 | 每次都删除 `SULastCheckTime` 使检查到期。先开启自动检查做正向对照，再依次观察：干净首启、第二次启动未作答、询问显示时点击、拒绝后、拒绝后重启、拒绝后点一次再重启、首启询问未弹出时点一次、首启点过后的第二次启动、同意后的定时检查、同意后关闭再重启 | 正向对照 45 秒内 appcast 1、ZIP 0，归到 App 进程。所有零请求窗口各 45 秒，appcast 与 ZIP 均为 0。两次手动检查各只有 1 次 appcast，ZIP 0，自动检查开关分别保持 0 与未作答。同意后定时检查 appcast 1。本场景共 4 次请求，全部是 `GET /appcast.xml`，无查询参数、无 ZIP；请求头只有 Sparkle 标准字段，`User-Agent: AgentDeck/0.11.0 Sparkle/2.11.0`。4 个回环请求全部归到 App，非回环目标 0 |
+| `flow` | 通过 | 稍后、跳过、更新服务不可达、后台发现更新、正常替换与重启、开启自动下载后的退出时安装 | 稍后后再检查仍提供同一更新（appcast 1、ZIP 0）；跳过后定时检查不再提示；服务不可达时后台不打扰、手动检查显示错误、旧版不变。菜单项变为「Update Available…」，看到窗口后复原。正常替换 0.11.0 → 0.11.2，旧进程退出、新进程运行，ZIP 1，扩展登记 0.11.2、磁盘扩展为新版。退出时安装 0.11.0 → 0.11.2，不自动重启；首次启动后登记 0.11.2。7 个回环请求归到 App，非回环目标 0 |
+| `reject` | 通过 | 两个反例 feed：ZIP 的 EdDSA 签名无效；ZIP 签名有效但内部代码签名损坏 | 两者都完整下载，在解包后的签名校验阶段被拒（依据分别为公钥与签名不符、代码签名损坏），版本保持 0.11.0，旧版签名未变且有效。非回环目标 0 |
+| `failure` | 通过 | 以 `chflags uchg` 阻止替换，随后解除并再次更新 | 失败于「Failed to finalize installation」，EPERM，版本保持 0.11.0；再次更新成功到 0.11.2。非回环目标 0 |
+| `authorization` | 通过 | 安装包改为 root 归属；先不放行授权项，再放行两个授权项 | 各阶段见下表。非回环目标 0 |
+| `schema` | 通过 | 一次性状态目录中旧版建备份，模拟把核心 schema 提升到 42 | 旧版支持 41，返回 `schema_ahead`；按手册备份恢复到空目录后可读。这是模拟提升，不证明数据可降级。本场景不启动 App、不对出站作结论 |
+| `a7` | 未执行 | — | GT4-impl 未成立：候选缺少 H1 统一退出路径（`applicationShouldTerminate`）与 T4 交接模拟（`scripts/test-resident.sh handoff`） |
+
+`authorization` 各阶段：
+
+| 阶段 | 结果 | 失败分类 |
+| --- | --- | --- |
+| root 归属后身份读取与独立签名验证 | 0.11.0、构建号 110099、团队 `N2FZ2FNRTU`、归属 `0:0`，签名验证退出 0；169 项均可访问 | 无 |
+| 需要授权且不允许弹框 | ZIP 完整下载后停在已下载未安装；未出现系统域任务与新的 SecurityAgent；安装前观察 30 秒、退出后 20 秒，版本 0.11.0、归属 `0:0` | 按预期不安装 |
+| 放行两个授权项后安装 | 系统域任务 `com.kitdine.agentdeck-sparkle-updater` 与 root 安装器为同一进程（Sparkle `Autoupdate`）；替换为 0.11.2，归属 `0:0`，签名有效 | 无 |
+| 授权项恢复 | `com.kitdine.agentdeck.sparkle2-auth` 与 `com.apple.ServiceManagement.daemons.modify` 在场景内恢复；工作流兜底恢复步骤没有发现待恢复记录 | 无 |
+
+### 取证与出站
+
+- 归属对照：前台 URLSession 助手解析一次性域名，匹配查询 2 条，都由 `/usr/sbin/mDNSResponder` 出站且 eproc 指向助手 PID，2/2 成立。逐包记录中每行的发送者、方向、路径与归属都合格。
+- 七次抓包收尾 2.09–2.14 秒，退出 0，内核丢包 0。
+- 五个抓包场景中 App 及其子进程的非回环目标都是 0。代理报文的 eproc 没有指向 AgentDeck、Sparkle `Autoupdate` 或 `Updater`。
+- 须人工判读：188 条（privacy 55、flow 42、reject 30、failure 31、authorization 30），逐组判读如下，全部与 App 无关：
+
+| 场景 | 类别 | 目标 | 查询名 | 条数 | 判读 |
+| --- | --- | --- | --- | --- | --- |
+| 全部五个 | mDNS 组播，eproc 指向 mDNSResponder 自身 | 224.0.0.251:5353、ff02::fb:5353 | `_apple-mobdev2._tcp.local.` | 168 | 设备网络配对的服务浏览，每个场景都在 `xcodebuild` 启动后、App 启动前出现，约 13 秒后重复；只在本地链路 |
+| `privacy` | 同上 | 同上 | 打印机、扫描仪、AirPort、配对设备等 `_tcp.local.` 服务 | 6 | 周期性系统浏览，run 51607051602 的同一时段也出现过 |
+| `privacy`、`failure` | 单播 DNS，无 eproc | 本地解析器 :53 | `lb._dns-sd._udp.0.64.168.192.in-addr.arpa.` | 2 | mDNSResponder 自己查询子网的推荐浏览域 |
+| `privacy` | 单播 DNS，无 eproc | 本地解析器 :53 | `mask.apple-dns.net.` | 1 | iCloud 私密中继配置 |
+| `privacy` | 单播 DNS，eproc 指向自身 | 本地解析器 :53 | `configuration.g.aaplimg.com.`、`valid.apple.com.`、`valid-apple.g.aaplimg.com.` | 5 | Apple 配置与证书吊销域名，与系统更新检查在同一秒段 |
+| `flow` | 单播 DNS，eproc 指向自身 | 本地解析器 :53 | `amp-api.media.apple.com.`、`e3925.dscg.akamaiedge.net.`、`assets-mercury.mzstatic.com.`、`assets-mercury.v.aaplimg.com.` | 6 | 紧跟 amsengagementd 的 Apple Media Services 查询，约 9 分钟一次的系统任务，不随 App 每次启动出现 |
+
+- eproc 指向代理自身的按系统流量处理并列入人工判读，用户已于 2026-12-25 UTC 接受。此前文档中写作主控裁定的措辞随 `a7` 的改动一并更新。
+- privacy 05:34:09–05:35:15 有 4,055 条 `nsurlsessiond` → 17.0.0.0/8:443、无 eproc 的系统自身流量。
+  - **来源：** 系统级进程占 3,860 条，与 softwareupdated、mobileassetd 的更新与资产目录查询同时；用户级进程占 195 条，与 cloudd、CloudTelemetryService、amsaccountsd 的查询重叠。
+  - **与 App 的关系：** 这段时间 App 没有任何回环请求，App 源码没有 URLSession，Sparkle 使用前台会话；三次无 App 的演练静置窗口都出现同样形态。据此判断与 App 和 Sparkle 无关。
+  - **性质：** 这是旁证排除，属于用户批准时已知的盲点，不是抓包直接证明。
+- 统一日志取证边界都有记录。第二次 Widget 刷新诊断的末次日志查询在截止时刻超时，只写入诊断字段，不影响判定。
+
+### 扩展登记
+
+| 时点 | 查询退出码 | 结果 |
+| --- | --- | --- |
+| 退出安装替换前 | 0，stderr 为空 | 0.11.0，安装路径，1 条 |
+| 退出安装后、首次启动前 | 0，stderr 为空 | 无登记。按 2026-12-24 用户批准放行；磁盘扩展为新版 |
+| 退出安装后首次启动 | 0，stderr 为空 | 0.11.2，安装路径，1 条 |
+
+### 截图核对
+
+9 张截图逐张核对，没有外观异常：
+
+- 首启询问：自动下载默认不勾。
+- 更新窗口：发布说明内嵌，没有外链。
+- 服务不可达与两类签名拒绝：均为 Sparkle 标准错误框。
+- 状态栏菜单：后台发现更新时显示「Update Available…」，窗口出现后复原为「Check for Updates…」。
+- 「Ready to Install」进度窗。
+- 设置「General」页的「App Updates」组：两个开关、版本与上次检查时间、「Check for Updates…」按钮，样式与同页其它组一致。
+
+### 未实测的部分
+
+| 编号 | 未实测的部分 | 替代依据 |
+| --- | --- | --- |
+| N1 | 无；候选未公证，公证由发布工作流核对 | 两个候选以 Developer ID 签名并实际完成替换 |
+| N2 | 更新后 Widget 刷新未在自动验收中验证。退出时安装后到再次打开 App 之前可能暂时没有新版扩展登记，未验证旧组件是否照常显示 | `AgentDeckWidgetTests/WidgetTimelineTests` 覆盖新版读取旧快照；`flow` 核对扩展登记与新版扩展。本次两次刷新诊断都是 negative：客户端 7 次重载请求，chronod 7 条均为忽略记录，正式签名构建在零实例 runner 上同样没有处理记录 |
+| N3 | 系统授权弹框的显示、输入密码与点取消 | `authorization` 两条路径；取消以 Sparkle 源码为依据：返回「已取消」，不提交安装任务 |
+| N4 | 整机断网 | `flow` 以回环更新服务不可达代替 |
+| N5 | 真实更新中命中路径缺失窗口 | T4 交接模拟与 `a7`。**本次未执行，替代依据尚未成立** |
+
+### 评审
+
+- 方式：Claude `claude-opus-5-5`，独立核对。不采信运行摘要，用 artifact 原始文件、运行日志、GitHub 批准与部署记录、仓库源码逐场景核对，并逐张查看截图。
+- 评分：9.4/10。扣分原因：`a7` 未执行，且 N5 的替代依据依赖它；`nsurlsessiond` 大流量只能由旁证排除。
+
+### 残余风险与限制
+
+- `a7` 未执行，N5 的替代依据未成立。T4 的 H1 统一退出路径与交接模拟进入装配候选后，须对该装配候选的精确提交再跑一次真实验收并补 `a7`。
+- 发版说明尚须写明两项：「更新后需要打开一次 App」，以及「更新后的小组件刷新未在自动验收中验证」。
+- 系统代理盲点不变：App 只解析域名而不连接、App 经系统代理访问 Apple 自身服务，抓包都无法区分；本次相关流量由旁证排除。
+- 运行摘要与 artifact 只保留 30 天，本记录已写入判定所需的全部事实。
+
+本轮确认六个执行场景通过；`a7` 未执行，装配候选尚未验收，任务 8 门禁不能关闭。
+
+Verdict: PASS
+Completion gate: NOT_VERIFIED
