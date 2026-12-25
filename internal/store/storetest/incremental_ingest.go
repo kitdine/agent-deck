@@ -11,8 +11,23 @@ DROP TABLE inventory_containers;
 UPDATE serving_generation SET schema_version=1;
 `
 
-// CoreSchema42 undoes core migration 43.
-const CoreSchema42 = coverageStorageV1 + `
+// logicalRecordPages undoes core migration 45; its reserved predecessor 44
+// changed nothing.
+const logicalRecordPages = `
+DROP TABLE opencode_record_state;
+DROP TABLE opencode_session_state;
+ALTER TABLE logical_container_registrations DROP COLUMN history_sweep_id;
+ALTER TABLE logical_container_registrations DROP COLUMN history_source_object;
+ALTER TABLE logical_container_registrations DROP COLUMN history_observed_at;
+`
+
+// CoreSchema43 undoes core migrations 44 and 45.
+const CoreSchema43 = logicalRecordPages + `
+UPDATE schema_metadata SET version=43;
+`
+
+// CoreSchema42 undoes core migrations 43 to 45.
+const CoreSchema42 = logicalRecordPages + coverageStorageV1 + `
 DROP TABLE logical_container_registrations;
 DROP TABLE logical_container_lineages;
 UPDATE schema_metadata SET version=42;

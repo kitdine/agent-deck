@@ -38,6 +38,15 @@ type RequestFacts struct {
 	// the record's key, whichever source holds it.
 	logicalRevision   string
 	logicalSuperseded []string
+	// openCode is the source revision a history page last compared: the time
+	// the client last updated the record and the digest of its values. Only
+	// a strictly later time with another digest corrects what is counted.
+	openCode *openCodeRevision
+}
+
+type openCodeRevision struct {
+	RevisionAt string `json:"revision_at"`
+	Digest     string `json:"digest"`
 }
 
 var producerVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+](?:alpha|beta|rc|dev)(?:[.-]?[0-9]+)?)?$`)
@@ -172,7 +181,8 @@ func encodeRequestFacts(event Event) (sql.NullString, error) {
 		CodexRollout      *codexResponseEvidence `json:"codex_rollout,omitempty"`
 		LogicalRevision   string                 `json:"logical_revision,omitempty"`
 		LogicalSuperseded []string               `json:"logical_superseded,omitempty"`
-	}{facts, facts.codexResponse, facts.logicalRevision, facts.logicalSuperseded})
+		OpenCode          *openCodeRevision      `json:"opencode,omitempty"`
+	}{facts, facts.codexResponse, facts.logicalRevision, facts.logicalSuperseded, facts.openCode})
 	return sql.NullString{String: string(raw), Valid: err == nil}, err
 }
 
@@ -190,13 +200,14 @@ func (f *RequestFacts) Scan(value any) error {
 		CodexRollout      *codexResponseEvidence `json:"codex_rollout,omitempty"`
 		LogicalRevision   string                 `json:"logical_revision"`
 		LogicalSuperseded []string               `json:"logical_superseded"`
+		OpenCode          *openCodeRevision      `json:"opencode"`
 	}
 	if err := json.Unmarshal([]byte(raw.String), &stored); err != nil {
 		return err
 	}
 	*f = stored.RequestFacts
 	f.codexResponse = stored.CodexRollout
-	f.logicalRevision, f.logicalSuperseded = stored.LogicalRevision, stored.LogicalSuperseded
+	f.logicalRevision, f.logicalSuperseded, f.openCode = stored.LogicalRevision, stored.LogicalSuperseded, stored.OpenCode
 	f.ProducerVersion = requestProducerVersion(f.ProducerVersion)
 	return nil
 }

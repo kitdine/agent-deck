@@ -68,6 +68,74 @@ var containerRegistryStatements = []string{
 		PRIMARY KEY(client,lineage))`,
 }
 
+// logicalRecordPagesStatements are core migration 45. A history page adapter
+// keeps its sweep on the slot: history_sweep_id is the fixed manifest a sweep
+// reads across rounds, history_source_object the object it reads from, so that
+// a replaced database is never continued, and history_observed_at the capture
+// time of the last complete sweep. Other clients leave them NULL.
+//
+// opencode_session_state is one row per database session that a history page
+// or a current projection has seen. The history columns are the sweep's resume
+// position, its frozen upper bound and its completion receipt; head_evidence
+// keeps the two axes' head receipts apart under "history" and "current". The
+// current columns belong to the current projection and stay pending here.
+//
+// opencode_record_state holds the published current and retained record sets,
+// and history records without a date. An undated record is unique by key and
+// moves into usage_events, in one transaction, once a dated revision arrives.
+var logicalRecordPagesStatements = []string{
+	`ALTER TABLE logical_container_registrations ADD COLUMN history_sweep_id TEXT`,
+	`ALTER TABLE logical_container_registrations ADD COLUMN history_source_object BLOB`,
+	`ALTER TABLE logical_container_registrations ADD COLUMN history_observed_at TEXT`,
+	`CREATE TABLE opencode_session_state (
+		source_key TEXT NOT NULL PRIMARY KEY CHECK(substr(source_key,1,20)='opencode:db-session:'),
+		container_slot TEXT NOT NULL CHECK(container_slot<>''),
+		history_sweep_id TEXT NOT NULL DEFAULT '',
+		history_after TEXT NOT NULL DEFAULT '',
+		history_upper TEXT NOT NULL DEFAULT '',
+		history_done INTEGER NOT NULL DEFAULT 0 CHECK(history_done IN (0,1)),
+		history_resume_digest TEXT NOT NULL DEFAULT '',
+		history_project_id TEXT,
+		history_project_label TEXT,
+		history_project_updated_at TEXT,
+		current_generation INTEGER NOT NULL DEFAULT 0 CHECK(current_generation>=0),
+		current_observed_at TEXT,
+		current_verified_at TEXT,
+		current_status TEXT NOT NULL DEFAULT 'pending' CHECK(current_status IN ('pending','finalized','unavailable','absent')),
+		current_reason TEXT NOT NULL DEFAULT '',
+		head_evidence TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(head_evidence) AND json_type(head_evidence)='object'),
+		current_retry TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(current_retry) AND json_type(current_retry)='object'),
+		current_project_id TEXT,
+		current_project_label TEXT,
+		cumulative_input INTEGER CHECK(cumulative_input>=0),
+		cumulative_output INTEGER CHECK(cumulative_output>=0),
+		cumulative_reasoning INTEGER CHECK(cumulative_reasoning>=0),
+		cumulative_cache_read INTEGER CHECK(cumulative_cache_read>=0),
+		cumulative_cache_write INTEGER CHECK(cumulative_cache_write>=0),
+		CHECK(history_done=0 OR (history_sweep_id<>'' AND history_upper<>'' AND history_after=history_upper)))`,
+	`CREATE INDEX opencode_session_state_sweep ON opencode_session_state(container_slot,history_sweep_id,history_done)`,
+	`CREATE TABLE opencode_record_state (
+		source_key TEXT NOT NULL CHECK(substr(source_key,1,20)='opencode:db-session:'),
+		generation INTEGER NOT NULL CHECK(generation>=0),
+		record_key TEXT NOT NULL CHECK(substr(record_key,1,9)='opencode:'),
+		record_kind TEXT NOT NULL CHECK(record_kind IN ('current','retained','undated_history')),
+		classification TEXT NOT NULL DEFAULT '',
+		event_at TEXT,
+		revision_at TEXT,
+		revision_digest TEXT NOT NULL DEFAULT '',
+		provider_id TEXT,
+		model_id TEXT,
+		tokens_input INTEGER CHECK(tokens_input>=0),
+		tokens_output INTEGER CHECK(tokens_output>=0),
+		tokens_reasoning INTEGER CHECK(tokens_reasoning>=0),
+		tokens_cache_read INTEGER CHECK(tokens_cache_read>=0),
+		tokens_cache_write INTEGER CHECK(tokens_cache_write>=0),
+		CHECK(record_kind<>'current' OR generation>0),
+		CHECK(record_kind<>'undated_history' OR (generation=0 AND event_at IS NULL)),
+		PRIMARY KEY(record_kind,source_key,generation,record_key))`,
+	`CREATE UNIQUE INDEX opencode_record_state_undated ON opencode_record_state(record_key) WHERE record_kind='undated_history'`,
+}
+
 // InventoryContainer is the container evidence one domain accepts with its
 // inventory. The manifest comes from a complete enumeration of that domain.
 type InventoryContainer struct {
@@ -296,6 +364,11 @@ func (s *Store) admitContainer(ctx context.Context, tx *sql.Tx, inventoryID stri
 
 // admitLineage checks the claimed lineage against the client's history.
 func admitLineage(ctx context.Context, tx *sql.Tx, inventoryID string, capture ingest.ContainerCapture) error {
+	if singleSlotLineage(capture.Client) {
+		if err := admitSlotLineage(ctx, tx, capture); err != nil {
+			return err
+		}
+	}
 	var allowed bool
 	switch capture.State {
 	case ingest.ObservedEmpty:
@@ -330,6 +403,40 @@ func admitLineage(ctx context.Context, tx *sql.Tx, inventoryID string, capture i
 	}
 	if !allowed {
 		return ErrContainerEvidence
+	}
+	return nil
+}
+
+// singleSlotLineage reports a client whose slot keeps one accounting lineage
+// for good. OpenCode's lineage names the slot's accounts, not a database file:
+// a replaced, restored or emptied database continues it, and no other slot may
+// book into it.
+func singleSlotLineage(client sourceid.Client) bool { return client == sourceid.OpenCode }
+
+// admitSlotLineage runs in the transaction that commits the registration at
+// the version the round read. A slot with a lineage only admits that lineage,
+// with or without members. A slot without one admits a first lineage that no
+// slot has yet; a true empty observation keeps its own branch in admitLineage.
+func admitSlotLineage(ctx context.Context, tx *sql.Tx, capture ingest.ContainerCapture) error {
+	if capture.State == ingest.ObservedEmpty {
+		return nil
+	}
+	var registered, owner string
+	err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT lineage FROM logical_container_registrations WHERE client=?1 AND container_slot=?2),''),
+	  coalesce((SELECT container_slot FROM logical_container_lineages WHERE client=?1 AND lineage=?3),'')`,
+		capture.Client, capture.ContainerKey, capture.Lineage).Scan(&registered, &owner)
+	if err != nil {
+		return err
+	}
+	switch capture.State {
+	case ingest.FirstAdmission:
+		if registered != "" || owner != "" {
+			return ErrContainerEvidence
+		}
+	case ingest.KnownLineage:
+		if registered != capture.Lineage || owner != capture.ContainerKey {
+			return ErrContainerEvidence
+		}
 	}
 	return nil
 }
@@ -574,8 +681,10 @@ func (s *Store) InvalidateContainer(ctx context.Context, inventoryID string, fai
 			return ErrCoverageConflict
 		}
 		if registered {
+			// A history sweep never continues on an object that a round could
+			// not observe; its committed pages and receipts stay.
 			if err := s.recordAvailability(ctx, tx, `UPDATE logical_container_registrations SET version=version+1,availability=?,availability_revision=(SELECT revision FROM serving_generation WHERE singleton=1),
-			  inventory_id=?,epoch=(SELECT epoch FROM inventory_runs WHERE inventory_id=?) WHERE client=? AND container_slot=? AND version=?`,
+			  inventory_id=?,epoch=(SELECT epoch FROM inventory_runs WHERE inventory_id=?),history_source_object=NULL WHERE client=? AND container_slot=? AND version=?`,
 				failure.Kind, inventoryID, inventoryID, client, slot, expected); err != nil {
 				return err
 			}
@@ -782,4 +891,108 @@ func (s *Store) SessionLogicalCursor(ctx context.Context, key sourceid.Key) (cur
 		return SessionLogicalCursor{}, false, nil
 	}
 	return cursor, err == nil, err
+}
+
+// ErrHistoryConflict reports a history page or member confirmation whose
+// round, sweep, object, position or receipt is no longer the committed one.
+// Nothing of the refused transaction is kept.
+var ErrHistoryConflict = fmt.Errorf("%w: history sweep", ErrCoverageConflict)
+
+// HistorySweep is the slot sweep a history write belongs to. ID is a fixed
+// manifest that rounds read in pages; Prior is the sweep it replaces, empty
+// for a slot's first and after a sweep without members, which leaves the slot
+// bound to none. Object identifies the database the sweep reads. A sweep
+// continues only on the same object; another one, or a slot a round could not
+// observe since, needs a new sweep.
+type HistorySweep struct {
+	ID, Prior string
+	Object    []byte
+}
+
+// AdmitHistoryRound runs first in every history page or confirmation
+// transaction. It revalidates the container, admits it with the round's first
+// history write, so that a first page commits the registration and lineage
+// with its facts, and binds the slot to the sweep. Later writes of the round
+// must name the same sweep and object. The registration must still be the one
+// this round committed.
+func (s *Store) AdmitHistoryRound(ctx context.Context, tx *sql.Tx, inventoryID string, item InventoryContainer, snapshot ContainerRevalidator, sweep HistorySweep) error {
+	if err := s.revalidateContainer(ctx, item, snapshot); err != nil {
+		return err
+	}
+	capture, manifest := item.Capture, item.Manifest
+	if !singleSlotLineage(capture.Client) || s.isSessionIndex() || sweep.ID == "" || len(sweep.Object) == 0 ||
+		len(sweep.Object) > maxContainerProofBytes || capture.Lineage == "" || manifest.MemberCount == 0 {
+		return errors.New("invalid history round")
+	}
+	var state string
+	err := tx.QueryRowContext(ctx, `SELECT c.state FROM inventory_containers c WHERE c.inventory_id=? AND c.client=? AND c.container_slot=?
+	  AND c.registration_version=? AND c.lineage=? AND c.generation=? AND c.member_count=? AND c.members_digest=? AND `+s.currentRound("c"),
+		inventoryID, capture.Client, capture.ContainerKey, int64(capture.RegistrationVersion), capture.Lineage, capture.Generation,
+		manifest.MemberCount, manifest.MembersDigest).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrHistoryConflict
+	}
+	if err != nil {
+		return err
+	}
+	switch state {
+	case "pending":
+		if err := s.admitContainer(ctx, tx, inventoryID, item); err != nil {
+			return err
+		}
+	case "admitted":
+	default:
+		return ErrHistoryConflict
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE logical_container_registrations SET history_sweep_id=?1,history_source_object=?2
+	  WHERE client=?3 AND container_slot=?4 AND version=?5 AND inventory_id=?6 AND lineage=?7
+	    AND ((coalesce(history_sweep_id,'')=?1 AND history_source_object IS NOT NULL AND history_source_object=?2)
+	      OR (?9 AND ?1<>?8 AND coalesce(history_sweep_id,'')=?8))`,
+		sweep.ID, sweep.Object, capture.Client, capture.ContainerKey, int64(capture.RegistrationVersion)+1, inventoryID, capture.Lineage, sweep.Prior, state == "pending")
+	if err := requireOneRow(result, err); err != nil {
+		return ErrHistoryConflict
+	}
+	return nil
+}
+
+// RequireHistoryMember checks that the round accepted the member with this
+// captured token. committed reports that the round already committed it;
+// otherwise the round still waits for it.
+func (s *Store) RequireHistoryMember(ctx context.Context, tx *sql.Tx, inventoryID, slot string, mark ingest.LogicalMark) (committed bool, err error) {
+	var state string
+	var token sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT c.state,c.committed_token FROM source_domain_checkpoints c WHERE c.inventory_id=? AND c.source_path=? AND c.bound_kind='logical'
+	  AND c.identity=? AND c.captured_token=? AND c.container_client=? AND c.container_slot=? AND `+s.currentRound("c"),
+		inventoryID, mark.Key.Stored, mark.Lineage, mark.CapturedToken, mark.Key.Client, slot).Scan(&state, &token)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, ErrHistoryConflict
+	case err != nil:
+		return false, err
+	case state == "pending" && !token.Valid:
+		return false, nil
+	case state != "pending" && token.String == mark.CapturedToken:
+		return true, nil
+	}
+	return false, ErrHistoryConflict
+}
+
+// CompleteHistorySweep ends a history sweep's round once every member is
+// confirmed: CompleteContainer, and the slot records when its last complete
+// history sweep was captured. A sweep without members ends the slot's earlier
+// one: none of its receipts may be reused, and the next sweep has no prior. It
+// hides no source; only a complete current list may confirm an absence.
+func (s *Store) CompleteHistorySweep(ctx context.Context, tx *sql.Tx, inventoryID string, item InventoryContainer, snapshot ContainerRevalidator) error {
+	if !singleSlotLineage(item.Capture.Client) || s.isSessionIndex() {
+		return errors.New("invalid history round")
+	}
+	if err := s.CompleteContainer(ctx, tx, inventoryID, item, snapshot); err != nil {
+		return err
+	}
+	// CompleteContainer advanced the revision; this is the same visible change.
+	return requireOneRow(tx.ExecContext(ctx, `UPDATE logical_container_registrations SET history_observed_at=observed_at,
+	  history_sweep_id=CASE WHEN coverage_members>0 THEN history_sweep_id END,
+	  history_source_object=CASE WHEN coverage_members>0 THEN history_source_object END
+	  WHERE client=? AND container_slot=? AND version=? AND inventory_id=?`,
+		item.Capture.Client, item.Capture.ContainerKey, int64(item.Capture.RegistrationVersion)+1, inventoryID))
 }

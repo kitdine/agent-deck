@@ -282,7 +282,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 
 	func testServingAcceptsKnownSchemasAndRejectsUnknownFutureSchema() throws {
 		let supportedSchema = DesktopServingGenerationV2.maximumSupportedCoreSchema
-		XCTAssertEqual(supportedSchema, 43)
+		XCTAssertEqual(supportedSchema, 45)
 		for schema in 35 ... supportedSchema {
 			let snapshot = try servingCoordinatorFixture(id: "schema-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
@@ -338,7 +338,12 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 			XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: oldSchema, current: 43))
 		}
 		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 44, current: 43))
-		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 44, current: 44))
+		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 45, current: 45))
+		for oldSchema in 31...44 {
+			XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: oldSchema, current: 45))
+		}
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 45))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 46))
 	}
 
 	func testServingSchemaUpgradeRetainsOldFullUntilSuccessfulRetry() async throws {

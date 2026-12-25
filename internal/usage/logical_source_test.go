@@ -116,7 +116,11 @@ type logicalFixture struct {
 	usage    *LogicalUsage
 	registry *ingest.Registry
 	database *logicalDatabase
-	rounds   int
+	// container is the slot captured, logicalContainer unless set. An
+	// OpenCode slot keeps its lineage, so another database with a lineage of
+	// its own is in another slot.
+	container ingest.Container
+	rounds    int
 	// newer orders two revisions, as a caller whose format can. A record that
 	// is newer than the counted one then says so.
 	newer func(revision, counted string) bool
@@ -172,11 +176,14 @@ func (f *logicalFixture) prepare(rebuild bool) logicalRound {
 func (f *logicalFixture) capture(rebuild bool) logicalRound {
 	f.t.Helper()
 	ctx := f.t.Context()
-	registration, err := f.core.ReadContainerRegistration(ctx, logicalContainer)
+	if f.container == (ingest.Container{}) {
+		f.container = logicalContainer
+	}
+	registration, err := f.core.ReadContainerRegistration(ctx, f.container)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	snapshot, capture, err := f.database.Capture(ctx, logicalContainer, registration.CommittedRegistration)
+	snapshot, capture, err := f.database.Capture(ctx, f.container, registration.CommittedRegistration)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -202,7 +209,7 @@ func (f *logicalFixture) capture(rebuild bool) logicalRound {
 		}
 		round.members = append(round.members, member)
 		round.sources = append(round.sources, store.InventorySource{Path: mark.Key.Stored, Identity: mark.Lineage, Token: mark.CapturedToken,
-			Client: mark.Key.Client, Container: logicalSlot})
+			Client: mark.Key.Client, Container: f.container.Slot})
 		return nil
 	})
 	if err != nil {
@@ -997,9 +1004,12 @@ func TestLogicalUsageChangesAmountsOnlyByProof(t *testing.T) {
 		"known older":                {next: nativeRecord("m", 10), older: []LogicalSuperseded{superseded("m", "m-10")}, total: 20, counted: "m-20"},
 	} {
 		for place, move := range map[string]func(*logicalFixture) string{
-			"in place":          func(*logicalFixture) string { return "a" },
-			"another session":   func(f *logicalFixture) string { delete(f.database.sessions, "a"); return "b" },
-			"another container": func(f *logicalFixture) string { f.database.lineage = "restored"; return "a" },
+			"in place":        func(*logicalFixture) string { return "a" },
+			"another session": func(f *logicalFixture) string { delete(f.database.sessions, "a"); return "b" },
+			"another container": func(f *logicalFixture) string {
+				f.database.lineage, f.container.Slot = "restored", "restored"
+				return "a"
+			},
 		} {
 			t.Run(name+" "+place, func(t *testing.T) {
 				f := newLogicalFixture(t)

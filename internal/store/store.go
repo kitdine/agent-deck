@@ -35,9 +35,16 @@ const (
 	AntigravityProofSchemaVersion    = AntigravitySchemaVersion + 1
 	SourceRowIdentitySchemaVersion   = AntigravityProofSchemaVersion + 1
 	IncrementalIngestSchemaVersion   = SourceRowIdentitySchemaVersion + 1
-	CurrentSchemaVersion             = IncrementalIngestSchemaVersion
-	CodeProviderNotFound             = "provider_not_found"
-	CodeCredentialNotFound           = "credential_not_found"
+	// reservedCoreSchemaVersion is held for another topic's migration that is
+	// not on this branch. Its step changes nothing; version assembly replaces
+	// it and renumbers LogicalRecordPagesSchemaVersion.
+	reservedCoreSchemaVersion = IncrementalIngestSchemaVersion + 1
+	// LogicalRecordPagesSchemaVersion adds the OpenCode history page state:
+	// the slot's history sweep fields and the session and record state tables.
+	LogicalRecordPagesSchemaVersion = reservedCoreSchemaVersion + 1
+	CurrentSchemaVersion            = LogicalRecordPagesSchemaVersion
+	CodeProviderNotFound            = "provider_not_found"
+	CodeCredentialNotFound          = "credential_not_found"
 )
 
 // writablePragmas also keeps SQLite statement journals in memory. A file-backed
@@ -220,6 +227,16 @@ func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 		if err := db.QueryRowContext(ctx, `SELECT (SELECT schema_version FROM serving_generation WHERE singleton=1) IS ?
 		  AND (SELECT count(*)=3 FROM sqlite_master WHERE type='table' AND name IN ('inventory_containers','logical_container_registrations','logical_container_lineages'))
 		  AND (SELECT count(*)=2 FROM pragma_table_xinfo('source_domain_checkpoints') WHERE name IN ('bound_kind','captured_token'))`, ServingStorageVersion).Scan(&ready); err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrUnknownSchema, err)
+		}
+		if !ready {
+			return 0, ErrUnknownSchema
+		}
+	}
+	if version >= LogicalRecordPagesSchemaVersion {
+		var ready bool
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('opencode_session_state','opencode_record_state'))
+		  AND (SELECT count(*)=3 FROM pragma_table_xinfo('logical_container_registrations') WHERE name IN ('history_sweep_id','history_source_object','history_observed_at'))`).Scan(&ready); err != nil {
 			return 0, fmt.Errorf("%w: %v", ErrUnknownSchema, err)
 		}
 		if !ready {

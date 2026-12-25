@@ -348,7 +348,7 @@ final class WidgetTimelineTests: XCTestCase {
 		}
 		// A private serving publication is no public batch, whatever its pair.
 		for session in [1, 2] {
-			let generation = ["core_schema": 43, "session_schema": session]
+			let generation = ["core_schema": 45, "session_schema": session]
 			try JSONSerialization.data(withJSONObject: ["header": ["format_version": 1, "generation": generation], "payload": ["schema_version": 1]]).write(to: url)
 			XCTAssertThrowsError(try reader.read()) {
 				XCTAssertEqual($0 as? WidgetLoadFailure, .unreadable(category: .decode))

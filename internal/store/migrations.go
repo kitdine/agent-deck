@@ -365,6 +365,8 @@ var migrations = []migration{
 	{version: SourceRowIdentitySchemaVersion, statements: append(sourceRowIdentityStatements,
 		`DROP TRIGGER IF EXISTS telemetry_jsonl_retracts_otel`), apply: backfillSourceRowIdentity},
 	{version: IncrementalIngestSchemaVersion, apply: migrateIncrementalIngest},
+	{version: reservedCoreSchemaVersion},
+	{version: LogicalRecordPagesSchemaVersion, statements: logicalRecordPagesStatements},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (
