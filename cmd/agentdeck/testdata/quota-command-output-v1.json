@@ -1,0 +1,973 @@
+{
+  "failed": {
+    "json": {
+      "command": "quota",
+      "data": {
+        "available": true,
+        "clients": [
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": true,
+            "client": "codex",
+            "failure": "probe_failed",
+            "failure_detail": null,
+            "identity": {
+              "attempted_at": "2026-08-18T14:28:00Z",
+              "current_until": "2026-08-18T14:38:00Z",
+              "email_masked": "a***e@example.test",
+              "failure": null,
+              "failure_at": null,
+              "freshness": "current",
+              "observed_at": "2026-08-18T14:28:00Z",
+              "organization_kind": "workspace",
+              "organization_name": "Test workspace",
+              "plan_display": {
+                "basis": "mapping",
+                "name": "ChatGPT Pro 100",
+                "raw": [
+                  {
+                    "field": "planType",
+                    "value": "prolite"
+                  }
+                ],
+                "reason": null,
+                "short_name": "Pro 100",
+                "source": "codex_account_read",
+                "state": "known"
+              },
+              "quota_association": "confirmed",
+              "source": "codex_account_read",
+              "state": "identified",
+              "unknown_reason": null
+            },
+            "observed_at": "2026-08-18T14:28:00Z",
+            "observed_reset_at": null,
+            "plan": "prolite",
+            "plan_display": {
+              "basis": "mapping",
+              "name": "ChatGPT Pro 100",
+              "raw": [
+                {
+                  "field": "planType",
+                  "value": "prolite"
+                }
+              ],
+              "reason": null,
+              "short_name": "Pro 100",
+              "source": "codex_rate_limits",
+              "state": "known"
+            },
+            "plan_reason": null,
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": null,
+            "stale": false,
+            "tightest_window_key": "codex",
+            "windows": [
+              {
+                "key": "codex",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-18T17:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": null,
+                "used_percent": 79,
+                "window_minutes": 300,
+                "window_minutes_reason": null
+              },
+              {
+                "key": "codex_secondary",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-24T17:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": null,
+                "used_percent": 0,
+                "window_minutes": 10080,
+                "window_minutes_reason": null
+              }
+            ]
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "claude",
+            "failure": "probe_failed",
+            "failure_detail": null,
+            "identity": {
+              "attempted_at": null,
+              "current_until": null,
+              "email_masked": null,
+              "failure": null,
+              "failure_at": null,
+              "freshness": "last_read",
+              "observed_at": null,
+              "organization_kind": null,
+              "organization_name": null,
+              "plan_display": null,
+              "quota_association": null,
+              "source": "claude_auth_status",
+              "state": "unknown",
+              "unknown_reason": "never_probed"
+            },
+            "observed_at": "2026-08-18T14:28:00Z",
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": "claude_statusline",
+            "stale": false,
+            "tightest_window_key": "five_hour",
+            "windows": [
+              {
+                "key": "five_hour",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-18T17:50:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": "claude_statusline",
+                "used_percent": 22,
+                "window_minutes": 300,
+                "window_minutes_reason": null
+              },
+              {
+                "key": "seven_day",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-24T19:30:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": "claude_statusline",
+                "used_percent": 18,
+                "window_minutes": 10080,
+                "window_minutes_reason": null
+              }
+            ]
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "antigravity",
+            "failure": null,
+            "failure_detail": null,
+            "identity": null,
+            "observed_at": "2026-08-18T14:28:00Z",
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": "antigravity_statusline",
+            "stale": false,
+            "tightest_window_key": "agy:one",
+            "windows": [
+              {
+                "key": "agy:one",
+                "label": "Quota window",
+                "observed_at": "2026-08-18T14:28:00Z",
+                "pool_key": null,
+                "precision_pp": null,
+                "remaining_amount": null,
+                "resets_at": null,
+                "resets_at_reason": "not_reported",
+                "shared": false,
+                "source": "antigravity_statusline",
+                "used_percent": 50,
+                "window_minutes": null,
+                "window_minutes_reason": "not_reported"
+              },
+              {
+                "key": "agy:two",
+                "label": "Quota window",
+                "observed_at": "2026-08-18T14:28:00Z",
+                "pool_key": null,
+                "precision_pp": null,
+                "remaining_amount": 10,
+                "resets_at": null,
+                "resets_at_reason": "not_reported",
+                "shared": false,
+                "source": "antigravity_statusline",
+                "used_percent": null,
+                "window_minutes": null,
+                "window_minutes_reason": "not_reported"
+              }
+            ]
+          }
+        ],
+        "projection": {
+          "boot": "run",
+          "core_epoch": "run",
+          "mono": "run",
+          "revision": "run"
+        },
+        "reading": true,
+        "selected_clients": [
+          "codex",
+          "claude",
+          "antigravity"
+        ]
+      },
+      "partial": false,
+      "schema_version": 1,
+      "warnings": []
+    },
+    "text": "Codex, plan prolite, observed 2026-08-18 14:28:00 UTC, last probe failed\n  5-hour window                      79%  resets 2026-08-18 17:00:00 UTC  tightest  (observed 2026-08-18 14:28:00 UTC)\n  7-day window                        0%  resets 2026-08-24 17:00:00 UTC  (observed 2026-08-18 14:28:00 UTC)\n\nClaude, plan not reported, via claude_statusline, observed 2026-08-18 14:28:00 UTC, last probe failed\n  account attribution cannot be confirmed\n  5-hour window                      22%  resets 2026-08-18 17:50:00 UTC  tightest  (observed 2026-08-18 14:28:00 UTC)  (via claude_statusline)\n  7-day window                       18%  resets 2026-08-24 19:30:00 UTC  (observed 2026-08-18 14:28:00 UTC)  (via claude_statusline)\n\nAntigravity, plan not reported, via Antigravity status line, observed 2026-08-18 14:28:00 UTC\n  account attribution cannot be confirmed\n  Quota window                       50%  reset time not reported  tightest  (observed 2026-08-18 14:28:00 UTC)  (via Antigravity status line)\n  Quota window                         —  reset time not reported  (observed 2026-08-18 14:28:00 UTC)  (via Antigravity status line)\n"
+  },
+  "old": {
+    "json": {
+      "command": "quota",
+      "data": {
+        "available": true,
+        "clients": [
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": true,
+            "client": "codex",
+            "failure": null,
+            "failure_detail": null,
+            "identity": {
+              "attempted_at": "2026-08-18T14:28:00Z",
+              "current_until": "2026-08-18T14:38:00Z",
+              "email_masked": "a***e@example.test",
+              "failure": null,
+              "failure_at": null,
+              "freshness": "current",
+              "observed_at": "2026-08-18T14:28:00Z",
+              "organization_kind": "workspace",
+              "organization_name": "Test workspace",
+              "plan_display": {
+                "basis": "mapping",
+                "name": "ChatGPT Pro 100",
+                "raw": [
+                  {
+                    "field": "planType",
+                    "value": "prolite"
+                  }
+                ],
+                "reason": null,
+                "short_name": "Pro 100",
+                "source": "codex_account_read",
+                "state": "known"
+              },
+              "quota_association": "confirmed",
+              "source": "codex_account_read",
+              "state": "identified",
+              "unknown_reason": null
+            },
+            "observed_at": "2026-08-17T10:00:00Z",
+            "observed_reset_at": null,
+            "plan": "prolite",
+            "plan_display": {
+              "basis": "mapping",
+              "name": "ChatGPT Pro 100",
+              "raw": [
+                {
+                  "field": "planType",
+                  "value": "prolite"
+                }
+              ],
+              "reason": null,
+              "short_name": "Pro 100",
+              "source": "codex_rate_limits",
+              "state": "known"
+            },
+            "plan_reason": null,
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": null,
+            "stale": true,
+            "tightest_window_key": "codex",
+            "windows": [
+              {
+                "key": "codex",
+                "label": null,
+                "observed_at": "2026-08-17T10:00:00Z",
+                "resets_at": "2026-08-17T12:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": null,
+                "used_percent": 79,
+                "window_minutes": 300,
+                "window_minutes_reason": null
+              },
+              {
+                "key": "codex_secondary",
+                "label": null,
+                "observed_at": "2026-08-17T10:00:00Z",
+                "resets_at": "2026-08-17T12:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": null,
+                "used_percent": 0,
+                "window_minutes": 10080,
+                "window_minutes_reason": null
+              }
+            ]
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "claude",
+            "failure": null,
+            "failure_detail": null,
+            "identity": {
+              "attempted_at": null,
+              "current_until": null,
+              "email_masked": null,
+              "failure": null,
+              "failure_at": null,
+              "freshness": "last_read",
+              "observed_at": null,
+              "organization_kind": null,
+              "organization_name": null,
+              "plan_display": null,
+              "quota_association": null,
+              "source": "claude_auth_status",
+              "state": "unknown",
+              "unknown_reason": "never_probed"
+            },
+            "observed_at": "2026-08-17T10:00:00Z",
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": "claude_statusline",
+            "stale": true,
+            "tightest_window_key": "five_hour",
+            "windows": [
+              {
+                "key": "five_hour",
+                "label": null,
+                "observed_at": "2026-08-17T10:00:00Z",
+                "resets_at": "2026-08-17T12:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": "claude_statusline",
+                "used_percent": 22,
+                "window_minutes": 300,
+                "window_minutes_reason": null
+              },
+              {
+                "key": "seven_day",
+                "label": null,
+                "observed_at": "2026-08-17T10:00:00Z",
+                "resets_at": "2026-08-17T12:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": "claude_statusline",
+                "used_percent": 18,
+                "window_minutes": 10080,
+                "window_minutes_reason": null
+              }
+            ]
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "antigravity",
+            "failure": null,
+            "failure_detail": null,
+            "identity": null,
+            "observed_at": "2026-08-17T10:00:00Z",
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": "antigravity_statusline",
+            "stale": true,
+            "tightest_window_key": "agy:one",
+            "windows": [
+              {
+                "key": "agy:one",
+                "label": "Quota window",
+                "observed_at": "2026-08-17T10:00:00Z",
+                "pool_key": null,
+                "precision_pp": null,
+                "remaining_amount": null,
+                "resets_at": "2026-08-17T12:00:00Z",
+                "resets_at_reason": null,
+                "shared": false,
+                "source": "antigravity_statusline",
+                "used_percent": 50,
+                "window_minutes": null,
+                "window_minutes_reason": "not_reported"
+              },
+              {
+                "key": "agy:two",
+                "label": "Quota window",
+                "observed_at": "2026-08-17T10:00:00Z",
+                "pool_key": null,
+                "precision_pp": null,
+                "remaining_amount": 10,
+                "resets_at": "2026-08-17T12:00:00Z",
+                "resets_at_reason": null,
+                "shared": false,
+                "source": "antigravity_statusline",
+                "used_percent": null,
+                "window_minutes": null,
+                "window_minutes_reason": "not_reported"
+              }
+            ]
+          }
+        ],
+        "projection": {
+          "boot": "run",
+          "core_epoch": "run",
+          "mono": "run",
+          "revision": "run"
+        },
+        "reading": true,
+        "selected_clients": [
+          "codex",
+          "claude",
+          "antigravity"
+        ]
+      },
+      "partial": false,
+      "schema_version": 1,
+      "warnings": []
+    },
+    "text": "Codex, plan prolite, observed 2026-08-17 10:00:00 UTC, stale\n  5-hour window                      79%  resets 2026-08-17 12:00:00 UTC  tightest  (observed 2026-08-17 10:00:00 UTC)\n  7-day window                        0%  resets 2026-08-17 12:00:00 UTC  (observed 2026-08-17 10:00:00 UTC)\n\nClaude, plan not reported, via claude_statusline, observed 2026-08-17 10:00:00 UTC, stale\n  account attribution cannot be confirmed\n  5-hour window                      22%  resets 2026-08-17 12:00:00 UTC  tightest  (observed 2026-08-17 10:00:00 UTC)  (via claude_statusline)\n  7-day window                       18%  resets 2026-08-17 12:00:00 UTC  (observed 2026-08-17 10:00:00 UTC)  (via claude_statusline)\n\nAntigravity, plan not reported, via Antigravity status line, observed 2026-08-17 10:00:00 UTC, stale\n  account attribution cannot be confirmed\n  Quota window                       50%  resets 2026-08-17 12:00:00 UTC  tightest  (observed 2026-08-17 10:00:00 UTC)  (via Antigravity status line)\n  Quota window                         —  resets 2026-08-17 12:00:00 UTC  (observed 2026-08-17 10:00:00 UTC)  (via Antigravity status line)\n"
+  },
+  "reading off": {
+    "json": {
+      "command": "quota",
+      "data": {
+        "available": true,
+        "clients": [
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": true,
+            "client": "codex",
+            "failure": "probe_disabled",
+            "failure_detail": null,
+            "identity": null,
+            "observed_at": null,
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "probe_disabled",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "probe_disabled",
+            "source": null,
+            "stale": false,
+            "tightest_window_key": null,
+            "windows": []
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "claude",
+            "failure": "probe_disabled",
+            "failure_detail": null,
+            "identity": null,
+            "observed_at": null,
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "probe_disabled",
+            "source": null,
+            "stale": false,
+            "tightest_window_key": null,
+            "windows": []
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "antigravity",
+            "failure": "probe_disabled",
+            "failure_detail": null,
+            "identity": null,
+            "observed_at": null,
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": null,
+            "stale": false,
+            "tightest_window_key": null,
+            "windows": []
+          }
+        ],
+        "projection": {
+          "boot": "run",
+          "core_epoch": "run",
+          "mono": "run",
+          "revision": "run"
+        },
+        "reading": false,
+        "selected_clients": [
+          "codex",
+          "claude",
+          "antigravity"
+        ]
+      },
+      "partial": false,
+      "schema_version": 1,
+      "warnings": []
+    },
+    "text": "Codex: no figures, quota reading is off\n\nClaude: no figures, quota reading is off\n\nAntigravity: no figures, quota reading is off\n"
+  },
+  "readings": {
+    "json": {
+      "command": "quota",
+      "data": {
+        "available": true,
+        "clients": [
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": true,
+            "client": "codex",
+            "failure": null,
+            "failure_detail": null,
+            "identity": {
+              "attempted_at": "2026-08-18T14:28:00Z",
+              "current_until": "2026-08-18T14:38:00Z",
+              "email_masked": "a***e@example.test",
+              "failure": null,
+              "failure_at": null,
+              "freshness": "current",
+              "observed_at": "2026-08-18T14:28:00Z",
+              "organization_kind": "workspace",
+              "organization_name": "Test workspace",
+              "plan_display": {
+                "basis": "mapping",
+                "name": "ChatGPT Pro 100",
+                "raw": [
+                  {
+                    "field": "planType",
+                    "value": "prolite"
+                  }
+                ],
+                "reason": null,
+                "short_name": "Pro 100",
+                "source": "codex_account_read",
+                "state": "known"
+              },
+              "quota_association": "confirmed",
+              "source": "codex_account_read",
+              "state": "identified",
+              "unknown_reason": null
+            },
+            "observed_at": "2026-08-18T14:28:00Z",
+            "observed_reset_at": null,
+            "plan": "prolite",
+            "plan_display": {
+              "basis": "mapping",
+              "name": "ChatGPT Pro 100",
+              "raw": [
+                {
+                  "field": "planType",
+                  "value": "prolite"
+                }
+              ],
+              "reason": null,
+              "short_name": "Pro 100",
+              "source": "codex_rate_limits",
+              "state": "known"
+            },
+            "plan_reason": null,
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": null,
+            "stale": false,
+            "tightest_window_key": "codex",
+            "windows": [
+              {
+                "key": "codex",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-18T17:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": null,
+                "used_percent": 79,
+                "window_minutes": 300,
+                "window_minutes_reason": null
+              },
+              {
+                "key": "codex_secondary",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-24T17:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": null,
+                "used_percent": 0,
+                "window_minutes": 10080,
+                "window_minutes_reason": null
+              }
+            ]
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "claude",
+            "failure": null,
+            "failure_detail": null,
+            "identity": {
+              "attempted_at": null,
+              "current_until": null,
+              "email_masked": null,
+              "failure": null,
+              "failure_at": null,
+              "freshness": "last_read",
+              "observed_at": null,
+              "organization_kind": null,
+              "organization_name": null,
+              "plan_display": null,
+              "quota_association": null,
+              "source": "claude_auth_status",
+              "state": "unknown",
+              "unknown_reason": "never_probed"
+            },
+            "observed_at": "2026-08-18T14:28:00Z",
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": "claude_statusline",
+            "stale": false,
+            "tightest_window_key": "five_hour",
+            "windows": [
+              {
+                "key": "five_hour",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-18T17:50:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": "claude_statusline",
+                "used_percent": 22,
+                "window_minutes": 300,
+                "window_minutes_reason": null
+              },
+              {
+                "key": "seven_day",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-24T19:30:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": "claude_statusline",
+                "used_percent": 18,
+                "window_minutes": 10080,
+                "window_minutes_reason": null
+              }
+            ]
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "antigravity",
+            "failure": null,
+            "failure_detail": null,
+            "identity": null,
+            "observed_at": "2026-08-18T14:28:00Z",
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": "antigravity_statusline",
+            "stale": false,
+            "tightest_window_key": "agy:one",
+            "windows": [
+              {
+                "key": "agy:one",
+                "label": "Quota window",
+                "observed_at": "2026-08-18T14:28:00Z",
+                "pool_key": null,
+                "precision_pp": null,
+                "remaining_amount": null,
+                "resets_at": null,
+                "resets_at_reason": "not_reported",
+                "shared": false,
+                "source": "antigravity_statusline",
+                "used_percent": 50,
+                "window_minutes": null,
+                "window_minutes_reason": "not_reported"
+              },
+              {
+                "key": "agy:two",
+                "label": "Quota window",
+                "observed_at": "2026-08-18T14:28:00Z",
+                "pool_key": null,
+                "precision_pp": null,
+                "remaining_amount": 10,
+                "resets_at": null,
+                "resets_at_reason": "not_reported",
+                "shared": false,
+                "source": "antigravity_statusline",
+                "used_percent": null,
+                "window_minutes": null,
+                "window_minutes_reason": "not_reported"
+              }
+            ]
+          }
+        ],
+        "projection": {
+          "boot": "run",
+          "core_epoch": "run",
+          "mono": "run",
+          "revision": "run"
+        },
+        "reading": true,
+        "selected_clients": [
+          "codex",
+          "claude",
+          "antigravity"
+        ]
+      },
+      "partial": false,
+      "schema_version": 1,
+      "warnings": []
+    },
+    "text": "Codex, plan prolite, observed 2026-08-18 14:28:00 UTC\n  5-hour window                      79%  resets 2026-08-18 17:00:00 UTC  tightest  (observed 2026-08-18 14:28:00 UTC)\n  7-day window                        0%  resets 2026-08-24 17:00:00 UTC  (observed 2026-08-18 14:28:00 UTC)\n\nClaude, plan not reported, via claude_statusline, observed 2026-08-18 14:28:00 UTC\n  account attribution cannot be confirmed\n  5-hour window                      22%  resets 2026-08-18 17:50:00 UTC  tightest  (observed 2026-08-18 14:28:00 UTC)  (via claude_statusline)\n  7-day window                       18%  resets 2026-08-24 19:30:00 UTC  (observed 2026-08-18 14:28:00 UTC)  (via claude_statusline)\n\nAntigravity, plan not reported, via Antigravity status line, observed 2026-08-18 14:28:00 UTC\n  account attribution cannot be confirmed\n  Quota window                       50%  reset time not reported  tightest  (observed 2026-08-18 14:28:00 UTC)  (via Antigravity status line)\n  Quota window                         —  reset time not reported  (observed 2026-08-18 14:28:00 UTC)  (via Antigravity status line)\n"
+  },
+  "withdrawn": {
+    "json": {
+      "command": "quota",
+      "data": {
+        "available": true,
+        "clients": [
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": true,
+            "client": "codex",
+            "failure": null,
+            "failure_detail": null,
+            "identity": {
+              "attempted_at": "2026-08-18T14:28:00Z",
+              "current_until": "2026-08-18T14:38:00Z",
+              "email_masked": "a***e@example.test",
+              "failure": null,
+              "failure_at": null,
+              "freshness": "current",
+              "observed_at": "2026-08-18T14:28:00Z",
+              "organization_kind": "workspace",
+              "organization_name": "Test workspace",
+              "plan_display": {
+                "basis": "mapping",
+                "name": "ChatGPT Pro 100",
+                "raw": [
+                  {
+                    "field": "planType",
+                    "value": "prolite"
+                  }
+                ],
+                "reason": null,
+                "short_name": "Pro 100",
+                "source": "codex_account_read",
+                "state": "known"
+              },
+              "quota_association": "confirmed",
+              "source": "codex_account_read",
+              "state": "identified",
+              "unknown_reason": null
+            },
+            "observed_at": "2026-08-18T14:28:00Z",
+            "observed_reset_at": null,
+            "plan": "prolite",
+            "plan_display": {
+              "basis": "mapping",
+              "name": "ChatGPT Pro 100",
+              "raw": [
+                {
+                  "field": "planType",
+                  "value": "prolite"
+                }
+              ],
+              "reason": null,
+              "short_name": "Pro 100",
+              "source": "codex_rate_limits",
+              "state": "known"
+            },
+            "plan_reason": null,
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": null,
+            "stale": false,
+            "tightest_window_key": "codex",
+            "windows": [
+              {
+                "key": "codex",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-18T17:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": null,
+                "used_percent": 79,
+                "window_minutes": 300,
+                "window_minutes_reason": null
+              },
+              {
+                "key": "codex_secondary",
+                "label": null,
+                "observed_at": "2026-08-18T14:28:00Z",
+                "resets_at": "2026-08-24T17:00:00Z",
+                "resets_at_reason": null,
+                "shared": true,
+                "source": null,
+                "used_percent": 0,
+                "window_minutes": 10080,
+                "window_minutes_reason": null
+              }
+            ]
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "claude",
+            "failure": null,
+            "failure_detail": null,
+            "identity": {
+              "attempted_at": null,
+              "current_until": null,
+              "email_masked": null,
+              "failure": null,
+              "failure_at": null,
+              "freshness": "last_read",
+              "observed_at": null,
+              "organization_kind": null,
+              "organization_name": null,
+              "plan_display": null,
+              "quota_association": null,
+              "source": "claude_auth_status",
+              "state": "unknown",
+              "unknown_reason": "never_probed"
+            },
+            "observed_at": null,
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": {
+              "invalidated_at": "2026-08-18T14:29:30Z",
+              "reason": "context_changed"
+            },
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": null,
+            "stale": false,
+            "tightest_window_key": null,
+            "windows": []
+          },
+          {
+            "applicable": true,
+            "applicable_reason": null,
+            "attribution_confirmed": false,
+            "client": "antigravity",
+            "failure": null,
+            "failure_detail": null,
+            "identity": null,
+            "observed_at": "2026-08-18T14:28:00Z",
+            "observed_reset_at": null,
+            "plan": null,
+            "plan_display": null,
+            "plan_reason": "not_reported",
+            "quota_context": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "source": "antigravity_statusline",
+            "stale": false,
+            "tightest_window_key": "agy:one",
+            "windows": [
+              {
+                "key": "agy:one",
+                "label": "Quota window",
+                "observed_at": "2026-08-18T14:28:00Z",
+                "pool_key": null,
+                "precision_pp": null,
+                "remaining_amount": null,
+                "resets_at": null,
+                "resets_at_reason": "not_reported",
+                "shared": false,
+                "source": "antigravity_statusline",
+                "used_percent": 50,
+                "window_minutes": null,
+                "window_minutes_reason": "not_reported"
+              },
+              {
+                "key": "agy:two",
+                "label": "Quota window",
+                "observed_at": "2026-08-18T14:28:00Z",
+                "pool_key": null,
+                "precision_pp": null,
+                "remaining_amount": 10,
+                "resets_at": null,
+                "resets_at_reason": "not_reported",
+                "shared": false,
+                "source": "antigravity_statusline",
+                "used_percent": null,
+                "window_minutes": null,
+                "window_minutes_reason": "not_reported"
+              }
+            ]
+          }
+        ],
+        "projection": {
+          "boot": "run",
+          "core_epoch": "run",
+          "mono": "run",
+          "revision": "run"
+        },
+        "reading": true,
+        "selected_clients": [
+          "codex",
+          "claude",
+          "antigravity"
+        ]
+      },
+      "partial": false,
+      "schema_version": 1,
+      "warnings": []
+    },
+    "text": "Codex, plan prolite, observed 2026-08-18 14:28:00 UTC\n  5-hour window                      79%  resets 2026-08-18 17:00:00 UTC  tightest  (observed 2026-08-18 14:28:00 UTC)\n  7-day window                        0%  resets 2026-08-24 17:00:00 UTC  (observed 2026-08-18 14:28:00 UTC)\n\nClaude, plan not reported\n  account attribution cannot be confirmed\n\nAntigravity, plan not reported, via Antigravity status line, observed 2026-08-18 14:28:00 UTC\n  account attribution cannot be confirmed\n  Quota window                       50%  reset time not reported  tightest  (observed 2026-08-18 14:28:00 UTC)  (via Antigravity status line)\n  Quota window                         —  reset time not reported  (observed 2026-08-18 14:28:00 UTC)  (via Antigravity status line)\n"
+  }
+}

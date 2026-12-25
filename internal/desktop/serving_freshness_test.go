@@ -212,7 +212,7 @@ func TestServingPriceFreshnessReprojectsCommittedUpdatesAndFallsBack(t *testing.
 			}
 			if got.Header.PublicationID != published.Header.PublicationID || got.Header.Freshness != "stale" ||
 				!reflect.DeepEqual(got.Payload.Data.Usage, published.Payload.Data.Usage) ||
-				!reflect.DeepEqual(got.Payload.Data.Pricing, published.Payload.Data.Pricing) || !got.Payload.Data.Subscription.Available {
+				!reflect.DeepEqual(got.Payload.Data.Pricing, published.Payload.Data.Pricing) || !delivered(t, got.Payload.Data.Subscription).Available {
 				t.Fatalf("read did not retain published price and usage with a live Subscription: %+v", got.Header)
 			}
 			health := got.Payload.Data.Health

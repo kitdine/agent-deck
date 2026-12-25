@@ -110,11 +110,25 @@ func TestStoredOnlyCoverageReadFailureIsNotSuccessfulPartialData(t *testing.T) {
 }
 
 func TestDesktopBootstrapUsesSeparateVersionedStream(t *testing.T) {
+	t.Run("without a request id", func(t *testing.T) { testDesktopBootstrapStream(t, nil) })
+	t.Run("with a request id", func(t *testing.T) {
+		requestID := "bootstrap-request"
+		testDesktopBootstrapStream(t, &requestID)
+	})
+}
+
+// testDesktopBootstrapStream runs one bootstrap. Every publication's quota
+// section must answer requestID, or carry null when none was given.
+func testDesktopBootstrapStream(t *testing.T, requestID *string) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	root := filepath.Join(home, ".agentdeck")
 	var stdout, stderr bytes.Buffer
-	status := execute([]string{"--state-dir", root, "--format", "ndjson", "desktop", "bootstrap"}, bytes.NewReader(nil), &stdout, &stderr)
+	arguments := []string{"--state-dir", root, "--format", "ndjson", "desktop", "bootstrap"}
+	if requestID != nil {
+		arguments = append(arguments, "--request-id", *requestID)
+	}
+	status := execute(arguments, bytes.NewReader(nil), &stdout, &stderr)
 	if status != 0 {
 		t.Fatalf("bootstrap failed: %d %s", status, stderr.String())
 	}
@@ -156,11 +170,25 @@ func TestDesktopBootstrapUsesSeparateVersionedStream(t *testing.T) {
 				Header struct {
 					PublicationID string `json:"publication_id"`
 				} `json:"header"`
+				Payload struct {
+					Data struct {
+						Subscription struct {
+							Presentation struct {
+								FormatVersion int     `json:"format_version"`
+								RequestID     *string `json:"request_id"`
+							} `json:"presentation"`
+						} `json:"subscription"`
+					} `json:"data"`
+				} `json:"payload"`
 			}
 			if err := json.Unmarshal(event.Data, &value); err != nil {
 				t.Fatal(err)
 			}
 			lastPublication = value.Header.PublicationID
+			presentation := value.Payload.Data.Subscription.Presentation
+			if presentation.FormatVersion == 0 || !reflect.DeepEqual(presentation.RequestID, requestID) {
+				t.Fatalf("publication %s quota presentation = %+v, want request %v", lastPublication, presentation, requestID)
+			}
 		case "session_scope_batch":
 			if err := json.Unmarshal(event.Data, &batch); err != nil {
 				t.Fatal(err)

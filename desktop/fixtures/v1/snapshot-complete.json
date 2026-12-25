@@ -8009,112 +8009,181 @@
       ]
     },
     "subscription": {
-      "projection": {
-        "core_epoch": 1,
-        "revision": 14,
-        "boot": "fixture-boot",
-        "mono": 1
-      },
-      "available": true,
+      "projection": null,
+      "available": false,
       "reading": true,
-      "selected_clients": [
-        "codex",
-        "claude"
-      ],
-      "clients": [
-        {
-          "plan_display": null,
-          "identity": null,
-          "failure_detail": null,
-          "quota_context": null,
-          "client": "codex",
-          "applicable": true,
-          "applicable_reason": null,
-          "source": "codex_app_server",
-          "observed_at": "2026-08-13T09:58:00Z",
-          "stale": false,
-          "attribution_confirmed": false,
-          "plan": null,
-          "plan_reason": "not_reported",
-          "windows": [
-            {
-              "key": "codex",
-              "label": null,
-              "window_minutes": 10080,
-              "window_minutes_reason": null,
-              "used_percent": 79,
-              "resets_at": "2026-08-18T13:00:00Z",
-              "resets_at_reason": null,
-              "observed_at": "2026-08-13T09:58:00Z",
-              "shared": true,
-              "source": "codex_app_server"
-            },
-            {
-              "key": "codex_bengalfox",
-              "label": "GPT-5.3-Codex-Spark",
-              "window_minutes": 300,
-              "window_minutes_reason": null,
-              "used_percent": 12,
-              "resets_at": "2026-08-13T12:40:00Z",
-              "resets_at_reason": null,
-              "observed_at": "2026-08-13T09:58:00Z",
-              "shared": false,
-              "source": "codex_app_server"
-            }
-          ],
-          "tightest_window_key": "codex",
-          "reset_allowance": null,
-          "reset_allowance_reason": "not_reported",
-          "observed_reset_at": null,
-          "failure": null
+      "clients": [],
+      "presentation": {
+        "format_version": 1,
+        "root": "1:1",
+        "request_id": null,
+        "transaction": {
+          "core_epoch": 1,
+          "revision": 14,
+          "boot": "fixture-boot",
+          "mono": 1
         },
-        {
-          "plan_display": null,
-          "identity": null,
-          "failure_detail": null,
-          "quota_context": null,
-          "client": "claude",
-          "applicable": true,
-          "applicable_reason": null,
-          "source": "claude_statusline",
-          "observed_at": "2026-08-13T09:58:00Z",
-          "stale": false,
-          "attribution_confirmed": false,
-          "plan": null,
-          "plan_reason": "not_reported",
-          "windows": [
-            {
-              "key": "five_hour",
-              "label": null,
-              "window_minutes": 300,
-              "window_minutes_reason": null,
-              "used_percent": 22,
-              "resets_at": "2026-08-13T13:20:00Z",
-              "resets_at_reason": null,
-              "observed_at": "2026-08-13T09:58:00Z",
-              "shared": true,
-              "source": "claude_statusline"
+        "projection": {
+          "core_epoch": 1,
+          "revision": 14,
+          "boot": "fixture-boot",
+          "mono": 1
+        },
+        "available": true,
+        "reading": true,
+        "selected_clients": [
+          "codex",
+          "claude"
+        ],
+        "clients": [
+          {
+            "delivery": {
+              "kind": "snapshot",
+              "reason": null,
+              "permanent": false,
+              "generation": 0,
+              "sequence": 0,
+              "rejected_through": null,
+              "comparison": null,
+              "failure_at": null,
+              "partial": false
             },
-            {
-              "key": "seven_day",
-              "label": null,
-              "window_minutes": 10080,
-              "window_minutes_reason": null,
-              "used_percent": 3,
-              "resets_at": "2026-08-19T15:00:00Z",
-              "resets_at_reason": null,
-              "observed_at": "2026-08-13T09:58:00Z",
-              "shared": true,
-              "source": "claude_statusline"
-            }
-          ],
-          "tightest_window_key": "five_hour",
-          "reset_allowance": null,
-          "reset_allowance_reason": "not_reported",
-          "observed_reset_at": null,
-          "failure": null
-        }
-      ]
+            "plan_display": null,
+            "identity": null,
+            "failure_detail": null,
+            "quota_context": null,
+            "client": "codex",
+            "applicable": true,
+            "applicable_reason": null,
+            "source": "codex_app_server",
+            "observed_at": "2026-08-13T09:58:00Z",
+            "stale": false,
+            "attribution_confirmed": false,
+            "plan": null,
+            "plan_reason": "not_reported",
+            "windows": [
+              {
+                "key": "codex",
+                "label": null,
+                "window_minutes": 10080,
+                "window_minutes_reason": null,
+                "used_percent": 79,
+                "resets_at": "2026-08-18T13:00:00Z",
+                "resets_at_reason": null,
+                "observed_at": "2026-08-13T09:58:00Z",
+                "shared": true,
+                "source": "codex_app_server",
+                "display": {
+                  "attributed": false,
+                  "last_reading": false,
+                  "expired": false,
+                  "previous_period": false,
+                  "expected_update_at": null,
+                  "effective_interval_seconds": null
+                }
+              },
+              {
+                "key": "codex_bengalfox",
+                "label": "GPT-5.3-Codex-Spark",
+                "window_minutes": 300,
+                "window_minutes_reason": null,
+                "used_percent": 12,
+                "resets_at": "2026-08-13T12:40:00Z",
+                "resets_at_reason": null,
+                "observed_at": "2026-08-13T09:58:00Z",
+                "shared": false,
+                "source": "codex_app_server",
+                "display": {
+                  "attributed": false,
+                  "last_reading": false,
+                  "expired": false,
+                  "previous_period": false,
+                  "expected_update_at": null,
+                  "effective_interval_seconds": null
+                }
+              }
+            ],
+            "tightest_window_key": "codex",
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "observed_reset_at": null,
+            "failure": null
+          },
+          {
+            "delivery": {
+              "kind": "snapshot",
+              "reason": null,
+              "permanent": false,
+              "generation": 0,
+              "sequence": 0,
+              "rejected_through": null,
+              "comparison": "incomparable",
+              "failure_at": null,
+              "partial": false
+            },
+            "plan_display": null,
+            "identity": null,
+            "failure_detail": null,
+            "quota_context": null,
+            "client": "claude",
+            "applicable": true,
+            "applicable_reason": null,
+            "source": "claude_statusline",
+            "observed_at": "2026-08-13T09:58:00Z",
+            "stale": false,
+            "attribution_confirmed": false,
+            "plan": null,
+            "plan_reason": "not_reported",
+            "windows": [
+              {
+                "key": "five_hour",
+                "label": null,
+                "window_minutes": 300,
+                "window_minutes_reason": null,
+                "used_percent": 22,
+                "resets_at": "2026-08-13T13:20:00Z",
+                "resets_at_reason": null,
+                "observed_at": "2026-08-13T09:58:00Z",
+                "shared": true,
+                "source": "claude_statusline",
+                "display": {
+                  "attributed": false,
+                  "last_reading": false,
+                  "expired": false,
+                  "previous_period": false,
+                  "expected_update_at": null,
+                  "effective_interval_seconds": null
+                }
+              },
+              {
+                "key": "seven_day",
+                "label": null,
+                "window_minutes": 10080,
+                "window_minutes_reason": null,
+                "used_percent": 3,
+                "resets_at": "2026-08-19T15:00:00Z",
+                "resets_at_reason": null,
+                "observed_at": "2026-08-13T09:58:00Z",
+                "shared": true,
+                "source": "claude_statusline",
+                "display": {
+                  "attributed": false,
+                  "last_reading": false,
+                  "expired": false,
+                  "previous_period": false,
+                  "expected_update_at": null,
+                  "effective_interval_seconds": null
+                }
+              }
+            ],
+            "tightest_window_key": "five_hour",
+            "reset_allowance": null,
+            "reset_allowance_reason": "not_reported",
+            "observed_reset_at": null,
+            "failure": null
+          }
+        ]
+      }
     },
     "session_scope_view": {
       "available": true,

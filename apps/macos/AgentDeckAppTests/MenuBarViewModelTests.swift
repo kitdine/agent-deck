@@ -36,7 +36,8 @@ private struct MenuBarRoundProcess: EmbeddedHelperProcess {
 
 	func runLines(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration,
 		maximumLineBytes: Int, maximumLines: Int) async throws -> HelperProcessLinesOutput {
-		guard arguments == ["--format", "ndjson", "desktop", "bootstrap"] else { throw HelperExecutionError.launchFailed }
+		guard arguments.prefix(4) == ["--format", "ndjson", "desktop", "bootstrap"], arguments.dropFirst(4).first == "--request-id",
+			arguments.count == 6 else { throw HelperExecutionError.launchFailed }
 		for await reply in replies { return reply }
 		throw HelperExecutionError.launchFailed
 	}

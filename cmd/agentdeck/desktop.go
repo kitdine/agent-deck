@@ -66,6 +66,7 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 	wireVersion := desktop.WireVersion
 	recentLimit := desktop.DefaultRecentLimit
 	stream := false
+	var requestID string
 	snapshot := &cobra.Command{
 		Use:     "snapshot",
 		Short:   "Read one privacy-bounded desktop snapshot",
@@ -75,6 +76,9 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if opts.format != "json" {
 				return &inputError{err: errors.New("desktop snapshot requires --format json")}
+			}
+			if cmd.Flags().Changed("request-id") && !desktop.ValidRequestID(requestID) {
+				return &inputError{err: errors.New("desktop snapshot: --request-id must be 1 to 128 printable ASCII characters without spaces")}
 			}
 			stateRoot, err := opts.stateRoot()
 			if err != nil {
@@ -101,13 +105,13 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 				if stream {
 					return &inputError{err: errors.New("serving snapshot does not use the v1 chunk stream")}
 				}
-				prepared, err := service.ReadOrBootstrapServingSnapshot(cmd.Context(), desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: recentLimit})
+				prepared, err := service.ReadOrBootstrapServingSnapshot(cmd.Context(), desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: recentLimit, RequestID: requestID})
 				if err != nil {
 					return err
 				}
 				return writeEnvelope(opts.stdout, opts.format, "desktop.serving", prepared, prepared.Payload.Partial, prepared.Payload.Warnings)
 			}
-			result, err := service.Build(cmd.Context(), desktop.Request{WireVersion: wireVersion, RecentLimit: recentLimit})
+			result, err := service.Build(cmd.Context(), desktop.Request{WireVersion: wireVersion, RecentLimit: recentLimit, RequestID: requestID})
 			if err != nil {
 				return err
 			}
@@ -123,6 +127,9 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 	snapshot.Flags().IntVar(&wireVersion, "wire-version", desktop.WireVersion, "Desktop wire-contract version")
 	snapshot.Flags().IntVar(&recentLimit, "recent-limit", desktop.DefaultRecentLimit, "Recent sessions to include (1-20)")
 	snapshot.Flags().BoolVar(&stream, "stream", false, "Stream the snapshot as bounded, integrity-checked JSON chunks")
+	// The App's correlation of one delivery's quota section; not a user option.
+	snapshot.Flags().StringVar(&requestID, "request-id", "", "An opaque id returned unchanged with the quota section")
+	_ = snapshot.Flags().MarkHidden("request-id")
 	refreshIndexes := &cobra.Command{
 		Use:   "refresh-indexes",
 		Short: "Incrementally refresh usage and session indexes in parallel",
@@ -149,7 +156,7 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 			return writeEnvelope(opts.stdout, opts.format, "desktop.refresh-indexes", result, partial, warnings)
 		},
 	}
-	command.AddCommand(snapshot, refreshIndexes, newDesktopSessionScopeCommand(opts), newDesktopBootstrapCommand(opts), newDesktopQuotaRefreshCommand(opts), newDesktopQuotaSettingsCommand(opts), newDesktopQuotaStatusLineCommand(opts), newDesktopQuotaAlertsCommand(opts), newDesktopStateLocationCommand(opts))
+	command.AddCommand(snapshot, refreshIndexes, newDesktopSessionScopeCommand(opts), newDesktopBootstrapCommand(opts), newDesktopQuotaRefreshCommand(opts), newDesktopQuotaSnapshotCommand(opts), newDesktopQuotaSettingsCommand(opts), newDesktopQuotaStatusLineCommand(opts), newDesktopQuotaAlertsCommand(opts), newDesktopStateLocationCommand(opts))
 	return command
 }
 
@@ -245,9 +252,13 @@ type desktopBootstrapSessionScopeBatch struct {
 }
 
 func newDesktopBootstrapCommand(opts *commandOptions) *cobra.Command {
-	return &cobra.Command{Use: "bootstrap", Short: "Run an App-owned finite bootstrap and stream publications", Hidden: true, Annotations: map[string]string{internalRuntimeSurfaceOnlyAnnotation: "true"}, Args: exactArgs(0), RunE: func(cmd *cobra.Command, _ []string) error {
+	var requestID string
+	command := &cobra.Command{Use: "bootstrap", Short: "Run an App-owned finite bootstrap and stream publications", Hidden: true, Annotations: map[string]string{internalRuntimeSurfaceOnlyAnnotation: "true"}, Args: exactArgs(0), RunE: func(cmd *cobra.Command, _ []string) error {
 		if opts.format != "ndjson" {
 			return &inputError{err: errors.New("desktop bootstrap requires --format ndjson")}
+		}
+		if cmd.Flags().Changed("request-id") && !desktop.ValidRequestID(requestID) {
+			return &inputError{err: errors.New("desktop bootstrap: --request-id must be 1 to 128 printable ASCII characters without spaces")}
 		}
 		root, err := opts.stateRoot()
 		if err != nil {
@@ -282,6 +293,12 @@ func newDesktopBootstrapCommand(opts *commandOptions) *cobra.Command {
 		client := scanruntime.Client{StateRoot: root, Home: home, Executable: scanRuntimeExecutable(), ForceLocal: scanRuntimeForceLocal(), Now: desktopNow, AppOwned: true,
 			Background: restoreErr == nil, OnPublication: func(value desktop.ServingSnapshot) {
 				lastPublication = value.Header.PublicationID
+				if requestID != "" {
+					// A runtime publication is shared and answers no request. This
+					// delivery reads the quota section again under its own id.
+					// A refused root is reported by the next emit's ownership check.
+					value.Payload.Data.Subscription, _ = (desktop.Service{StateRoot: root, Home: home, Now: desktopNow}).ServingSubscription(ctx, value.Header.Generation.CoreEpoch, requestID)
+				}
 				emit("publication", value)
 			}}
 		result, err := client.RequestWithProgress(ctx, scanruntime.ScopeBoth, func(value scanruntime.Progress) { emit("progress", value) })
@@ -304,6 +321,8 @@ func newDesktopBootstrapCommand(opts *commandOptions) *cobra.Command {
 		}
 		return outputErr
 	}}
+	command.Flags().StringVar(&requestID, "request-id", "", "An opaque id returned unchanged with each publication's quota section")
+	return command
 }
 
 func refreshDesktopIndexes(ctx context.Context, stateRoot, home string) (desktopIndexRefreshResult, bool, []string, error) {

@@ -1958,7 +1958,7 @@ private func newerQuota(than envelope: DesktopWireEnvelopeV1, available: Bool) t
 func servingCoordinatorFixture(id: String, full: Bool, generationChanges: [String: Any] = [:],
 	day: String = "2026-08-13", nextDay: String = "2026-08-14", sessionTotal: Int? = nil,
 	time: String = "10:00:00", freshness: String = "stale") throws -> DesktopServingSnapshotV2 {
-	var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? [String: Any])
+	var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: producerFixtureData("snapshot-complete.json")) as? [String: Any])
 	let generatedAt = "\(day)T\(time)Z"
 	payload["generated_at"] = generatedAt
 	var payloadData = try XCTUnwrap(payload["data"] as? [String: Any])
@@ -1977,9 +1977,11 @@ func servingCoordinatorFixture(id: String, full: Bool, generationChanges: [Strin
 	var generation: [String: Any] = ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2, "core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4]
 	generation.merge(generationChanges) { _, new in new }
 	// A valid serving fixture carries the generation of its actual header.
-	if var data = payload["data"] as? [String: Any], var sub = data["subscription"] as? [String: Any], var p = sub["projection"] as? [String: Any] {
+	if var data = payload["data"] as? [String: Any], var sub = data["subscription"] as? [String: Any],
+		var presentation = sub["presentation"] as? [String: Any], var p = presentation["projection"] as? [String: Any] {
 		p["core_epoch"] = generation["core_epoch"]
-		sub["projection"] = p; data["subscription"] = sub; payload["data"] = data
+		presentation["projection"] = p
+		sub["presentation"] = presentation; data["subscription"] = sub; payload["data"] = data
 	}
 	let body: [String: Any] = ["payload": payload, "header": [
 		"format_version": 1, "wire_version": 2, "publication_id": id, "projection_version": 1,
@@ -2831,10 +2833,12 @@ private final class HeldBootstrapProcess: EmbeddedHelperProcess, @unchecked Send
 	}
 
 	func runLines(
-		executableURL _: URL, arguments _: [String], environment _: [String: String], timeout _: Duration,
+		executableURL _: URL, arguments: [String], environment _: [String: String], timeout _: Duration,
 		maximumLineBytes _: Int, maximumLines _: Int, onLine: @escaping @Sendable (Data) -> Void
 	) async throws -> HelperProcessLinesOutput {
 		countStart()
+		// Like the real helper, it answers the call's `--request-id`.
+		let onLine: @Sendable (Data) -> Void = { line in onLine(answeringRequest(HelperProcessOutput(exitStatus: 0, stdout: line), arguments).stdout) }
 		head.forEach(onLine)
 		await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
 			lock.lock()
@@ -2977,7 +2981,13 @@ actor UsageRoundProcess: EmbeddedHelperProcess {
 	private var callsBeforePause: Int?
 	private var gate: CheckedContinuation<Void, Never>?
 
-	init(_ outputs: [TestHelperBehavior]) { self.outputs = outputs }
+	/// Like the real helper, it answers each call's `--request-id`.
+	private let echoes: Bool
+
+	init(_ outputs: [TestHelperBehavior], echoes: Bool = true) {
+		self.outputs = outputs
+		self.echoes = echoes
+	}
 
 	func holdNext(after calls: Int = 0) { callsBeforePause = calls }
 	func waitForHold() async {
@@ -3004,7 +3014,7 @@ actor UsageRoundProcess: EmbeddedHelperProcess {
 		}
 		guard !outputs.isEmpty else { throw HelperExecutionError.launchFailed }
 		switch outputs.removeFirst() {
-		case let .output(value): return value
+		case let .output(value): return echoes ? answeringRequest(value, arguments) : value
 		case let .helperError(error): throw error
 		case .cancellation: throw CancellationError()
 		}
@@ -3287,7 +3297,7 @@ extension DesktopRefreshCoordinatorTests {
 			if case .ready = coordinator.state {} else { XCTFail("unchanged success path: " + name) }
 			let calls = await process.calls
 			XCTAssertEqual(calls.count, scan ? 2 : 1)
-			XCTAssertEqual(calls.first, ["--format", "ndjson"] + name.components(separatedBy: "."))
+			XCTAssertEqual(calls.first.map { Array($0.prefix { $0 != "--request-id" }) }, ["--format", "ndjson"] + name.components(separatedBy: "."))
 		}
 	}
 }

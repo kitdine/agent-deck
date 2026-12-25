@@ -21,14 +21,21 @@ type SubscriptionSnapshot struct {
 	Reading         bool                    `json:"reading"`
 	SelectedClients *[]quota.Client         `json:"selected_clients,omitempty"`
 	Clients         []SubscriptionClient    `json:"clients"`
+	// Presentation is set only on a desktop delivery, never by the public
+	// quota command. See DesktopSubscription.
+	Presentation *SubscriptionPresentation `json:"presentation,omitempty"`
+
+	transaction *SubscriptionTransaction
 }
 
 // SubscriptionClient follows the prototype's quota fixture: an absent field is
 // null with a *_reason from C6's closed set. It carries no account identifier
 // and no billing balance (C11).
 type SubscriptionClient struct {
-	// Internal only until the desktop transport maps the per-window facts.
+	// Presentation stays in the process; a delivery carries Delivery and each
+	// window's Display instead.
 	Presentation         *quota.RetentionProjection  `json:"-"`
+	Delivery             *SubscriptionDelivery       `json:"delivery,omitempty"`
 	PlanDisplay          *SubscriptionPlan           `json:"plan_display"`
 	Identity             *SubscriptionIdentity       `json:"identity"`
 	FailureDetail        *string                     `json:"failure_detail"`
@@ -86,7 +93,8 @@ type SubscriptionWindow struct {
 	// newestWindowSource's single client-level Source would otherwise
 	// mislabel it as coming from whichever route reported most recently
 	// (Codex PR #5 sixth review, P2).
-	Source      *string `json:"source"`
+	Source      *string                    `json:"source"`
+	Display     *SubscriptionWindowDisplay `json:"display,omitempty"`
 	antigravity bool
 }
 
@@ -137,12 +145,12 @@ func ReadingOffSubscription() SubscriptionSnapshot {
 	return SubscriptionSnapshot{Available: true, Reading: false, Clients: clients, SelectedClients: &selected}
 }
 
-func (s Service) loadSubscription(ctx context.Context, core *store.Store, _ time.Time, result *Result) {
-	subscription, err := s.BuildSubscription(ctx, core, time.Time{})
+// core is nil when it could not be opened under a root that may still be the
+// verified one.
+func (s Service) loadSubscription(ctx context.Context, root *quota.ReadRoot, core *store.Store, requestID string, result *Result) {
+	subscription, err := s.DesktopSubscription(ctx, root, core, requestID)
 	if err != nil {
-		result.Snapshot.Subscription = unavailableSubscription()
 		result.warn("subscription_unavailable")
-		return
 	}
 	result.Snapshot.Subscription = subscription
 }
@@ -191,17 +199,21 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 			now = s.Now()
 		}
 	}
+	transaction := &SubscriptionTransaction{CoreEpoch: version.CoreEpoch, Revision: version.Revision}
+	unread := unavailableSubscription()
+	unread.transaction = transaction
 	if version.Schema < quota.MinSchemaVersion {
 		return ReadingOffSubscription(), nil
 	}
 	var projection *SubscriptionProjection
 	if stamp != nil {
+		transaction.Boot, transaction.Mono = &stamp.Boot, &stamp.Mono
 		projection = &SubscriptionProjection{version.CoreEpoch, version.Revision, stamp.Boot, stamp.Mono}
 	}
 	inputs := subscriptionInputs{tx}
 	settings, err := quota.LoadSettings(ctx, inputs)
 	if err != nil {
-		return unavailableSubscription(), err
+		return unread, err
 	}
 	project := func(entry *SubscriptionClient, client quota.Client, unknown bool) error {
 		if !desktop || !settings.ProbeEnabled || version.Schema < 36 {
@@ -253,13 +265,13 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 		if client == quota.ClientAntigravity {
 			entry, transient, err := s.subscriptionAntigravity(ctx, reader, tx, settings, now)
 			if err != nil {
-				return unavailableSubscription(), err
+				return unread, err
 			}
 			if transient {
 				projection = nil
 			}
 			if err := project(&entry, client, reasonIsDesktop(entry.ApplicableReason, quota.ReasonRouteUnknown)); err != nil {
-				return unavailableSubscription(), err
+				return unread, err
 			}
 			clients = append(clients, entry)
 			continue
@@ -269,7 +281,7 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 		if unknown {
 			allowed, reason = true, ""
 		} else if err != nil {
-			return unavailableSubscription(), err
+			return unread, err
 		}
 		var local claudeLocalReader
 		if client == quota.ClientClaude {
@@ -277,15 +289,15 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 		}
 		entry, err := subscriptionClient(ctx, reader, tx, client, allowed, reason, settings.ProbeInterval, now, local)
 		if err != nil {
-			return unavailableSubscription(), err
+			return unread, err
 		}
 		if err := project(&entry, client, unknown); err != nil {
-			return unavailableSubscription(), err
+			return unread, err
 		}
 		clients = append(clients, entry)
 	}
 	selected := append([]quota.Client{}, settings.ProbeClients...)
-	return SubscriptionSnapshot{Available: true, Reading: settings.ProbeEnabled, Clients: clients, Projection: projection, SelectedClients: &selected}, nil
+	return SubscriptionSnapshot{Available: true, Reading: settings.ProbeEnabled, Clients: clients, Projection: projection, SelectedClients: &selected, transaction: transaction}, nil
 }
 
 func reasonIsDesktop(reason *string, want quota.Reason) bool {

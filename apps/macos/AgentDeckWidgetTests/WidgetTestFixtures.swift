@@ -254,6 +254,8 @@ func identityWidgetFixture(_ edit: (inout [[String: Any]]) -> Void = { _ in }) t
 	var sub = try XCTUnwrap(root["subscription"] as? [String: Any])
 	var clients = try XCTUnwrap(sub["clients"] as? [[String: Any]])
 	for i in clients.indices {
+		// The raw plan an older helper sends without `plan_display`.
+		if clients[i]["client"] as? String == "codex" { clients[i]["plan"] = "prolite" }
 		clients[i]["identity"] = [
 			"state": "identified", "freshness": "current", "current_until": "2026-08-13T10:00:30Z",
 			"email_masked": "a***e@\(String(repeating: "long.", count: 20))example.test",

@@ -568,6 +568,17 @@ type WindowPresentation struct {
 // separately from both the default and all positive cycle numbers.
 const rejectedLegacyZero CycleSeq = -1
 
+// AccountComparison is the outcome of comparing the account a client reports
+// now with the committed baseline during one read. It is empty when the read
+// compared nothing.
+type AccountComparison string
+
+const (
+	AccountSame         AccountComparison = "same"
+	AccountDifferent    AccountComparison = "different"
+	AccountIncomparable AccountComparison = "incomparable"
+)
+
 type RetentionProjection struct {
 	HasRejection                                  bool
 	Windows                                       []WindowPresentation
@@ -575,7 +586,10 @@ type RetentionProjection struct {
 	Confirmed, Partial, Failed, Withdrawn, Paused bool
 	FailureAt                                     time.Time
 	Generation                                    Generation
-	RejectedThrough                               CycleSeq
+	Sequence, RejectedThrough                     CycleSeq
+	Comparison                                    AccountComparison
+	// Invalidation is why Withdrawn is set.
+	Invalidation ContextInvalidation
 }
 
 func presentationTime(now, receipt ObservationClock) time.Time {
@@ -663,7 +677,7 @@ func (r *SnapshotReader) DesktopRetention(ctx context.Context, root string, c Cl
 	if c == ClientAntigravity {
 		state = u.Antigravity
 	}
-	out.Generation = state.Generation
+	out.Generation, out.Sequence = state.Generation, u.Seq
 	modern := r.version.Schema >= store.QuotaRetentionSchemaVersion
 	var proof retentionProof
 	var digest string
@@ -692,7 +706,7 @@ func (r *SnapshotReader) DesktopRetention(ctx context.Context, root string, c Cl
 				return out, err
 			}
 			if ok && id.SuccessState == IdentitySignedOut {
-				out.Withdrawn = true
+				out.Withdrawn, out.Invalidation = true, InvalidatedSignedOut
 				return out, nil
 			}
 			if ok && id.SuccessState == IdentityNonSubscription && out.KeyState != KeyReplaced {
@@ -710,7 +724,10 @@ func (r *SnapshotReader) DesktopRetention(ctx context.Context, root string, c Cl
 			return out, nil
 		}
 		if out.KeyState == KeyReplaced || !resumed && (state.Invalidation != "" || !state.InvalidatedAt.IsZero()) {
-			out.Withdrawn = true
+			out.Withdrawn, out.Invalidation = true, state.Invalidation
+			if out.KeyState == KeyReplaced {
+				out.Invalidation = InvalidatedIdentityKeyReset
+			}
 			return out, nil
 		}
 		if out.KeyState == KeyMatched {
@@ -741,7 +758,7 @@ func (r *SnapshotReader) DesktopRetention(ctx context.Context, root string, c Cl
 			return out, nil
 		}
 		if ok && id.SuccessState == IdentitySignedOut && id.SuccessSeq >= u.Seq {
-			out.Withdrawn = true
+			out.Withdrawn, out.Invalidation = true, InvalidatedSignedOut
 			return out, nil
 		}
 		codexConfirmed = ok && id.SuccessState == IdentityIdentified && id.SuccessSeq > r.version.RevalidateSeq && id.SuccessSeq == id.AssociationSeq && id.SuccessSeq == u.Seq && id.FailureSeq <= id.SuccessSeq && !now.Wall.Before(id.ObservedAt) && !now.Wall.After(id.ObservedAt.Add(2*interval))

@@ -310,7 +310,7 @@ func TestAntigravityProofServingReadDisposition(t *testing.T) {
 	s, core, _ := newServingFixture(t)
 	check := func(reader Service, want servingReadState, cause error) {
 		t.Helper()
-		got, state, err := reader.readServingSnapshot(ctx, nil)
+		got, state, err := reader.readServingSnapshot(ctx, nil, "")
 		if state != want || !errors.Is(err, cause) || got.Header.PublicationID != "" {
 			t.Fatalf("read state=%d, error=%v, id=%q; want state=%d, error=%v", state, err, got.Header.PublicationID, want, cause)
 		}
@@ -362,20 +362,20 @@ func TestAntigravityProofServingReprojectsSubscription(t *testing.T) {
 	s, core, _ := servingSchema40Fixture(t)
 	projectionSeed(t, core, s.now())
 	full, current := publish40AndUpgrade(t, s, core)
-	if len(subscriptionFor(t, full.Payload.Data.Subscription, "claude").Windows) == 0 {
+	if len(subscriptionFor(t, delivered(t, full.Payload.Data.Subscription), "claude").Windows) == 0 {
 		t.Fatal("no cached observation to invalidate")
 	}
 	projectionSQL(t, current, "DELETE FROM quota_windows_v2 WHERE client='claude'")
 	want := full.Header
 	want.Freshness = "stale"
 	read, err := s.ReadServingSnapshot(t.Context())
-	if err != nil || read.Header != want || !read.Payload.Data.Subscription.Available ||
-		len(subscriptionFor(t, read.Payload.Data.Subscription, "claude").Windows) != 0 {
+	if err != nil || read.Header != want || !delivered(t, read.Payload.Data.Subscription).Available ||
+		len(subscriptionFor(t, delivered(t, read.Payload.Data.Subscription), "claude").Windows) != 0 {
 		t.Fatalf("retained old subscription: %+v, %v", read.Header, err)
 	}
 	projectionSQL(t, current, "UPDATE settings SET value='broken' WHERE key='quota.probe'")
 	failed, err := s.ReadServingSnapshot(t.Context())
-	if err != nil || failed.Header != want || !reflect.DeepEqual(failed.Payload.Data.Subscription, unavailableSubscription()) {
+	if err != nil || failed.Header != want || !withheld(t, failed.Payload.Data.Subscription) {
 		t.Fatalf("failed projection did not isolate subscription: %+v, %v", failed.Header, err)
 	}
 	failed.Payload.Data.Subscription = full.Payload.Data.Subscription

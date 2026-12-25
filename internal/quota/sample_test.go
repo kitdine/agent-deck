@@ -101,6 +101,14 @@ func (f *sampleFixture) exec(t *testing.T, query string, args ...any) {
 	}
 }
 
+// unprotectCodex returns Codex to the state an unguarded writer may still
+// replace, so its own account check stays covered.
+func (f *sampleFixture) unprotectCodex(t *testing.T) {
+	t.Helper()
+	f.exec(t, `UPDATE quota_windows_v2 SET presentation_evidence=NULL,expected_update_at=NULL,effective_interval_seconds=NULL WHERE client='codex'`)
+	f.exec(t, `UPDATE quota_envelopes_v2 SET rejected_through_seq=0 WHERE client='codex'`)
+}
+
 func (f *sampleFixture) run(t *testing.T, action SampleAction, client Client, session string, code SampleErrorCode) SampleResult {
 	t.Helper()
 	result, err := f.sampler.Run(f.ctx, action, client, session)
@@ -367,6 +375,7 @@ func TestSampleKnownAccountAndRouteInvalidation(t *testing.T) {
 		t.Fatal("Codex account change cleared Claude")
 	}
 	f.run(t, SampleStart, ClientCodex, "selected", "")
+	f.unprotectCodex(t)
 	for _, account := range []string{"", "synthetic-account-C"} {
 		rec := EnvelopeRecord{Client: ClientCodex, AccountID: account, Source: SourceCodex, ObservedAt: f.now}
 		if err := f.sampler.Scheduler.Store.PutEnvelope(f.ctx, rec); err != nil {
@@ -396,6 +405,7 @@ func TestSampleRecordAccountChangeInvalidatesOnlyThatClient(t *testing.T) {
 		}
 	}
 
+	f.unprotectCodex(t)
 	if accepted, _, _, err := f.sampler.Scheduler.Store.Record(f.ctx, Observation{
 		Client: ClientCodex, AccountID: "synthetic-account-B", Source: SourceCodex, WindowKey: "x_secondary",
 		ObservedAt: f.now, ResetsAt: f.now.Add(time.Hour), UsedPercent: 21, WindowMinutes: 300,

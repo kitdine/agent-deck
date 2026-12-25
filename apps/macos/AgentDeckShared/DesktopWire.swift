@@ -93,6 +93,15 @@ public struct DesktopWireEnvelopeV1: Codable, Equatable, Sendable {
         )
     }
 
+    var withholdingUnprotectedQuota: DesktopWireEnvelopeV1 {
+        replacingSubscription(data.subscription.withholdingUnprotectedQuota)
+    }
+
+    /// See DesktopSubscriptionSnapshotV1.answering.
+    func answering(_ requestID: String) -> DesktopWireEnvelopeV1 {
+        replacingSubscription(data.subscription.answering(requestID))
+    }
+
     init(schemaVersion: Int, command: String, generatedAt: String, data: DesktopSnapshotV1, warnings: [String], partial: Bool, error: DesktopWireOutputErrorV1?) {
         self.schemaVersion = schemaVersion
         self.command = command
@@ -2060,6 +2069,15 @@ public struct DesktopServingSnapshotV2: Codable, Equatable, Sendable {
 	public let header: DesktopServingHeaderV2
 	public let payload: DesktopWireEnvelopeV1
 
+	var withholdingUnprotectedQuota: Self {
+		Self(header: header, payload: payload.withholdingUnprotectedQuota)
+	}
+
+	/// See DesktopSubscriptionSnapshotV1.answering.
+	func answering(_ requestID: String) -> Self {
+		Self(header: header, payload: payload.answering(requestID))
+	}
+
 	public func validate() throws {
 		let generation = header.generation
 		guard header.formatVersion == 1, header.wireVersion == 2, header.projectionVersion == 1,
@@ -2269,6 +2287,9 @@ public struct DesktopSubscriptionSnapshotV1: Codable, Equatable, Sendable {
 	public let clients: [DesktopSubscriptionClientV1]
 	public let selectedClients: [String]?
 	public let projection: WireField<DesktopQuotaProjectionV1>
+	/// Set only by a producer that sends the presentation extension. The
+	/// fields above then come from it, never from the v1 slots beside it.
+	public let delivery: DesktopQuotaDeliveryV1?
 
 	// Until the Widget's allowlisted identity model is installed, publish
 	// only its existing quota fields. Never persist the helper's full identity.
@@ -2284,12 +2305,14 @@ public struct DesktopSubscriptionSnapshotV1: Codable, Equatable, Sendable {
 	}
 
 	private enum CodingKeys: String, CodingKey {
-		case available, reading, clients, projection, selectedClients = "selected_clients"
+		case available, reading, clients, projection, selectedClients = "selected_clients", presentation
 	}
 
 	public init(available: Bool, reading: Bool = true, clients: [DesktopSubscriptionClientV1],
-	            projection: WireField<DesktopQuotaProjectionV1> = .absent, selectedClients: [String]? = nil) {
+	            projection: WireField<DesktopQuotaProjectionV1> = .absent, selectedClients: [String]? = nil,
+	            delivery: DesktopQuotaDeliveryV1? = nil) {
 		self.projection = projection
+		self.delivery = delivery
 		self.available = available
 		self.reading = reading
 		self.clients = clients
@@ -2298,11 +2321,198 @@ public struct DesktopSubscriptionSnapshotV1: Codable, Equatable, Sendable {
 
 	public init(from decoder: Decoder) throws {
 		let container = try decoder.container(keyedBy: CodingKeys.self)
+		if container.contains(.presentation), try !container.decodeNil(forKey: .presentation) {
+			// A presentation this reader cannot use withholds quota and nothing
+			// else; the rest of the snapshot stays readable.
+			let section = (try? container.decode(DesktopQuotaPresentationV1.self, forKey: .presentation))?.section
+			self = section ?? .unavailable
+			return
+		}
+		delivery = nil
 		available = try container.decode(Bool.self, forKey: .available)
 		reading = try container.decodeIfPresent(Bool.self, forKey: .reading) ?? true
 		clients = try container.decode([DesktopSubscriptionClientV1].self, forKey: .clients)
 		selectedClients = try container.decodeIfPresent([String].self, forKey: .selectedClients)
 		projection = try container.decode(WireField<DesktopQuotaProjectionV1>.self, forKey: .projection)
+	}
+
+	/// Writes what the producer writes: while reading is on, the v1 slots
+	/// beside a presentation disclose nothing.
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: CodingKeys.self)
+		if let delivery {
+			try container.encode(DesktopQuotaPresentationV1(self, delivery), forKey: .presentation)
+			if reading {
+				try container.encode(false, forKey: .available)
+				try container.encode(true, forKey: .reading)
+				try container.encode([DesktopSubscriptionClientV1](), forKey: .clients)
+				try container.encodeNil(forKey: .projection)
+				return
+			}
+		}
+		try container.encode(available, forKey: .available)
+		try container.encode(reading, forKey: .reading)
+		try container.encode(clients, forKey: .clients)
+		try container.encodeIfPresent(selectedClients, forKey: .selectedClients)
+		try container.encode(projection, forKey: .projection)
+	}
+
+	/// Figures without a delivery cannot be withdrawn, so the App does not
+	/// take them from a helper. Other domains of that helper stay usable.
+	public var withholdingUnprotectedQuota: Self {
+		delivery != nil || !reading ? self : .unavailable
+	}
+
+	/// The section of a delivery the App asked for with `requestID`. A
+	/// section that answers another request, or none, is withheld as a
+	/// transport failure; the other domains of the same reply stay usable.
+	/// Whether the request is still the current one is the caller's decision.
+	///
+	/// A matching answer drops the id: it names the call, not the state, so
+	/// two answers about one state stay equal and republish nothing.
+	public func answering(_ requestID: String) -> Self {
+		let protected = withholdingUnprotectedQuota
+		guard let delivery = protected.delivery else { return protected }
+		guard delivery.requestID == requestID else { return .unavailable }
+		return Self(available: protected.available, reading: protected.reading, clients: protected.clients,
+			projection: protected.projection, selectedClients: protected.selectedClients,
+			delivery: DesktopQuotaDeliveryV1(root: delivery.root, requestID: nil, transaction: delivery.transaction))
+	}
+
+	/// What this section says about one client. A failure withdraws nothing.
+	public func quotaReturn(for client: String) -> DesktopQuotaReturnV1 {
+		if available, !reading { return .withdrawal(.init(reason: .probeDisabled)) }
+		guard available, delivery != nil else { return .transportFailure(root: delivery?.root) }
+		if selectedClients?.contains(client) == false { return .withdrawal(.init(reason: .notSelected)) }
+		guard let record = clients.first(where: { $0.client == client }), let state = record.delivery else {
+			return .transportFailure(root: delivery?.root)
+		}
+		switch state.kind {
+		case .snapshot: return .snapshot(record)
+		case .withdrawal:
+			return .withdrawal(.init(reason: state.reason ?? .unrecognized, permanent: state.permanent,
+				generation: state.generation, sequence: state.sequence, rejectedThrough: state.rejectedThrough))
+		case .unrecognized: return .transportFailure(root: delivery?.root)
+		}
+	}
+}
+
+/// One client's part of a quota reply.
+public enum DesktopQuotaReturnV1: Equatable, Sendable {
+	case snapshot(DesktopSubscriptionClientV1)
+	case withdrawal(DesktopQuotaWithdrawalV1)
+	/// `root` is the verified state root of a section that could not be read,
+	/// and nil when the root itself was not verified.
+	case transportFailure(root: String?)
+}
+
+/// A proven reason to stop showing a client's earlier figures. Only a
+/// permanent one invalidates the generation or sequence it names.
+public struct DesktopQuotaWithdrawalV1: Equatable, Sendable {
+	public enum Reason: String, QuotaWireToken {
+		case contextChanged = "context_changed", signedOut = "signed_out", identityKeyReset = "identity_key_reset"
+		case nonSubscription = "non_subscription", notOfficial = "not_official"
+		case routeConflict = "route_conflict", routeUnknown = "route_unknown", probeDisabled = "probe_disabled"
+		/// Never sent: the client is missing from `selected_clients`.
+		case notSelected = "not_selected"
+		case unrecognized
+	}
+	public let reason: Reason
+	public let permanent: Bool
+	public let generation, sequence, rejectedThrough: Int64?
+
+	init(reason: Reason, permanent: Bool = false, generation: Int64? = nil, sequence: Int64? = nil, rejectedThrough: Int64? = nil) {
+		self.reason = reason
+		self.permanent = permanent
+		self.generation = generation
+		self.sequence = sequence
+		self.rejectedThrough = rejectedThrough
+	}
+}
+
+public struct DesktopQuotaTransactionV1: Codable, Equatable, Sendable {
+	public let coreEpoch, revision: Int64
+	public let boot: String?
+	public let mono: Int64?
+	enum CodingKeys: String, CodingKey { case coreEpoch = "core_epoch", revision, boot, mono }
+}
+
+/// Facts about the read itself. `transaction` is present even when the
+/// ordering projection was withheld.
+public struct DesktopQuotaDeliveryV1: Equatable, Sendable {
+	public let root, requestID: String?
+	public let transaction: DesktopQuotaTransactionV1?
+}
+
+public struct DesktopQuotaClientDeliveryV1: Codable, Equatable, Sendable {
+	public enum Kind: String, QuotaWireToken { case snapshot, withdrawal, unrecognized }
+	public enum Comparison: String, QuotaWireToken { case same, different, incomparable, unrecognized }
+	public let kind: Kind
+	public let reason: DesktopQuotaWithdrawalV1.Reason?
+	public let permanent: Bool
+	public let generation, sequence: Int64
+	public let rejectedThrough: Int64?
+	public let comparison: Comparison?
+	public let failureAt: String?
+	public let partial: Bool
+	enum CodingKeys: String, CodingKey {
+		case kind, reason, permanent, generation, sequence, comparison, partial
+		case rejectedThrough = "rejected_through", failureAt = "failure_at"
+	}
+}
+
+public struct DesktopQuotaWindowDisplayV1: Codable, Equatable, Sendable {
+	/// A window from a producer without these facts: no account, no plan.
+	public static let unproven = Self(attributed: false, lastReading: false, expired: false, previousPeriod: false,
+		expectedUpdateAt: nil, effectiveIntervalSeconds: nil)
+	public let attributed, lastReading, expired, previousPeriod: Bool
+	public let expectedUpdateAt: String?
+	public let effectiveIntervalSeconds: Int64?
+	enum CodingKeys: String, CodingKey {
+		case attributed, expired, lastReading = "last_reading", previousPeriod = "previous_period"
+		case expectedUpdateAt = "expected_update_at", effectiveIntervalSeconds = "effective_interval_seconds"
+	}
+}
+
+private struct DesktopQuotaPresentationV1: Codable {
+	static let formatVersion = 1
+	let formatVersion: Int
+	let root, requestID: String?
+	let transaction: DesktopQuotaTransactionV1?
+	let projection: DesktopQuotaProjectionV1?
+	let available, reading: Bool
+	let selectedClients: [String]?
+	let clients: [DesktopSubscriptionClientV1]
+
+	enum CodingKeys: String, CodingKey {
+		case formatVersion = "format_version", root, requestID = "request_id", transaction, projection
+		case available, reading, selectedClients = "selected_clients", clients
+	}
+
+	init(_ section: DesktopSubscriptionSnapshotV1, _ delivery: DesktopQuotaDeliveryV1) {
+		formatVersion = Self.formatVersion
+		(root, requestID, transaction) = (delivery.root, delivery.requestID, delivery.transaction)
+		projection = section.projection.value
+		(available, reading, selectedClients, clients) = (section.available, section.reading, section.selectedClients, section.clients)
+	}
+
+	/// Nil when a figure lacks the facts it must be shown or withdrawn with.
+	var section: DesktopSubscriptionSnapshotV1? {
+		guard formatVersion == Self.formatVersion, !available || root != nil else { return nil }
+		let complete = clients.allSatisfy { client in
+			switch client.delivery?.kind {
+			case .snapshot: client.windows.allSatisfy { window in
+				guard let display = window.display else { return false }
+				return !display.expired || display.expectedUpdateAt != nil && display.effectiveIntervalSeconds != nil
+			}
+			case .withdrawal: client.windows.isEmpty
+			case .unrecognized, nil: false
+			}
+		}
+		guard complete else { return nil }
+		return .init(available: available, reading: reading, clients: clients,
+			projection: projection.map { .value($0) } ?? .null, selectedClients: selectedClients,
+			delivery: .init(root: root, requestID: requestID, transaction: transaction))
 	}
 }
 
@@ -2351,6 +2561,8 @@ public struct DesktopSubscriptionClientV1: Codable, Equatable, Sendable {
 	public fileprivate(set) var planDisplay: WireField<DesktopPlanDisplayV1>
 	public fileprivate(set) var quotaContext: WireField<DesktopQuotaContextV1>
 	public fileprivate(set) var failureDetail: WireField<DesktopQuotaFailureDetailV1>
+	/// Present only on a record from the presentation extension.
+	public let delivery: DesktopQuotaClientDeliveryV1?
 
 	public var displayPlanShortName: String? {
 		switch planDisplay {
@@ -2397,6 +2609,7 @@ public struct DesktopSubscriptionClientV1: Codable, Equatable, Sendable {
 		case observedResetAt = "observed_reset_at"
 		case failure
 		case creditsReported = "credits_reported", creditsSource = "credits_source"
+		case delivery
 	}
 
 	public init(from decoder: Decoder) throws {
@@ -2428,6 +2641,7 @@ public struct DesktopSubscriptionClientV1: Codable, Equatable, Sendable {
 		failure = try container.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .failure)
 		creditsReported = try container.decodeIfPresent(Bool.self, forKey: .creditsReported)
 		creditsSource = try container.decodeIfPresent(String.self, forKey: .creditsSource)
+		delivery = try container.decodeIfPresent(DesktopQuotaClientDeliveryV1.self, forKey: .delivery)
 	}
 }
 
@@ -2457,6 +2671,9 @@ public struct DesktopSubscriptionWindowV1: Codable, Equatable, Sendable {
 	/// client-level source alone would mislabel it (Codex PR #5 sixth
 	/// review, P2).
 	public let source: DesktopQuotaSourceV1?
+	let display: DesktopQuotaWindowDisplayV1?
+	/// Never expired without a plan, never attributed without proof.
+	public var displayFacts: DesktopQuotaWindowDisplayV1 { display ?? .unproven }
 
 	enum CodingKeys: String, CodingKey {
 		case key
@@ -2468,7 +2685,7 @@ public struct DesktopSubscriptionWindowV1: Codable, Equatable, Sendable {
 		case resetsAt = "resets_at"
 		case resetsAtReason = "resets_at_reason"
 		case observedAt = "observed_at"
-		case source
+		case source, display
 	}
 
 	public init(from decoder: Decoder) throws {
@@ -2486,6 +2703,7 @@ public struct DesktopSubscriptionWindowV1: Codable, Equatable, Sendable {
 		resetsAtReason = try container.decodeIfPresent(DesktopQuotaReasonV1.self, forKey: .resetsAtReason)
 		observedAt = try decodeQuotaTimestamp(container, .observedAt)
 		source = try container.decodeIfPresent(DesktopQuotaSourceV1.self, forKey: .source)
+		display = try container.decodeIfPresent(DesktopQuotaWindowDisplayV1.self, forKey: .display)
 	}
 
 	public func encode(to encoder: Encoder) throws {
@@ -2503,6 +2721,7 @@ public struct DesktopSubscriptionWindowV1: Codable, Equatable, Sendable {
 		try container.encodeIfPresent(resetsAtReason, forKey: .resetsAtReason)
 		try container.encodeIfPresent(observedAt, forKey: .observedAt)
 		try container.encodeIfPresent(source, forKey: .source)
+		try container.encodeIfPresent(display, forKey: .display)
 	}
 
 	static func legacyShared(key: String, client: String) -> Bool {

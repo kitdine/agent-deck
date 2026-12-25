@@ -327,10 +327,15 @@ func (r *SnapshotReader) ProjectClaudeDisplay(ctx context.Context, home, root st
 			changed = changed || saved.baseline.correlation != hex.EncodeToString(comparison.correlation[:]) || saved.baseline.keyID != hex.EncodeToString(comparison.keyID[:])
 		}
 		if changed {
-			out.Withdrawn = true
+			out.Comparison = AccountDifferent
+			out.Withdrawn, out.Invalidation = true, InvalidatedContextChanged
 			out.Confirmed = false
 			out.Windows = nil
 			return nil
+		}
+		out.Comparison = AccountIncomparable
+		if match == 1 {
+			out.Comparison = AccountSame
 		}
 		comparable = comparable && match == 1
 	}

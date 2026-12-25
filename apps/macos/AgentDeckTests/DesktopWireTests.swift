@@ -770,7 +770,7 @@ final class DesktopWireTests: XCTestCase {
 	}
 
 	func testSubscriptionSectionDecodesInVendorOrderWithTheProducerTightestWindow() throws {
-		let complete = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		let complete = try decodeDesktopWireEnvelopeV1(producerFixtureData("snapshot-complete.json"))
 		let subscription = complete.data.subscription
 		XCTAssertTrue(subscription.available)
 		XCTAssertEqual(subscription.clients.map(\.client), ["codex", "claude"])
@@ -1519,5 +1519,225 @@ final class ClaudeLocalQuotaWireTests: XCTestCase {
 		XCTAssertEqual(claude.source, .claudeStatusLine)
 		XCTAssertEqual(claude.identity.value?.quotaAssociation, .absent)
 		XCTAssertFalse(claude.attributionConfirmed)
+	}
+}
+
+// quota-stability `quota-wire-compatibility`: one producer output, read by a
+// current reader and by one from before the presentation extension.
+final class DesktopWireTestsQuotaPresentation: XCTestCase {
+	private typealias Object = [String: Any]
+
+	/// The subscription types exactly as far as a v1 reader knew them.
+	private struct V1Reader: Decodable {
+		struct Payload: Decodable {
+			let provider, usage, sessions, health: Domain
+			let subscription: Section
+		}
+		struct Domain: Decodable { let available: Bool }
+		struct Section: Decodable {
+			let available: Bool
+			let reading: Bool?
+			let clients: [Client]
+			let selected_clients: [String]?
+			let projection: DesktopQuotaProjectionV1?
+		}
+		struct Client: Decodable {
+			let client: String
+			let plan: String?
+			let identity: DesktopQuotaIdentityV1?
+			let credits_reported: Bool?
+			let windows: [Window]
+		}
+		struct Window: Decodable { let used_percent: Double?; let remaining_amount: Int64? }
+		let data: Payload
+	}
+
+	private func sections() throws -> [String: Object] {
+		try XCTUnwrap(JSONSerialization.jsonObject(with: producerFixtureData("quota-presentation.json")) as? [String: Object])
+	}
+
+	private func section(_ name: String, _ edit: (inout Object) throws -> Void = { _ in }) throws -> DesktopSubscriptionSnapshotV1 {
+		var object = try XCTUnwrap(sections()[name])
+		var presentation = try XCTUnwrap(object["presentation"] as? Object)
+		try edit(&presentation)
+		object["presentation"] = presentation
+		return try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+	}
+
+	private func snapshot(_ section: DesktopSubscriptionSnapshotV1, _ client: String) throws -> DesktopSubscriptionClientV1 {
+		guard case let .snapshot(record) = section.quotaReturn(for: client) else {
+			return try XCTUnwrap(nil, "\(client) is not a snapshot: \(section.quotaReturn(for: client))")
+		}
+		return record
+	}
+
+	private func envelope(with section: Object) throws -> Data {
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: producerFixtureData("snapshot-complete.json")) as? Object)
+		var data = try XCTUnwrap(root["data"] as? Object)
+		data["subscription"] = section
+		root["data"] = data
+		return try JSONSerialization.data(withJSONObject: root)
+	}
+
+	func testAnOlderReaderSeesNoQuotaAndEveryOtherDomain() throws {
+		let all = try sections()
+		XCTAssertEqual(Set(all.keys), ["readings", "rejections", "unreadable settings", "reading off", "unverified root"])
+		for (name, section) in all {
+			let old = try JSONDecoder().decode(V1Reader.self, from: envelope(with: section)).data
+			XCTAssertTrue(old.provider.available && old.usage.available && old.sessions.available && old.health.available, name)
+			for client in old.subscription.clients {
+				XCTAssertTrue(client.windows.isEmpty, "\(name) \(client.client)")
+				XCTAssertNil(client.plan, name)
+				XCTAssertNil(client.identity, name)
+				XCTAssertNil(client.credits_reported, name)
+			}
+			if name == "reading off" { continue }
+			XCTAssertFalse(old.subscription.available, name)
+			XCTAssertEqual(old.subscription.reading, true, name)
+			XCTAssertTrue(old.subscription.clients.isEmpty, name)
+			XCTAssertNil(old.subscription.selected_clients, name)
+			XCTAssertNil(old.subscription.projection, name)
+		}
+		// The three clients did have records to disclose.
+		XCTAssertEqual(try section("readings").clients.map(\.client), ["codex", "claude", "antigravity"])
+	}
+
+	func testSnapshotCarriesEachWindowsOwnFacts() throws {
+		let readings = try section("readings")
+		XCTAssertEqual(readings.delivery?.root, "1:1")
+		XCTAssertNil(readings.delivery?.requestID)
+		XCTAssertEqual(readings.delivery?.transaction?.coreEpoch, 1)
+		// A withheld ordering key does not take the read's own version with it.
+		XCTAssertEqual(readings.projection, .null)
+		XCTAssertEqual(readings.delivery?.transaction?.boot, "fixture-boot")
+
+		let codex = try snapshot(readings, "codex")
+		XCTAssertEqual(codex.windows.map(\.usedPercent), [0, 79], "zero is a reading")
+		XCTAssertEqual(codex.windows.map(\.observedAt), ["2026-10-12T12:00:00Z", "2026-10-12T12:00:00Z"])
+		XCTAssertEqual(codex.windows[0].displayFacts.expectedUpdateAt, "2026-10-12T12:05:00Z")
+		XCTAssertEqual(codex.windows[0].displayFacts.effectiveIntervalSeconds, 300)
+		XCTAssertNil(codex.windows[1].displayFacts.expectedUpdateAt)
+		XCTAssertNil(codex.windows[1].displayFacts.effectiveIntervalSeconds)
+		XCTAssertEqual(codex.delivery?.sequence, 4)
+
+		let claude = try snapshot(readings, "claude")
+		XCTAssertEqual(claude.windows.map(\.observedAt), ["2026-10-12T11:00:00Z", "2026-10-12T11:00:00Z"], "an old reading keeps its time")
+		XCTAssertEqual(claude.windows.map(\.resetsAt), ["2026-10-12T13:00:00Z", "2026-10-12T11:59:00Z"])
+		XCTAssertEqual(claude.windows.map(\.displayFacts.expired), [true, false])
+		XCTAssertEqual(claude.windows.map(\.displayFacts.previousPeriod), [false, true])
+
+		let antigravity = try snapshot(readings, "antigravity")
+		XCTAssertNil(antigravity.windows[0].usedPercent, "not reported is not zero")
+		XCTAssertEqual(antigravity.windows[0].remainingAmount, 10)
+		XCTAssertEqual(antigravity.delivery?.failureAt, "2026-10-12T12:00:00Z")
+		for client in readings.clients {
+			XCTAssertTrue(client.windows.allSatisfy { !$0.displayFacts.attributed }, client.client)
+			XCTAssertNil(client.identity.value, client.client)
+		}
+	}
+
+	func testWithdrawalAndTransportFailureStayApart() throws {
+		let rejections = try section("rejections")
+		XCTAssertEqual(try snapshot(rejections, "codex").delivery?.rejectedThrough, 0, "a rejected pre-sequence reading")
+		XCTAssertNil(try snapshot(section("readings"), "codex").delivery?.rejectedThrough)
+		XCTAssertEqual(rejections.quotaReturn(for: "claude"), .withdrawal(.init(reason: .identityKeyReset, permanent: true, generation: 3, sequence: 0)))
+		XCTAssertEqual(rejections.quotaReturn(for: "antigravity"), .withdrawal(.init(reason: .nonSubscription, generation: 0, sequence: 0)))
+
+		XCTAssertEqual(try section("reading off").quotaReturn(for: "claude"), .withdrawal(.init(reason: .probeDisabled)))
+		XCTAssertEqual(try section("readings") { $0["selected_clients"] = ["codex"] }.quotaReturn(for: "claude"), .withdrawal(.init(reason: .notSelected)))
+
+		// The same root with unreadable settings, and a root that is not verified.
+		let unreadable = try section("unreadable settings")
+		XCTAssertEqual(unreadable.quotaReturn(for: "claude"), .transportFailure(root: "1:1"))
+		XCTAssertNotNil(unreadable.delivery?.transaction)
+		let unverified = try section("unverified root")
+		XCTAssertEqual(unverified.quotaReturn(for: "claude"), .transportFailure(root: nil))
+		XCTAssertEqual(unverified.delivery?.requestID, "late")
+		XCTAssertEqual(DesktopSubscriptionSnapshotV1.unavailable.quotaReturn(for: "codex"), .transportFailure(root: nil))
+	}
+
+	func testASectionAnswersOnlyItsOwnRequest() throws {
+		let own = try section("readings") { $0["request_id"] = "r-2" }
+		XCTAssertEqual(own.delivery?.requestID, "r-2")
+		XCTAssertEqual(own.answering("r-2"), try section("readings"), "an answer about one state equals any other")
+		XCTAssertNil(own.answering("r-2").delivery?.requestID)
+		XCTAssertEqual(own.answering("r-1"), .unavailable, "a reply to another request")
+		XCTAssertEqual(try section("readings").answering("r-2"), .unavailable, "a reply to no request")
+		// What the answer says stays intact: an unread section is still a
+		// transport failure under its root, and reading off still withdraws.
+		let unreadable = try section("unreadable settings") { $0["request_id"] = "r-3" }
+		XCTAssertEqual(unreadable.answering("r-3").quotaReturn(for: "claude"), .transportFailure(root: "1:1"))
+		XCTAssertEqual(unreadable.answering("r-4").quotaReturn(for: "claude"), .transportFailure(root: nil))
+		let off = try section("reading off") { $0["request_id"] = "r-5" }
+		XCTAssertEqual(off.answering("r-5").quotaReturn(for: "claude"), .withdrawal(.init(reason: .probeDisabled)))
+		XCTAssertEqual(off.answering("r-6"), .unavailable)
+		// An older producer's figures are withheld exactly as before.
+		let legacy = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")).data.subscription
+		XCTAssertEqual(legacy.answering("r-7"), legacy.withholdingUnprotectedQuota)
+	}
+
+	func testUnusablePresentationWithholdsQuotaOnly() throws {
+		func edited(_ change: (inout Object) -> Void) throws -> DesktopSubscriptionSnapshotV1 {
+			try section("readings") { presentation in
+				var clients = try XCTUnwrap(presentation["clients"] as? [Object])
+				change(&clients[1])
+				presentation["clients"] = clients
+			}
+		}
+		let unusable: [(String, DesktopSubscriptionSnapshotV1)] = try [
+			("future format", section("readings") { $0["format_version"] = 2 }),
+			("available without a root", section("readings") { $0["root"] = NSNull() }),
+			("no delivery", edited { $0.removeValue(forKey: "delivery") }),
+			("unknown delivery", edited { var d = $0["delivery"] as! Object; d["kind"] = "future"; $0["delivery"] = d }),
+			("withdrawal with figures", edited { var d = $0["delivery"] as! Object; d["kind"] = "withdrawal"; $0["delivery"] = d }),
+			("figure without facts", edited { var w = $0["windows"] as! [Object]; w[0].removeValue(forKey: "display"); $0["windows"] = w }),
+			("expired without a plan", edited {
+				var w = $0["windows"] as! [Object]
+				var display = w[0]["display"] as! Object
+				display["expected_update_at"] = NSNull()
+				w[0]["display"] = display
+				$0["windows"] = w
+			}),
+			("malformed", section("readings") { $0["clients"] = 7 }),
+		]
+		for (name, section) in unusable {
+			XCTAssertEqual(section, .unavailable, name)
+			XCTAssertEqual(section.quotaReturn(for: "claude"), .transportFailure(root: nil), name)
+		}
+		var broken = try XCTUnwrap(sections()["readings"])
+		broken["presentation"] = ["format_version": 2]
+		let whole = try decodeDesktopWireEnvelopeV1(envelope(with: broken))
+		XCTAssertEqual(whole.data.subscription, .unavailable)
+		XCTAssertTrue(whole.data.usage.available && whole.data.sessions.available && whole.data.health.available)
+	}
+
+	func testReencodingKeepsTheV1SlotsEmpty() throws {
+		for name in try sections().keys {
+			let decoded = try section(name)
+			let bytes = try JSONEncoder().encode(decoded)
+			XCTAssertEqual(try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: bytes), decoded, name)
+			let object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? Object)
+			if name == "reading off" { continue }
+			XCTAssertEqual((object["clients"] as? [Any])?.count, 0, name)
+			XCTAssertEqual(object["available"] as? Bool, false, name)
+			XCTAssertNil(object["selected_clients"], name)
+		}
+	}
+
+	func testAnOlderDraftIsNeverExpiredOrAttributed() throws {
+		let draft = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")).data.subscription
+		XCTAssertNil(draft.delivery)
+		XCTAssertFalse(draft.clients.isEmpty)
+		for window in draft.clients.flatMap(\.windows) {
+			XCTAssertNotNil(window.observedAt)
+			XCTAssertEqual(window.displayFacts, .unproven)
+		}
+		XCTAssertFalse(DesktopQuotaWindowDisplayV1.unproven.attributed || DesktopQuotaWindowDisplayV1.unproven.expired)
+		// Shown figures must be withdrawable, so the App takes none from it.
+		XCTAssertEqual(draft.withholdingUnprotectedQuota, .unavailable)
+		XCTAssertEqual(draft.quotaReturn(for: "claude"), .transportFailure(root: nil))
+		let current = try decodeDesktopWireEnvelopeV1(producerFixtureData("snapshot-complete.json")).data.subscription
+		XCTAssertEqual(current.withholdingUnprotectedQuota, current)
+		XCTAssertEqual(current.clients.map(\.client), draft.clients.map(\.client))
 	}
 }

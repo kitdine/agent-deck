@@ -7661,7 +7661,96 @@
           "observed_reset_at": null,
           "failure": "probe_disabled"
         }
-      ]
+      ],
+      "presentation": {
+        "format_version": 1,
+        "root": "1:1",
+        "request_id": null,
+        "transaction": {
+          "core_epoch": 1,
+          "revision": 2,
+          "boot": "fixture-boot",
+          "mono": 1
+        },
+        "projection": {
+          "core_epoch": 1,
+          "revision": 2,
+          "boot": "fixture-boot",
+          "mono": 1
+        },
+        "available": true,
+        "reading": false,
+        "selected_clients": [
+          "codex",
+          "claude"
+        ],
+        "clients": [
+          {
+            "delivery": {
+              "kind": "withdrawal",
+              "reason": "probe_disabled",
+              "permanent": false,
+              "generation": 0,
+              "sequence": 0,
+              "rejected_through": null,
+              "comparison": null,
+              "failure_at": null,
+              "partial": false
+            },
+            "plan_display": null,
+            "identity": null,
+            "failure_detail": null,
+            "quota_context": null,
+            "client": "codex",
+            "applicable": true,
+            "applicable_reason": null,
+            "source": null,
+            "observed_at": null,
+            "stale": false,
+            "attribution_confirmed": true,
+            "plan": null,
+            "plan_reason": "probe_disabled",
+            "windows": [],
+            "tightest_window_key": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "probe_disabled",
+            "observed_reset_at": null,
+            "failure": "probe_disabled"
+          },
+          {
+            "delivery": {
+              "kind": "withdrawal",
+              "reason": "probe_disabled",
+              "permanent": false,
+              "generation": 0,
+              "sequence": 0,
+              "rejected_through": null,
+              "comparison": null,
+              "failure_at": null,
+              "partial": false
+            },
+            "plan_display": null,
+            "identity": null,
+            "failure_detail": null,
+            "quota_context": null,
+            "client": "claude",
+            "applicable": true,
+            "applicable_reason": null,
+            "source": null,
+            "observed_at": null,
+            "stale": false,
+            "attribution_confirmed": false,
+            "plan": null,
+            "plan_reason": "not_reported",
+            "windows": [],
+            "tightest_window_key": null,
+            "reset_allowance": null,
+            "reset_allowance_reason": "probe_disabled",
+            "observed_reset_at": null,
+            "failure": "probe_disabled"
+          }
+        ]
+      }
     },
     "session_scope_view": {
       "available": true,

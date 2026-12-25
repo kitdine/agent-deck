@@ -285,9 +285,9 @@ func legacyQuotaWriteAllowed(ctx context.Context, tx quotaSQL, client Client) (b
 		if err != nil || v < store.QuotaRetentionSchemaVersion {
 			return true, err
 		}
-		// Sample-only and plan-only envelopes also carry cycle numbers. A
-		// protected observation or a rejection, not the number alone, fences
-		// legacy writers.
+		// Plan-only envelopes also carry cycle numbers. A protected
+		// observation or a rejection, not the number alone, fences legacy
+		// writers. A Codex sample writes protected observations.
 		var guarded bool
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM quota_envelopes_v2 WHERE client='codex' AND rejected_through_seq<>0)
  OR EXISTS(SELECT 1 FROM quota_windows_v2 WHERE client='codex' AND presentation_evidence IS NOT NULL AND cycle_seq>0)`).Scan(&guarded)

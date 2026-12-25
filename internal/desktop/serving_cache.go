@@ -19,6 +19,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/doctor"
 	"github.com/kitdine/agent-deck/internal/perftrace"
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usage"
 	"golang.org/x/sys/unix"
@@ -91,6 +92,10 @@ type servingDocument struct {
 }
 
 func (s Service) BuildToday(ctx context.Context) (Result, error) {
+	return s.buildToday(ctx, "")
+}
+
+func (s Service) buildToday(ctx context.Context, requestID string) (Result, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
 		return Result{}, err
@@ -103,6 +108,8 @@ func (s Service) BuildToday(ctx context.Context) (Result, error) {
 		Usage:    emptyUsageSnapshot(now, s.location()), Sessions: emptySessionsSnapshot(),
 		Health: HealthSnapshot{Checks: []HealthCheck{}}, Subscription: unavailableSubscription(),
 	}}
+	quotaRoot, _ := quota.OpenReadRoot(s.StateRoot)
+	defer quotaRoot.Close()
 	core, err := store.OpenReadOnly(ctx, s.StateRoot)
 	if err != nil {
 		return Result{}, err
@@ -131,7 +138,7 @@ func (s Service) BuildToday(ctx context.Context) (Result, error) {
 		withholdUnprovenZero(&result)
 	}
 	s.loadProvider(ctx, core, &result)
-	s.loadSubscription(ctx, core, now, &result)
+	s.loadSubscription(ctx, quotaRoot, core, requestID, &result)
 	result.Snapshot.SessionScopeView = todaySessionScopeView(ctx, core)
 	result.warn("sessions_unavailable")
 	result.warn("work_signals_unavailable")
@@ -181,7 +188,7 @@ func (s Service) ReadOrBootstrapServingSnapshot(ctx context.Context, request Req
 	if err := request.Validate(); err != nil {
 		return ServingSnapshot{}, err
 	}
-	if snapshot, err := s.ReadServingSnapshot(ctx); err == nil {
+	if snapshot, _, err := s.readServingSnapshot(ctx, nil, request.RequestID); err == nil {
 		s.refreshLockHealth(&snapshot.Payload.Data.Health)
 		// A persisted publication may carry null or absent checks; native
 		// readers decode them as a required array. Serve [] without
@@ -218,6 +225,8 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 		return ServingSnapshot{}, err
 	}
 	if persist {
+		// The file serves every later reader, so it answers no request.
+		request.RequestID = ""
 		lock, err := store.AcquireServingSnapshotLock(ctx, s.StateRoot, time.Second)
 		if err != nil {
 			return ServingSnapshot{}, err
@@ -230,7 +239,7 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 	}
 	var result Result
 	if todayOnly {
-		result, err = s.BuildToday(ctx)
+		result, err = s.buildToday(ctx, request.RequestID)
 	} else {
 		result, err = s.Build(ctx, request)
 	}
@@ -314,7 +323,7 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 			// A full build can also be narrow when the session query fails.
 			// Report that partial result, but keep a valid 40 until a full 41
 			// can replace it. Today's bootstrap retains any valid full view.
-			previous, state, readErr := s.readServingSnapshot(ctx, &after)
+			previous, state, readErr := s.readServingSnapshot(ctx, &after, "")
 			if err := ctx.Err(); err != nil {
 				return ServingSnapshot{}, err
 			}
@@ -379,7 +388,7 @@ func validServingFile(stat unix.Stat_t) bool {
 }
 
 func (s Service) ReadServingSnapshot(ctx context.Context) (ServingSnapshot, error) {
-	snapshot, _, err := s.readServingSnapshot(ctx, nil)
+	snapshot, _, err := s.readServingSnapshot(ctx, nil, "")
 	return snapshot, err
 }
 
@@ -394,7 +403,7 @@ const (
 	servingVerified
 )
 
-func (s Service) readServingSnapshot(ctx context.Context, expected *store.ServingGeneration) (ServingSnapshot, servingReadState, error) {
+func (s Service) readServingSnapshot(ctx context.Context, expected *store.ServingGeneration, requestID string) (ServingSnapshot, servingReadState, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
 		return ServingSnapshot{}, servingUnconfirmed, err
@@ -493,19 +502,42 @@ func (s Service) readServingSnapshot(ctx context.Context, expected *store.Servin
 	}
 	// The cached subscription can predate an identity invalidation even at
 	// the same schema. A failed subscription reprojection drops that section.
-	snapshot.Payload.Data.Subscription = unavailableSubscription()
-	if core, err := store.OpenReadOnly(ctx, s.StateRoot); err == nil {
-		defer core.Close()
-		if sub, err := s.BuildSubscription(ctx, core, time.Time{}); err == nil && (sub.Projection == nil || sub.Projection.CoreEpoch == final.CoreEpoch) {
-			snapshot.Payload.Data.Subscription = sub
-		}
-		if old.UsageRevision != final.UsageRevision {
+	snapshot.Payload.Data.Subscription, _ = s.ServingSubscription(ctx, final.CoreEpoch, requestID)
+	if old.UsageRevision != final.UsageRevision {
+		if core, err := store.OpenReadOnly(ctx, s.StateRoot); err == nil {
 			s.reprojectPriceFreshness(ctx, core.DB, &snapshot.Payload.Data.Health, now)
+			core.Close()
 		}
 	}
 	// Revision differences retain readable, honestly dated data. Native consumers
 	// use the committed generation and coverage rather than treating it as fresh.
 	return snapshot, servingVerified, nil
+}
+
+// ServingSubscription reads the quota section again for one delivery of a
+// publication built under coreEpoch. A stored or shared publication never
+// supplies its own figures or request id; the section answers requestID.
+// An unowned state root returns the refusal with a section that has no root.
+func (s Service) ServingSubscription(ctx context.Context, coreEpoch int64, requestID string) (SubscriptionSnapshot, error) {
+	root, err := platform.GuardStateRoot(s.StateRoot)
+	if err != nil {
+		section, _ := s.DesktopSubscription(ctx, nil, nil, requestID)
+		return section, err
+	}
+	s.StateRoot = root
+	quotaRoot, _ := quota.OpenReadRoot(s.StateRoot)
+	defer quotaRoot.Close()
+	core, err := store.OpenReadOnly(ctx, s.StateRoot)
+	if err != nil {
+		core = nil
+	} else {
+		defer core.Close()
+	}
+	section, _ := s.DesktopSubscription(ctx, quotaRoot, core, requestID)
+	if tx := section.Presentation.Transaction; core != nil && tx != nil && tx.CoreEpoch != coreEpoch {
+		section, _ = s.DesktopSubscription(ctx, quotaRoot, nil, requestID)
+	}
+	return section, nil
 }
 
 func (s Service) reprojectPriceFreshness(ctx context.Context, db *sql.DB, health *HealthSnapshot, now time.Time) {

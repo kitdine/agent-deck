@@ -267,7 +267,7 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 	ctx := context.Background()
 	req := Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}
 	bootstrap, err := s.ReadOrBootstrapServingSnapshot(ctx, req)
-	if err != nil || !bootstrap.Payload.Data.Subscription.Available || bootstrap.Payload.Data.Subscription.Projection == nil {
+	if err != nil || !delivered(t, bootstrap.Payload.Data.Subscription).Available || delivered(t, bootstrap.Payload.Data.Subscription).Projection == nil {
 		t.Fatal("missing bootstrap subscription", err)
 	}
 	pub, err := s.PublishServingSnapshot(ctx, req, true)
@@ -282,7 +282,7 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c := subscriptionFor(t, recovered.Payload.Data.Subscription, "claude")
+		c := subscriptionFor(t, delivered(t, recovered.Payload.Data.Subscription), "claude")
 		if recovered.Header.PublicationID != pub.Header.PublicationID || recovered.Header.Freshness != "stale" ||
 			c.QuotaContext == nil || c.QuotaContext.Reason != "context_changed" || c.Failure != nil || c.FailureDetail != nil ||
 			!reasonIs(c.ResetAllowanceReason, quota.ReasonNotReported) || len(c.Windows) != 0 {
@@ -295,7 +295,7 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := subscriptionFor(t, reconfirmed.Payload.Data.Subscription, "claude")
+	c := subscriptionFor(t, delivered(t, reconfirmed.Payload.Data.Subscription), "claude")
 	if c.QuotaContext != nil || c.FailureDetail != nil || len(c.Windows) != 1 || c.Windows[0].UsedPercent == nil ||
 		*c.Windows[0].UsedPercent != 11 || c.AttributionConfirmed {
 		t.Fatal(c)
@@ -305,7 +305,7 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if invalid.Payload.Data.Subscription.Available || len(invalid.Payload.Data.Subscription.Clients) != 0 || invalid.Payload.Data.Subscription.Projection != nil {
+	if !withheld(t, invalid.Payload.Data.Subscription) {
 		t.Fatal("reused cached proof on read failure")
 	}
 	// All other payload fields retain their cached values.

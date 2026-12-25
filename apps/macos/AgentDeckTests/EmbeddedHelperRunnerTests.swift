@@ -53,7 +53,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 	}
 
 	func testStreamedSnapshotReassemblesAndRejectsIntegrityMismatch() throws {
-		let snapshot = try desktopFixtureData("snapshot-complete.json")
+		let snapshot = try producerFixtureData("snapshot-complete.json")
 		let lines = try snapshotChunkLines(snapshot, chunkBytes: 8 * 1024)
 		XCTAssertGreaterThan(lines.count, 1)
 		XCTAssertEqual(try decodeDesktopSnapshotStream(lines), snapshot)
@@ -91,7 +91,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
         let process = RecordingHelperProcess(
 			behaviors: [
 				.output(HelperProcessOutput(exitStatus: 0, stdout: successfulScanStream())),
-				.output(HelperProcessOutput(exitStatus: 0, stdout: try desktopFixtureData("snapshot-complete.json"))),
+				.output(HelperProcessOutput(exitStatus: 0, stdout: try producerFixtureData("snapshot-complete.json"))),
 			]
         )
         let runner = EmbeddedHelperRunner(
@@ -113,12 +113,14 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 		XCTAssertEqual(invocations[0].arguments, [
 			"--format", "ndjson", "scan",
 		])
+		let snapshotArguments = invocations[1].arguments
 		XCTAssertEqual(
-			invocations[1].arguments,
+			Array(snapshotArguments.dropLast()),
 			[
-					"--format", "json", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "6", "--stream",
+					"--format", "json", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "6", "--stream", "--request-id",
 			]
 		)
+		XCTAssertNotNil(snapshotArguments.last.flatMap(UUID.init(uuidString:)), "each snapshot names its own request")
 		XCTAssertEqual(invocations[0].timeout, EmbeddedHelperRunner.indexRefreshTimeout)
 		XCTAssertEqual(invocations[1].timeout, .seconds(1))
 		XCTAssertTrue(invocations.allSatisfy { $0.environment["PATH"] == "/tmp/untrusted-path" })
@@ -133,7 +135,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 		try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
 		let lock = state.appendingPathComponent("scan.lock")
 		try Data("v1:123:fixture".utf8).write(to: lock)
-		let process = ScanLockReleasingProcess(lockURL: lock, snapshot: try desktopFixtureData("snapshot-complete.json"))
+		let process = ScanLockReleasingProcess(lockURL: lock, snapshot: try producerFixtureData("snapshot-complete.json"))
 		let runner = EmbeddedHelperRunner(
 			appBundleURL: bundleURL,
 			process: process,
@@ -158,7 +160,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 		try Data("v1:456:external".utf8).write(to: lock)
 		let process = ScanLockReleasingProcess(
 			lockURL: lock,
-			snapshot: try desktopFixtureData("snapshot-complete.json"),
+			snapshot: try producerFixtureData("snapshot-complete.json"),
 			releaseDelay: nil
 		)
 		let runner = EmbeddedHelperRunner(
@@ -180,7 +182,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 		let bundleURL = try makeEmbeddedHelperBundle(in: temporaryDirectory)
 		let process = RecordingHelperProcess(behaviors: [
 			.output(HelperProcessOutput(exitStatus: 0, stdout: successfulScanStream())),
-			.output(HelperProcessOutput(exitStatus: 0, stdout: try desktopFixtureData("snapshot-complete.json"))),
+			.output(HelperProcessOutput(exitStatus: 0, stdout: try producerFixtureData("snapshot-complete.json"))),
 		])
 		let runner = EmbeddedHelperRunner(appBundleURL: bundleURL, process: process)
 
@@ -195,7 +197,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 	func testScanFailureDoesNotPublishAReplacementSnapshot() async throws {
 		let process = RecordingHelperProcess(behaviors: [
 			.output(HelperProcessOutput(exitStatus: 7, stdout: Data(), stderr: Data("scan failed".utf8))),
-			.output(HelperProcessOutput(exitStatus: 0, stdout: try desktopFixtureData("snapshot-complete.json"))),
+			.output(HelperProcessOutput(exitStatus: 0, stdout: try producerFixtureData("snapshot-complete.json"))),
 		])
 		let runner = try makeRunner(process: process)
 
@@ -206,7 +208,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 
     func testPartialSnapshotRemainsUsable() async throws {
         let runner = try makeSnapshotRunner(
-            behavior: .output(HelperProcessOutput(exitStatus: 0, stdout: try desktopFixtureData("snapshot-partial.json")))
+            behavior: .output(HelperProcessOutput(exitStatus: 0, stdout: try producerFixtureData("snapshot-partial.json")))
         )
 
         let envelope = try await runner.snapshot()
@@ -215,7 +217,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
     }
 
     func testUnsupportedWireVersionIsSurfaced() async throws {
-        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? [String: Any])
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: producerFixtureData("snapshot-complete.json")) as? [String: Any])
         var data = try XCTUnwrap(object["data"] as? [String: Any])
         data["wire_version"] = 2
         object["data"] = data
@@ -260,7 +262,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 
     func testInvalidLimitDoesNotLaunchHelper() async throws {
         let process = RecordingHelperProcess(
-            behavior: .output(HelperProcessOutput(exitStatus: 0, stdout: try desktopFixtureData("snapshot-complete.json")))
+            behavior: .output(HelperProcessOutput(exitStatus: 0, stdout: try producerFixtureData("snapshot-complete.json")))
         )
         let runner = try makeRunner(process: process)
 
@@ -359,6 +361,231 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 		])
 	}
 
+	func testSubscriptionComesOnlyFromTheReadOnlyQuotaSnapshot() async throws {
+		let process = QuotaSnapshotProcess()
+		let runner = try makeRunner(process: process)
+		let fetched = await runner.fetchSubscription()
+		let subscription = try XCTUnwrap(fetched)
+		XCTAssertEqual(subscription.clients.map(\.client), ["codex", "claude", "antigravity"])
+		XCTAssertEqual(subscription.delivery?.root, "1:1")
+		let again = await runner.fetchSubscription()
+		let commands = await process.commands
+		XCTAssertEqual(commands.map { Array($0.dropLast()) }, Array(repeating: ["--format", "json", "desktop", "quota-snapshot", "--request-id"], count: 2))
+		XCTAssertNotEqual(commands[0].last, commands[1].last, "each read has its own request")
+		// Each answer was checked against its own id; two answers about one
+		// state are equal, so a repeated read republishes nothing.
+		XCTAssertNil(subscription.delivery?.requestID)
+		XCTAssertEqual(again, subscription)
+	}
+
+	func testAnUnsupportedOrMismatchedQuotaSnapshotNeverFallsBackToThePublicCommand() async throws {
+		for reply in [QuotaSnapshotProcess.Reply.unknownCommand, .otherRequest, .noRequest, .futureWire, .publicShape] {
+			let process = QuotaSnapshotProcess(reply)
+			let subscription = try await makeRunner(process: process).fetchSubscription()
+			XCTAssertNil(subscription, "\(reply)")
+			let commands = await process.commands
+			XCTAssertEqual(commands.map { Array($0.dropFirst(2).prefix(2)) }, [["desktop", "quota-snapshot"]], "\(reply)")
+		}
+	}
+
+	func testAnOlderHelperKeepsOtherDomainsWithoutItsQuota() async throws {
+		for (bytes, available) in try [(desktopFixtureData("snapshot-complete.json"), false), (producerFixtureData("snapshot-complete.json"), true)] {
+			let process = RecordingHelperProcess(behaviors: [
+				.output(HelperProcessOutput(exitStatus: 0, stdout: successfulScanStream())),
+				.output(HelperProcessOutput(exitStatus: 0, stdout: bytes)),
+			])
+			let envelope = try await makeRunner(process: process).snapshot()
+			XCTAssertEqual(envelope.data.subscription.available, available)
+			XCTAssertEqual(envelope.data.subscription.clients.isEmpty, !available)
+			XCTAssertTrue(envelope.data.usage.available && envelope.data.sessions.available && envelope.data.provider.available)
+		}
+	}
+
+	/// Each full snapshot names its own request. A reply answering another
+	/// request, or none, keeps every other domain and withholds only quota.
+	func testFullSnapshotQuotaAnswersOnlyItsOwnRequest() async throws {
+		let bytes = try producerFixtureData("snapshot-complete.json")
+		let scan = TestHelperBehavior.output(HelperProcessOutput(exitStatus: 0, stdout: successfulScanStream()))
+		let echoing = RecordingHelperProcess(behaviors: [scan, .output(HelperProcessOutput(exitStatus: 0, stdout: bytes)), scan,
+			.output(HelperProcessOutput(exitStatus: 0, stdout: bytes))])
+		let runner = try makeRunner(process: echoing)
+		for _ in 0..<2 {
+			let subscription = try await runner.snapshot().data.subscription
+			XCTAssertTrue(subscription.available && !subscription.clients.isEmpty)
+		}
+		let ids = await echoing.recordedInvocations().compactMap { $0.arguments.last }.filter { UUID(uuidString: $0) != nil }
+		XCTAssertEqual(Set(ids).count, 2, "two requests, two ids")
+
+		let replayed = HelperProcessOutput(exitStatus: 0, stdout: bytes).answering("an-earlier-request")
+		for (name, reply) in [("replayed", replayed), ("unanswered", HelperProcessOutput(exitStatus: 0, stdout: bytes))] {
+			let process = RecordingHelperProcess(behaviors: [scan, .output(reply)], echoesRequestID: false)
+			let envelope = try await makeRunner(process: process).snapshot()
+			XCTAssertEqual(envelope.data.subscription, .unavailable, name)
+			XCTAssertTrue(envelope.data.usage.available && envelope.data.sessions.available && envelope.data.provider.available, name)
+		}
+	}
+
+	private enum QuotaEntry: String, CaseIterable {
+		case snapshot, serving, bootstrap
+
+		var command: String { self == .bootstrap ? "desktop.bootstrap" : "desktop.snapshot" }
+		/// What an older helper accepts, and what this one is asked first.
+		var legacyArguments: [String] {
+			switch self {
+			case .snapshot: ["--format", "json", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "5", "--stream"]
+			case .serving: ["--format", "json", "desktop", "snapshot", "--wire-version", "2"]
+			case .bootstrap: ["--format", "ndjson", "desktop", "bootstrap"]
+			}
+		}
+	}
+
+	/// The reply of a helper that does not know `--request-id`, as v0.10.0
+	/// printed it.
+	private func argumentRejection(_ command: String, code: String = "invalid_argument", exitStatus: Int32 = 2,
+		message: String = "unknown flag: --request-id", stdout: Data = Data()) -> TestHelperBehavior {
+		.output(HelperProcessOutput(exitStatus: exitStatus, stdout: stdout, stderr: Data(
+			#"{"schema_version":1,"command":"\#(command)","generated_at":"2026-12-25T08:19:01Z","data":null,"warnings":[],"partial":false,"error":{"code":"\#(code)","message":"\#(message)"}}"#.utf8)))
+	}
+
+	/// A successful reply of an older helper: numbers in the v1 quota slots.
+	private func olderReply(_ entry: QuotaEntry) throws -> Data {
+		let older = try desktopFixtureData("snapshot-complete.json")
+		if entry == .snapshot { return older }
+		let line = entry == .serving ? try sparseHealthServingLine(checks: [Any]())
+			: try usageRoundPublication(servingCoordinatorFixture(id: "boot", full: true))
+		let legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: older) as? [String: Any])
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: line) as? [String: Any])
+		var serving = try XCTUnwrap(root["data"] as? [String: Any])
+		var payload = try XCTUnwrap(serving["payload"] as? [String: Any])
+		var data = try XCTUnwrap(payload["data"] as? [String: Any])
+		data["subscription"] = try XCTUnwrap((legacy["data"] as? [String: Any])?["subscription"])
+		payload["data"] = data
+		serving["payload"] = payload
+		root["data"] = serving
+		let bytes = try JSONSerialization.data(withJSONObject: root) + Data("\n".utf8)
+		return entry == .serving ? bytes : bytes + usageRoundStream(scan: false, count: "0")
+	}
+
+	/// Runs one entry against scripted replies to its own command. The scan
+	/// before a full snapshot always succeeds and is counted separately.
+	@MainActor private func runQuotaEntry(_ entry: QuotaEntry, replies: [TestHelperBehavior], echoes: Bool = true) async throws
+		-> (result: Result<DesktopSnapshotV1, Error>, commands: [[String]], scans: Int, publications: Int) {
+		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		addTeardownBlock { try? FileManager.default.removeItem(at: home) }
+		let stateRoot = home.appendingPathComponent(".agentdeck-dev")
+		try FileManager.default.createDirectory(at: stateRoot, withIntermediateDirectories: true)
+		XCTAssertTrue(FileManager.default.createFile(atPath: stateRoot.appendingPathComponent("agentdeck.sqlite3").path, contents: Data()))
+		let scan = TestHelperBehavior.output(HelperProcessOutput(exitStatus: 0, stdout: successfulScanStream()))
+		let process = UsageRoundProcess((entry == .snapshot ? [scan] : []) + replies, echoes: echoes)
+		let runner = EmbeddedHelperRunner(appBundleURL: try makeEmbeddedHelperBundle(in: home.appendingPathComponent("bundle")),
+			process: process, environment: ["HOME": home.path])
+		let published = PublicationCounter()
+		let result: Result<DesktopSnapshotV1, Error>
+		do {
+			switch entry {
+			case .snapshot: result = .success(try await runner.snapshot(recentLimit: 5).data)
+			case .serving: result = .success(try await runner.readServingSnapshot().payload.data)
+			case .bootstrap:
+				let last = try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { _ in published.add() })
+				result = .success(try XCTUnwrap(last).payload.data)
+			}
+		} catch { result = .failure(error) }
+		let calls = await process.calls
+		let scans = calls.filter { $0 == ["--format", "ndjson", "scan"] }.count
+		return (result, calls.filter { $0 != ["--format", "ndjson", "scan"] }, scans, published.count)
+	}
+
+	/// The app bundle can be replaced by an older one while this app runs. That
+	/// helper refuses the request id; each entry then asks once more without
+	/// it, keeps every other domain and withholds the unanswered quota.
+	@MainActor func testAHelperRejectingTheRequestIDIsAskedOnceWithoutIt() async throws {
+		for entry in QuotaEntry.allCases {
+			let name = entry.rawValue
+			let reply = TestHelperBehavior.output(HelperProcessOutput(exitStatus: 0, stdout: try olderReply(entry)))
+			let run = try await runQuotaEntry(entry, replies: [argumentRejection(entry.command), reply])
+			let data = try run.result.get()
+			XCTAssertEqual(data.subscription, .unavailable, name)
+			XCTAssertTrue(data.usage.available && data.sessions.available && data.provider.available, name)
+			XCTAssertEqual(run.commands.count, 2, name)
+			let first = try XCTUnwrap(run.commands.first, name)
+			XCTAssertEqual(first.dropLast(), entry.legacyArguments + ["--request-id"], name)
+			XCTAssertNotNil(UUID(uuidString: first.last ?? ""), name)
+			XCTAssertEqual(run.commands.last, entry.legacyArguments, name)
+			XCTAssertEqual(run.scans, entry == .snapshot ? 1 : 0, name)
+			XCTAssertEqual(run.publications, entry == .bootstrap ? 1 : 0, name)
+
+			// The wording is not what identifies the rejection, and a second
+			// rejection is final.
+			let again = try await runQuotaEntry(entry, replies: [
+				argumentRejection(entry.command, message: "reworded"), argumentRejection(entry.command), reply])
+			XCTAssertThrowsError(try again.result.get(), name)
+			XCTAssertEqual(again.commands.count, 2, name)
+			XCTAssertEqual(again.scans, entry == .snapshot ? 1 : 0, name)
+		}
+	}
+
+	@MainActor func testOtherFailuresNeverRepeatTheCommandWithoutARequestID() async throws {
+		for entry in QuotaEntry.allCases {
+			let reply = TestHelperBehavior.output(HelperProcessOutput(exitStatus: 0, stdout: try olderReply(entry)))
+			let failures: [(String, TestHelperBehavior)] = [
+				("runtime error", argumentRejection(entry.command, code: "runtime_error", exitStatus: 1)),
+				("other code, same status", argumentRejection(entry.command, code: "unsupported_wire_version")),
+				("other status, same code", argumentRejection(entry.command, exitStatus: 1)),
+				("another command", argumentRejection("scan")),
+				("prose only", .output(HelperProcessOutput(exitStatus: 2, stdout: Data(), stderr: Data("unknown flag: --request-id\n".utf8)))),
+				("silent", .output(HelperProcessOutput(exitStatus: 2, stdout: Data()))),
+				("timeout", .helperError(.timedOut)),
+				("cancelled", .cancellation),
+			]
+			for (failure, behavior) in failures {
+				let run = try await runQuotaEntry(entry, replies: [behavior, reply])
+				XCTAssertThrowsError(try run.result.get(), "\(entry) \(failure)")
+				XCTAssertEqual(run.commands.count, 1, "\(entry) \(failure)")
+			}
+			// Answered without this request's id: quota is withheld, not retried.
+			let unanswered = try await runQuotaEntry(entry, replies: [reply, reply], echoes: false)
+			XCTAssertEqual(try unanswered.result.get().subscription, .unavailable, entry.rawValue)
+			XCTAssertEqual(unanswered.commands.count, 1, entry.rawValue)
+		}
+	}
+
+	/// Output means the command got past its arguments, so the same rejection
+	/// after progress or a publication ends the call.
+	@MainActor func testARejectionAfterOutputNeverRepeatsTheCommand() async throws {
+		let publication = try usageRoundPublication(servingCoordinatorFixture(id: "boot", full: true))
+		let progress = try XCTUnwrap(usageRoundStream(scan: false).split(separator: 10).first) + Data("\n".utf8)
+		for (entry, output, publications) in [(QuotaEntry.bootstrap, Data(progress), 0), (.bootstrap, publication, 1),
+			(.snapshot, Data("{}\n".utf8), 0), (.serving, Data("{}\n".utf8), 0)] {
+			let reply = TestHelperBehavior.output(HelperProcessOutput(exitStatus: 0, stdout: try olderReply(entry)))
+			let run = try await runQuotaEntry(entry, replies: [argumentRejection(entry.command, stdout: output), reply])
+			XCTAssertThrowsError(try run.result.get(), entry.rawValue)
+			XCTAssertEqual(run.commands.count, 1, entry.rawValue)
+			XCTAssertEqual(run.publications, publications, entry.rawValue)
+		}
+	}
+
+	func testServingRestoreQuotaAnswersOnlyItsOwnRequest() async throws {
+		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		let stateRoot = home.appendingPathComponent(".agentdeck")
+		try FileManager.default.createDirectory(at: stateRoot, withIntermediateDirectories: true)
+		addTeardownBlock { try? FileManager.default.removeItem(at: home) }
+		XCTAssertTrue(FileManager.default.createFile(atPath: stateRoot.appendingPathComponent("agentdeck.sqlite3").path, contents: Data()))
+		let bundle = try makeEmbeddedHelperBundle(in: home.appendingPathComponent("bundle"))
+		let line = HelperProcessOutput(exitStatus: 0, stdout: try sparseHealthServingLine(checks: [Any]()))
+		for (name, echoes, reply, answered) in [("own", true, line, true), ("replayed", false, line.answering("an-earlier-request"), false),
+			("unanswered", false, line, false)] {
+			let process = RecordingHelperProcess(behaviors: [.output(reply)], echoesRequestID: echoes)
+			let restored = try await EmbeddedHelperRunner(appBundleURL: bundle, process: process, environment: ["HOME": home.path]).readServingSnapshot()
+			XCTAssertEqual(restored.payload.data.subscription.available, answered, name)
+			XCTAssertEqual(restored.payload.data.subscription == .unavailable, !answered, name)
+			XCTAssertEqual(restored.header.publicationID, "sparse-health", name)
+			XCTAssertTrue(restored.payload.data.usage.available, name)
+			let recorded = await process.recordedInvocations()
+			let arguments = try XCTUnwrap(recorded.last?.arguments, name)
+			XCTAssertEqual(arguments.dropLast(), ["--format", "json", "desktop", "snapshot", "--wire-version", "2", "--request-id"], name)
+		}
+	}
+
 	func testQuotaRefreshWithUndecodableOutputOffersNoAlerts() async throws {
 		let process = RecordingHelperProcess(behaviors: [.output(HelperProcessOutput(exitStatus: 0, stdout: Data("not json".utf8)))])
 		let runner = try makeRunner(process: process)
@@ -401,7 +628,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 
 	@MainActor
 	func testSwitchControllerIsSingleFlightAndRetryRetainsExactTarget() async throws {
-		let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		let envelope = try decodeDesktopWireEnvelopeV1(producerFixtureData("snapshot-complete.json"))
 		let refresher = StaticSnapshotRefresher(envelope: envelope)
 		let coordinator = DesktopRefreshCoordinator(host: refresher, snapshotStore: nil)
 		let transport = BlockingSwitchTransport()
@@ -542,6 +769,13 @@ private func snapshotChunkLines(_ payload: Data, chunkBytes: Int) throws -> [Dat
 			"partial": false,
 		], options: [.sortedKeys])
 	}
+}
+
+private final class PublicationCounter: @unchecked Sendable {
+	private let lock = NSLock()
+	private var value = 0
+	var count: Int { lock.withLock { value } }
+	func add() { lock.withLock { value += 1 } }
 }
 
 private func successfulScanStream() -> Data {
@@ -1010,7 +1244,7 @@ extension EmbeddedHelperRunnerTests {
 	/// carries sparse health: a summary without rows, checks set to `checks`.
 	private func sparseHealthServingLine(checks: Any) throws -> Data {
 		let generatedAt = "2026-08-13T10:00:00Z"
-		var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? [String: Any])
+		var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: producerFixtureData("snapshot-complete.json")) as? [String: Any])
 		payload["generated_at"] = generatedAt
 		var data = try XCTUnwrap(payload["data"] as? [String: Any])
 		data["generated_at"] = generatedAt
@@ -1101,6 +1335,26 @@ func usageRoundPublication(_ snapshot: DesktopServingSnapshotV2) throws -> Data 
 }
 
 extension EmbeddedHelperRunnerTests {
+	/// A bootstrap publication's quota section answers the bootstrap's own
+	/// request; one answering another keeps the rest of the publication.
+	@MainActor func testBootstrapPublicationQuotaAnswersOnlyItsOwnRequest() async throws {
+		let snapshot = try servingCoordinatorFixture(id: "boot", full: true)
+		let line = try usageRoundPublication(snapshot)
+		let replayed = HelperProcessOutput(exitStatus: 0, stdout: line).answering("an-earlier-request").stdout
+		let tail = usageRoundStream(scan: false, count: "0")
+		for (name, echoes, publication, answered) in [("own", true, line, true), ("replayed", false, replayed, false), ("unanswered", false, line, false)] {
+			let process = UsageRoundProcess([.output(.init(exitStatus: 0, stdout: publication + tail))], echoes: echoes)
+			let result = try await usageRoundRunner(process).bootstrapServingSnapshot(progress: { _ in }, publication: { _ in })
+			let delivered = try XCTUnwrap(result, name)
+			XCTAssertEqual(delivered.payload.data.subscription, answered ? snapshot.payload.data.subscription : .unavailable, name)
+			XCTAssertEqual(delivered.payload.data.usage, snapshot.payload.data.usage, name)
+			let calls = await process.calls
+			let bootstrap = try XCTUnwrap(calls.first { $0.contains("bootstrap") }, name)
+			XCTAssertEqual(bootstrap.dropLast().suffix(1), ["--request-id"], name)
+			XCTAssertNotNil(UUID(uuidString: bootstrap.last ?? ""), name)
+		}
+	}
+
 	func testUsageRoundAcceptanceHelperPairing() throws {
 		func makeHome() throws -> String {
 			var template = "/private/tmp/agentdeck-menubar-acceptance.XXXXXX".utf8CString
@@ -1355,5 +1609,43 @@ extension EmbeddedHelperRunnerTests {
 				XCTAssertNil(result.usageRoundObservation)
 			}
 		}
+	}
+}
+
+/// Answers `desktop quota-snapshot` from the producer's fixture.
+private actor QuotaSnapshotProcess: EmbeddedHelperProcess {
+	enum Reply { case echo, otherRequest, noRequest, futureWire, publicShape, unknownCommand }
+	private let reply: Reply
+	private(set) var commands = [[String]]()
+
+	init(_ reply: Reply = .echo) { self.reply = reply }
+
+	func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration) async throws -> HelperProcessOutput {
+		if arguments.contains("state-location") { return try fixtureStateLocation(root: "/tmp/isolated-home/.agentdeck") }
+		commands.append(arguments)
+		if reply == .unknownCommand {
+			return .init(exitStatus: 2, stdout: Data(), stderr: Data(#"{"schema_version":1,"error":{"code":"invalid_input","message":"unknown command"}}"#.utf8))
+		}
+		let sections = try JSONSerialization.jsonObject(with: producerFixtureData("quota-presentation.json")) as! [String: [String: Any]]
+		var section = sections["readings"]!
+		if reply == .publicShape {
+			section = section["presentation"] as! [String: Any]
+			return .init(exitStatus: 0, stdout: try JSONSerialization.data(withJSONObject: ["data": section]))
+		}
+		var presentation = section["presentation"] as! [String: Any]
+		presentation["request_id"] = switch reply {
+		case .otherRequest: "another-request" as Any
+		case .noRequest: NSNull()
+		default: arguments.last!
+		}
+		section["presentation"] = presentation
+		return .init(exitStatus: 0, stdout: try JSONSerialization.data(withJSONObject: [
+			"data": ["wire_version": reply == .futureWire ? 2 : 1, "subscription": section] as [String: Any],
+		]))
+	}
+
+	func runLines(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration,
+		maximumLineBytes: Int, maximumLines: Int, onLine: @escaping @Sendable (Data) -> Void) async throws -> HelperProcessLinesOutput {
+		throw HelperExecutionError.malformedOutput
 	}
 }

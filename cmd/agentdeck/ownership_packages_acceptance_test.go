@@ -53,6 +53,7 @@ var ownershipPackageCases = []string{
 	"sessionorigin.LoadSourceConfig", "sessionorigin.SaveSourceConfig",
 	"desktop.Service.SessionScopeView", "desktop.Service.SessionScopeBatch", "desktop.Service.SessionScopeDefaultBatch",
 	"desktop.Service.Build", "desktop.Service.BuildToday", "desktop.Service.PublishDerivedSnapshotCache", "desktop.Service.PublishServingSnapshot", "desktop.Service.ReadServingSnapshot", "desktop.Service.ReadOrBootstrapServingSnapshot",
+	"desktop.Service.ServingSubscription",
 	"provider.Service.Use", "provider.Service.UseCredential", "provider.Service.ProjectAttributionGateStatus", "provider.Service.RefreshProjectAttributionGate", "watch.Service.Poll",
 }
 
@@ -244,6 +245,8 @@ func ownershipPackageProbe(name, root string) int {
 		_, err = service.ReadServingSnapshot(ctx)
 	case "desktop.Service.ReadOrBootstrapServingSnapshot":
 		_, err = service.ReadOrBootstrapServingSnapshot(ctx, request)
+	case "desktop.Service.ServingSubscription":
+		_, err = service.ServingSubscription(ctx, 1, "")
 	case "provider.Service.Use":
 		err = (provider.Service{StateRoot: root}).Use(ctx, "p", provider.ClientCodex, filepath.Join(home, ".codex", "config.toml"), "")
 	case "provider.Service.UseCredential":
@@ -335,6 +338,7 @@ func TestOwnershipPackageEntrypointInventory(t *testing.T) {
 		"desktop.Service.RefreshQuota":        "AcquireQuotaRefreshLock guards before quota work; supplied Store owns its handle",
 		"desktop.Service.RefreshQuotaCycle":   "caller supplies a guarded RefreshCore and holds the quota refresh lock",
 		"desktop.Service.BuildSubscription":   "supplied guarded Store; quota APIs own their lock",
+		"desktop.Service.DesktopSubscription": "supplied ReadRoot from guarded quota.OpenReadRoot and supplied guarded Store; reads only",
 	}
 	covered := map[string]bool{}
 	for _, name := range ownershipPackageCases {

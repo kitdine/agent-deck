@@ -329,11 +329,7 @@ func (s *Store) CommitCodexCycle(ctx context.Context, cycle RefreshCycle, result
 			usageID = accountDigest(ClientCodex, result.Usage.AccountID)
 		}
 		if modern && (different(id, digest) || different(usageID, digest) || different(id, usageID) || identityWritten && result.Identity.State == IdentitySignedOut) {
-			if seq == 0 && observedAt != "" && rejected == 0 {
-				rejected = rejectedLegacyZero
-			} else if seq > 0 {
-				rejected = max(rejected, seq)
-			}
+			rejected = rejectCodexReading(rejected, seq, observedAt)
 			if _, err = conn.ExecContext(ctx, "UPDATE quota_envelopes_v2 SET rejected_through_seq=? WHERE client='codex'", rejected); err != nil {
 				return false, err
 			}
@@ -362,6 +358,18 @@ func (s *Store) CommitCodexCycle(ctx context.Context, cycle RefreshCycle, result
 		}
 		return true, nil
 	})
+}
+
+// rejectCodexReading moves the fence past the stored reading. It never moves
+// back, and a reading older than sequences keeps its own marker.
+func rejectCodexReading(rejected, seq CycleSeq, observedAt string) CycleSeq {
+	if seq == 0 && observedAt != "" && rejected == 0 {
+		return rejectedLegacyZero
+	}
+	if seq > 0 {
+		return max(rejected, seq)
+	}
+	return rejected
 }
 
 func writeCodexUsage(ctx context.Context, conn *sql.Conn, cycle RefreshCycle, result CodexCycleResult) error {

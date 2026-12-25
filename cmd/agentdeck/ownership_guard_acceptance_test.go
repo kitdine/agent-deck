@@ -112,6 +112,7 @@ func ownershipCommandCases() []ownershipCommandCase {
 		{name: "credential.update", arguments: "credential update p --rotate", stdin: "replacement-secret\n"},
 		{name: "desktop.quota-alerts.ack", arguments: "desktop quota-alerts ack --id $ALERT"},
 		{name: "desktop.quota-refresh", arguments: "desktop quota-refresh"},
+		{name: "desktop.quota-snapshot", arguments: "desktop quota-snapshot"},
 		{name: "desktop.quota-settings", arguments: "desktop quota-settings --reading on"},
 		{name: "desktop.quota-statusline.disable", arguments: "desktop quota-statusline disable"},
 		{name: "desktop.state-location", arguments: "desktop state-location"},

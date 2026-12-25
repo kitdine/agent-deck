@@ -140,29 +140,21 @@ func (s *Store) commitClaudeLocal(ctx context.Context, cycle RefreshCycle, expec
 			return false, err
 		}
 		if local.comparison != nil {
-			// A file can advance during /usage. Its source timestamp is never
-			// replaced by the later receipt or by the identity check.
-			if frame.evidence.Proof.At.After(frame.evidence.Receipt.Wall) {
-				frame.evidence.Receipt.Wall = frame.evidence.Proof.At
+			// Its source timestamp is never replaced by the later receipt or by
+			// the identity check.
+			var advanced time.Time
+			if mode == ClaudeLocalUsageSuccess {
+				advanced = local.windows[0].ObservedAt
 			}
-			if mode == ClaudeLocalUsageSuccess && local.windows[0].ObservedAt.After(frame.evidence.Receipt.Wall) {
-				frame.evidence.Receipt.Wall = local.windows[0].ObservedAt
+			rejected, err := frame.bindLocal(ctx, conn, local.comparison, local.windows[0].ObservedAt, advanced)
+			if err != nil {
+				return false, err
 			}
-			if frame.modern {
-				ref := hex.EncodeToString(local.comparison.keyID[:]) + ":" + hex.EncodeToString(local.comparison.correlation[:])
-				rejected, err := rejectedClaudeCache(ctx, conn, ref, local.windows[0].ObservedAt)
-				if err != nil {
-					return false, err
-				}
-				if rejected {
-					// All file windows, including the model list, share fetchedAtMs.
-					// Neither pruning nor confirming the gate is safe for this version.
-					*local = claudeLocalWindows{}
-					return mode == ClaudeLocalPassive, nil
-				}
-				if !frame.evidence.Proof.current(frame.evidence.Receipt.Wall) {
-					frame.deferredBinding = ref
-				}
+			if rejected {
+				// All file windows, including the model list, share fetchedAtMs.
+				// Neither pruning nor confirming the gate is safe for this version.
+				*local = claudeLocalWindows{}
+				return mode == ClaudeLocalPassive, nil
 			}
 		}
 		var at time.Time
@@ -281,6 +273,27 @@ func newClaudeFrame(ctx context.Context, q quotaSQL, g Generation, clock Observa
 	}
 	f.suspended, err = loadSuspendedDisplay(ctx, q, ClientClaude, g)
 	return f, err
+}
+
+// bindLocal ties the frame to one version of the account's own file and
+// reports whether that version was already vetoed. A file can advance during
+// /usage; advanced is the source time a finished /usage vouches for.
+func (f *claudeFrame) bindLocal(ctx context.Context, q quotaSQL, c *claudeComparison, observed, advanced time.Time) (bool, error) {
+	receipt := &f.evidence.Receipt
+	for _, at := range []time.Time{f.evidence.Proof.At, advanced} {
+		if at.After(receipt.Wall) {
+			receipt.Wall = at
+		}
+	}
+	if !f.modern {
+		return false, nil
+	}
+	ref := hex.EncodeToString(c.keyID[:]) + ":" + hex.EncodeToString(c.correlation[:])
+	rejected, err := rejectedClaudeCache(ctx, q, ref, observed)
+	if err == nil && !rejected && !f.evidence.Proof.current(receipt.Wall) {
+		f.deferredBinding = ref
+	}
+	return rejected, err
 }
 
 func (f *claudeFrame) write(ctx context.Context, q quotaSQL, w Observation, seq CycleSeq) (bool, bool, time.Time, error) {

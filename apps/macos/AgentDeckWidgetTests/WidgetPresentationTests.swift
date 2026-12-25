@@ -2050,6 +2050,7 @@ extension WidgetPresentationTests {
 			"state": "identified", "freshness": "current", "current_until": "2026-08-13T10:30:00Z",
 			"email_masked": showsLogin ? "a***e@example.test" as Any : NSNull(), "quota_association": "confirmed",
 		]
+		clients[codexIndex]["attribution_confirmed"] = true
 		let codexWindows = codexWindows ?? self.codexWindows(count: 2)
 		clients[codexIndex]["windows"] = codexWindows
 		let codexTightest = codexWindows.max { ($0["used_percent"] as? Double ?? 0) < ($1["used_percent"] as? Double ?? 0) }

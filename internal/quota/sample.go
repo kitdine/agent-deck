@@ -623,11 +623,12 @@ func recordSampleEndpoint(ctx context.Context, tx *sql.Tx, cycle RefreshCycle, e
 	var previousAt string
 	var previousSource Source
 	var previousSeq CycleSeq
+	var previousDigest string
 	var generation Generation
 	confirmed := Generation(-1)
-	err := tx.QueryRowContext(ctx, `SELECT observed_at, source, cycle_seq, context_generation, confirmed_generation
+	err := tx.QueryRowContext(ctx, `SELECT observed_at, source, cycle_seq, context_generation, confirmed_generation, account_id
 		FROM quota_envelopes_v2 WHERE client=?`, client).
-		Scan(&previousAt, &previousSource, &previousSeq, &generation, &confirmed)
+		Scan(&previousAt, &previousSource, &previousSeq, &generation, &confirmed, &previousDigest)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return sampleEndpoint{}, err
 	}
@@ -647,6 +648,31 @@ func recordSampleEndpoint(ctx context.Context, tx *sql.Tx, cycle RefreshCycle, e
 			evidence = 0
 		}
 	}
+	var frame claudeFrame
+	if writeCache && client == ClientClaude {
+		stamp, _ := refreshBootStamp()
+		if frame, err = newClaudeFrame(ctx, tx, generation, ObservationClock{cycle.at, stamp}, evidence); err != nil {
+			return sampleEndpoint{}, err
+		}
+		if local {
+			rejected, err := frame.bindLocal(ctx, tx, probe.afterLogin.comparison, probe.envelope.ObservedAt, probe.envelope.ObservedAt)
+			if err != nil {
+				return sampleEndpoint{}, err
+			}
+			// The endpoint keeps its own figures. A vetoed file version must
+			// not renew the ordinary envelope, schedule or model list either.
+			writeCache = !rejected
+		}
+	}
+	// Read before the first window write, which discards another account's
+	// envelope together with its fence.
+	var rejected CycleSeq
+	if client == ClientCodex {
+		if rejected, err = codexSampleFence(ctx, tx, probe.accountDigest, previousDigest, previousSeq, previousAt); err != nil {
+			return sampleEndpoint{}, err
+		}
+	}
+	codex := windowEvidence{Kind: anonymousEvidence, Receipt: ObservationClock{Wall: probe.started}}
 	cacheCurrent := true
 	// A file reading carries the cache's own time. Each window and the
 	// envelope reject an older one, so it needs no probe-wide check.
@@ -677,7 +703,12 @@ func recordSampleEndpoint(ctx context.Context, tx *sql.Tx, cycle RefreshCycle, e
 		case cacheCurrent:
 			obs.AccountID, obs.ObservedAt = probe.envelope.AccountID, probe.envelope.ObservedAt
 			obs.AccountEvidence = evidence
-			_, _, resetAt, err := writeQuotaWindow(ctx, tx, obs, generation, cycle.seq)
+			var resetAt time.Time
+			if client == ClientClaude {
+				_, _, resetAt, err = frame.write(ctx, tx, obs, cycle.seq)
+			} else {
+				_, _, resetAt, err = writeQuotaWindowWithEvidence(ctx, tx, obs, generation, cycle.seq, &codex)
+			}
 			if err != nil {
 				return sampleEndpoint{}, err
 			}
@@ -693,6 +724,11 @@ func recordSampleEndpoint(ctx context.Context, tx *sql.Tx, cycle RefreshCycle, e
 	}
 	if !writeCache {
 		return endpoint, nil
+	}
+	if client == ClientClaude {
+		if err := frame.finish(ctx, tx, probe.envelope.ObservedAt, probe.modelKeys); err != nil {
+			return sampleEndpoint{}, err
+		}
 	}
 	if probe.modelKeys != nil {
 		// Each key is judged by its own time, whatever the envelope holds.
@@ -715,8 +751,14 @@ func recordSampleEndpoint(ctx context.Context, tx *sql.Tx, cycle RefreshCycle, e
 			// material change must restore the background cadence here.
 			err = resetClaudeIdleSchedule(ctx, tx, before, false)
 		}
+		if err == nil {
+			err = replanClaude(ctx, tx, frame.evidence.Receipt.Wall)
+		}
 	} else {
 		err = putEnvelope(ctx, tx, probe.envelope, probe.planUnsafe, generation, cycle.seq)
+		if err == nil && rejected != 0 {
+			_, err = tx.ExecContext(ctx, "UPDATE quota_envelopes_v2 SET rejected_through_seq=? WHERE client='codex'", rejected)
+		}
 	}
 	if err != nil {
 		return sampleEndpoint{}, err
@@ -727,6 +769,24 @@ func recordSampleEndpoint(ctx context.Context, tx *sql.Tx, cycle RefreshCycle, e
 		}
 	}
 	return endpoint, nil
+}
+
+// codexSampleFence keeps the committed fence across the envelope a sample
+// replaces, and moves it when the sample reports a different account.
+func codexSampleFence(ctx context.Context, q quotaSQL, digest, previous string, seq CycleSeq, observedAt string) (CycleSeq, error) {
+	v, err := readQuotaSchemaVersion(ctx, q)
+	if err != nil || v < store.QuotaRetentionSchemaVersion {
+		return 0, err
+	}
+	var rejected CycleSeq
+	err = q.QueryRowContext(ctx, "SELECT rejected_through_seq FROM quota_envelopes_v2 WHERE client='codex'").Scan(&rejected)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err == nil && digest != "" && previous != "" && digest != previous {
+		rejected = rejectCodexReading(rejected, seq, observedAt)
+	}
+	return rejected, err
 }
 
 // A sample's /usage succeeded, so it clears a previous failure. Unlike a

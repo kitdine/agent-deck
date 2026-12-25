@@ -132,12 +132,32 @@ const (
 	fixtureSessionScopeGeneration  = "fixture-session-scope-generation"
 )
 
+// fixtureSubscription replaces what names the local machine and run.
+func fixtureSubscription(section SubscriptionSnapshot) SubscriptionSnapshot {
+	root, boot, mono := "1:1", "fixture-boot", int64(1)
+	if p := section.Projection; p != nil {
+		section.Projection = &SubscriptionProjection{CoreEpoch: 1, Revision: p.Revision, Boot: boot, Mono: mono}
+	}
+	if section.Presentation == nil {
+		return section
+	}
+	p := *section.Presentation
+	if p.Root != nil {
+		p.Root = &root
+	}
+	if tx := p.Transaction; tx != nil {
+		p.Transaction = &SubscriptionTransaction{CoreEpoch: 1, Revision: tx.Revision, Boot: &boot, Mono: &mono}
+	}
+	if q := p.Projection; q != nil {
+		p.Projection = &SubscriptionProjection{CoreEpoch: 1, Revision: q.Revision, Boot: boot, Mono: mono}
+	}
+	section.Presentation = &p
+	return section
+}
+
 func encodeFixture(t *testing.T, result Result) string {
 	t.Helper()
-	if p := result.Snapshot.Subscription.Projection; p != nil {
-		// Boot, monotonic time and core epoch are local to the fixture run.
-		result.Snapshot.Subscription.Projection = &SubscriptionProjection{CoreEpoch: 1, Revision: p.Revision, Boot: "fixture-boot", Mono: 1}
-	}
+	result.Snapshot.Subscription = fixtureSubscription(result.Snapshot.Subscription)
 	if view := result.Snapshot.SessionScopeView; view != nil && view.PublicationID != nil {
 		normalized := *view
 		id := fixtureSessionScopePublication
