@@ -20,7 +20,7 @@ import (
 
 const (
 	sessionID   = "01968abc-1234-7000-8000-000000000001"
-	skipSidecar = "等待 T2 任务 5：ingest.Discover 尚不发现 Sidecar 来源，来源观察不带类型，伴随会话的依赖闭包也未生成"
+	skipSidecar = "等待 T8（claude-compact-usage）任务 2 model-call-discovery 与任务 4 compact-admission：本分支的 ingest.Discover 不发现 Sidecar 来源、用量不读其记录；接入后夹具改用真实布局 <project>/<session>/subagents/model-calls/<name>.jsonl.record"
 	SearchTerm  = "fixtureconformance*"
 )
 

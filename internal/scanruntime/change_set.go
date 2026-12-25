@@ -301,15 +301,22 @@ func (c *changeSet) dispatchUsageSets(ctx context.Context, core *store.Store, r 
 	return c.refreshReplay(ctx, core.DB, sets)
 }
 
+// Every stored member list is bound again, also that of a single session: a
+// session appended since the dispatch may be the last one of its source by
+// now. A source that holds yet another request stays unbound. Its scan still
+// counts usage and reports usage.ErrReplayUnbound until a new dispatch.
 func (c *changeSet) resumeUsageGroups(ctx context.Context, db *sql.DB) error {
 	sets, err := ingest.PendingReplaySets(ctx, db, ingest.DomainUsage)
 	if err != nil {
 		return err
 	}
-	if len(sharedArchives(sets)) == 0 {
+	if c.groups == nil && len(sharedArchives(sets)) == 0 {
 		return nil
 	}
-	return c.refreshReplay(ctx, db, sets)
+	if err := c.refreshReplay(ctx, db, sets); !errors.Is(err, usage.ErrReplayUnbound) {
+		return err
+	}
+	return nil
 }
 
 // Call under scan.lock. Preflight both closures before any write. A crash
@@ -545,7 +552,8 @@ func (c *changeSet) refreshReplay(ctx context.Context, db *sql.DB, sets []ingest
 			}
 			if domain == ingest.DomainUsage {
 				if cap.Pending() {
-					if shared[key] {
+					// The checkpoint may name another session than this one.
+					if shared[key] || c.groups != nil {
 						groups[key] = append(groups[key], ingest.UsageReplayMember{Capture: cap, Members: slices.Clone(deps.Members)})
 						continue
 					}
@@ -562,12 +570,16 @@ func (c *changeSet) refreshReplay(ctx context.Context, db *sql.DB, sets []ingest
 			c.sessionsPending[key.Stored] = pending
 		}
 	}
+	var unbound error
 	for key, members := range groups {
-		if err := c.groups(ctx, ingest.UsageReplayGroup{Key: key, Sessions: members}); err != nil {
+		err := c.groups(ctx, ingest.UsageReplayGroup{Key: key, Sessions: members})
+		if errors.Is(err, usage.ErrReplayUnbound) {
+			unbound = errors.Join(unbound, err)
+		} else if err != nil {
 			return err
 		}
 	}
-	return nil
+	return unbound
 }
 
 // Call only after this member's facts and coverage succeeded in tx.

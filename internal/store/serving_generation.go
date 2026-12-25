@@ -231,9 +231,22 @@ func requireColumns(ctx context.Context, db sqliteRowQueryer, table, want string
 	return nil
 }
 
+// inReadSnapshot runs several reads on one state of the database. Reads outside
+// a transaction can take the version from before another program's upgrade and
+// the layout from after it.
+func inReadSnapshot(ctx context.Context, db *sql.DB, read func(*sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return read(tx)
+}
+
 // servingStorageVersion returns the recorded version after checking that the
 // tables have that version's layout. It returns 0 only when none of the tables
-// exists, so a damaged database is never taken for one that predates them.
+// exists, so a damaged database is never taken for one that predates them. The
+// caller supplies a transaction: the version and the layout are separate reads.
 func servingStorageVersion(ctx context.Context, db sqliteRowQueryer) (int, error) {
 	var tables int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table'
@@ -282,20 +295,25 @@ func validateSessionLogicalStorage(ctx context.Context, db sqliteRowQueryer) err
 // for one that predates coverage. It fails for a damaged layout, for a core
 // whose coverage storage contradicts its schema version, and with SchemaAhead
 // for a newer layout.
-func (s *Store) StorageVersion(ctx context.Context) (int, error) {
-	version, err := servingStorageVersion(ctx, s.DB)
+func (s *Store) StorageVersion(ctx context.Context) (version int, err error) {
+	var schema int
+	err = inReadSnapshot(ctx, s.DB, func(tx *sql.Tx) (err error) {
+		if version, err = servingStorageVersion(ctx, tx); err != nil {
+			return err
+		}
+		if !s.isSessionIndex() {
+			return tx.QueryRowContext(ctx, `SELECT version FROM schema_metadata`).Scan(&schema)
+		}
+		if version == ServingStorageVersion {
+			err = validateSessionLogicalStorage(ctx, tx)
+		}
+		return err
+	})
 	if err != nil {
 		return 0, err
 	}
 	if s.isSessionIndex() {
-		if version == ServingStorageVersion {
-			err = validateSessionLogicalStorage(ctx, s.DB)
-		}
-		return version, err
-	}
-	schema, err := s.SchemaVersion(ctx)
-	if err != nil {
-		return 0, err
+		return version, nil
 	}
 	want := 0
 	switch {
