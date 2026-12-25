@@ -209,7 +209,9 @@ func (batch *RolloutSettlement) Finalize(ctx context.Context, tx *sql.Tx, now ti
 	if len(batch.takeovers) == 0 && !slices.ContainsFunc(batch.observations, func(o telemetryExecution) bool { return o.state == "pending" }) {
 		return nil
 	}
-	facts, err := rolloutExecutions(ctx, tx, batch.thread)
+	// The source publication has just written this thread's rows, so its
+	// evidence is resolved anew for every publication.
+	facts, err := rolloutExecutions(ctx, tx, &rolloutSources{}, batch.thread)
 	if err != nil {
 		return err
 	}
@@ -287,33 +289,153 @@ const storedNativeExecutionThread = `EXISTS(
     AND json_extract(r.value,'$.Kind')='execution'
     AND lower(json_extract(r.value,'$.Thread'))=?)`
 
-const rolloutExecutionFacts = ` FROM usage_events e
-	LEFT JOIN usage_source_files s ON s.path=e.source_path
-	LEFT JOIN usage_request_facts f ON f.event_key=e.event_key
-	WHERE e.client='codex'
-	  AND (e.input_tokens>0 OR e.cached_input_tokens>0 OR e.output_tokens>0 OR e.cache_write_tokens>0)
-	  AND (e.event_key NOT GLOB 'codex:response:*' OR (` + measuredNativeExecution + `))
-	  AND ((s.client='codex' AND s.source_kind='transcript' AND lower(s.thread_id)=?)
-	    OR (s.path IS NULL AND (` + measuredNativeExecution + `) AND ` + storedNativeExecutionThread + `)
-	    OR (s.path IS NULL AND EXISTS(
-	      SELECT 1 FROM usage_correction_evidence h
-	      WHERE h.client='codex' AND h.kind='detached' AND h.evidence_key=e.event_key AND h.thread_id=?)))`
-
-func rolloutExecutions(ctx context.Context, tx *sql.Tx, thread string) ([]RolloutExecution, error) {
-	normalized, valid := NormalizeThreadID(thread)
-	if !valid {
-		return nil, nil
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT e.event_key,e.source_path,e.source_offset,e.session_id,e.model,e.event_at,
+const rolloutExecutionColumns = `SELECT e.event_key,e.source_path,e.source_offset,e.session_id,e.model,e.event_at,
 	  e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_read_tokens,e.cache_creation_tokens,
-	  e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens`+rolloutExecutionFacts, normalized, normalized, normalized)
+	  e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens`
+
+const countedRolloutFact = ` e.client='codex'
+	  AND (e.input_tokens>0 OR e.cached_input_tokens>0 OR e.output_tokens>0 OR e.cache_write_tokens>0)
+	  AND (e.event_key NOT GLOB 'codex:response:*' OR (` + measuredNativeExecution + `))`
+
+const withoutSourceRow = ` AND NOT EXISTS(SELECT 1 FROM usage_source_files s WHERE s.path=e.source_path)`
+
+// Counted executions of one source file the caller resolved to the thread.
+const sourceRolloutFacts = rolloutExecutionColumns + ` FROM usage_events e
+	LEFT JOIN usage_request_facts f ON f.event_key=e.event_key
+	WHERE e.source_path=? AND` + countedRolloutFact
+
+// Native executions whose source row is gone name their thread themselves.
+const storedRolloutFacts = rolloutExecutionColumns + ` FROM usage_events e
+	JOIN usage_request_facts f ON f.event_key=e.event_key
+	WHERE e.source_path=? AND` + countedRolloutFact + `
+	  AND ` + measuredNativeExecution + ` AND ` + storedNativeExecutionThread
+
+const detachedRolloutFacts = rolloutExecutionColumns + ` FROM usage_correction_evidence h
+	CROSS JOIN usage_events e ON e.event_key=h.evidence_key
+	LEFT JOIN usage_request_facts f ON f.event_key=e.event_key
+	WHERE h.client='codex' AND h.kind='detached' AND h.thread_id=? AND` + countedRolloutFact + withoutSourceRow
+
+const rolloutSourceThreadsSQL = `SELECT lower(thread_id),path FROM usage_source_files
+	WHERE client='codex' AND source_kind='transcript' AND thread_id<>''`
+
+// The recursive walk steps through the distinct paths of the source index, so
+// events are read only for the few paths without a source row.
+const storedRolloutThreadsSQL = `WITH RECURSIVE source(path) AS (
+	 SELECT min(source_path) FROM usage_events
+	 UNION ALL
+	 SELECT (SELECT min(source_path) FROM usage_events WHERE source_path > source.path) FROM source WHERE source.path IS NOT NULL),
+	gone(path) AS MATERIALIZED (SELECT path FROM source WHERE path IS NOT NULL
+	  AND NOT EXISTS(SELECT 1 FROM usage_source_files s WHERE s.path=source.path))
+	SELECT DISTINCT lower(json_extract(r.value,'$.Thread')),e.source_path FROM gone
+	CROSS JOIN usage_events e ON e.source_path=gone.path
+	CROSS JOIN usage_request_facts f ON f.event_key=e.event_key
+	CROSS JOIN json_each(f.facts_json,'$.codex_rollout.representations') r
+	WHERE e.client='codex' AND ` + measuredNativeExecution + `
+	  AND json_extract(r.value,'$.Source')=e.source_path
+	  AND json_extract(r.value,'$.Offset')=e.source_offset
+	  AND json_extract(r.value,'$.Kind')='execution'`
+
+const detachedRolloutThreadsSQL = `SELECT DISTINCT thread_id,'' FROM usage_correction_evidence
+	WHERE client='codex' AND kind='detached'`
+
+// rolloutSources resolves execution threads to the places that hold their
+// facts, so a pass over many threads reads the source rows once instead of
+// every Codex event per thread. It is a view of one transaction: the caller
+// that creates it must drop it before that transaction writes a source row, a
+// rollout event with its request facts, or detached evidence. Writing
+// observations, OTel contributions, and alias or pending evidence keeps it valid.
+// The facts themselves are always read from the database.
+type rolloutSources struct {
+	loaded   bool
+	files    map[string][]string
+	stored   map[string][]string
+	detached map[string][]string
+}
+
+func (r *rolloutSources) load(ctx context.Context, tx *sql.Tx) error {
+	if r.loaded {
+		return nil
+	}
+	for _, part := range []struct {
+		into  *map[string][]string
+		query string
+	}{{&r.files, rolloutSourceThreadsSQL}, {&r.stored, storedRolloutThreadsSQL}, {&r.detached, detachedRolloutThreadsSQL}} {
+		threads, err := readRolloutThreads(ctx, tx, part.query)
+		if err != nil {
+			return err
+		}
+		*part.into = threads
+	}
+	r.loaded = true
+	return nil
+}
+
+func readRolloutThreads(ctx context.Context, tx *sql.Tx, query string) (map[string][]string, error) {
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var facts []RolloutExecution
+	threads := map[string][]string{}
 	for rows.Next() {
-		fact := RolloutExecution{Thread: normalized}
+		var thread sql.NullString
+		var path string
+		if err := rows.Scan(&thread, &path); err != nil {
+			return nil, err
+		}
+		threads[thread.String] = append(threads[thread.String], path)
+	}
+	return threads, rows.Err()
+}
+
+// rolloutExecutions returns the counted executions of one thread, each once.
+func rolloutExecutions(ctx context.Context, tx *sql.Tx, sources *rolloutSources, thread string) ([]RolloutExecution, error) {
+	normalized, valid := NormalizeThreadID(thread)
+	if !valid {
+		return nil, nil
+	}
+	if err := sources.load(ctx, tx); err != nil {
+		return nil, err
+	}
+	var facts []RolloutExecution
+	var err error
+	for _, path := range sources.files[normalized] {
+		if facts, err = appendRolloutFacts(ctx, tx, facts, normalized, sourceRolloutFacts, path); err != nil {
+			return nil, err
+		}
+	}
+	for _, path := range sources.stored[normalized] {
+		if facts, err = appendRolloutFacts(ctx, tx, facts, normalized, storedRolloutFacts, path, normalized); err != nil {
+			return nil, err
+		}
+	}
+	if len(sources.detached[normalized]) != 0 {
+		known := make(map[string]bool, len(facts))
+		for _, fact := range facts {
+			known[fact.EventKey] = true
+		}
+		detached, err := appendRolloutFacts(ctx, tx, nil, normalized, detachedRolloutFacts, normalized)
+		if err != nil {
+			return nil, err
+		}
+		for _, fact := range detached {
+			// Evidence can name an execution its own facts already prove.
+			if !known[fact.EventKey] {
+				facts = append(facts, fact)
+			}
+		}
+	}
+	return facts, nil
+}
+
+func appendRolloutFacts(ctx context.Context, tx *sql.Tx, facts []RolloutExecution, thread, query string, args ...any) ([]RolloutExecution, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		fact := RolloutExecution{Thread: thread}
 		v := &fact.UsageEvidenceVector
 		if err := rows.Scan(&fact.EventKey, &fact.Source, &fact.Offset, &v.Session, &v.Model, &v.EventAt,
 			&v.Input, &v.CachedInput, &v.Output, &v.Read, &v.Creation, &v.Write5m, &v.Write1h, &v.Write); err != nil {
@@ -389,13 +511,13 @@ func suppressPendingTelemetry(ctx context.Context, tx *sql.Tx, o telemetryExecut
 	return err
 }
 
-func suppressCoveredTelemetry(ctx context.Context, tx *sql.Tx, key string) error {
+func suppressCoveredTelemetry(ctx context.Context, tx *sql.Tx, sources *rolloutSources, key string) error {
 	observations, err := telemetryExecutions(ctx, tx, ` WHERE o.observation_key=? AND o.state='pending'`, key)
 	if err != nil || len(observations) == 0 {
 		return err
 	}
 	o := observations[0]
-	facts, err := rolloutExecutions(ctx, tx, o.thread)
+	facts, err := rolloutExecutions(ctx, tx, sources, o.thread)
 	if err != nil {
 		return err
 	}

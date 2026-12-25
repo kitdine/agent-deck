@@ -282,17 +282,60 @@ func checkI3EventsFor(t *testing.T, db *sql.DB, thread, fact string, observation
 		t.Fatalf("unknown source fact %q", fact)
 	}
 	for _, key := range observations {
-		event := "otel:" + key
-		check(event, [8]int{13, 3, 7, 0, 0, 2})
-		if ownershipCount(t, db, `SELECT count(*) FROM telemetry_contributions c JOIN telemetry_observations o USING(observation_key)
- JOIN usage_events e USING(event_key) WHERE c.observation_key=? AND c.event_key=? AND o.state='otel_owned' AND o.reason='no_jsonl_evidence' AND o.thread_id=? AND e.session_id=o.thread_id AND e.client='codex' AND e.source_path=e.event_key AND e.event_id=o.observation_key AND e.event_at=o.record_at AND e.model=o.model`, key, event, thread) != 1 {
-			t.Fatalf("missing ownership or link %q -> %q", key, event)
-		}
+		checkI3Contribution(t, db, key, thread)
 	}
 }
 
-// These are legacy thread-level decisions. A checkpoint match alone does
-// not establish a replacement fact for the assembled ledger.
+// checkI3Ledger checks a ledger of several threads: exactly these source
+// facts, and one linked OTel event for each listed observation.
+func checkI3Ledger(t *testing.T, db *sql.DB, facts []string, observed map[string]string) {
+	t.Helper()
+	if n := ownershipCount(t, db, "SELECT count(*) FROM usage_events"); n != len(facts)+len(observed) {
+		t.Fatalf("events=%d want %d", n, len(facts)+len(observed))
+	}
+	if n := ownershipCount(t, db, "SELECT count(*) FROM telemetry_contributions"); n != len(observed) {
+		t.Fatalf("links=%d want %d", n, len(observed))
+	}
+	for _, key := range facts {
+		if ownershipCount(t, db, "SELECT count(*) FROM usage_events WHERE event_key=?", key) != 1 {
+			t.Fatalf("missing source fact %q", key)
+		}
+	}
+	for key, thread := range observed {
+		checkI3Contribution(t, db, key, thread)
+	}
+}
+
+func checkI3Contribution(t *testing.T, db *sql.DB, key, thread string) {
+	t.Helper()
+	event := "otel:" + key
+	if ownershipCount(t, db, `SELECT count(*) FROM usage_events WHERE event_key=? AND input_tokens=13 AND cached_input_tokens=3 AND output_tokens=7 AND cache_write_tokens=2
+ AND cache_read_tokens=0 AND cache_creation_tokens=0 AND cache_write_5m_tokens=0 AND cache_write_1h_tokens=0`, event) != 1 {
+		t.Fatalf("event %q is missing or has other tokens", event)
+	}
+	if ownershipCount(t, db, `SELECT count(*) FROM telemetry_contributions c JOIN telemetry_observations o USING(observation_key)
+ JOIN usage_events e USING(event_key) WHERE c.observation_key=? AND c.event_key=? AND o.state='otel_owned' AND o.reason='no_jsonl_evidence' AND o.thread_id=? AND e.session_id=o.thread_id AND e.client='codex' AND e.source_path=e.event_key AND e.event_id=o.observation_key AND e.event_at=o.record_at AND e.model=o.model`, key, event, thread) != 1 {
+		t.Fatalf("missing ownership or link %q -> %q", key, event)
+	}
+}
+
+// checkI3Sessions compares every background marker and every Codex billing
+// span, so that a stale bound or another thread's row cannot pass by count.
+func checkI3Sessions(t *testing.T, db *sql.DB, markers, spans []string) {
+	t.Helper()
+	if got := i3Dump(t, db, `SELECT client||' '||session_id||' '||source_kind||' '||model||' '||first_at||' '||last_at||' '||support_entry FROM telemetry_sessions`); got != strings.Join(markers, "\n") {
+		t.Fatalf("markers:\n%s\nwant:\n%s", got, strings.Join(markers, "\n"))
+	}
+	if got := i3Dump(t, db, `SELECT client||' '||session_id||' '||first_at||' '||last_at FROM usage_sessions`); got != strings.Join(spans, "\n") {
+		t.Fatalf("billing spans:\n%s\nwant:\n%s", got, strings.Join(spans, "\n"))
+	}
+}
+
+// Only a counted execution of a known Codex transcript, or a retained legacy
+// fact under a canonical name, holds an observation back. A checkpoint, a file
+// name, the billing session and an unknown client prove no counted execution
+// (versioned-client-adapters architecture, replacement rules 1 and 5), so the
+// observation is counted. Earlier versions gave those threads to JSONL.
 func TestI3OwnershipLegacyEvidence(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	const rollout = "rollout-2026-10-01T12-13-14-" + i3Thread + ".jsonl.zst"
@@ -300,28 +343,32 @@ func TestI3OwnershipLegacyEvidence(t *testing.T) {
 		name, path     string
 		session, saved any
 		client         string
-		evidence       bool
+		blocked        bool
 	}{
 		{"null", "plain", nil, "", "", false},
 		{"empty", "plain", "", "", "", false},
 		{"case", "plain", strings.ToUpper(i3Thread), "", "", false},
 		{"otel", "otel:only", i3Thread, "", "", false},
-		{"mixedPrefix", "OTEL:only", i3Thread, "", "", true},
-		{"duplicate", "plain", i3Thread, "", "", true},
-		{"saved", "plain", nil, strings.ToUpper(i3Thread), "", true},
+		{"mixedPrefix", "OTEL:only", i3Thread, "", "", false},
+		{"duplicate", "plain", i3Thread, "", "", false},
+		{"saved", "plain", nil, strings.ToUpper(i3Thread), "", false},
 		{"savedOther", "plain", nil, i3Other, "", false},
 		{"savedOTel", "otel:source", nil, i3Thread, "", false},
 		{"otherRollout", "rollout-2026-10-01T12-13-14-" + i3Other + ".jsonl", nil, "", "", false},
-		{"nearPrefix", "otel", i3Thread, "", "", true},
+		{"nearPrefix", "otel", i3Thread, "", "", false},
 		{"claudeUnassessed", "plain", i3Thread, nil, "claude", false},
 		{"orphanClaude", rollout, i3Thread, nil, "claude", false},
 		{"orphanOther", "rollout-2026-10-01T12-13-14-" + i3Other + ".jsonl", "different", nil, "codex", false},
-		{"compressed", rollout, nil, "", "", true},
+		{"compressed", rollout, nil, "", "", false},
 		{"claudeFact", "plain", i3Thread, "", "claude", false},
-		{"codexFact", "plain", i3Thread, "", "codex", true},
+		{"codexFact", "plain", i3Thread, "", "codex", false},
 		{"codexCase", "plain", strings.ToUpper(i3Thread), "", "codex", false},
 		{"codexOTel", "otel:fact", i3Thread, "", "codex", false},
-		{"codexMixedPrefix", "OTEL:fact", i3Thread, "", "codex", true},
+		{"codexMixedPrefix", "OTEL:fact", i3Thread, "", "codex", false},
+		{"verifiedExecution", "plain", "different", i3Thread, "codex", true},
+		{"verifiedCase", "plain", "different", strings.ToUpper(i3Thread), "codex", true},
+		{"verifiedOther", "plain", i3Thread, i3Other, "codex", false},
+		{"verifiedClaude", "plain", i3Thread, i3Thread, "claude", false},
 		{"orphanRollout", rollout, "different", nil, "codex", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -345,13 +392,17 @@ func TestI3OwnershipLegacyEvidence(t *testing.T) {
 				if !strings.HasPrefix(tc.name, "orphan") {
 					ownershipExec(t, db, checkpoint, path, nil, tc.saved)
 				}
+				if strings.HasPrefix(tc.name, "verified") {
+					ownershipExec(t, db, `UPDATE usage_source_files SET client=?,source_kind='transcript'`, tc.client)
+				}
 				ownershipExec(t, db, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES('fact',?,?,'1','2026-10-01T01:02:01Z','gpt-5',13,7,?,0)`, tc.client, tc.session, path)
 			}
 			want := TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true}
 			state, reason := "otel_owned", "no_jsonl_evidence"
-			if tc.evidence {
-				want = TelemetrySettleResult{Retracted: 1, Changed: true}
-				state, reason = "jsonl_owned", "jsonl_evidence"
+			if tc.blocked {
+				// The fact has no response ID to match, so the observation
+				// waits: neither counted twice nor given up.
+				want, state, reason = TelemetrySettleResult{}, "pending", ""
 			}
 			for _, expected := range []TelemetrySettleResult{want, {}} {
 				got, err := s.SettleTelemetry(context.Background(), i3Now, time.Minute)
@@ -361,7 +412,7 @@ func TestI3OwnershipLegacyEvidence(t *testing.T) {
 				if ownershipCount(t, db, `SELECT count(*) FROM telemetry_observations WHERE observation_key='1' AND state=? AND reason=?`, state, reason) != 1 {
 					t.Fatalf("want %s/%s", state, reason)
 				}
-				if tc.evidence {
+				if tc.blocked {
 					checkI3Events(t, db, fact)
 				} else {
 					checkI3Events(t, db, fact, "1")
@@ -371,8 +422,9 @@ func TestI3OwnershipLegacyEvidence(t *testing.T) {
 	}
 }
 
-// Legacy baseline only. After checkpoint reuse the third EXISTS is the
-// sole remaining evidence. Task 3 must use per-observation matching instead.
+// A reused checkpoint never owned the thread it named before or after.
+// Earlier versions gave the thread to JSONL here and kept it there after the
+// checkpoint moved on (replacement rule 5 removed the thread-wide decision).
 func TestI3OwnershipLegacyCheckpointRewrite(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	_, s := originTestStore(t)
@@ -380,30 +432,44 @@ func TestI3OwnershipLegacyCheckpointRewrite(t *testing.T) {
 	i3Inventory(t, db)
 	i3Pending(t, db, "1")
 	ownershipExec(t, db, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,thread_id) VALUES('reused.jsonl','i',0,0,'',?,'')`, i3Thread)
-	check := func(want TelemetrySettleResult, n int, other ...string) {
+	check := func(want TelemetrySettleResult, observed map[string]string, markers, spans []string) {
 		t.Helper()
 		got, err := s.SettleTelemetry(context.Background(), i3Now, time.Minute)
 		if err != nil || got != want {
 			t.Fatalf("settle=%+v err=%v want %+v", got, err, want)
 		}
-		if ownershipCount(t, db, `SELECT count(*) FROM telemetry_observations WHERE observation_key IN ('1','2') AND thread_id=? AND state='jsonl_owned' AND reason='jsonl_evidence'`, i3Thread) != n {
-			t.Fatalf("want %d legacy JSONL observations", n)
-		}
-		checkI3EventsFor(t, db, i3Other, "", other...)
-		if ownershipCount(t, db, "SELECT count(*) FROM telemetry_sessions") != len(other) || ownershipCount(t, db, "SELECT count(*) FROM telemetry_sessions WHERE client='codex' AND session_id=? AND source_kind='codex-otel-background'", i3Other) != len(other) {
-			t.Fatal("wrong background session after checkpoint reuse")
-		}
+		checkI3Ledger(t, db, nil, observed)
+		checkI3Sessions(t, db, markers, spans)
 	}
-	decided := TelemetrySettleResult{Retracted: 1, Changed: true}
-	check(decided, 1)
+	const kind = " codex-otel-background gpt-5 "
+	check(TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true}, map[string]string{"1": i3Thread},
+		[]string{"codex " + i3Thread + kind + "2026-10-01T01:02:01Z 2026-10-01T01:02:01Z "},
+		[]string{"codex " + i3Thread + " 2026-10-01T01:02:01Z 2026-10-01T01:02:01Z"})
 	ownershipExec(t, db, `UPDATE usage_source_files SET session_id='other' WHERE path='reused.jsonl'`)
 	if ownershipCount(t, db, `SELECT count(*) FROM usage_source_files WHERE session_id='other' AND thread_id=''`) != 1 {
 		t.Fatal("checkpoint was not rewritten")
 	}
 	i3Pending(t, db, "2")
 	i3PendingFor(t, db, "3", i3Other)
-	check(TelemetrySettleResult{Owned: 1, Restored: 1, Retracted: 1, Changed: true}, 2, "3")
-	check(TelemetrySettleResult{}, 2, "3")
+	all := map[string]string{"1": i3Thread, "2": i3Thread, "3": i3Other}
+	// The second observation of the thread is a second later and moves its end.
+	markers := []string{
+		"codex " + i3Thread + kind + "2026-10-01T01:02:01Z 2026-10-01T01:02:02Z ",
+		"codex " + i3Other + kind + "2026-10-01T01:02:03Z 2026-10-01T01:02:03Z ",
+	}
+	spans := []string{
+		"codex " + i3Thread + " 2026-10-01T01:02:01Z 2026-10-01T01:02:02Z",
+		"codex " + i3Other + " 2026-10-01T01:02:03Z 2026-10-01T01:02:03Z",
+	}
+	check(TelemetrySettleResult{Owned: 2, Restored: 2, Changed: true}, all, markers, spans)
+	check(TelemetrySettleResult{}, all, markers, spans)
+	// An observation that arrives late but is a second earlier moves the start.
+	i3Pending(t, db, "0")
+	all["0"] = i3Thread
+	markers[0] = "codex " + i3Thread + kind + "2026-10-01T01:02:00Z 2026-10-01T01:02:02Z "
+	spans[0] = "codex " + i3Thread + " 2026-10-01T01:02:00Z 2026-10-01T01:02:02Z"
+	check(TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true}, all, markers, spans)
+	check(TelemetrySettleResult{}, all, markers, spans)
 }
 
 func TestI3OwnershipLegacyUnpublishedRollout(t *testing.T) {
@@ -546,7 +612,8 @@ func TestI3OwnershipIdentityAndReadmission(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ownershipExec(t, db, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id) VALUES(?,'i',0,0,'',NULL)`, path)
+	// Only a known Codex transcript can leave an identity to assess.
+	ownershipExec(t, db, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,client,source_kind) VALUES(?,'i',0,0,'',NULL,'codex','transcript')`, path)
 	ownershipExec(t, db, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset)
  VALUES('fact','codex','different','other','2026-10-01T01:02:01Z','gpt-5',13,7,?,0)`, path)
 	// Neither an empty thread nor a rejected producer requires a source
@@ -568,7 +635,7 @@ func TestI3OwnershipIdentityAndReadmission(t *testing.T) {
 	checkI3Events(t, db, "fact")
 	// A nonmatching NULL checkpoint must not inherit the other path's fact.
 	ownershipExec(t, db, `UPDATE usage_source_files SET thread_id='';
- INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id) VALUES('empty','i',0,0,'',NULL)`)
+ INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,client,source_kind) VALUES('empty','i',0,0,'',NULL,'codex','transcript')`)
 	got, err = s.SettleTelemetry(context.Background(), i3Now, time.Minute)
 	if err != nil || got != (TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true}) {
 		t.Fatalf("readmission: %+v err=%v", got, err)
@@ -591,7 +658,9 @@ func TestI3OwnershipIdentityAndReadmission(t *testing.T) {
 }
 
 // Pending and counted rows can coexist with a legacy incomplete row and
-// terminal observations. Cleanup must not consume another observation's link.
+// terminal observations. An uncounted incomplete row is set aside; a counted
+// one keeps its contribution, because missing components prove no correction
+// (replacement rule 4). Earlier versions removed that usage.
 func TestI3OwnershipMixedStates(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	_, s := originTestStore(t)
@@ -622,17 +691,18 @@ func TestI3OwnershipMixedStates(t *testing.T) {
 		ownershipExec(t, db, "UPDATE telemetry_observations SET state=?,reason='unchanged' WHERE observation_key=?", state, key)
 	}
 	i3PendingFor(t, db, "8", "")
-	check(TelemetrySettleResult{Retracted: 1, Changed: true}, "2")
-	check(TelemetrySettleResult{}, "2")
-	if ownershipCount(t, db, `SELECT count(*) FROM telemetry_observations WHERE observation_key IN ('1','3') AND state='capture_only' AND reason='token_components_missing' AND metered=0 AND support_entry=''`) != 2 ||
+	check(TelemetrySettleResult{}, "1", "2")
+	check(TelemetrySettleResult{}, "1", "2")
+	if ownershipCount(t, db, `SELECT count(*) FROM telemetry_observations WHERE observation_key='3' AND state='capture_only' AND reason='token_components_missing' AND metered=0 AND support_entry=''`) != 1 ||
 		ownershipCount(t, db, `SELECT count(*) FROM telemetry_observations WHERE reason='unchanged' AND (observation_key,state) IN (('4','conflict'),('5','invalid'),('6','unmetered'),('7','capture_only'))`) != 4 ||
 		ownershipCount(t, db, `SELECT count(*) FROM telemetry_observations WHERE observation_key='8' AND thread_id='' AND state='pending'`) != 1 {
 		t.Fatal("unexpected cleanup or promotion of ineligible observations")
 	}
 }
 
-// Even when an unrelated identity is pending the legacy owner transition
-// commits. The independent observation waits and is promoted only on retry.
+// A late checkpoint without an execution takes nothing from the counted
+// observation, whether or not an unrelated identity is pending. The
+// independent observation waits and is promoted only on retry.
 func TestI3OwnershipLateEvidenceWhilePending(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	root, s := originTestStore(t)
@@ -650,20 +720,19 @@ func TestI3OwnershipLateEvidenceWhilePending(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	ownershipExec(t, db, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id) VALUES('late','i',0,0,'',?)`, i3Thread)
+	ownershipExec(t, db, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,client,source_kind) VALUES('late','i',0,0,'',?,'codex','transcript')`, i3Thread)
 	ownershipExec(t, db, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset)
  VALUES('orphan','codex','other','other','2026-10-01T01:02:01Z','gpt-5',10,1,?,0)`, path)
 	if ownershipCount(t, db, "SELECT count(*) FROM usage_events WHERE event_key='orphan' AND source_path=?", path) != 1 {
 		t.Fatal("orphan fact missing")
 	}
 	got, err = s.SettleTelemetry(context.Background(), i3Now, time.Minute)
-	if !errors.Is(err, ErrTelemetrySourceIdentityPending) || got != (TelemetrySettleResult{Retracted: 1, Changed: true}) ||
-		ownershipCount(t, db, "SELECT count(*) FROM telemetry_observations WHERE observation_key='1' AND state='jsonl_owned' AND reason='jsonl_evidence'") != 1 ||
+	if !errors.Is(err, ErrTelemetrySourceIdentityPending) || got != (TelemetrySettleResult{}) ||
 		ownershipCount(t, db, "SELECT count(*) FROM telemetry_observations WHERE observation_key='2' AND state='pending'") != 1 ||
-		ownershipCount(t, db, "SELECT (SELECT count(*) FROM telemetry_sessions)+(SELECT count(*) FROM usage_sessions)") != 0 {
+		ownershipCount(t, db, "SELECT count(*) FROM telemetry_sessions t JOIN usage_sessions u USING(client,session_id) WHERE t.session_id=?", upper) != 1 {
 		t.Fatalf("pending transition: %+v err=%v", got, err)
 	}
-	checkI3Events(t, db, "orphan")
+	checkI3EventsFor(t, db, upper, "orphan", "1")
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -671,12 +740,13 @@ func TestI3OwnershipLateEvidenceWhilePending(t *testing.T) {
 	if err != nil || got != (TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true}) {
 		t.Fatalf("retry: %+v err=%v", got, err)
 	}
-	checkI3EventsFor(t, db, i3Other, "orphan", "2")
+	checkI3Ledger(t, db, []string{"orphan"}, map[string]string{"1": upper, "2": i3Other})
 }
 
 // Neither an unrelated client nor the other Codex thread may acquire or
-// lose this execution. Check both the trigger's immediate effect and the
-// next settlement, which sees an additional pending observation on A.
+// lose this execution. A rollout fact that may be the counted observation is
+// held for proof instead of replacing it or being counted beside it
+// (replacement rule 4), and a later observation of the thread still counts.
 func TestI3OwnershipSessionIsolation(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	_, s := originTestStore(t)
@@ -695,7 +765,7 @@ func TestI3OwnershipSessionIsolation(t *testing.T) {
 	settle(TelemetrySettleResult{Owned: 2, Restored: 2, Changed: true})
 	const insert = `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,cache_write_tokens,source_path,source_offset)
  VALUES(?,?,?,'1','2026-10-01T01:02:01Z','gpt-5',13,3,7,2,?,0)`
-	ownershipExec(t, db, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id) VALUES ('a','i',0,0,'',''),('claude','i',0,0,'','')`)
+	ownershipExec(t, db, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,client,source_kind) VALUES ('claude','i',0,0,'',?,'claude','transcript')`, i3Thread)
 	ownershipExec(t, db, insert, "claude", "claude", i3Thread, "claude")
 	settle(TelemetrySettleResult{})
 	check := func(keys string, links int) {
@@ -715,13 +785,42 @@ func TestI3OwnershipSessionIsolation(t *testing.T) {
 		}
 	}
 	check("claude,otel:1,otel:2", 2)
-	ownershipExec(t, db, insert, "a", "codex", i3Thread, "a")
-	check("a,claude,otel:2", 1)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	batch, err := BeginRolloutSettlement(context.Background(), tx, i3Thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admit, previous, err := batch.Admit(context.Background(), tx, RolloutExecution{Thread: i3Thread, Source: "a", EventKey: "a", Offset: 5, Family: "f",
+		UsageEvidenceVector: UsageEvidenceVector{Session: i3Thread, Model: "gpt-5", EventAt: "2026-10-01T01:02:01Z", Input: 13, CachedInput: 3, Output: 7, Write: 2}})
+	if err != nil || admit || previous != "" {
+		t.Fatalf("unproved execution: admitted=%t previous=%q err=%v", admit, previous, err)
+	}
+	if err := batch.Finalize(context.Background(), tx, i3Now); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	check("claude,otel:1,otel:2", 2)
+	if ownershipCount(t, db, `SELECT count(*) FROM usage_correction_evidence WHERE client='codex' AND kind='pending' AND thread_id=? AND candidate_key='a' AND old_keys='["otel:1"]'`, i3Thread) != 1 {
+		t.Fatal("unproved execution is not held for the observation it may repeat")
+	}
 	i3Pending(t, db, "3")
-	settle(TelemetrySettleResult{Retracted: 1, Changed: true})
-	check("a,claude,otel:2", 1)
-	if ownershipCount(t, db, `SELECT count(*) FROM usage_sessions WHERE client='codex' AND session_id=? AND first_at='2026-10-01T01:02:01Z' AND last_at=first_at`, i3Thread) != 1 ||
-		ownershipCount(t, db, `SELECT count(*) FROM telemetry_observations WHERE thread_id=? AND state='jsonl_owned' AND reason='jsonl_evidence'`, i3Thread) != 2 {
-		t.Fatal("JSONL owner or retained session lost")
+	// The later observation moves the end of its own thread only, and a repeated
+	// settlement leaves every row as it is.
+	for _, want := range []TelemetrySettleResult{{Owned: 1, Restored: 1, Changed: true}, {}} {
+		settle(want)
+		checkI3Ledger(t, db, []string{"claude"}, map[string]string{"1": i3Thread, "2": i3Other, "3": i3Thread})
+		checkI3Sessions(t, db, []string{
+			"codex " + i3Thread + " codex-otel-background gpt-5 2026-10-01T01:02:01Z 2026-10-01T01:02:03Z ",
+			"codex " + i3Other + " codex-otel-background second 2026-10-01T01:02:02Z 2026-10-01T01:02:02Z support-b",
+		}, []string{
+			"codex " + i3Thread + " 2026-10-01T01:02:01Z 2026-10-01T01:02:03Z",
+			"codex " + i3Other + " 2026-10-01T01:02:02Z 2026-10-01T01:02:02Z",
+		})
 	}
 }

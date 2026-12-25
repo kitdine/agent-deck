@@ -384,9 +384,16 @@ func (p codexReplayMerge) publishAliases(ctx context.Context, tx *sql.Tx, events
 		if alias.old.key == alias.next || targetIsAlias {
 			return store.ErrUsageEvidenceChanged
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE usage_correction_evidence SET canonical_key=?
-		  WHERE client='codex' AND kind='alias' AND canonical_key=? AND evidence_key<>?`, alias.next, alias.old.key, alias.next); err != nil {
-			return err
+		// Every Codex alias names a response event: this ledger settles only
+		// responses, and a telemetry takeover needs a response digest, which
+		// no legacy event has. So a replaced legacy key is never the target
+		// of an earlier alias, and looking for one would read the whole alias
+		// table for each response of a double write.
+		if codexResponseDigest(alias.old.key) != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE usage_correction_evidence SET canonical_key=?
+			  WHERE client='codex' AND kind='alias' AND canonical_key=? AND evidence_key<>?`, alias.next, alias.old.key, alias.next); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO usage_correction_evidence(
 		  client,kind,evidence_key,thread_id,range_start,range_end,source_path,canonical_key,record_family,source_evidence)

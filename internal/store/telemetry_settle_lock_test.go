@@ -535,7 +535,8 @@ func TestI3DeferredSingleWriter(t *testing.T) {
 	i3PendingFor(t, base, "2", i3Other)
 	i3PendingFor(t, base, "3", i3Other)
 	ownershipExec(t, base, "UPDATE telemetry_observations SET input_tokens=NULL WHERE observation_key='3'")
-	ownershipExec(t, base, `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,thread_id) VALUES('plain','i',0,0,'',?,'')`, i3Other)
+	// Observation 2 repeats a published execution, so evidence is read too.
+	native := i3PublishNative(t, base, "plain", i3Other, i3Other, "2")
 	external, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(0)")
 	if err != nil {
 		t.Fatal(err)
@@ -555,26 +556,38 @@ func TestI3DeferredSingleWriter(t *testing.T) {
 	if a.begins.Load() != 1 || a.commits.Load() != 1 || a.rollbacks.Load() != 0 || a.snapshots.Load() != 0 || a.writer.Load() == nil || a.reads.Load() == 0 {
 		t.Fatalf("begins=%d commits=%d rollbacks=%d busy517=%d writer=%p reads=%d err=%v", a.begins.Load(), a.commits.Load(), a.rollbacks.Load(), a.snapshots.Load(), a.writer.Load(), a.reads.Load(), err)
 	}
-	if err != nil || got != (TelemetrySettleResult{Owned: 1, Restored: 1, Retracted: 1, Changed: true}) {
+	if err != nil || got != (TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true}) ||
+		ownershipCount(t, base, "SELECT count(*) FROM telemetry_observations WHERE observation_key='2' AND state='jsonl_owned' AND reason='jsonl_equivalent_execution'") != 1 {
 		t.Fatalf("settlement=%+v err=%v", got, err)
 	}
 	if after := a.inspectionTimeout(); after != before {
 		t.Fatalf("settlement audit changed inspection busy_timeout: before=%d after=%d", before, after)
 	}
 	probe(t)
-	checkI3Events(t, base, "", "1")
+	checkI3Ledger(t, base, []string{native}, map[string]string{"1": i3Thread})
 }
 
+// i3PublishNative writes the source row and the counted native execution that
+// equals the i3Pending observation with the same response ID.
+func i3PublishNative(t *testing.T, db i3Execer, path, session, thread, response string) string {
+	t.Helper()
+	key := "codex:response:" + telemetryResponseDigest(response) + ":execution:" + thread
+	i3Run(t, db, i3SourceRow, path, session, thread, "codex", "transcript")
+	i3Run(t, db, i3EventRow, key, "codex", session, response, 13, path)
+	i3Run(t, db, `INSERT INTO usage_request_facts(event_key,facts_json) VALUES(?,'{"codex_rollout":{"scope":"execution","measured":true}}')`, key)
+	return key
+}
+
+// The execution thread identifies the source; the session only bills it
+// (replacement rule 1). A publication that commits while settlement waits for
+// the writer is counted once, whichever session it bills.
 func TestI3DeferredSourcePublicationBeforeReservation(t *testing.T) {
-	for _, tc := range []struct{ name, session, thread string }{
-		{"parent", i3Other, i3Thread},
-		{"direct", i3Thread, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) { checkI3ConcurrentPublication(t, tc.session, tc.thread) })
+	for _, tc := range []struct{ name, session string }{{"parent", i3Other}, {"direct", i3Thread}} {
+		t.Run(tc.name, func(t *testing.T) { checkI3ConcurrentPublication(t, tc.session) })
 	}
 }
 
-func checkI3ConcurrentPublication(t *testing.T, session, thread string) {
+func checkI3ConcurrentPublication(t *testing.T, session string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	d := &settleDriver{}
@@ -586,14 +599,7 @@ func checkI3ConcurrentPublication(t *testing.T, session, thread string) {
 		t.Fatal(err)
 	}
 	defer publisher.Rollback()
-	if _, err = publisher.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,thread_id)
- VALUES('plain.jsonl','i',0,0,'',?,?)`, session, thread); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = publisher.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,cache_write_tokens,source_path,source_offset)
- VALUES('jsonl:1','codex',?,'1','2026-10-01T01:02:01Z','gpt-5',13,3,7,2,'plain.jsonl',0)`, session); err != nil {
-		t.Fatal(err)
-	}
+	native := i3PublishNative(t, publisher, "plain.jsonl", session, i3Thread, "1")
 	committed := false
 	d.onBusy = func() {
 		if err := publisher.Commit(); err != nil {
@@ -601,7 +607,8 @@ func checkI3ConcurrentPublication(t *testing.T, session, thread string) {
 		}
 		committed = true
 	}
-	for _, want := range []TelemetrySettleResult{{Retracted: 1, Changed: true}, {}} {
+	// The observation was never counted, so the settlement changes no usage.
+	for range 2 {
 		got, err := s.SettleTelemetry(context.Background(), i3Now, time.Minute)
 		if err != nil || !committed {
 			t.Fatalf("published=%t settle=%+v err=%v", committed, got, err)
@@ -612,11 +619,11 @@ func checkI3ConcurrentPublication(t *testing.T, session, thread string) {
 		if err != nil || rows != 1 || net != ([8]int{13, 3, 7, 0, 0, 2, 0, 0}) {
 			t.Fatalf("published JSONL and settled child: rows=%d net=%v err=%v", rows, net, err)
 		}
-		if got != want || ownershipCount(t, base, `SELECT count(*) FROM usage_events e JOIN usage_source_files f ON f.path=e.source_path
- WHERE e.event_key='jsonl:1' AND e.event_id='1' AND e.client='codex' AND e.session_id=? AND f.thread_id=?`, session, thread) != 1 ||
-			ownershipCount(t, base, `SELECT count(*) FROM telemetry_observations WHERE observation_key='1' AND thread_id=? AND state='jsonl_owned' AND reason='jsonl_evidence'`, i3Thread) != 1 ||
+		if got != (TelemetrySettleResult{}) || ownershipCount(t, base, `SELECT count(*) FROM usage_events e JOIN usage_source_files f ON f.path=e.source_path
+ WHERE e.event_key=? AND e.event_id='1' AND e.client='codex' AND e.session_id=? AND f.thread_id=?`, native, session, i3Thread) != 1 ||
+			ownershipCount(t, base, `SELECT count(*) FROM telemetry_observations WHERE observation_key='1' AND thread_id=? AND state='jsonl_owned' AND reason='jsonl_equivalent_execution'`, i3Thread) != 1 ||
 			ownershipCount(t, base, "SELECT (SELECT count(*) FROM telemetry_contributions)+(SELECT count(*) FROM telemetry_sessions)") != 0 {
-			t.Fatalf("unexpected ownership after publication: %+v want %+v", got, want)
+			t.Fatalf("unexpected ownership after publication: %+v", got)
 		}
 	}
 }

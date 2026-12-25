@@ -418,22 +418,21 @@ func i3Counted(t *testing.T) (*store.Store, string, string) {
 
 func TestI3OwnershipCheckpointOnly(t *testing.T) {
 	db, key, _ := i3Counted(t)
-	// No canonical filename, saved thread or replacement event. Isolate the
-	// legacy client-blind session_id fallback. Remove the loss branch in task 3.
+	// Counterexample of earlier versions: a client-blind session_id match let
+	// this Claude checkpoint remove the usage without any replacement. No
+	// checkpoint proves a counted execution (replacement rule 1).
 	if _, err := db.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,thread_id) VALUES('claude.jsonl','i',0,0,'',?,'')`, i3Conversation); err != nil {
 		t.Fatal(err)
 	}
-	got := settle(t, db, receivedAt.Add(2*time.Hour))
-	if got == (store.TelemetrySettleResult{Retracted: 1, Changed: true}) {
-		t.Log("legacy counterexample: checkpoint alone lost counted usage without replacement")
-		checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_evidence", "", i3Tokens{})
-		return
-	}
-	if got != (store.TelemetrySettleResult{}) {
+	if got := settle(t, db, receivedAt.Add(2*time.Hour)); got != (store.TelemetrySettleResult{}) {
 		t.Fatalf("unexpected checkpoint result %+v", got)
 	}
 	checkI3Ledger(t, db.DB, key, "otel_owned", "no_jsonl_evidence", "otel:"+key, i3Meter)
 }
+
+// i3TakeoverEvent is the rollout execution with the response the observation
+// names, published the way a source scan publishes it.
+var i3TakeoverEvent = fmt.Sprintf("codex:response:%x:execution:%s", sha256.Sum256([]byte("resp-i3")), i3Conversation)
 
 func i3Takeover(t *testing.T) (*store.Store, string, string) {
 	t.Helper()
@@ -446,15 +445,32 @@ func i3Takeover(t *testing.T) (*store.Store, string, string) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id) VALUES(?,'i',0,0,'',?)`, path, i3Conversation); err != nil {
+	ctx := context.Background()
+	batch, err := store.BeginRolloutSettlement(ctx, tx, i3Conversation)
+	if err != nil {
 		t.Fatal(err)
 	}
 	// Same response, execution, model, timestamp and all eight token columns.
-	if _, err = tx.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,cache_write_tokens,source_path,source_offset)
- VALUES('jsonl:resp-i3','codex',?,'resp-i3','2026-10-29T11:23:10Z','gpt-5.6-terra',13,3,7,2,?,0)`, i3Conversation, path); err != nil {
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("resp-i3")))
+	admit, previous, err := batch.Admit(ctx, tx, store.RolloutExecution{Thread: i3Conversation, ResponseDigest: digest, Source: path, EventKey: i3TakeoverEvent, Family: "codex_response",
+		UsageEvidenceVector: store.UsageEvidenceVector{Session: i3Conversation, Model: "gpt-5.6-terra", EventAt: "2026-10-29T11:23:10Z", Input: 13, CachedInput: 3, Output: 7, Write: 2}})
+	if err != nil || !admit || previous != i3Conversation {
+		t.Fatalf("equal execution: admitted=%t previous=%q err=%v", admit, previous, err)
+	}
+	if _, err = tx.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,client,source_kind) VALUES(?,'i',0,0,'',?,'codex','transcript')`, path, i3Conversation); err != nil {
 		t.Fatal(err)
 	}
-	checkI3Ledger(t, tx, key, "jsonl_owned", "jsonl_evidence", "jsonl:resp-i3", i3Meter)
+	if _, err = tx.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,cache_write_tokens,source_path,source_offset)
+ VALUES(?,'codex',?,'resp-i3','2026-10-29T11:23:10Z','gpt-5.6-terra',13,3,7,2,?,0)`, i3TakeoverEvent, i3Conversation, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(`INSERT INTO usage_request_facts(event_key,facts_json) VALUES(?,'{"codex_rollout":{"scope":"execution","measured":true}}')`, i3TakeoverEvent); err != nil {
+		t.Fatal(err)
+	}
+	if err = batch.Finalize(ctx, tx, receivedAt); err != nil {
+		t.Fatal(err)
+	}
+	checkI3Ledger(t, tx, key, "jsonl_owned", "jsonl_equivalent_execution", i3TakeoverEvent, i3Meter)
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -462,11 +478,11 @@ func i3Takeover(t *testing.T) (*store.Store, string, string) {
 }
 func TestI3OwnershipEqualTakeover(t *testing.T) {
 	db, key, _ := i3Takeover(t)
-	checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_evidence", "jsonl:resp-i3", i3Meter)
+	checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_equivalent_execution", i3TakeoverEvent, i3Meter)
 	if got := settle(t, db, receivedAt.Add(2*time.Hour)); got != (store.TelemetrySettleResult{}) {
 		t.Fatal(got)
 	}
-	checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_evidence", "jsonl:resp-i3", i3Meter)
+	checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_equivalent_execution", i3TakeoverEvent, i3Meter)
 }
 
 func TestI3OwnershipIncompleteCountsCorrection(t *testing.T) {
@@ -475,11 +491,13 @@ func TestI3OwnershipIncompleteCountsCorrection(t *testing.T) {
 	if _, err := db.DB.Exec("UPDATE telemetry_observations SET output_tokens=NULL WHERE observation_key=?", key); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []store.TelemetrySettleResult{{Retracted: 1, Changed: true}, {}} {
-		if got := settle(t, db, receivedAt.Add(2*time.Hour)); got != want {
-			t.Fatalf("correction=%+v want %+v", got, want)
+	// Counted usage stays without evidence that corrects it (replacement rule
+	// 4). Earlier versions removed it here.
+	for range 2 {
+		if got := settle(t, db, receivedAt.Add(2*time.Hour)); got != (store.TelemetrySettleResult{}) {
+			t.Fatalf("incomplete counted observation: %+v", got)
 		}
-		checkI3Ledger(t, db.DB, key, "capture_only", "token_components_missing", "", i3Tokens{})
+		checkI3Ledger(t, db.DB, key, "otel_owned", "no_jsonl_evidence", "otel:"+key, i3Meter)
 	}
 }
 
@@ -494,6 +512,6 @@ func TestI3OwnershipMissingSourceRetainsUsage(t *testing.T) {
 		if got := settle(t, db, receivedAt.Add(2*time.Hour)); got != (store.TelemetrySettleResult{}) {
 			t.Fatal(got)
 		}
-		checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_evidence", "jsonl:resp-i3", i3Meter)
+		checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_equivalent_execution", i3TakeoverEvent, i3Meter)
 	}
 }

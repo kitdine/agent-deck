@@ -45,11 +45,17 @@ type replayUsageFact struct {
 	vector                     store.UsageEvidenceVector
 }
 
-func replayFactsForSource(ctx context.Context, tx *sql.Tx, entry InventoryEntry) ([]replayUsageFact, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT event_key,session_id,event_id,source_offset,source_path,event_at,model,
+// The unary plus keeps the client out of index selection. Without it SQLite
+// prefers the (client, session_id) index and reads every event of the client
+// for each source. Rows come in no particular order: callers look them up by
+// key, and the old keys of pending evidence are sorted when stored.
+const replayFactsForSourceSQL = `SELECT event_key,session_id,event_id,source_offset,source_path,event_at,model,
 		input_tokens,cached_input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,cache_write_5m_tokens,cache_write_1h_tokens,cache_write_tokens
 		FROM usage_events
-		WHERE client=? AND source_path IN (?,?)`, entry.Client, entry.Path, sourceid.Detached(entry.sourceKey()).Stored)
+		WHERE +client=? AND source_path IN (?,?)`
+
+func replayFactsForSource(ctx context.Context, tx *sql.Tx, entry InventoryEntry) ([]replayUsageFact, error) {
+	rows, err := tx.QueryContext(ctx, replayFactsForSourceSQL, entry.Client, entry.Path, sourceid.Detached(entry.sourceKey()).Stored)
 	if err != nil {
 		return nil, err
 	}
