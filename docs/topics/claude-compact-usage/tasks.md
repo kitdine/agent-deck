@@ -27,7 +27,7 @@ updated: 2026-12-19
 | 2. `model-call-discovery` | [x] | [x] |
 | 3. `claude-request-index` | [x] | [x] |
 | 4. `compact-admission` | [x] | [x] |
-| 5. `compact-history-upgrade` | [ ] | [ ] |
+| 5. `compact-history-upgrade` | [x] | [x] |
 | 6. `compact-acceptance` | [ ] | [ ] |
 | 7. `compact-spec-closure` | [ ] | [ ] |
 
