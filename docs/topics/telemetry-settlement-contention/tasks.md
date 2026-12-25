@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-24
 ---
 
 # 遥测结算与 SQLite 写入竞争：任务
@@ -23,7 +23,7 @@ updated: 2026-12-19
 | --- | --- | --- |
 | 1. `lock-and-ownership-oracle` | [x] | [x] |
 | 2. `indexed-source-evidence` | [x] | [x] |
-| 3. `t2-writer-compatibility` | [ ] | [ ] |
+| 3. `t2-writer-compatibility` | [x] | [x] |
 | 4. `a6-independent-acceptance` | [ ] | [ ] |
 | 5. `freeze-t4-baseline` | [ ] | [ ] |
 
@@ -96,8 +96,8 @@ scripts/run-go-test.sh ./internal/store ./internal/desktop ./internal/backup ./i
 ### 3. `t2-writer-compatibility`
 
 - 依赖任务 2 和 T2 已定的写入口及调用约定。在隔离夹具按同一 T2 时序驱动核心，独立验证不依赖 `settlement-integration` 的代码或完成状态。范围为 `internal/store/telemetry.go` 的共享查询及写者等待、同包 `telemetry_{ownership,settle_lock}_test.go`、`internal/usage/publication_lock_test.go`、`internal/scanruntime/source_identity_test.go`、`internal/telemetry/ownership_test.go` 及 `cmd/agentdeck/telemetry_test.go` 的定向用例。已有入口等价时只验证。复用 T2 保留写者、取消、退出及同事务发布边界，禁止新建第二套写入口。
-- `TestI3AssemblyEvidence` 核对 T1 的候选身份。仅已知 Codex rollout 来源可参与匹配，未知旧行和同号其他客户端不作证据。覆盖混合重复键、NULL、空串、大小写、仅小写 `otel:`、规范线程和孤儿事件。仅有元数据或分页缺口不阻挡满足准入与等待期的观测。按[独立预期](architecture.md#组合-a6-的独立预期)在同一初始账本分别运行 `TestI3AssemblyLedger` 的仅检查点／未完成、同线程部分替代、同笔同值接管、无证冲突和有证更正用例，交换到达顺序。逐会话逐 Token 列核对旧新贡献键、替代事实、配对依据、标记与差额，覆盖提交前后中断与重跑。使用独立输入覆盖整源缺失、移走、归档、文件内删行、截短、数据库删消息及恢复用例，Codex 删行后原 10 输入仍为 10。来源身份与账本缺口交 T1/T2 修复，未闭合不得通过组合 A6。
-- 在已有 `TestI3Entry` 夹具中分别注入普通轮收尾身份待定但核心可用且结算成功、收尾成功但结算身份待定。两例均断言用量域仅结算一次，只提交已证 OTel 接管更正、保留未证贡献且不新增不确定归属，保存已提交变化和待定错误后以待定失败，再置 `usageDone`。会话域随后投影本轮提交、分类可读会话并传播同一 `store.ErrTelemetrySourceIdentityPending`，不补结算。两域均不报 `completed`，覆盖仍为 `partial`，`watch.fingerprint.session` 不前进。实际入口由 T2 `settlement-integration` 实现和核验。
+- `TestI3AssemblyEvidence` 核对 T1 的候选身份。仅已知 Codex rollout 来源可参与匹配，未知旧行和同号其他客户端不作证据。覆盖混合重复键、NULL、空串、大小写、仅小写 `otel:`、规范线程和孤儿事件。仅有元数据或分页缺口不阻挡满足准入与等待期的观测。按[独立预期](architecture.md#组合-a6-的独立预期)在同一初始账本分别运行 `TestI3AssemblyLedger` 的仅检查点／未完成、同线程部分替代、同笔同值接管和无证冲突用例，交换到达顺序。同响应 10 与 12 无独立修订证据时，两序均保留先计、另一项待核并标部分覆盖；仅当受支持生产者提供可验证且绑定同一执行的新旧修订顺序时，补两序最终为 12 的正例。当前无此来源，有证更正正例记不适用，禁止以到达顺序、版本、累计值或较大值替代。逐会话逐 Token 列核对旧新贡献键、替代事实、配对依据、标记与差额，覆盖提交前后中断与重跑。使用独立输入覆盖整源缺失、移走、归档、文件内删行、截短、数据库删消息及恢复用例，Codex 删行后原 10 输入仍为 10。删除类用例位于 `internal/usage/assembly_removal_test.go`；数据库删消息以 Antigravity 会话库仍可读、单条 generation 计量记录被删为准。来源身份与账本缺口交 T1/T2 修复，未闭合不得通过组合 A6。
+- 在已有 `TestI3Entry` 夹具中分别注入普通轮收尾身份待定但核心可用且结算成功、收尾成功但结算身份待定。两例均断言用量域仅结算一次，只提交已证 OTel 接管更正、保留未证贡献且不新增不确定归属，保存已提交变化和待定错误后以待定失败，再置 `usageDone`。会话域随后投影本轮提交、分类可读会话并传播同一 `store.ErrTelemetrySourceIdentityPending`，不补结算。两域均不报 `completed`，覆盖仍为 `partial`，`watch.fingerprint.session` 不前进。实际入口由 T2 `settlement-integration` 实现和核验。结算才返回待定的分支，现行 `FinishInventory` 只改 `pending` 库存，收尾后无法转为 `partial`，基线相同。该缺口转交 T2 任务 11 `settlement-integration`，严格判据保留为 `TestI3Entry/settlementPendingCoverageIsPartial`，当前跳过，设 `AGENTDECK_I3_STRICT_PARTIAL=1` 强制执行。该判据通过前，组合 A6 不得放行。
 - `TestI3Writer` 和 `TestI3Entry` 用独立夹具按[调用表](architecture.md#现行调用和锁边界)断言顺序与次数。普通轮用量成功时结算一次，会话不补结算，分批成功轮双域收尾后一次。覆盖 `ScopeUsage`、会话失败、用量提前失败、身份待定、投影失败和迟到证据。导入与接收每次独立调用各结算一次，核对准备、投影重试和通知条件。分别计发布尝试与成功数，确保失败不虚报、重试不重复发布。扫描与独立入口的产品改造归 T2 协调。T2 `settlement-integration` 在实际入口复核这些预期，任务 5 查验组合结果。L3 定向验证如下。
 
 ```sh
