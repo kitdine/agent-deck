@@ -153,7 +153,7 @@ func (s *Service) classifySources(ctx context.Context, inventory *Inventory, dec
 		  AND ((p.target_kind='source' AND p.target_key=usage_source_files.path)
 		    OR (p.target_kind='session' AND p.target_key=usage_source_files.session_id
 		      AND NOT EXISTS(SELECT 1 FROM json_each(p.completed_sources) WHERE value=usage_source_files.path))))
-		FROM usage_source_files`)
+		FROM usage_source_files WHERE source_kind<>'db-session'`)
 	if err != nil {
 		return err
 	}
@@ -358,7 +358,7 @@ func (s *Service) plannedAppendStart(entry InventoryEntry, d sourceDecision) int
 	defer file.Close()
 	anchorStart := max(int64(0), cursor-4096)
 	anchor := make([]byte, cursor-anchorStart)
-	if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, anchorStart, int64(len(anchor))), "usage", entry.Path, "prefix_verify", "cursor_anchor"), anchor); err != nil {
+	if _, err = io.ReadFull(readset.Reader(s.verificationReader(file, anchorStart, int64(len(anchor))), "usage", entry.Path, "prefix_verify", "cursor_anchor"), anchor); err != nil {
 		return 0
 	}
 	if hash(anchor) != d.anchor {

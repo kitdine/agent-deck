@@ -19,9 +19,9 @@ import (
 )
 
 const (
-	sessionID  = "01968abc-1234-7000-8000-000000000001"
-	skipT2     = "等待 T2 写入口消费格式身份、重放计划与证明关系"
-	SearchTerm = "fixtureconformance*"
+	sessionID   = "01968abc-1234-7000-8000-000000000001"
+	skipSidecar = "等待 T2 任务 5：ingest.Discover 尚不发现 Sidecar 来源，来源观察不带类型，伴随会话的依赖闭包也未生成"
+	SearchTerm  = "fixtureconformance*"
 )
 
 func Clock() time.Time {

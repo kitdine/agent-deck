@@ -173,6 +173,17 @@ func TestSourceRowPendingEvidenceIndependentCandidatesAndVersions(t *testing.T) 
 	if got := read(); len(got) != 1 || got[0].Key != items[0].Key || got[0].Version != items[0].Version {
 		t.Fatalf("invalid replacement deleted or changed the prior evidence: %+v", got)
 	}
+	// A replacement under the same key also needs the version it read.
+	revised := b
+	revised.Candidate.Input++
+	put(revised)
+	if err := ReplacePendingUsageEvidence(ctx, tx, items[0], b); !errors.Is(err, ErrUsageEvidenceChanged) {
+		t.Fatalf("stale evidence replacement: %v", err)
+	}
+	items = read()
+	if len(items) != 1 || items[0].Version != 2 || items[0].Candidate != revised.Candidate {
+		t.Fatalf("a stale replacement changed the evidence: %+v", items)
+	}
 
 	rebound := b
 	rebound.RangeStart++

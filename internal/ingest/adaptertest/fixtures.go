@@ -163,13 +163,13 @@ func writeCompressed(t *testing.T, path string, content []byte) {
 	write(t, path, string(encoder.EncodeAll(content, nil)))
 }
 
-// PendingPublicFixtures are usage-only sources. Their synthetic storage is
-// independent of any installed client; T2 must wire their readers to Scan.
-func PendingPublicFixtures() []Fixture {
+// UsageOnlyFixtures are sources without a session index. Their synthetic
+// storage is independent of any installed client.
+func UsageOnlyFixtures() []Fixture {
 	return []Fixture{
-		{Name: "DBSession", Client: sourceid.OpenCode, OtherClient: sourceid.Codex, Skip: skipT2,
+		{Name: "DBSession", Client: sourceid.OpenCode, OtherClient: sourceid.Codex,
 			Install: databaseFixture, Correction: outputCorrection},
-		{Name: "Sidecar", Client: sourceid.Claude, OtherClient: sourceid.Codex, Skip: skipT2, Install: sidecarFixture,
+		{Name: "Sidecar", Client: sourceid.Claude, OtherClient: sourceid.Codex, Skip: skipSidecar, Install: sidecarFixture,
 			Correction: outputCorrection},
 	}
 }
