@@ -77,6 +77,8 @@ if [[ $mode == run ]]; then
   exec python3 -B "$helper" "${arguments[@]}"
 fi
 
+# Scan the candidate checkout before preparing the build or rehearsal.
+python3 -B "$helper" check-foreground-sessions
 [[ ! -e $work_dir ]] || { echo "the work directory must not exist yet: $work_dir" >&2; exit 1; }
 umask 077
 mkdir -p "$work_dir/candidates/old" "$work_dir/candidates/new" "$work_dir/feed" "$work_dir/evidence"

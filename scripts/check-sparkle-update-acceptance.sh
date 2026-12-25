@@ -63,16 +63,7 @@ for environment in "" "GITHUB_ACTIONS=true" "RUNNER_ENVIRONMENT=github-hosted" "
 done
 echo "ok - refuses outside a GitHub-hosted runner and leaves nothing behind"
 
-python3 -B - "$root" <<'PY_CHECK'
-import sys
-from pathlib import Path
-root = Path(sys.argv[1])
-sys.path.insert(0, str(root / "scripts"))
-from sparkle_update_acceptance import background_session_sources
-if sources := background_session_sources(root):
-    sys.exit("background URLSession invalidates pktap attribution: " + ", ".join(sources))
-print("ok - App and Widget sources do not use background URLSession")
-PY_CHECK
+python3 -B "$root/scripts/sparkle_update_acceptance.py" check-foreground-sessions
 
 if grep -nE 'MACOS_(CERTIFICATE|SIGN|NOTARY|KEYCHAIN)|SPARKLE_ED_PRIVATE_KEY|UPDATE_ACCEPTANCE_CERTIFICATE' \
   "$entry" "$root/scripts/sparkle_update_acceptance.py" "$root/scripts/sparkle_rehearsal_probes.py" \

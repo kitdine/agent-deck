@@ -102,16 +102,24 @@ ALLOWED_HEADERS = {
 APP_PROCESS_NAMES = {"AgentDeck", "agentdeck", "AgentDeckWidget"}
 # System processes that send what another process asked for, to a target that
 # process chose: name lookups, background URL sessions, Private Relay, and
-# WebKit's network process. None is a child of the App. The kernel keeps 16
-# characters of a name (networkserviceproxy, com.apple.WebKit.Networking).
-# Services that decide for themselves what to fetch, such as trustd, are not here.
+# WebKit's network process. Services that choose what to fetch, such as
+# trustd, are outside this set. Only the pktap name may be truncated.
 RESOLVER = "mDNSResponder"
 BACKGROUND_SESSION_PROXY = "nsurlsessiond"
 PROXY_IDLE_LIMIT = 300
-PROXY_NAMES = {RESOLVER, BACKGROUND_SESSION_PROXY, "networkservicepr", "com.apple.WebKit"}
+WEBKIT_NETWORKING = "com.apple.WebKit.Networking"
+WEBKIT_NETWORKING_PATH = ("/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/"
+                          f"{WEBKIT_NETWORKING}.xpc/Contents/MacOS/{WEBKIT_NETWORKING}")
+PROXY_EXECUTABLES = {
+    RESOLVER: {"/usr/sbin/mDNSResponder"},
+    BACKGROUND_SESSION_PROXY: {"/usr/libexec/nsurlsessiond"},
+    "networkserviceproxy": {"/usr/libexec/networkserviceproxy"},
+    WEBKIT_NETWORKING: {WEBKIT_NETWORKING_PATH, "/System/Volumes/Preboot/Cryptexes/OS" + WEBKIT_NETWORKING_PATH},
+}
+PROXY_BASENAMES = {basename[:width]: basename for basename in PROXY_EXECUTABLES for width in (15, 16, len(basename))}
+PROXY_NAMES = {basename[:16] for basename in PROXY_EXECUTABLES}
 # Address ownership is only a label for human review, never a pass condition.
 APPLE_NETWORK = ipaddress.ip_network("17.0.0.0/8")
-SYSTEM_EXECUTABLE_ROOTS = tuple(Path(path) for path in ("/System/Library", "/usr/bin", "/usr/sbin", "/usr/libexec"))
 
 # What Sparkle 2.11.0 logs. SULogError writes the whole error chain, and these
 # descriptions are not localized (SUUpdateValidator.m 355 and 366, AppInstaller.m
@@ -393,7 +401,8 @@ def parse_packets(text):
         # mDNSResponder resolving a name on behalf of the App). tcpdump prints
         # "eproc :" when only a UUID is known, which names nobody.
         named = [(role, name, int(pid)) for role, name, pid in re.findall(r"\b(e?proc) ([^:,()]*):(\d+)", meta)]
-        proxies = {pid: name for role, name, pid in named if role == "proc" and name in PROXY_NAMES}
+        proxies = {pid: PROXY_BASENAMES[name][:16] for role, name, pid in named
+                   if role == "proc" and name in PROXY_BASENAMES}
         effective_owners = [(name, pid) for role, name, pid in named if role == "eproc" and pid]
         effective_count = len(re.findall(r"(?:^|[ ,])eproc(?=[: ,]|$)", meta))
         proxy_pid = (next(iter(proxies)) if len(proxies) == 1
@@ -464,13 +473,12 @@ def ownerless_flows(packets, pids, names=APP_PROCESS_NAMES):
 
 def system_proxy_path(packet, history):
     """Use the pktap sender PID and path observations bracketing this packet."""
-    matches = [record for record in history.get(packet.get("proxy_pid"), ())
+    expected = PROXY_BASENAMES.get(packet["proxy_sender"])
+    allowed = PROXY_EXECUTABLES.get(expected, ())
+    matches = [record["path"] for record in history.get(packet.get("proxy_pid"), ())
                if record["first_seen"] <= packet["time"] <= record["last_seen"]
-               and Path(record["path"]).name[:16] == packet["proxy_sender"]]
-    if len(matches) != 1:
-        return None
-    path = Path(matches[0]["path"])
-    return str(path) if any(path.is_relative_to(root) for root in SYSTEM_EXECUTABLE_ROOTS) else None
+               and record["path"] in allowed]
+    return matches[0] if len(matches) == 1 else None
 
 
 def apple_address(host):
@@ -911,13 +919,15 @@ class Host:
         found = []
         for line in rows.splitlines():
             fields = line.split(None, 6)
-            if len(fields) != 7 or Path(fields[6]).name[:16] not in PROXY_NAMES:
+            if len(fields) != 7 or Path(fields[6]).name not in PROXY_EXECUTABLES:
                 continue
             with contextlib.suppress(OSError, ValueError):
                 path = Path(fields[6])
                 if path.is_absolute():
-                    start = datetime.strptime(" ".join(fields[1:6]), "%a %b %d %H:%M:%S %Y").timestamp()
-                    found.append((int(fields[0]), start, str(path.resolve(strict=True))))
+                    resolved = str(path.resolve(strict=True))
+                    if resolved in PROXY_EXECUTABLES[path.name]:
+                        start = datetime.strptime(" ".join(fields[1:6]), "%a %b %d %H:%M:%S %Y").timestamp()
+                        found.append((int(fields[0]), start, resolved))
         return found
 
     def app_processes(self):
@@ -1053,9 +1063,16 @@ class Host:
         result = self.run("/usr/bin/pluginkit", "-m", "-A", "-D", "-vv", "-i", WIDGET_ID, check_status=False)
         if artifact:
             path = self.work / "evidence" / artifact
-            path.write_text(result.stdout, encoding="utf-8")
-            if result.stderr:
-                path.with_suffix(".stderr.txt").write_text(result.stderr, encoding="utf-8")
+            status = {"exit": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+            paths = ((path.with_suffix(".query.json"), json.dumps(status, ensure_ascii=False, indent=2) + "\n"),
+                     (path, result.stdout), (path.with_suffix(".stderr.txt"), result.stderr))
+            errors = []
+            for destination, content in paths:
+                try:
+                    destination.write_text(content, encoding="utf-8")
+                except OSError as error:
+                    errors.append(f"{destination.name}：{error.strerror}")
+            check(not errors, f"无法保存 Widget 登记查询证据（退出码 {result.returncode}）：{'；'.join(errors)}")
         check(result.returncode == 0, f"读取 Widget 扩展登记失败（退出码 {result.returncode}）：{result.stderr.strip()}")
         return result.stdout
 
@@ -1661,6 +1678,8 @@ def observe_widget_registration(ctx, step, artifact, *, require_installed_path=F
         paths = widget_registration_paths(snapshot)
     except (Failure, ProbeError, OSError) as error:
         ctx.record(f"{step}：扩展登记观察", 原文=artifact, 错误=str(error))
+        if require_installed_path:
+            raise Failure(f"{step}：未取得可核实的 Widget 登记查询：{error}") from error
         return "查询失败"
     ctx.record(f"{step}：扩展登记观察", 原文=artifact, 路径=paths)
     if require_installed_path:
@@ -2305,13 +2324,17 @@ def free_port():
         return probe.getsockname()[1]
 
 
+def resolver_control_query(packet, control):
+    """Select every outgoing query for this nonce, including unmarked queries."""
+    return (packet["proxy_sender"] == RESOLVER and packet["direction"] == "out" and packet["target"][1] == 53
+            and control["start"] <= packet["time"] <= control["end"]
+            and control["name"] in [name.rstrip(",").rstrip(".").lower() for name in packet["queries"]])
+
+
 def resolver_control_matches(packet, control, history):
     """The actual system resolver named the known foreground client's PID."""
-    return (packet["proxy_sender"] == RESOLVER and packet["direction"] == "out" and packet["target"][1] == 53
-            and packet["effective_count"] == 1 and len(packet["effective_owners"]) == 1
+    return (packet["effective_count"] == 1 and len(packet["effective_owners"]) == 1
             and packet["effective_owners"][0][1] == control["pid"]
-            and control["start"] <= packet["time"] <= control["end"]
-            and control["name"] in [name.rstrip(",").rstrip(".").lower() for name in packet["queries"]]
             and system_proxy_path(packet, history) is not None)
 
 
@@ -2341,9 +2364,12 @@ def prove_proxy_attribution(work, host, *, capture_factory=Capture, popen=subpro
             check(client.returncode == 0, f"前台 DNS 对照助手失败：{stderr.strip()}")
             packets = capture.finish()
         history = ctx.finish_proxy_paths(sampler)
-        demonstrated = any(resolver_control_matches(packet, control, history) for packet in packets if packet["proxied"])
+        queries = [packet for packet in packets if resolver_control_query(packet, control)]
+        attributed = sum(resolver_control_matches(packet, control, history) for packet in queries)
+        demonstrated = bool(queries) and attributed == len(queries)
+        outcome.update(query_count=len(queries), attributed_query_count=attributed)
         outcome["proxied"] = proxy_packet_evidence(work, "resolver-control", packets, 0, history, attribution_proven=demonstrated)
-        check(demonstrated, "未观察到系统 mDNSResponder 代发该查询且 eproc 指向对照 PID")
+        check(demonstrated, f"未观察到完整的 mDNSResponder 查询归属（{attributed}/{len(queries)} 条指向对照 PID）")
         outcome["status"] = "passed"
     except (Failure, OSError, subprocess.SubprocessError) as error:
         outcome["reason"] = str(error)
@@ -2363,7 +2389,8 @@ def rendered_proxy_control(work):
     outcome = json.loads(saved.read_text(encoding="utf-8"))
     control = outcome["control"]
     state = "通过" if outcome["status"] == "passed" else f"未完成：{outcome.get('reason', '—')}"
-    return (f"{state}。前台 URLSession 对照 PID：{control.get('pid', '—')}。\n\n"
+    return (f"{state}。前台 URLSession 对照 PID：{control.get('pid', '—')}。"
+            f"匹配查询归属：{outcome.get('attributed_query_count', '—')}/{outcome.get('query_count', '—')} 条。\n\n"
             + render_proxied([{"scenario": "proxy-control", "proxied": outcome["proxied"]}]))
 
 
@@ -2828,6 +2855,13 @@ def command_restore_rehearsal(options):
 
 
 def main(arguments, environment):
+    if arguments == ["check-foreground-sessions"]:
+        sources = background_session_sources(ROOT)
+        if sources:
+            print("background URLSession invalidates pktap attribution: " + ", ".join(sources), file=sys.stderr)
+            return 1
+        print("ok - App and Widget sources do not use background URLSession")
+        return 0
     try:
         require_hosted_runner(environment)
     except Refused as error:

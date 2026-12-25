@@ -408,6 +408,16 @@ class Host:
         return self.world.flagged
 
     def widget_registration_text(self, artifact=None):
+        fault = self.world.faults.get("prelaunch_query_fault")
+        if fault and artifact == "widget-registration-before-first-launch.txt":
+            result = SimpleNamespace(returncode=3 if fault == "exit" else 0,
+                                     stdout="Path=/Applications/Other.app/Widget.appex\n" if fault == "parse" else "(no matches)\n",
+                                     stderr="synthetic pluginkit diagnostic\n")
+            if fault == "artifact":
+                (self.work / "evidence" / artifact).mkdir()
+            host = acceptance.Host(self.work, self.installed)
+            with patch.object(host, "run", return_value=result):
+                return host.widget_registration_text(artifact)
         registration = self.widget_registration()
         if self.world.app is None and self.world.faults.get("foreign_before_restart"):
             raw = (f"     {acceptance.WIDGET_ID}({acceptance.NEW_VERSION})\n"
@@ -596,7 +606,7 @@ class ScenarioTests(unittest.TestCase):
                     result = acceptance.run_scenario(name, context)
                 if widget_artifacts is not None:
                     widget_artifacts.update({path.name: path.read_text(encoding="utf-8")
-                                             for path in (Path(work) / "evidence").glob("widget-*")})
+                                             for path in (Path(work) / "evidence").glob("widget-*") if path.is_file()})
                 return result
             finally:
                 acceptance.AuthorizationRights = original
@@ -725,6 +735,41 @@ class ScenarioTests(unittest.TestCase):
             with self.subTest(record=record):
                 self.assertIsNone(acceptance.system_proxy_path(packet, {300: [record]}))
         self.assertIsNone(acceptance.system_proxy_path(packet, {301: [system]}))
+
+    def test_rehearsal_system_proxy_executables_match_full_basename_and_location(self):
+        # Both WebKit paths appeared in rehearsal-09's process samples.
+        webkit = ("/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/"
+                  "WebKit.framework/Versions/A/XPCServices/")
+        networking = webkit + "com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking"
+        web_content = webkit + "com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent"
+        gpu = webkit + "com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU"
+        cases = (
+            ("mDNSResponder", "/usr/sbin/mDNSResponder", True),
+            ("nsurlsessiond", "/usr/libexec/nsurlsessiond", True),
+            ("networkservicepr", "/usr/libexec/networkserviceproxy", True),
+            ("networkservicep", "/usr/libexec/networkserviceproxy", True),
+            ("com.apple.WebKit", networking, True),
+            ("com.apple.WebKi", networking, True),
+            ("com.apple.WebKit", web_content, False),
+            ("com.apple.WebKi", gpu, False),
+            ("networkservicepr", "/usr/sbin/networkserviceproxy", False),
+        )
+        for name, path, allowed in cases:
+            with self.subTest(name=name, path=path):
+                packet, = acceptance.parse_packets(self.LOOKUP.format(1010, f"proc {name}:300, out"))
+                record = {"path": path, "first_seen": 1000, "last_seen": 1020}
+                self.assertTrue(packet["proxied"])
+                self.assertEqual(acceptance.system_proxy_path(packet, {300: [record]}), path if allowed else None)
+                row, = acceptance.proxied_traffic([packet], 1000, {300: [record]}, attribution_proven=True)
+                self.assertEqual(row["verdict"], "系统自身流量（须人工判读）" if allowed else "归属未决")
+
+        paths = (networking, web_content, gpu, "/usr/sbin/networkserviceproxy", "/usr/libexec/networkserviceproxy")
+        rows = "\n".join(f"{pid} Thu Dec 24 09:00:00 2026 {path}" for pid, path in enumerate(paths, 300))
+        host = acceptance.Host("/unused")
+        with (patch.object(host, "run", return_value=SimpleNamespace(stdout=rows)),
+              patch.object(Path, "resolve", lambda path, *, strict: path)):
+            sampled = [(pid, path) for pid, _, path in host.proxy_executables()]
+        self.assertEqual(sampled, [(300, networking), (304, "/usr/libexec/networkserviceproxy")])
 
     def test_own_system_traffic_requires_control_system_path_and_no_eproc(self):
         line = "1010.000000 (proc mDNSResponder:300, out) IP 192.168.1.5.50901 > 17.248.1.2.443: Flags [S], seq 1, length 0"
@@ -982,6 +1027,23 @@ class ScenarioTests(unittest.TestCase):
             artifact = f"widget-registration-{name}.txt"
             self.assertIn(artifact, artifacts)
             self.assertIn(expected, artifacts[artifact])
+
+    def test_flow_requires_successfully_recorded_prelaunch_query(self):
+        stem = "widget-registration-before-first-launch"
+        for fault, code, detail in (("exit", 3, "退出码 3"), ("parse", 0, "could not determine"),
+                                    ("artifact", 0, "无法保存 Widget 登记查询证据")):
+            with self.subTest(fault=fault):
+                artifacts = {}
+                result = self.outcome("flow", prelaunch_query_fault=fault, widget_artifacts=artifacts)
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("首次重启前", result["reason"])
+                self.assertIn(detail, result["reason"])
+                query = json.loads(artifacts.get(stem + ".query.json", "{}"))
+                stdout = "Path=/Applications/Other.app/Widget.appex\n" if fault == "parse" else "(no matches)\n"
+                self.assertEqual(query, {"exit": code, "stdout": stdout, "stderr": "synthetic pluginkit diagnostic\n"})
+                self.assertEqual(artifacts.get(stem + ".stderr.txt"), query["stderr"])
+                self.assertEqual(artifacts.get(stem + ".txt"), None if fault == "artifact" else query["stdout"])
+                self.assertNotIn("widget-registration-after-first-launch.txt", artifacts)
 
     def test_flow_rejects_foreign_registration_before_first_launch(self):
         artifacts = {}
@@ -1486,6 +1548,11 @@ class RunTests(unittest.TestCase):
             ({"origin": ""}, "未观察到"),
             ({"origin": "eproc :, "}, "未观察到"),
             ({"origin": "eproc resolver-control:778, "}, "未观察到"),
+            ({"extra": "AAAA"}, "1/2 条"),
+            ({"extra": "Type65"}, "1/2 条"),
+            ({"extra": "Type65", "extra_origin": "eproc resolver-control:778, "}, "1/2 条"),
+            ({"extra": "Type65", "extra_origin": "eproc resolver-control:777, "}, None),
+            ({"extra": "AAAA", "extra_direction": "in"}, None),
             ({"time": 1000.125}, "未观察到"),
             ({"time": 1001.5}, "未观察到"),
             ({"unrelated": True}, "未观察到"),
@@ -1509,12 +1576,18 @@ class RunTests(unittest.TestCase):
 
                     def communicate(timeout):
                         clock.sleep(1)
-                        line = (f'{case["time"]} (proc mDNSResponder:300, {case["origin"]}out) '
-                                f'IP 192.168.1.2.50000 > 192.168.1.1.{case["port"]}: 1+ A? {name}. (70)')
+                        lines = [(f'{case["time"]} (proc mDNSResponder:300, {case["origin"]}out) '
+                                  f'IP 192.168.1.2.50000 > 192.168.1.1.{case["port"]}: 1+ A? {name}. (70)')]
+                        if query_type := case.get("extra"):
+                            eproc = case.get("extra_origin", "")
+                            direction = case.get("extra_direction", "out")
+                            lines.append(f"1000.6 (proc mDNSResponder:300, {eproc}{direction}) "
+                                         f"IP 192.168.1.2.50000 > 192.168.1.1.53: 1+ {query_type}? {name}. (70)")
+
                         def finish():
                             self.assertEqual(clock.now, 1001.25)
                             clock.sleep(2)
-                            return acceptance.parse_packets(line)
+                            return acceptance.parse_packets("\n".join(lines))
                         capture.finish.side_effect = finish
                         return None, "synthetic status"
 
@@ -1535,6 +1608,12 @@ class RunTests(unittest.TestCase):
                     outcome = invoke()
                     self.assertEqual(outcome["status"], "passed")
                     self.assertEqual(clock.now, 1003.25)
+                    count = 2 if case.get("extra_origin") else 1
+                    self.assertEqual((outcome["query_count"], outcome["attributed_query_count"]), (count, count))
+                if reason == "1/2 条":
+                    saved = json.loads((work / "evidence/proxy-control.json").read_text())
+                    self.assertEqual((saved["status"], saved["query_count"], saved["attributed_query_count"]),
+                                     ("not_completed", 2, 1))
                 if case["app"]:
                     factory.assert_not_called()
                 elif case["exit_code"]:
@@ -2050,6 +2129,36 @@ class EvidenceTests(unittest.TestCase):
             (sources / "AgentDeckWidget/Background.swift").write_text("URLSessionConfiguration . background(\nwithIdentifier: identifier)")
             self.assertEqual(acceptance.background_session_sources(root),
                              ["apps/macos/AgentDeckShared/Background.m", "apps/macos/AgentDeckWidget/Background.swift"])
+
+    def test_build_and_rehearse_reject_background_sessions_before_preparing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in ("test-sparkle-update-acceptance.sh", "sparkle_update_acceptance.py",
+                         "sparkle_acceptance_log.py", "sparkle_rehearsal_probes.py"):
+                (scripts / name).write_bytes((Path(__file__).parent / name).read_bytes())
+            entry = scripts / "test-sparkle-update-acceptance.sh"
+            # The fixture cannot reach a signing, packaging or runner command.
+            (scripts / "render-appcast.sh").write_text("echo fixture-reached-preparation >&2\nreturn 77\n")
+            source = root / "apps/macos/AgentDeckShared/Download.swift"
+            source.parent.mkdir(parents=True)
+            for mode in ("build", "rehearse"):
+                with self.subTest(mode=mode):
+                    work = root / f"work-{mode}"
+                    command = ["/bin/bash", str(entry), mode, "--work-dir", str(work)]
+                    if mode == "build":
+                        command += ["--sign-identity", "fixture"]
+                    source.write_text("URLSessionConfiguration.background(withIdentifier: id)")
+                    rejected = subprocess.run(command, env={**os.environ, **HOSTED}, capture_output=True, text=True)
+                    self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                    self.assertIn(str(source.relative_to(root)), rejected.stderr)
+                    self.assertFalse(work.exists())
+
+                    source.write_text("URLSession(configuration: .ephemeral)")
+                    accepted = subprocess.run(command, env={**os.environ, **HOSTED}, capture_output=True, text=True)
+                    self.assertEqual(accepted.returncode, 77, accepted.stderr)
+                    self.assertIn("fixture-reached-preparation", accepted.stderr)
 
     def test_registration_names_the_version_and_must_be_unique(self):
         entry = "     com.kitdine.agentdeck.widget({})\n\t            Path = /Applications/AgentDeck.app/x\n\t            UUID = U-{}\n"

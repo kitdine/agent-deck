@@ -20,7 +20,8 @@ MODULE, TESTS = "sparkle_update_acceptance.py", "test-sparkle-update-acceptance.
 PROBES = "sparkle_rehearsal_probes.py"
 LOG = "sparkle_acceptance_log.py"
 AUTH_SOURCE = "sparkle-rehearsal-authorization.m"
-COPIED = (MODULE, TESTS, PROBES, LOG, AUTH_SOURCE, "sparkle-update-acceptance-record.md",
+ACCEPTANCE_ENTRY = "test-sparkle-update-acceptance.sh"
+COPIED = (MODULE, TESTS, PROBES, LOG, AUTH_SOURCE, ACCEPTANCE_ENTRY, "sparkle-update-acceptance-record.md",
           "testdata/sparkle-widget-rehearsal-51561150587.ndjson", "testdata/sparkle-widget-real-success.ndjson",
           "testdata/sparkle-widget-rehearsal-51583355661.ndjson", "testdata/sparkle-privacy-run-51607051602.json")
 
@@ -48,7 +49,7 @@ WIDGET_ARRIVAL = REHEARSAL + "test_kind_specific_reload_date_is_manual_review_bu
 OTHER_FILES = {**dict.fromkeys(("Q01", "Q02", "Q03", "Q04", "Q05", "Q09", "Q10", "Q11", "Q12", "Q13", "Q15", "Q17",
                               "Q18", "Q19", "Q20", "Q21", "Q22"), PROBES),
                **dict.fromkeys(("Q06", "Q07", "Q08"), AUTH_SOURCE),
-               **dict.fromkeys(("H05", "H20", "H21", "H22", "H23", "H25"), LOG)}
+               **dict.fromkeys(("H05", "H20", "H21", "H22", "H23", "H25"), LOG), "X66": ACCEPTANCE_ENTRY}
 
 REQUIRED_MARKER = "ScenarioTests.test_required_log_boundary_failure_fails_acceptance_scenario"
 
@@ -101,7 +102,8 @@ MUTATIONS = [
     # System proxies.
     ("X01", "归属未决不阻止通过", 'check(not undecided, "系统代理', 'check(True, "系统代理', PROXIED),
     ("X05", "不看代理代表的 App", r'r"\b(e?proc) ([^:,()]*):(\d+)"', r'r"\b(proc) ([^:,()]*):(\d+)"', PROXIED),
-    ("X06", "只认 mDNSResponder 一个代理", 'PROXY_NAMES = {RESOLVER, BACKGROUND_SESSION_PROXY, "networkservicepr", "com.apple.WebKit"}', 'PROXY_NAMES = {RESOLVER}', PROXIED),
+    ("X06", "只认 mDNSResponder 一个代理", 'PROXY_BASENAMES = {basename[:width]: basename for basename in PROXY_EXECUTABLES for width in (15, 16, len(basename))}',
+     'PROXY_BASENAMES = {RESOLVER: RESOLVER}', PROXIED),
     ("X07", "只看出站方向明确的代理报文",
      'if not packet["proxied"] or not leaves(packet):\n            continue\n        path, verdict',
      'if not packet["proxied"] or packet["direction"] != "out":\n            continue\n        path, verdict', PROXIED),
@@ -125,7 +127,7 @@ MUTATIONS = [
      'packet["time"] <= record["last_seen"]', "ScenarioTests.test_system_proxy_path_needs_matching_name_and_bracketed_lifetime"),
     ("X38", "忽略进程观察的结束时刻", 'record["first_seen"] <= packet["time"] <= record["last_seen"]',
      'record["first_seen"] <= packet["time"]', "ScenarioTests.test_system_proxy_path_needs_matching_name_and_bracketed_lifetime"),
-    ("X39", "不核对抓包进程名与路径名", 'and Path(record["path"]).name[:16] == packet["proxy_sender"]', '',
+    ("X39", "不核对抓包进程名与路径名", 'and record["path"] in allowed', '',
      "ScenarioTests.test_system_proxy_path_needs_matching_name_and_bracketed_lifetime"),
     ("X40", "代理证据不保留原始行", 'safe_proxy_text(packet["raw_line"], private)', '""',
      "ScenarioTests.test_proxy_evidence_preserves_header_masks_local_data_and_aligns_table"),
@@ -158,7 +160,7 @@ MUTATIONS = [
     ("X50", "归属对照不核对发起进程活动时间", '            and control["start"] <= packet["time"] <= control["end"]\n', '',
      "RunTests.test_shared_resolver_control_checks_its_packet_and_helper"),
     ("X51", "归属对照接受其他查询名",
-     '            and control["name"] in [name.rstrip(",").rstrip(".").lower() for name in packet["queries"]]\n', '',
+     '\n            and control["name"] in [name.rstrip(",").rstrip(".").lower() for name in packet["queries"]])', ')',
      "RunTests.test_shared_resolver_control_checks_its_packet_and_helper"),
     ("X52", "归属对照接受非 DNS 目标端口", ' and packet["target"][1] == 53\n', '\n',
      "RunTests.test_shared_resolver_control_checks_its_packet_and_helper"),
@@ -181,6 +183,32 @@ MUTATIONS = [
      "RunTests.test_idle_rehearsal_stops_at_classified_daemon_and_saves_all_verdicts"),
     ("X59", "场景摘要不列出人工判读计数", ', 其中须人工判读=f"{manual} 条"', '',
      "ScenarioTests.test_proxy_self_eproc_remains_system_traffic_and_requires_review"),
+
+    ("X60", "登记观察错误仍允许首次启动",
+     '        if require_installed_path:\n            raise Failure(f"{step}：未取得可核实的 Widget 登记查询：{error}") from error',
+     '        pass', "ScenarioTests.test_flow_requires_successfully_recorded_prelaunch_query"),
+    ("X61", "把非零退出但 stdout 为空登记的查询当成功",
+     'check(result.returncode == 0, f"读取 Widget 扩展登记失败', 'check(True, f"读取 Widget 扩展登记失败',
+     "ScenarioTests.test_flow_requires_successfully_recorded_prelaunch_query"),
+    ("X62", "原文写入失败仍接受登记查询",
+     'check(not errors, f"无法保存 Widget 登记查询证据', 'check(True, f"无法保存 Widget 登记查询证据',
+     "ScenarioTests.test_flow_requires_successfully_recorded_prelaunch_query"),
+    ("X63", "一个已归属的 DNS 查询即可证明对照",
+     'demonstrated = bool(queries) and attributed == len(queries)', 'demonstrated = attributed > 0',
+     "RunTests.test_shared_resolver_control_checks_its_packet_and_helper"),
+    ("X64", "以 16 字符前缀认证同族 WebKit 进程",
+     'and record["path"] in allowed]', 'and Path(record["path"]).name[:16] == packet["proxy_sender"]]',
+     "ScenarioTests.test_rehearsal_system_proxy_executables_match_full_basename_and_location"),
+    ("X65", "系统进程采样接受任意位置的同名文件",
+     'if resolved in PROXY_EXECUTABLES[path.name]:', 'if True:',
+     "ScenarioTests.test_rehearsal_system_proxy_executables_match_full_basename_and_location"),
+    ("X66", "build 和 rehearse 跳过候选源码前置检查",
+     'python3 -B "$helper" check-foreground-sessions', ':',
+     "EvidenceTests.test_build_and_rehearse_reject_background_sessions_before_preparing"),
+    ("X67", "混合归属对照先漏掉没有 eproc 的查询",
+     'queries = [packet for packet in packets if resolver_control_query(packet, control)]',
+     'queries = [packet for packet in packets if packet["effective_count"] and resolver_control_query(packet, control)]',
+     "RunTests.test_shared_resolver_control_checks_its_packet_and_helper"),
 
     # Controls and attribution.
     ("D01", "对照不看 curl 退出码", 'check(curl.returncode == 0, f"对照请求', 'check(True, f"对照请求', CONTROLS),
