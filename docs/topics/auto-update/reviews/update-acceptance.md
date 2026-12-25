@@ -830,7 +830,7 @@ Completion gate: NOT_VERIFIED
 - 归属对照：前台 URLSession 助手解析一次性域名，匹配查询 2 条，都由 `/usr/sbin/mDNSResponder` 出站且 eproc 指向助手 PID，2/2 成立。逐包记录中每行的发送者、方向、路径与归属都合格。
 - 七次抓包收尾 2.09–2.14 秒，退出 0，内核丢包 0。
 - 五个抓包场景中 App 及其子进程的非回环目标都是 0。代理报文的 eproc 没有指向 AgentDeck、Sparkle `Autoupdate` 或 `Updater`。
-- 须人工判读：188 条（privacy 55、flow 42、reject 30、failure 31、authorization 30），逐组判读如下，全部与 App 无关：
+- 须人工判读：188 条（privacy 55、flow 42、reject 30、failure 31、authorization 30），按已批准的判据和人工旁证，没有发现与 App 有关的外联证据。以下归类不是对原始发起方的直接证明：
 
 | 场景 | 类别 | 目标 | 查询名 | 条数 | 判读 |
 | --- | --- | --- | --- | --- | --- |
