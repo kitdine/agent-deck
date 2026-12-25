@@ -43,6 +43,11 @@ type LogicalSourceRevision struct {
 type LogicalHistoryRecord struct {
 	LogicalRecord
 	Source LogicalSourceRevision
+	// Provider and Native are kept with the record as the client recorded
+	// them. The digest covers both. Tokens decide what is counted; a record
+	// without a date counts nothing and keeps only these.
+	Provider string
+	Native   NativeTokens
 }
 
 // LogicalHistoryProject is the session's project as the page's view of the
@@ -75,6 +80,9 @@ type LogicalHistoryPage struct {
 	// ResumeDigest combines the format, the replay generation and the fork
 	// evidence. A member continues and reuses receipts only while it holds.
 	ResumeDigest string
+	// Restored means the source was restored since this range was frozen.
+	// Discard the range and start a fresh sweep from the first page.
+	Restored     bool
 	After, Upper string
 	Through      string
 	Done         bool
@@ -135,6 +143,58 @@ type historyMember struct {
 	sweep, after, upper, resume string
 	done                        bool
 	head                        historyHead
+}
+
+// LogicalHistoryProgress is a slot's committed history sweep.
+type LogicalHistoryProgress struct {
+	// Sweep and Object are the sweep the slot is bound to and the database it
+	// reads. Sweep is the Prior of the next sweep: empty for a slot's first,
+	// after a sweep without members and after a restore. The sweep itself
+	// continues only while Object is not nil and still the same database.
+	Sweep  string
+	Object []byte
+	// Members are the slot's sessions by stored key.
+	Members map[string]LogicalHistoryMember
+}
+
+// LogicalHistoryMember is a session's committed range. Its After, Upper and
+// ResumeDigest continue it in the slot's sweep. A Reusable range of the slot's
+// sweep may confirm the member in the next one if Head is still its head.
+type LogicalHistoryMember struct {
+	Sweep, ResumeDigest, After, Upper, Head string
+	Done, Reusable                          bool
+}
+
+// HistoryProgress reads what a page or confirmation continues from, in one
+// view, so that a new process needs no memory of an earlier round.
+func (l *LogicalUsage) HistoryProgress(ctx context.Context, container ingest.Container) (LogicalHistoryProgress, error) {
+	progress := LogicalHistoryProgress{Members: map[string]LogicalHistoryMember{}}
+	tx, err := l.core.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return LogicalHistoryProgress{}, err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(history_sweep_id,''),history_source_object FROM logical_container_registrations WHERE client=? AND container_slot=?`,
+		container.Client, container.Slot).Scan(&progress.Sweep, &progress.Object)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return LogicalHistoryProgress{}, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT source_key,history_sweep_id,history_resume_digest,history_after,history_upper,history_done,
+	  coalesce(json_extract(head_evidence,'$.history.head'),''),coalesce(json_extract(head_evidence,'$.history.state')='reusable',0)
+	  FROM opencode_session_state WHERE container_slot=? AND history_sweep_id<>''`, container.Slot)
+	if err != nil {
+		return LogicalHistoryProgress{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var member LogicalHistoryMember
+		if err := rows.Scan(&key, &member.Sweep, &member.ResumeDigest, &member.After, &member.Upper, &member.Done, &member.Head, &member.Reusable); err != nil {
+			return LogicalHistoryProgress{}, err
+		}
+		progress.Members[key] = member
+	}
+	return progress, rows.Err()
 }
 
 func readHistoryMember(ctx context.Context, tx *sql.Tx, key string) (historyMember, error) {
@@ -207,6 +267,11 @@ func (p *LogicalHistoryPage) validate(round LogicalHistoryRound) error {
 				return fmt.Errorf("%w: token count %q", ErrLogicalWrite, name)
 			}
 		}
+		for _, count := range []*int64{record.Native.Input, record.Native.Output, record.Native.Reasoning, record.Native.CacheRead, record.Native.CacheWrite} {
+			if count != nil && *count < 0 {
+				return fmt.Errorf("%w: a negative native count", ErrLogicalWrite)
+			}
+		}
 	}
 	return nil
 }
@@ -226,6 +291,9 @@ func validHistoryRound(round LogicalHistoryRound) bool {
 func (l *LogicalUsage) CommitHistoryPage(ctx context.Context, round LogicalHistoryRound, page LogicalHistoryPage) (LogicalHistoryResult, error) {
 	if !validHistoryRound(round) {
 		return LogicalHistoryResult{}, ErrLogicalWrite
+	}
+	if page.Restored {
+		return LogicalHistoryResult{}, store.ErrHistoryConflict
 	}
 	if err := page.validate(round); err != nil {
 		return LogicalHistoryResult{}, err
@@ -274,12 +342,21 @@ func (l *LogicalUsage) CommitHistoryPage(ctx context.Context, round LogicalHisto
 		return LogicalHistoryResult{}, err
 	}
 	if page.Done {
+		// Only the complete, stable range can retire earlier waits. Pages
+		// mark disputes with this sweep, but never settle them individually.
+		verified := next.head.Head != "" && page.LastHead == next.head.Head && next.head.Object == object && next.head.Upper == page.Upper && next.head.Resume == page.ResumeDigest
+		if verified {
+			if err := clearReplayEvidence(ctx, tx, w.client, "", "source_path=? AND read_generation<>?", []any{w.path, w.Mark.Generation},
+				func(pendingReplayPosition) bool { return false }); err != nil {
+				return LogicalHistoryResult{}, err
+			}
+		}
 		held, err := w.held()
 		if err != nil {
 			return LogicalHistoryResult{}, err
 		}
 		next.head.State = "sweep"
-		if !held && next.head.Head != "" && page.LastHead == next.head.Head && next.head.Object == object && next.head.Upper == page.Upper && next.head.Resume == page.ResumeDigest {
+		if !held && verified {
 			next.head.State, result.Reusable = "reusable", true
 		}
 	}
@@ -287,12 +364,12 @@ func (l *LogicalUsage) CommitHistoryPage(ctx context.Context, round LogicalHisto
 		return LogicalHistoryResult{}, historyConflict(err)
 	}
 	if page.Project != nil {
-		if err := saveHistoryProject(ctx, tx, key, *page.Project); err != nil {
+		if err := saveHistoryProject(ctx, tx, key, page.Session, *page.Project); err != nil {
 			return LogicalHistoryResult{}, err
 		}
 	}
 	if page.Done {
-		if err := l.core.CommitLogicalCoverage(ctx, tx, round.InventoryID, slot, page.Mark, page.VerifiedToken); err != nil {
+		if err := l.core.CommitHistoryCoverage(ctx, tx, round.InventoryID, slot, page.Mark, page.VerifiedToken, result.Reusable); err != nil {
 			return LogicalHistoryResult{}, err
 		}
 	}
@@ -303,6 +380,9 @@ func (l *LogicalUsage) CommitHistoryPage(ctx context.Context, round LogicalHisto
 // committed receipt, without reading it again or writing a fact. A reused
 // receipt becomes the receipt of the round's sweep in the same transaction.
 func (l *LogicalUsage) ConfirmHistoryMember(ctx context.Context, round LogicalHistoryRound, confirm LogicalHistoryConfirm) error {
+	if confirm.Restored {
+		return store.ErrHistoryConflict
+	}
 	mark := confirm.Mark
 	if !validHistoryRound(round) || mark.Key.Client != sourceid.OpenCode || mark.Domain != ingest.DomainUsage || mark.Lineage != round.Container.Capture.Lineage ||
 		mark.CapturedToken == "" || confirm.VerifiedToken != mark.CapturedToken || confirm.ResumeDigest == "" || confirm.Upper == "" || confirm.Reuse == (confirm.Head == "") {
@@ -342,7 +422,7 @@ func (l *LogicalUsage) ConfirmHistoryMember(ctx context.Context, round LogicalHi
 			return store.ErrHistoryConflict
 		}
 	default:
-		if confirm.Restored || round.Sweep.Prior == "" || prior.sweep != round.Sweep.Prior || prior.head.State != "reusable" ||
+		if round.Sweep.Prior == "" || prior.sweep != round.Sweep.Prior || prior.head.State != "reusable" ||
 			prior.head.Head != confirm.Head || prior.head.Object != object {
 			return store.ErrHistoryConflict
 		}
@@ -352,7 +432,7 @@ func (l *LogicalUsage) ConfirmHistoryMember(ctx context.Context, round LogicalHi
 			return historyConflict(err)
 		}
 	}
-	if err := l.core.CommitLogicalCoverage(ctx, tx, round.InventoryID, slot, mark, confirm.VerifiedToken); err != nil {
+	if err := l.core.CommitHistoryCoverage(ctx, tx, round.InventoryID, slot, mark, confirm.VerifiedToken, prior.head.State == "reusable"); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -361,7 +441,7 @@ func (l *LogicalUsage) ConfirmHistoryMember(ctx context.Context, round LogicalHi
 // FinishHistorySweep ends a round of a history sweep once every member of its
 // manifest is confirmed, also a manifest without members. It hides no source:
 // the history axis never confirms an absence. held reports confirmed members
-// with unresolved records: the container stays uncovered, and the inventory
+// with unstable heads or unresolved records: the container stays uncovered and the inventory
 // can only finish as partial.
 func (l *LogicalUsage) FinishHistorySweep(ctx context.Context, round LogicalRound) (held bool, err error) {
 	if round.Snapshot == nil || round.Container.Capture.Client != sourceid.OpenCode {
@@ -390,10 +470,25 @@ func historyConflict(err error) error {
 }
 
 // saveHistoryProject keeps one project per session. Only a strictly later
-// update replaces it; older or equally old evidence changes nothing.
-func saveHistoryProject(ctx context.Context, tx *sql.Tx, key string, project LogicalHistoryProject) error {
+// update replaces it; older or equally old evidence changes nothing. The same
+// project later only moves its time, which publishes nothing.
+func saveHistoryProject(ctx context.Context, tx *sql.Tx, key, session string, project LogicalHistoryProject) error {
 	at := historyTime(project.UpdatedAt)
-	_, err := tx.ExecContext(ctx, `UPDATE opencode_session_state SET history_project_id=?,history_project_label=?,history_project_updated_at=?
+	var changed bool
+	err := tx.QueryRowContext(ctx, `SELECT (history_project_id,history_project_label) IS NOT (?,?) FROM opencode_session_state
+	  WHERE source_key=? AND (history_project_updated_at IS NULL OR history_project_updated_at<?)`, project.ID, project.Label, key, at).Scan(&changed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if changed {
+		if err := store.MarkOpenCodeHistoryChanged(ctx, tx, session); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE opencode_session_state SET history_project_id=?,history_project_label=?,history_project_updated_at=?
 	  WHERE source_key=? AND (history_project_updated_at IS NULL OR history_project_updated_at<?)`,
 		project.ID, project.Label, at, key, at)
 	return err
@@ -430,22 +525,6 @@ func (w *historyWriter) run(result *LogicalHistoryResult) error {
 			err = w.dated(record, result)
 		}
 		if err != nil {
-			return err
-		}
-	}
-	// A page settles the waits of the records it counted; it cannot tell that
-	// any other record is gone.
-	if err := clearReplayEvidence(w.ctx, w.tx, w.client, "", "source_path=?", []any{w.path}, func(position pendingReplayPosition) bool {
-		return !w.counted[position.candidate]
-	}); err != nil {
-		return err
-	}
-	if w.page.Done {
-		// The sweep has read the member from its start to its upper bound. A
-		// wait it did not add again is of a record the member no longer has or
-		// no longer disputes. What was counted stays.
-		if err := clearReplayEvidence(w.ctx, w.tx, w.client, "", "source_path=? AND read_generation<>?", []any{w.path, w.Mark.Generation},
-			func(pendingReplayPosition) bool { return false }); err != nil {
 			return err
 		}
 	}
@@ -505,7 +584,7 @@ func (w *historyWriter) saveSource() error {
 func (w *historyWriter) event(record LogicalHistoryRecord) Event {
 	event := w.logicalWriter.event(record.LogicalRecord)
 	event.Facts.logicalRevision = record.Source.Digest
-	event.Facts.openCode = &openCodeRevision{RevisionAt: historyTime(record.Source.UpdatedAt), Digest: record.Source.Digest}
+	event.Facts.openCode = &openCodeFacts{RevisionAt: historyTime(record.Source.UpdatedAt), Digest: record.Source.Digest, Provider: record.Provider, NativeTokens: record.Native}
 	return event
 }
 
@@ -594,7 +673,6 @@ func (w *historyWriter) dated(record LogicalHistoryRecord, result *LogicalHistor
 		// proves either one newer.
 		return w.hold(event)
 	}
-	w.counted[event.Key] = true
 	return nil
 }
 
@@ -616,24 +694,27 @@ func (w *historyWriter) undated(record LogicalHistoryRecord, result *LogicalHist
 	if err := w.tx.QueryRowContext(w.ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE event_key=?)`, record.Key).Scan(&dated); err != nil || dated {
 		return err
 	}
-	token := func(name string) any {
-		if count, ok := record.Tokens[name]; ok {
-			return count
-		}
-		return nil
-	}
-	at := historyTime(record.Source.UpdatedAt)
-	_, err := w.tx.ExecContext(w.ctx, `INSERT INTO opencode_record_state(source_key,generation,record_key,record_kind,revision_at,revision_digest,model_id,
-	    tokens_input,tokens_output,tokens_cache_read,tokens_cache_write)
-	  VALUES(?1,0,?2,'undated_history',?3,?4,?5,?6,?7,?8,?9)
-	  ON CONFLICT(record_key) WHERE record_kind='undated_history' DO UPDATE SET source_key=excluded.source_key,revision_at=excluded.revision_at,
-	    revision_digest=excluded.revision_digest,model_id=excluded.model_id,tokens_input=excluded.tokens_input,tokens_output=excluded.tokens_output,
-	    tokens_cache_read=excluded.tokens_cache_read,tokens_cache_write=excluded.tokens_cache_write
-	  WHERE opencode_record_state.revision_at<excluded.revision_at`,
-		w.path, record.Key, at, record.Source.Digest, record.Model, token("input_tokens"), token("output_tokens"), token("cache_read_tokens"), token("cache_creation_tokens"))
-	if err != nil {
+	w.result.Undated++
+	at, native := historyTime(record.Source.UpdatedAt), record.Native
+	// The same values in the same session, compared later, publish nothing.
+	var older, same bool
+	err := w.tx.QueryRowContext(w.ctx, `SELECT revision_at>=?,(source_key,revision_digest)=(?,?) FROM opencode_record_state
+	  WHERE record_kind='undated_history' AND record_key=?`, at, w.path, record.Source.Digest, record.Key).Scan(&older, &same)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) || older {
 		return err
 	}
-	w.result.Undated++
-	return nil
+	if _, err := w.tx.ExecContext(w.ctx, `INSERT INTO opencode_record_state(source_key,generation,record_key,record_kind,revision_at,revision_digest,provider_id,model_id,
+	    tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write)
+	  VALUES(?,0,?,'undated_history',?,?,nullif(?,''),?,?,?,?,?,?)
+	  ON CONFLICT(record_key) WHERE record_kind='undated_history' DO UPDATE SET source_key=excluded.source_key,revision_at=excluded.revision_at,
+	    revision_digest=excluded.revision_digest,provider_id=excluded.provider_id,model_id=excluded.model_id,tokens_input=excluded.tokens_input,
+	    tokens_output=excluded.tokens_output,tokens_reasoning=excluded.tokens_reasoning,tokens_cache_read=excluded.tokens_cache_read,
+	    tokens_cache_write=excluded.tokens_cache_write`,
+		w.path, record.Key, at, record.Source.Digest, record.Provider, record.Model, native.Input, native.Output, native.Reasoning, native.CacheRead, native.CacheWrite); err != nil {
+		return err
+	}
+	if same {
+		return nil
+	}
+	return store.MarkOpenCodeHistoryChanged(w.ctx, w.tx, w.Session)
 }

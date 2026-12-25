@@ -38,15 +38,31 @@ type RequestFacts struct {
 	// the record's key, whichever source holds it.
 	logicalRevision   string
 	logicalSuperseded []string
-	// openCode is the source revision a history page last compared: the time
-	// the client last updated the record and the digest of its values. Only
-	// a strictly later time with another digest corrects what is counted.
-	openCode *openCodeRevision
+	// openCode is what a history page keeps of an OpenCode record beside what
+	// it counts.
+	openCode *openCodeFacts
 }
 
-type openCodeRevision struct {
+// openCodeFacts holds the source revision a history page last compared: the
+// time the client last updated the record and the digest of its values. Only a
+// strictly later time with another digest corrects what is counted. Provider
+// and the native counts are those of the counted revision. Reasoning is
+// evidence only: the counted output already includes what is metered.
+type openCodeFacts struct {
 	RevisionAt string `json:"revision_at"`
 	Digest     string `json:"digest"`
+	Provider   string `json:"provider_id,omitempty"`
+	NativeTokens
+}
+
+// NativeTokens are the five counts OpenCode records, before any mapping. A nil
+// count is one the client did not record.
+type NativeTokens struct {
+	Input      *int64 `json:"input,omitempty"`
+	Output     *int64 `json:"output,omitempty"`
+	Reasoning  *int64 `json:"reasoning,omitempty"`
+	CacheRead  *int64 `json:"cache_read,omitempty"`
+	CacheWrite *int64 `json:"cache_write,omitempty"`
 }
 
 var producerVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+](?:alpha|beta|rc|dev)(?:[.-]?[0-9]+)?)?$`)
@@ -181,7 +197,7 @@ func encodeRequestFacts(event Event) (sql.NullString, error) {
 		CodexRollout      *codexResponseEvidence `json:"codex_rollout,omitempty"`
 		LogicalRevision   string                 `json:"logical_revision,omitempty"`
 		LogicalSuperseded []string               `json:"logical_superseded,omitempty"`
-		OpenCode          *openCodeRevision      `json:"opencode,omitempty"`
+		OpenCode          *openCodeFacts         `json:"opencode,omitempty"`
 	}{facts, facts.codexResponse, facts.logicalRevision, facts.logicalSuperseded, facts.openCode})
 	return sql.NullString{String: string(raw), Valid: err == nil}, err
 }
@@ -200,7 +216,7 @@ func (f *RequestFacts) Scan(value any) error {
 		CodexRollout      *codexResponseEvidence `json:"codex_rollout,omitempty"`
 		LogicalRevision   string                 `json:"logical_revision"`
 		LogicalSuperseded []string               `json:"logical_superseded"`
-		OpenCode          *openCodeRevision      `json:"opencode"`
+		OpenCode          *openCodeFacts         `json:"opencode"`
 	}
 	if err := json.Unmarshal([]byte(raw.String), &stored); err != nil {
 		return err

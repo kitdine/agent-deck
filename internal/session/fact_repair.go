@@ -148,16 +148,25 @@ func PlanFactRepairs(ctx context.Context, db *sql.DB) (FactRepairs, error) {
 // Old writers leave the tail column unchanged even when the cursor moves.
 const legacyTailSQL = `(s.tail_hash NOT GLOB CAST(s.cursor AS TEXT)||':*' OR length(s.tail_hash)<>length(CAST(s.cursor AS TEXT))+65)`
 
-// A database source has no file to repair; its cursor's ownership excludes it.
-var repairCandidatesSQL = `WHERE (m.record_facts&1=0 OR m.record_facts&?<>0 OR ` + legacyTailSQL + `) AND substr(m.source_path,1,5)<>'otel:' AND s.identity<>? AND m.client<>?
- AND NOT ` + logicalSessionOwnedSQL("s")
+const repairCandidatesSQL = `WHERE (m.record_facts&1=0 OR m.record_facts&?<>0 OR ` + legacyTailSQL + `) AND substr(m.source_path,1,5)<>'otel:' AND s.identity<>? AND m.client<>?`
+
+// repairCandidates selects the rows to repair. A database source has no file to
+// repair; its cursor's ownership excludes it.
+func repairCandidates(ctx context.Context, executor sessionExecutor) (string, error) {
+	owned, err := logicalSessionOwnedColumn(ctx, executor, "s")
+	return repairCandidatesSQL + " AND NOT " + owned, err
+}
 
 // factRepairPaths selects candidates without opening files or decoding progress.
 // A normal scan may replace these rows before repair, so PlanFactRepairs still
 // checks eligibility when it resumes work.
 func factRepairPaths(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
+	candidates, err := repairCandidates(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT m.source_path FROM session_metadata m
- JOIN session_sources s ON s.source_path=m.source_path `+repairCandidatesSQL, int64(FactTitlesDropped), replaceDocumentsSourceIdentity, ingest.Antigravity)
+ JOIN session_sources s ON s.source_path=m.source_path `+candidates, int64(FactTitlesDropped), replaceDocumentsSourceIdentity, ingest.Antigravity)
 	if err != nil {
 		return nil, err
 	}
@@ -176,10 +185,14 @@ func factRepairPaths(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
 // repairSources lists the sources to complete, those already begun last, so
 // one large source cannot keep the others waiting.
 func repairSources(ctx context.Context, db *sql.DB) ([]*repairSource, error) {
+	candidates, err := repairCandidates(ctx, db)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := db.QueryContext(ctx, `SELECT m.source_path,m.client,m.session_id,m.model,m.first_at,m.record_facts,m.project,m.previous_first_at,s.identity,s.prefix_hash,s.tail_hash,s.cursor,s.size,s.modified_at,s.changed_at,
 coalesce(p.identity,''),coalesce(p.offset,0),coalesce(p.head,''),coalesce(p.failures,0),coalesce(p.failed_generation,''),coalesce(p.state,'')
 FROM session_metadata m JOIN session_sources s ON s.source_path=m.source_path LEFT JOIN session_fact_progress p ON p.source_path=m.source_path
-`+repairCandidatesSQL+` ORDER BY coalesce(p.offset,0),m.source_path,m.session_id`, int64(FactTitlesDropped), replaceDocumentsSourceIdentity, ingest.Antigravity)
+`+candidates+` ORDER BY coalesce(p.offset,0),m.source_path,m.session_id`, int64(FactTitlesDropped), replaceDocumentsSourceIdentity, ingest.Antigravity)
 	if err != nil {
 		return nil, err
 	}

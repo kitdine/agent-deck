@@ -309,6 +309,9 @@ func cleanSnapshot(ctx context.Context, path string, exportCleanup func(context.
 		if err := clearContainerProofs(ctx, database); err != nil {
 			return err
 		}
+		if err := clearHistorySweeps(ctx, database); err != nil {
+			return err
+		}
 		return validatePortableUsageEvidence(ctx, database)
 	})
 }
@@ -367,6 +370,50 @@ func clearContainerProofs(ctx context.Context, database *sql.DB) error {
 	}
 	if unknown {
 		return fmt.Errorf("%w: container lineage", ErrInvalidArchive)
+	}
+	return tx.Commit()
+}
+
+// clearHistorySweeps drops what only a scan on the source machine can go on
+// with: the slot's sweep and its object, every member's position and receipts,
+// and staged rows no current pointer published. The state root that gets the
+// snapshot starts a new sweep without a prior and reads each member from the
+// start. That also protects the pending evidence, whose sweep is cleared as
+// well: a range continued from an archived position would take every wait for
+// one that its own sweep did not find again. What stays is a cache: counted
+// facts, undated records, projects with their times, the last published
+// projection and the times of the last observations.
+func clearHistorySweeps(ctx context.Context, database *sql.DB) error {
+	var present bool
+	if err := database.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='opencode_session_state')`).Scan(&present); err != nil || !present {
+		return err
+	}
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// A page commits a session's state with its lineage, and a record with its
+	// session's state, so a difference is damage.
+	var unknown bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM opencode_session_state s WHERE NOT EXISTS(
+	    SELECT 1 FROM logical_container_lineages l WHERE l.client='opencode'
+	      AND substr(s.source_key,1,length(l.lineage)+21)='opencode:db-session:'||l.lineage||':'))
+	  OR EXISTS(SELECT 1 FROM opencode_record_state r WHERE NOT EXISTS(SELECT 1 FROM opencode_session_state s WHERE s.source_key=r.source_key))`).Scan(&unknown); err != nil {
+		return err
+	}
+	if unknown {
+		return fmt.Errorf("%w: session history state", ErrInvalidArchive)
+	}
+	for _, statement := range []string{
+		`UPDATE logical_container_registrations SET history_sweep_id=NULL,history_source_object=NULL`,
+		`UPDATE opencode_session_state SET history_sweep_id='',history_after='',history_upper='',history_done=0,history_resume_digest='',head_evidence='{}'`,
+		`DELETE FROM opencode_record_state WHERE generation>0
+		   AND generation<>(SELECT s.current_generation FROM opencode_session_state s WHERE s.source_key=opencode_record_state.source_key)`,
+	} {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
