@@ -3889,8 +3889,3 @@ button.notice:hover {
 .telemetry-consent-actions button { font:inherit; padding:3px 10px; border-radius:6px; border:1px solid var(--line); background:transparent; color:var(--text); cursor:pointer; }
 .telemetry-consent-actions button:first-child { background:var(--accent); border-color:var(--accent); color:#fff; }
 .telemetry-details .tone-text-warn { color:var(--warn); }
-
-/* T5 前的共享原型仅在来源标本上预览 420 pt 健康页脚。T5 移除旧容器后这两条不再匹配。 */
-.popover[data-health-scenario^="source"] .footer-main { justify-content: flex-end; min-height: 38px; }
-.popover[data-health-scenario^="source"] .provider-summary { display: none; }
-.popover[data-health-scenario^="source"] .health-entry { border-left: 0; }
