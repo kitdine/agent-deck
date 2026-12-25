@@ -143,11 +143,11 @@ scripts/run-go-test.sh ./internal/platform ./internal/installation ./internal/sc
 
 ### 6. `usage-coverage` · L3
 
-依赖 1、3。范围 usage/usage.go、usage/source_pipeline.go、usage/cold_publish.go、usage/ingestion_statements.go、usage/codex_response_ledger.go、store/source_coverage.go、store/logical_source_registry.go。接入读取和覆盖计量。接续 T1 逐笔写路、记录族和证明钩子，复用更正证据表、原生账本与用量诊断。测无 ID 的独立、等价和重叠待核。证据不足只隔离受影响区间，独立项和续读上界同事务提交。按 T1 待核主键、规范执行线程、区间读回各候选、关联旧键集合与证据版本。条件替换和清除须核对单项版本。冷写与逐批都先检查 T8 放行，接管原子。
+依赖 1、3。范围 usage/usage.go、usage/source_pipeline.go、usage/cold_publish.go、usage/ingestion_statements.go、usage/codex_response_ledger.go、store/source_coverage.go、store/logical_source_registry.go。接入读取和覆盖计量。接续 T1 逐笔写路、记录族和证明钩子，复用更正证据表、原生账本与用量诊断。文件来源沿用 T1 对无 ID 记录的独立、等价和重叠待核判据，验证证据不足时只隔离受影响区间，独立项和续读上界同事务提交，并按 T1 待核主键、规范执行线程、区间读回各候选、关联旧键集合与证据版本。数据库来源的整成员写入口只接受带原生主键的记录，不比较不同键的记录：无原生主键返回 `ErrLogicalNoNativeID`，同一视图内同一主键出现两次返回 `ErrLogicalDuplicateKey`，键不带本客户端前缀返回 `ErrLogicalForeignKey`；三者都回滚整个成员，不入账、不留待核，覆盖保持不完整。同一主键的更正须由调用方点名当前已计修订，已知更旧不动，没有依据的异值保留原值并逐项待核。条件替换和清除须核对单项版本。冷写与逐批都先检查 T8 放行，接管原子。
 
 用替身分别核对 `ObservedEmpty`、已知同库删至零的 `KnownLineage` 和 `FirstAdmission`。零成员仍执行 `RevalidateContainer`，成员复验零次，不造占位。首次按无前态插入，其余按客户端、槽、登记版本、轮次、epoch 与捕获代恰好更新一项。已知空集原子提交缺席差集、证明与覆盖。首批原子提交登记、事实、游标及覆盖，未齐保持未完成。验证空库登记后另启进程接纳获证首批，重放净增零，已有历史的空替换不能重新领谱系。确认登记后缺库、不可读或欠证时，该槽失效、覆盖终态和修订一次提交，成功观测仍为原值。
 
-OpenCode 跨轮可读库准入的持久单槽检查由 6a 承接，当前定稿由 6b 承接。两项沿用本任务交付的整成员接口、事务与修订史。本任务保留现有通用夹具和验收口径。
+OpenCode 跨轮可读库准入的持久单槽检查由 6a 承接，当前定稿由 6b 承接。两项沿用本任务交付的整成员接口、事务与修订史，以及只接受原生主键的前提。数据库成功提交夹具使用原生稳定主键及完整的非 nil `Present`。数据库拒绝夹具验证缺原生主键、重复身份、外客户端键及 `Present=nil` 均使成员提交失败，保持原有计量和覆盖。文件来源夹具继续验收无 ID 记录的独立、等价和重叠待核。
 
 `scripts/run-go-test.sh ./internal/usage ./internal/store`
 

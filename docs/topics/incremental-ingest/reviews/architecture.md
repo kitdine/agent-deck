@@ -489,3 +489,32 @@ Completion gate: VERIFIED
   - **ORDER-R1-F2（P3）：CLOSED**。兼容表的「现行含 40→41」与当前上限 43 同行，易读作 43 可以复用旧快照。现写明 40→41 是保留的历史兼容对，43 不复用旧核心版本快照。
 - 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
 - 范围限制。排号以最终装配时主控核定为准。
+
+## Round 9 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：10/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：分支 `t3/incremental-ingest-design`，HEAD `8c4145ce747d9f25e1b79811ca8d8f78f20bcba8`，`docs/topics/incremental-ingest/architecture.md` blob `b8feceb1cd7d5da88ee00301d252bc0e8da923ba`。
+- 起因。让文档与已通过评审的 `usage-coverage` 实现一致：逐笔入口只接受带原生稳定主键的记录，完整键清单必填。
+- 评审者与方法。执笔为 Claude `claude-opus-5-6`，`low`，发现后的措辞由主控按评审给出的替换原文改入。评审为 Codex `gpt-6.2-sol`，`low`，独立会话，与执笔不同 harness。只读，对照实现源码核对，未运行产品测试。首次核对未通过，修订后窄复核全部通过。
+- 发现及处置。
+  - **COV-R1-F1（P2）：CLOSED**。缺少 `Present` 必填约束。已写明空成员传显式空清单，缺清单返回错误。
+  - **COV-R1-F2（P2）：CLOSED**。两份旧式 Codex 日志各自计入的触发条件不准，并把归档机制写成保证。已写明条件是同时可见且同回合数值不同，删去归档机制的断言。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
+- 范围限制。只评审本次改动的语句，此前通过的其余内容未改。
