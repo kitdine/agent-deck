@@ -148,7 +148,9 @@ func PlanFactRepairs(ctx context.Context, db *sql.DB) (FactRepairs, error) {
 // Old writers leave the tail column unchanged even when the cursor moves.
 const legacyTailSQL = `(s.tail_hash NOT GLOB CAST(s.cursor AS TEXT)||':*' OR length(s.tail_hash)<>length(CAST(s.cursor AS TEXT))+65)`
 
-const repairCandidatesSQL = `WHERE (m.record_facts&1=0 OR m.record_facts&?<>0 OR ` + legacyTailSQL + `) AND substr(m.source_path,1,5)<>'otel:' AND s.identity<>? AND m.client<>?`
+// A database source has no file to repair; its cursor's ownership excludes it.
+var repairCandidatesSQL = `WHERE (m.record_facts&1=0 OR m.record_facts&?<>0 OR ` + legacyTailSQL + `) AND substr(m.source_path,1,5)<>'otel:' AND s.identity<>? AND m.client<>?
+ AND NOT ` + logicalSessionOwnedSQL("s")
 
 // factRepairPaths selects candidates without opening files or decoding progress.
 // A normal scan may replace these rows before repair, so PlanFactRepairs still
