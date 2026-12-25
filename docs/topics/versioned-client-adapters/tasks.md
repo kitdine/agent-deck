@@ -34,7 +34,7 @@ created: 2026-12-19
 | 9. `adapter-conformance` | [x] | [x] |
 | 9a. `opencode-conformance` | [x] | [x] |
 | 10. `corpus-reconciliation` | [x] | [x] |
-| 11. `contract-reconciliation` | [ ] | [ ] |
+| 11. `contract-reconciliation` | [x] | [x] |
 
 ## 顺序与并行
 
