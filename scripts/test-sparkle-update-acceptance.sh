@@ -77,6 +77,8 @@ if [[ $mode == run ]]; then
   exec python3 -B "$helper" "${arguments[@]}"
 fi
 
+# Scan the candidate checkout before preparing the build or rehearsal.
+python3 -B "$helper" check-foreground-sessions
 [[ ! -e $work_dir ]] || { echo "the work directory must not exist yet: $work_dir" >&2; exit 1; }
 umask 077
 mkdir -p "$work_dir/candidates/old" "$work_dir/candidates/new" "$work_dir/feed" "$work_dir/evidence"
@@ -188,6 +190,7 @@ rm -rf "$keys"
 
 # The runner writes unique markers into the same log as Sparkle and WidgetKit.
 xcrun clang -Wall -Wextra -Werror "$root/scripts/sparkle-acceptance-log-boundary.c" -o "$work_dir/log-boundary"
+xcrun swiftc -warnings-as-errors "$root/scripts/sparkle-acceptance-resolver.swift" -o "$work_dir/resolver-control"
 
 # Ad-hoc is enough for the test runner: it is not a candidate.
 xcodebuild build-for-testing -project "$root/apps/macos/AgentDeck.xcodeproj" -scheme AgentDeckUpdateAcceptance \

@@ -23,6 +23,16 @@ def widget_registration_paths(text):
         raise ProbeError("could not determine Widget registration paths")
     if not fields and any(not re.fullmatch(r"(?:\(?0 plug-ins?\)?\.?|\(no matches\))", line) for line in lines):
         raise ProbeError("could not determine Widget registration paths")
+    needs_path = False
+    for line in lines:
+        if entry := re.match(r"^\W*([\w.-]+)\(", line):
+            if needs_path:
+                raise ProbeError("could not determine Widget registration paths")
+            needs_path = entry[1] == "com.kitdine.agentdeck.widget"
+        elif line.startswith("Path = "):
+            needs_path = False
+    if needs_path:
+        raise ProbeError("could not determine Widget registration paths")
     return [field.removeprefix("Path = ") for field in fields]
 
 
