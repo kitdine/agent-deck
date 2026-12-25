@@ -27,7 +27,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | 1. `quota-retention-projection` | [x] | [x] |
 | 2. `claude-quota-replay` | [x] | [x] |
 | 3. `antigravity-quota-replay` | [x] | [x] |
-| 4. `quota-wire-compatibility` | [ ] | [ ] |
+| 4. `quota-wire-compatibility` | [x] | [x] |
 | 5. `quota-publication-order` | [ ] | [ ] |
 | 6. `quota-widget-storage` | [ ] | [ ] |
 | 7. `quota-menubar-presentation` | [ ] | [ ] |
@@ -35,7 +35,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | 9. `quota-trigger-acceptance` | [ ] | [ ] |
 | 10. `quota-dual-surface-acceptance` | [ ] | [ ] |
 | 11. `quota-key-reset-withdrawal` | [ ] | [ ] |
-| 12. `quota-desktop-transport` | [ ] | [ ] |
+| 12. `quota-desktop-transport` | [x] | [x] |
 | 13. `quota-native-fixture` | [ ] | [ ] |
 
 ## 范围与验收
@@ -49,8 +49,8 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | `internal/desktop/subscription.go` | 任务 1（三端共用与 Codex）→ 2 → 12。2 完成 Claude 接点后交给 12 统一接入只读传输。 |
 | `internal/desktop/subscription_antigravity.go` | 任务 3 → 11。 |
 | `internal/store/{migrations,store}.go`、`internal/quota/{store,settings,claude_schedule,antigravity_schedule}.go` | 1 与迁移所有者串行登记逐窗计划与拒绝字段，交付同事务写接口和设置更新。2、3 各接入本端写者，12 验生产调度接线。本分支的 `QuotaRetentionSchemaVersion` 暂用 43，与 T2 基础步撞号。现行排号中 T7 最后装配，I3 有 DDL 时取 47，否则取 46；装配时以主控核定为准，统一改号。 |
-| `cmd/agentdeck/quota.go` 和 `internal/quota/refresh_schedule.go` | 1 保留已有失败观测接点。T4 任务 6 先落实权限和共享锁，再由 12 交付三端传输、计划变更和受保护的明确异号处理。 |
-| `internal/quota/sample.go` | T4 任务 6 交接后由 12 核验采样普通回写无法绕过账号及旧观察边界。 |
+| `cmd/agentdeck/quota.go` 和 `internal/quota/refresh_schedule.go` | 1 保留已有失败观测接点。12 先在现有权限和共享锁上交付三端传输、计划变更和受保护的明确异号处理，再由 T4 任务 6 调整权限与锁粒度。 |
+| `internal/quota/sample.go` | 12 先核验采样普通回写无法绕过账号及旧观察边界，再交 T4 任务 6。 |
 | `WidgetSnapshotPublisher.swift`、`EmbeddedHelperRunner.swift` 和 `DesktopRefreshCoordinatorTests.swift` | 任务 4 → 6 → 5 → 11 → 9。6 独占发布器，交故障槽与撤回接口。T4 稳定动作 ID、按端标记和准入后，5 独占协调器接线，11 才接密钥更换，9 只续写测试和计数。 |
 | `MenuBarPanelViews.swift` 及 App 本地化 | T5 先交已通过的 420 pt 和按钮动作接口，由任务 7 独占整合。任务 8 只写 Widget 目标与其资源，可与 7 并行。 |
 
@@ -124,7 +124,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 
 ### 12. `quota-desktop-transport`
 
-- 与 4 同批，依赖 1、2、3 和 T4 共享文件交接。范围 `cmd/agentdeck/{desktop,quota}.go`、`internal/desktop/{desktop,subscription,serving_cache}.go`、`internal/quota/{refresh_schedule,sample}.go` 及对应命令和采样测试。只读入口返回真实事务根、epoch、代次、请求、比较终态和三端逐窗计划，命令不探测、不写库。生产刷新接任务 1 的计划更新及任务 2 的已证换号处理，删除未完成比较的恢复绑定、待登记基线、额外补戳和采样登记支路。
+- 与 4 同批，依赖 1、2、3。先完成三个共享文件的传输与采样接线及回归验证，再交 T4 任务 6 调整权限与锁粒度。范围 `cmd/agentdeck/{desktop,quota}.go`、`internal/desktop/{desktop,subscription,serving_cache}.go`、`internal/quota/{refresh_schedule,sample}.go` 及对应命令和采样测试。只读入口返回真实事务根、epoch、代次、请求、比较终态和三端逐窗计划，命令不探测、不写库。生产刷新接任务 1 的计划更新及任务 2 的已证换号处理，删除未完成比较的恢复绑定、待登记基线、额外补戳和采样登记支路。
 - L2，`bash scripts/run-go-test.sh ./cmd/agentdeck ./internal/desktop -run '^(TestDesktopQuotaSnapshotTransport|TestDesktopQuotaProjectionParity|TestQuotaCommandOutputCompatibility|TestDesktopQuotaRefreshClaudeIsolationBinding)$'`。经真实 helper、调度、守卫和隔离库验证同号、超时、残留、比较损坏、独立写者推进、异号及迟到请求。中断保留原代与原时刻，明确异号才撤回旧代；对照原根不可确认与原根已核实但设置不可读，核对被动与文本后重读可接受新号首窗、计划跨进程保留、公开输出不变。
 - `bash scripts/run-go-test.sh ./internal/quota -run '^(TestSampleClaudeFileEndpoints|TestSampleClaudeAccountEvidenceRequiresBaseline|TestSampleClaudeRejectedObservation)$'`。在显式采样的 `recordSampleEndpoint` 验证普通回写拒绝已否决的旧账号与旧版本，可信新号首次回写不被吞掉。私有测量和估值不借普通展示证据。
 
@@ -193,7 +193,7 @@ t7_swift() (
 t7_xctest() (
   set -euo pipefail
   source scripts/macos-build-lock.sh
-  t7_test_root=$(mktemp -d -t agentdeck-macos-xctest)
+  t7_test_root=$(mktemp -d /private/tmp/agentdeck-macos-xctest.XXXXXXXX)
   t7_products="$t7_test_root/products"
   t7_home="$t7_test_root/home"
   t7_debug="$t7_products/DerivedData/Build/Products/Debug"
