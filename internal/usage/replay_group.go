@@ -13,22 +13,10 @@ import (
 	"github.com/kitdine/agent-deck/internal/sourceid"
 )
 
-// These two types become aliases of ingest.UsageReplayGroup and
-// ingest.UsageReplayMember once that package defines them. This is their only
-// declaration, and the fields are the same.
+// The change-set planner and this writer share the two types.
 type (
-	// UsageReplayGroup binds one full read of a source to every affected
-	// session. Its checkpoint names only the last session of the source.
-	UsageReplayGroup struct {
-		Key      sourceid.Key
-		Sessions []UsageReplayMember
-	}
-	// UsageReplayMember is one session's captured request and the complete set
-	// of sources that must be read before the request ends.
-	UsageReplayMember struct {
-		Capture ingest.UsageReplayCapture
-		Members []sourceid.Key
-	}
+	UsageReplayGroup  = ingest.UsageReplayGroup
+	UsageReplayMember = ingest.UsageReplayMember
 )
 
 var errReplayGroupIncomplete = errors.New("incomplete usage replay group")
@@ -237,54 +225,11 @@ func (p *preparedSource) replayHolders(ctx context.Context, tx *sql.Tx, session 
 	return read, append(holders, key), rows.Err()
 }
 
-// replayClosureMembers returns the authoritative dependencies of a captured
-// session request, read in the transaction that would end it.
-//
-// Placeholder: it knows only what the caller passed. The change-set planner
-// also stores the members of a request, and its reader of the stored, still
-// open ones of the same generation replaces this body.
-func replayClosureMembers(_ context.Context, _ *sql.Tx, _ sourceid.Client, member UsageReplayMember) ([]sourceid.Key, error) {
-	return member.Members, nil
-}
-
-// completeReplayMembers ends the source's own request, records the source as
-// read for every session, and ends a session's request once all its
-// dependencies were read: its authoritative closure and, as for a single
-// session, every source whose checkpoint names the session by now. The caller
-// verified the captures in tx.
+// completeReplayMembers ends the requests of the group in the transaction that
+// publishes the source. The caller verified the captures in tx.
 func completeReplayMembers(ctx context.Context, tx *sql.Tx, key sourceid.Key, members []UsageReplayMember) error {
 	for _, member := range members {
-		if member.Capture.SourceGeneration != 0 {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM usage_replay_pending
-			  WHERE client=? AND domain='usage' AND target_kind='source' AND target_key=? AND generation=?`,
-				key.Client, key.Stored, member.Capture.SourceGeneration); err != nil {
-				return err
-			}
-		}
-		if member.Capture.SessionGeneration == 0 {
-			continue
-		}
-		closure, err := replayClosureMembers(ctx, tx, key.Client, member)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE usage_replay_pending SET completed_sources=json_insert(completed_sources,'$[#]',?)
-		  WHERE target_kind='session' AND generation=?`, key.Stored, member.Capture.SessionGeneration); err != nil {
-			return err
-		}
-		dependencies := make([]string, 0, len(closure))
-		for _, dependency := range closure {
-			dependencies = append(dependencies, dependency.Stored)
-		}
-		raw, err := json.Marshal(dependencies)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM usage_replay_pending WHERE target_kind='session' AND generation=?1
-		  AND NOT EXISTS(SELECT 1 FROM (SELECT value AS path FROM json_each(?2)
-		      UNION SELECT path FROM usage_source_files WHERE session_id=?3 AND COALESCE(client,'') IN ('',?4)) AS d
-		    WHERE d.path NOT IN (SELECT value FROM json_each(usage_replay_pending.completed_sources)))`,
-			member.Capture.SessionGeneration, string(raw), member.Capture.Session, key.Client); err != nil {
+		if err := ingest.CompleteUsageReplayWithMembers(ctx, tx, key, member.Capture, member.Members); err != nil {
 			return err
 		}
 	}

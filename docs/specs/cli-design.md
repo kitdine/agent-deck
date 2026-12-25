@@ -345,7 +345,15 @@ Access to real state requires a shared `ownership.lock` session, with identity
 rechecked under the lock; the lock remains held through all file/database use.
 Receipt changes take the exclusive lock. Each wait is bounded at five seconds:
 state access can return `ownership_busy`, and installation handoff can return
-`owner_running`. Long-running consumers revalidate before each round, close
+`owner_running`. `ownership_busy` means that another AgentDeck program is
+upgrading or using AgentDeck data; it says nothing about whether this program is
+installed. Its message and guidance name that cause, ask for a later retry, and
+never suggest another program or omitting `--state-dir`. Only lock contention
+is `ownership_busy`. When `ownership.lock` cannot be opened or locked for any
+other reason, for example its permissions, access returns
+`ownership_lock_unavailable` instead, whose guidance is to check access to the
+lock file; it neither claims another program nor waits for one. Long-running consumers
+revalidate before each round, close
 handles on ownership loss, and return `state_ownership_refused`. Stop the App,
 watcher, telemetry listener and affected client activity before handing ownership
 to another path or installation method. The existing `state.lock` has a separate
@@ -4466,7 +4474,7 @@ failure that has no more specific classification.
 | `extension_sync_incomplete` | Extension inventory committed, but its scan fingerprint update failed; diagnosis is required before retry. | 1 |
 | `extension_inventory_unreadable` | Extension inventory cannot be diagnosed from an unreadable or malformed core database. | 1 |
 | `schema_ahead` | The database schema version is newer than this binary supports. | 1 |
-| `state_ownership_refused` | The process cannot access the real state root or write real-account managed client configuration. | 1 |
+| `state_ownership_refused` | The process cannot access the real state root or write real-account managed client configuration: it is not the installed program, or, with reason `ownership_busy`, another AgentDeck program holds the lock, or, with reason `ownership_lock_unavailable`, the ownership lock file cannot be used. | 1 |
 | `install_claim_refused` | Installation ownership claim, registration or conditional cleanup was refused. | 1 |
 | `unsupported_wire_version` | A desktop request uses an unsupported wire version. | 2 |
 | `invalid_recent_limit` | A desktop request uses an invalid recent-item limit. | 2 |
@@ -4479,8 +4487,8 @@ Ownership errors use the existing failure envelope on stderr.
 `client_config` instead for a refused client-configuration write.
 `install_claim_refused` has `details: {"reason":"<reason>"}`. Reasons include
 `receipt_missing`, `receipt_invalid`, `receipt_other_executable`,
-`executable_unresolved`, `real_root_unresolved`, `state_path_unresolved` and
-`ownership_busy` for access, and `not_current_formula_keg`, `owned_by_other`,
+`executable_unresolved`, `real_root_unresolved`, `state_path_unresolved`,
+`ownership_busy` and `ownership_lock_unavailable` for access, and `not_current_formula_keg`, `owned_by_other`,
 `owner_running` for public claim. Cleanup can also report receipt
 missing/invalid. Neither error reveals the other owner's executable path.
 Successful `install.claim` data is

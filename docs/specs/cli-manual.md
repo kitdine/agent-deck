@@ -75,6 +75,14 @@ credential-owned provider configuration 的正式命令契约。执行状态以
   只有服务于真实状态的安装版 App 持有长期所有权会话；未安装 App 不持有该会话。
   Debug 的 App/Widget 标识、App Group 和偏好域独立。真实双 App 同时运行在本主题中
   获用户明确豁免，已有原生/替身验证不等于该实测已执行。
+- 已安装的程序也可能被拒绝：reason 为 `ownership_busy` 时，表示另一个 AgentDeck
+  程序正在升级或使用数据，与是否已安装无关。稍后重试即可；一直占用时，退出
+  AgentDeck.app，并停止 `agentdeck watch` 或 telemetry 接收端。不需要换程序，也不需要
+  去掉 `--state-dir`。
+- 只有锁被占用才是 `ownership_busy`。`ownership.lock` 因权限等其他原因打不开或锁不上时，
+  reason 为 `ownership_lock_unavailable`：说明锁文件不可用，提示检查当前账户对
+  `~/Library/Application Support/AgentDeck/ownership.lock` 的读写权限后重试；不等待，
+  也不说有其他程序占用。
 
 ### Formula 首次认领与升级
 
@@ -92,7 +100,7 @@ JSON 使用 `command: "install.claim"`，data 为
 后续同 prefix、同 formula 升级时，若旧回执有效、旧 keg 已被清理、当前程序就是新
 opt 目标，首次正常状态访问会在排他锁内自动续登；不需要再次 claim。保留旧 keg、
 切换 stable/RC 或另一 Homebrew prefix 都不自动续登。续登因占用失败时本次访问会
-被拒绝，不会悄悄读空的开发数据；停止旧会话后重试。保留旧 keg 但确实需要迁移时，
+被拒绝（reason 为 `ownership_busy`），不会悄悄读空的开发数据；停止旧会话后重试。保留旧 keg 但确实需要迁移时，
 先停止原拥有者，再对当前 keg 显式 `install claim --takeover`。
 
 ### 源码 CLI 与本地 App 安装
@@ -1967,6 +1975,9 @@ Antigravity 不新增独立检查名，doctor 不探测额度也不接管客户�
 state（error / `state_ownership_refused`）两项，成功 envelope 的 partial 为 true，
 warnings 为 `["checks_skipped"]`，仍 exit 0。文本说明
 `the requested state directory was refused; no other diagnostics ran`。
+已安装的程序等不到所有权锁时，doctor 同样只输出这两项，installation 为 ok，
+state 的 reason 为 `ownership_busy`，下一步是等另一个程序结束后重试。锁文件打不开时
+state 的 reason 为 `ownership_lock_unavailable`，下一步是检查锁文件的访问权限。
 隔离根不存在则保留原 state_missing 短路语义；不把未执行检查当作已通过。
 已安装正常访问以及 schema_ahead 的版本对、退出码和只读诊断契约不变。
 
@@ -2050,7 +2061,7 @@ JSON 失败 envelope 的 `error.code` 是机器契约；完整代码表和 exit 
 | `backup inspect <unreadable>` | `backup_unreadable` | 只说明 backup archive 不可读，不回显 path 或 errno |
 | `session show <unknown>` | `session_not_found` | 保留 `no session "<id>" is known`；stale-index 提示也保持原文 |
 | `extension show <missing>` | `extension_not_found` | 保留 `extension_not_found: <id>` |
-| 普通命令被真实状态/客户端配置守卫拒绝 | `state_ownership_refused` | 不含路径；details 仅 resource（state_root 或 client_config）与 reason |
+| 普通命令被真实状态/客户端配置守卫拒绝 | `state_ownership_refused` | 不含路径；details 仅 resource（state_root 或 client_config）与 reason；reason 为 `ownership_busy` 时，message 说明另一个 AgentDeck 程序正在升级或使用数据；为 `ownership_lock_unavailable` 时，message 说明所有权锁文件打不开；其他 reason 说明本程序不是已安装的程序 |
 | `install claim` 被拒绝 | `install_claim_refused` | 不显示其他拥有者路径；details 仅 reason（not_current_formula_keg、owned_by_other、owner_running） |
 
 两个 `backup inspect` 分类都发生在 passphrase 已成功读入、命令开始打开 archive 之后。

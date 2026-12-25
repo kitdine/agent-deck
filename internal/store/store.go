@@ -846,17 +846,17 @@ func openAtExistingRootBefore(ctx context.Context, stateRoot string, acquire loc
 // admitSessionStorage runs on a new writable connection before it changes
 // anything. An index with sources but older coverage storage is upgraded only
 // by a process that may migrate this root.
-func admitSessionStorage(ctx context.Context, db sqliteRowQueryer, stateRoot string) error {
-	version, err := servingStorageVersion(ctx, db)
-	if err != nil || version == ServingStorageVersion {
-		return err
-	}
+func admitSessionStorage(ctx context.Context, db *sql.DB, stateRoot string) error {
+	var version int
 	var sources bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_sources')`).Scan(&sources); err != nil {
+	err := inReadSnapshot(ctx, db, func(tx *sql.Tx) (err error) {
+		if version, err = servingStorageVersion(ctx, tx); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_sources')`).Scan(&sources)
+	})
+	if err != nil || version == ServingStorageVersion || !sources {
 		return err
-	}
-	if !sources {
-		return nil
 	}
 	if !platform.StateMigrationAdmitted(stateRoot) {
 		return ErrMigrationRequired
@@ -880,15 +880,17 @@ func admitSessionPeer(ctx context.Context, stateRoot string) error {
 	if err == nil && !info.Mode().IsRegular() {
 		err = errors.New("it is not a regular file")
 	}
-	var version int
 	if err == nil {
 		var db *sql.DB
 		if db, err = openPeek(path); err == nil {
 			defer db.Close()
-			version, err = servingStorageVersion(ctx, db)
-		}
-		if err == nil && version == ServingStorageVersion {
-			err = validateSessionLogicalStorage(ctx, db)
+			err = inReadSnapshot(ctx, db, func(tx *sql.Tx) error {
+				version, err := servingStorageVersion(ctx, tx)
+				if err == nil && version == ServingStorageVersion {
+					err = validateSessionLogicalStorage(ctx, tx)
+				}
+				return err
+			})
 		}
 	}
 	var sqliteErr *sqlite.Error

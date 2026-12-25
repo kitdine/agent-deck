@@ -15,7 +15,40 @@ type ErrStateOwnershipRefused struct {
 	Revoked  bool   `json:"revoked,omitempty"`
 }
 
+// Busy reports that another AgentDeck program holds the ownership lock. It says
+// nothing about whether this program is the installed one.
+func (e *ErrStateOwnershipRefused) Busy() bool { return e.Reason == "ownership_busy" }
+
+// LockUnavailable reports that the ownership lock file could not be opened or
+// locked for a reason other than another holder, for example its permissions.
+func (e *ErrStateOwnershipRefused) LockUnavailable() bool {
+	return e.Reason == ownershipLockUnavailable
+}
+
+// ownershipLockUnavailable is the path-free reason for a lock that failed
+// without a holder. Only *OwnershipLockError means another program holds it.
+const ownershipLockUnavailable = "ownership_lock_unavailable"
+
+// ownershipLockRefusal keeps lock contention apart from a lock that cannot be
+// used at all, so neither is reported as the other.
+func ownershipLockRefusal(err error) error {
+	var held *OwnershipLockError
+	if errors.As(err, &held) {
+		return stateRefused("ownership_busy")
+	}
+	return stateRefused(ownershipLockUnavailable)
+}
+
 func (e *ErrStateOwnershipRefused) Error() string {
+	if e.LockUnavailable() {
+		return "AgentDeck could not open its ownership lock file. Check access to the lock file."
+	}
+	if e.Busy() {
+		if e.Resource == "client_config" {
+			return clientConfigBusyMessage
+		}
+		return "Another AgentDeck program is upgrading or using AgentDeck data. Try again shortly."
+	}
 	if e.Resource == "client_config" {
 		return clientConfigRefusedMessage
 	}
@@ -132,7 +165,7 @@ func guardStateRoot(root string) (string, error) {
 		}
 		lock, err := acquireOwnershipLock(context.Background(), account, false, wait)
 		if err != nil {
-			return "", stateRefused("ownership_busy")
+			return "", ownershipLockRefusal(err)
 		}
 		if identity = CurrentInstallation(); !identity.Installed {
 			_ = lock.Release()
@@ -232,7 +265,7 @@ func AcquireStateMigration(ctx context.Context, root string) (release func() err
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, stateRefused("ownership_busy")
+		return nil, ownershipLockRefusal(err)
 	}
 	if identity = CurrentInstallation(); !identity.Installed {
 		_ = lock.Release()

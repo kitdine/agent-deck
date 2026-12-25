@@ -49,11 +49,13 @@ func openRereadFixture(t *testing.T, home, state string, count int) *store.Store
 type rereadStatements struct {
 	mu                  sync.Mutex
 	plans, byPath, byID int
+	queries             []string
 }
 
 func (s *rereadStatements) observe(query string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.queries = append(s.queries, query)
 	switch {
 	case strings.Contains(query, "SELECT rowid") && strings.Contains(query, "FROM session_documents"):
 		s.plans++

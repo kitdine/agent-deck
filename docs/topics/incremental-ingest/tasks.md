@@ -31,7 +31,7 @@ updated: 2026-12-24
 | 6. `usage-coverage` | [x] | [x] |
 | 6a. `logical-record-pages` | [ ] | [ ] |
 | 6b. `logical-current-projection` | [ ] | [ ] |
-| 7. `session-coverage` | [ ] | [ ] |
+| 7. `session-coverage` | [x] | [x] |
 | 8. `serving-batches` | [ ] | [ ] |
 | 9. `serving-publication` | [ ] | [ ] |
 | 10. `round-recovery` | [ ] | [ ] |

@@ -135,19 +135,25 @@ func matchingCheckpoints(ctx context.Context, db sessionExecutor, paths []source
 	}
 	anchors := make(map[string]string, len(paths))
 
-	rows, err := db.QueryContext(ctx, `SELECT source_path,identity,size,cursor,modified_at,changed_at,prefix_hash,priority,parser_version,parser_context FROM session_sources`)
+	owned, err := logicalSessionOwnedColumn(ctx, db, "s")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT source_path,identity,size,cursor,modified_at,changed_at,prefix_hash,priority,parser_version,parser_context,`+owned+` FROM session_sources s`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var state sourceState
-		if err := rows.Scan(&state.path, &state.identity, &state.size, &state.cursor, &state.modifiedAt, &state.changedAt, &state.prefixHash, &state.priority, &state.parserVersion, &state.parserContext); err != nil {
+		var logical bool
+		if err := rows.Scan(&state.path, &state.identity, &state.size, &state.cursor, &state.modifiedAt, &state.changedAt, &state.prefixHash, &state.priority, &state.parserVersion, &state.parserContext, &logical); err != nil {
 			return nil, err
 		}
 		src, found := expected[state.path]
 		if !found {
-			if fullSet && !IsTelemetrySource(state.path) {
+			// Projections of OTel and database sources name no file.
+			if fullSet && !IsTelemetrySource(state.path) && !logical {
 				if missing == nil {
 					return nil, nil
 				}
@@ -219,7 +225,7 @@ func validateUnchangedObservation(src source, storedAnchor string) error {
 	if err = ingest.ValidateCapturedRange(observed, src.size); err != nil {
 		return err
 	}
-	anchor, err := prefixHash(src.path, src.size)
+	anchor, err := prefixHashWithMetrics(src.path, src.size, src.metrics)
 	if err != nil {
 		return err
 	}
@@ -234,7 +240,7 @@ func validateUnchangedObservation(src source, storedAnchor string) error {
 // and the stored partial record after them. A checkpoint without a whole
 // digest, such as a legacy or non-Codex source, cannot prove it, so the
 // caller must not reuse the observation.
-func validateAcceptedRange(ctx context.Context, path string, state sourceState) error {
+func validateAcceptedRange(ctx context.Context, path string, state sourceState, metrics *ingest.Metrics) error {
 	_, encoded, _ := ingest.UnpackPrefix(state.prefixHash)
 	stored, _, _ := strings.Cut(encoded, ".")
 	complete := state.cursor - int64(len(state.partial))
@@ -249,7 +255,7 @@ func validateAcceptedRange(ctx context.Context, path string, state sourceState) 
 		return err
 	}
 	defer file.Close()
-	digest, err := ingest.ExtendPrefix(ctx, readset.At(file, "session", path, "unchanged_digest"), 0, complete, "")
+	digest, err := ingest.ExtendPrefixWithMetrics(ctx, readset.At(file, "session", path, "unchanged_digest"), 0, complete, "", metrics)
 	if err != nil {
 		return err
 	}
@@ -260,7 +266,8 @@ func validateAcceptedRange(ctx context.Context, path string, state sourceState) 
 		return nil
 	}
 	partial := make([]byte, len(state.partial))
-	if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, complete, int64(len(partial))), "session", path, "prefix_verify", "partial_tail"), partial); err != nil {
+	tail := readset.Reader(io.NewSectionReader(file, complete, int64(len(partial))), "session", path, "prefix_verify", "partial_tail")
+	if _, err = io.ReadFull(metrics.MeasureRead(tail, ingest.ReadVerification), partial); err != nil {
 		return ingest.ErrSourceChanged
 	}
 	if !bytes.Equal(partial, state.partial) {
@@ -309,9 +316,10 @@ func observedFile(src source, path, identity string, info os.FileInfo, changedAt
 // parsed metadata of every session, and the partial record. Only then can the
 // coverage be confirmed without rewriting it. The proof binds the replayed
 // bytes to generation; any difference leaves the source to a bounded rebuild.
-func capturedProjectionMatches(ctx context.Context, executor sessionExecutor, client string, state sourceState, generation ingest.Source) (bool, ingest.RangeProof, error) {
+func capturedProjectionMatches(ctx context.Context, executor sessionExecutor, client string, state sourceState, generation ingest.Source, metrics *ingest.Metrics) (bool, ingest.RangeProof, error) {
 	var meta Metadata
-	results, partial, proof, err := parseCapturedRange(readset.With(ctx, "session", generation.Path, readset.Why(true, false, false, false, 0)), client, generation, 0, state.cursor, nil, &meta)
+	// The replay only proves the accepted range, so it is verification I/O.
+	results, partial, proof, err := parseCapturedRangeAs(readset.With(ctx, "session", generation.Path, readset.Why(true, false, false, false, 0)), client, generation, 0, state.cursor, nil, &meta, metrics, ingest.ReadVerification)
 	if err != nil {
 		return false, ingest.RangeProof{}, err
 	}

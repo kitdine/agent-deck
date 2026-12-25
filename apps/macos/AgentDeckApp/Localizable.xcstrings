@@ -4966,6 +4966,9 @@
       }
     },
     "First refresh failed · no data is available yet": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"First refresh failed · no data is available yet"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"首次刷新失败 · 还没有可显示的数据"}}}},
+    "AgentDeck data is in use · showing previous data": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"AgentDeck data is in use · showing previous data"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"AgentDeck 数据正在使用中 · 正在显示上次数据"}}}},
+    "AgentDeck data is in use · no data is available yet": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"AgentDeck data is in use · no data is available yet"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"AgentDeck 数据正在使用中 · 还没有可显示的数据"}}}},
+    "Another AgentDeck program is upgrading or using AgentDeck data. Try again shortly.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Another AgentDeck program is upgrading or using AgentDeck data. Try again shortly."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"另一个 AgentDeck 程序正在升级或使用数据，请稍后重试。"}}}},
     "Menu-bar data is current · Widgets may be out of date": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Menu-bar data is current · Widgets may be out of date"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"菜单栏数据已更新 · 小组件可能仍是旧数据"}}}},
     "No data available yet": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"No data available yet"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"还没有可显示的数据"}}}},
     "Refresh": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Refresh"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"刷新"}}}},
