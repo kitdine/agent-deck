@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -1659,9 +1660,11 @@ func TestClaudeRequestIndexOldTranscriptIsReadOnce(t *testing.T) {
 			forgetClaudeRequests(t, s)
 			identityExec(t, s, `UPDATE usage_source_files SET format_id=''`)
 		}, false, 0},
+		// A format that no longer resolves replays its source, which reads it
+		// from its start.
 		"another format": {func(t *testing.T, s *Service, old string) {
 			identityExec(t, s, `UPDATE usage_source_files SET format_id='synthetic'`)
-		}, false, 0},
+		}, true, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -1893,4 +1896,133 @@ func TestClaudeRequestIndexCallKeyEncoding(t *testing.T) {
 	if claudeRequestOwner("claude:s:claude-call:x") != claudeAssistantOwner {
 		t.Error("a message key was taken for a call")
 	}
+}
+
+// A held source records nothing about requests either, on both publication
+// paths. Once admitted it is counted as if it had not been held.
+func TestClaudeRequestIndexHeldSourceRecordsNothing(t *testing.T) {
+	for name, filler := range map[string]int{"one transaction": 0, "blocks": writeTxRows + 40} {
+		t.Run(name, func(t *testing.T) {
+			s := identityService(t)
+			old, main := claudeProjectPath(s, "old.jsonl"), claudeProjectPath(s, "z.jsonl")
+			writeSource(t, old, claudeLine{"s", "m1", "r1", 5, 1}.String())
+			scanFacts(t, s)
+			forgetClaudeRequests(t, s)
+			lines := []string{claudeLine{"s", "m2", "r1", 5, 2}.String(), claudeLine{"s", "m3", "r3", 6, 3}.String()}
+			for i := range filler {
+				lines = append(lines, claudeLine{"s", fmt.Sprintf("f%d", i), fmt.Sprintf("fr%d", i), 1, i}.String())
+			}
+			writeSource(t, main, lines...)
+			decision := HoldSource
+			s.Admission = func(_ context.Context, _ *sql.Tx, claim SourceClaim) (SourceAdmission, error) {
+				if claim.Key.Stored != main {
+					return AdmitSource, nil
+				}
+				return decision, nil
+			}
+			scanFacts(t, s)
+			if !slices.Equal(s.HeldSources(), []string{main}) {
+				t.Fatalf("held %v", s.HeldSources())
+			}
+			assertRequestRows(t, s)
+			assertCounts(t, s, map[string]int{`SELECT count(*) FROM usage_events`: 1, claudeListed: 0, claudeCheckpointSQL: 1,
+				`SELECT count(*) FROM usage_correction_evidence`: 0})
+			decision = AdmitSource
+			scanFacts(t, s)
+			assertCounts(t, s, map[string]int{`SELECT count(*) FROM usage_events`: 2 + filler, claudeListed: 2, claudePendingTotal: 0,
+				`SELECT count(*) FROM usage_events WHERE event_key='claude:s:m2'`: 0, `SELECT count(*) FROM usage_claude_requests`: 2 + filler})
+		})
+	}
+}
+
+// A message that can be decided now is in the plan of a round, and the batch
+// cut from that plan decides it.
+func TestClaudeRequestIndexDueReplayIsPartOfThePlan(t *testing.T) {
+	s := identityService(t)
+	old, main := claudeProjectPath(s, "old.jsonl"), claudeProjectPath(s, "z.jsonl")
+	writeSource(t, old, claudeLine{"s", "m1", "r0", 5, 1}.String())
+	scanFacts(t, s)
+	forgetClaudeRequests(t, s)
+	blocked := true
+	s.Open = func(path string) (SourceFile, error) {
+		if blocked && path == old {
+			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrPermission}
+		}
+		return os.Open(path)
+	}
+	writeSource(t, main, claudeLine{"s", "m2", "r1", 5, 2}.String())
+	scanUnread(t, s, old)
+	scanUnread(t, s, old)
+	assertCounts(t, s, map[string]int{claudePendingTotal: 1, `SELECT count(*) FROM usage_events`: 1})
+	blocked = false
+	sources, err := s.Sources(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.PreparedSources, s.CoverageBatch = sources, true
+	plan, err := s.PlanSources(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.NeedsBody(main) || !slices.Contains(plan.Inventory.Mutated, main) {
+		t.Fatalf("the plan leaves out a due source: %v", plan.Inventory.Mutated)
+	}
+	s.Coordinator = ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
+	defer s.Coordinator.Close()
+	batch, err := plan.PlanForCoordinator(t.Context(), s.Coordinator, []string{old, main}, true)
+	if err != nil || !slices.Contains(batch.Mutated, main) {
+		t.Fatalf("batch=%v err=%v", batch.Mutated, err)
+	}
+	for _, path := range []string{old, main} {
+		s.Coordinator.Skip(path, ingest.ConsumerSession)
+	}
+	if err := s.Coordinator.Seal(ingest.ConsumerSession); err != nil {
+		t.Fatal(err)
+	}
+	s.Coordinator.Start(t.Context())
+	if _, err := s.ScanInventory(t.Context(), batch); err != nil {
+		t.Fatal(err)
+	}
+	assertCounts(t, s, map[string]int{claudePendingTotal: 0, `SELECT count(*) FROM usage_events`: 2})
+}
+
+// A promoted replay was sealed with its whole source, so the usage consumer
+// shares the read of the session consumer.
+func TestClaudeRequestIndexPromotedReplaySharesItsRead(t *testing.T) {
+	s := identityService(t)
+	path := claudeProjectPath(s, "old.jsonl")
+	writeSource(t, path, claudeLine{"s", "m1", "r1", 5, 1}.String())
+	scanFacts(t, s)
+	markClaudeReplay(t, s, path)
+	sources, err := s.Sources(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.PreparedSources, s.CoverageBatch = sources, true
+	plan, err := s.PlanSources(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := plan.PromoteReplay(t.Context(), path); err != nil {
+		t.Fatal(err)
+	}
+	s.Metrics = &ingest.Metrics{}
+	s.Coordinator = ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
+	defer s.Coordinator.Close()
+	batch, err := plan.PlanForCoordinator(t.Context(), s.Coordinator, []string{path}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Coordinator.Skip(path, ingest.ConsumerSession)
+	if err := s.Coordinator.Seal(ingest.ConsumerSession); err != nil {
+		t.Fatal(err)
+	}
+	s.Coordinator.Start(t.Context())
+	if _, err := s.ScanInventory(t.Context(), batch); err != nil {
+		t.Fatal(err)
+	}
+	if read := ingestCounts(s.Metrics)["plain_read_bytes"]; read != 0 {
+		t.Fatalf("the usage consumer read %d bytes by itself", read)
+	}
+	assertCounts(t, s, map[string]int{`SELECT count(*) FROM usage_replay_pending`: 0, `SELECT count(*) FROM usage_events`: 1})
 }

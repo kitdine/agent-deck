@@ -397,6 +397,22 @@ func (s *Store) CompleteContainer(ctx context.Context, tx *sql.Tx, inventoryID s
 		manifest.MemberCount, manifest.MembersDigest, capture.Client, capture.ContainerKey, int64(capture.RegistrationVersion)+1, inventoryID, capture.Lineage, capture.Generation)
 }
 
+// ContainerHeld reports a container whose members were all read to their
+// captured token in the current round while unresolved accounting evidence
+// holds at least one of them. Its enumeration may still settle absences, but
+// CompleteContainer would refuse it.
+func (s *Store) ContainerHeld(ctx context.Context, tx *sql.Tx, inventoryID string, item InventoryContainer) (bool, error) {
+	var held bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM inventory_containers k WHERE k.inventory_id=?1 AND k.client=?2 AND k.container_slot=?3
+	    AND k.state='admitted' AND k.registration_version=?4 AND k.lineage=?5 AND k.generation=?6 AND k.member_count=?7 AND k.members_digest=?8 AND `+s.currentRound("k")+`)
+	  AND EXISTS(SELECT 1 FROM source_domain_checkpoints c WHERE c.inventory_id=?1 AND c.container_client=?2 AND c.container_slot=?3 AND c.state='failed')
+	  AND NOT EXISTS(SELECT 1 FROM source_domain_checkpoints c WHERE c.inventory_id=?1 AND c.container_client=?2 AND c.container_slot=?3
+	    AND (c.state NOT IN ('complete','failed') OR c.committed_token IS NOT c.captured_token))`,
+		inventoryID, item.Capture.Client, item.Capture.ContainerKey, int64(item.Capture.RegistrationVersion), item.Capture.Lineage, item.Capture.Generation,
+		item.Manifest.MemberCount, item.Manifest.MembersDigest).Scan(&held)
+	return held, err
+}
+
 // recordAvailability runs update as the last write of its transaction, after
 // advancing the revision, so the slot records the revision it became visible in.
 func (s *Store) recordAvailability(ctx context.Context, tx *sql.Tx, update string, args ...any) error {

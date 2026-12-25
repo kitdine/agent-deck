@@ -378,3 +378,65 @@ Completion gate: VERIFIED
 - **`II-R3-F5` · CLOSED**。第 83、109–118、182 行保留 Shared 六项、App 一项、Widget 两项。五个现有方法见 `apps/macos/AgentDeckTests/DesktopWireTests.swift:6`、`EmbeddedHelperRunnerTests.swift:914,1042`、`DesktopRefreshCoordinatorTests.swift:336` 和 `apps/macos/AgentDeckWidgetTests/WidgetTimelineTests.swift:274`。其余四个明确为待新增方法，未选入依赖专用驱动的第 811 行方法。三目标见 `apps/macos/AgentDeck.xcodeproj/xcshareddata/xcschemes/AgentDeck.xcscheme:38,48,58`。
 - **`II-R3-F6` · CLOSED**。第 192–270 行 A5 双侧隔离与配对采样段相对第五轮未变，未实测提速。
 - **`II-R1-F1`、`II-R1-F2`、`II-R1-F4`、`II-R1-F5`、`II-R1-F6`、`II-R1-F8`、`II-R2-F3`、`II-R2-F4`、`II-R2-F5` · CLOSED**。第 11–44、50–68、142、170–188 行的分工、用量保留、计量、覆盖、版本联动、取消与结算验收均保留。
+
+## Round 7 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：HEAD `549acab9435c53408e6fe5cda08ead7bcbaf87b2`，`docs/topics/incremental-ingest/tasks.md` blob `b4f50ff819df5d3e623f7755d791b2711b114641`。
+- 起因。同步 `opencode-support` 的设计修订。新增任务 `6a logical-record-pages` 与 `6b logical-current-projection`，依赖为 6 → 6a → 6b；任务 8 依赖 1、5、6a、7 并用 6b 的替身验收；任务 9 依赖 8 及 6a、6b 的接口；任务 9、10、13 补了回执交接、跨轮进度和手册交接的验收。已完成任务的正文未改。
+- 评审者与方法。执笔为 Codex `gpt-6.2-sol`，`high`。评审为 Claude `claude-opus-5-6`，`high`，与执笔不同 harness。三次核对同步差异，分数 8、8、9.5，第三次通过。只读，未运行产品测试。
+- 发现及处置。
+  - **SYNC-R1-F1（P2）：CLOSED**。任务 9、10 补了请求绑定与交接的用例。
+  - **SYNC-R2-F1（P2）：CLOSED**。任务 9 补「用量与会话请求同轮且发生转移」，旧写法下该用例会卡死；任务 10 补「两次写入之间退出」，仍按接受时间排序就会失败。
+  - **SYNC-R2-F2（P2）：CLOSED**。任务 9 补跨轮进度流用例。
+  - **SYNC-R2-F3（P3）：CLOSED**。任务 9 补缺库与结构不支持两例。
+  - **SYNC-R2-F4（P3）：CLOSED**。任务 13 的手册交接写明首次导入可能要数分钟，`usage stats` 与 `usage summary` 可用 `--no-scan` 先看已有数据。评审从源码确认这两条命令都有该参数。
+- 迁移号，主控裁定。任务 6a 的核心迁移暂占 45 并用具名常量，版本装配时统一改号。6b 没有额外迁移号。
+- 未受影响。任务 6、6a、6b、8 相对上一次核对逐字未变。给 `opencode-support` 任务文档的补丁可原样应用。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
+- 范围限制。未评审任务 6 的实现候选。未核对 `claude-compact-usage`、I3、`quota-stability` 的文档。
+
+## Round 8 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：10/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：分支 `t3/incremental-ingest-design`，HEAD `5c333d60c873956cc53fb1c7e2e3e9f0ac4ec6ab`，`docs/topics/incremental-ingest/tasks.md` blob `60d1c6c6f1a4185773ea7e9f6d7f29120f79bf59`。
+- 起因。同步核心迁移的装配次序。主控裁定为 `versioned-client-adapters` 42、本专题 `checkpoint-upgrade` 43、`claude-compact-usage` 44、`logical-record-pages` 45，I3 仅在需要新增 DDL 时占 46，`quota-stability` 最后装配，取 47 或 46。Round 7 通过的其余内容未改。
+- 评审者与方法。执笔为 Claude `claude-opus-5-6`，`low`，发现后的措辞由主控按评审给出的替换原文改入。评审为 OpenCode `openai/gpt-6.2-sol`，`low`，独立会话，与执笔不同 harness。只读，未运行产品测试。首次核对 88/100 未通过，修订后复核 100/100。
+- 发现及处置。
+  - **ORDER-R1-F1（P2）：CLOSED**。任务 6a 仍写「I3 原暂列 45」，任务 11 未写明 `quota-stability` 最后装配。两处现与裁定一致。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
+- 范围限制。排号以最终装配时主控核定为准。

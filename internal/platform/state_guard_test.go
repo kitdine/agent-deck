@@ -351,3 +351,46 @@ func TestLimitOwnershipWaitReplacesTheUsualWait(t *testing.T) {
 		t.Fatal("the limit outlived its caller")
 	}
 }
+
+// A lock file nobody holds but that cannot be opened is not another program at
+// work: neither the shared nor the exclusive entry reports it as busy, and
+// neither waits for a holder that does not exist.
+func TestUnusableOwnershipLockIsNotBusy(t *testing.T) {
+	r, real := ownershipFixture(t)
+	r.installed.Store(true)
+	dir := filepath.Join(r.account, "Library", "Application Support", "AgentDeck")
+	if err := os.MkdirAll(dir, DirectoryMode); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "ownership.lock")
+	if err := os.WriteFile(path, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	_, err := GuardStateRoot(real)
+	requireStateRefusal(t, err, "ownership_lock_unavailable")
+	var refused *ErrStateOwnershipRefused
+	if !errors.As(err, &refused) || refused.Busy() || !refused.LockUnavailable() ||
+		refused.Error() != "AgentDeck could not open its ownership lock file. Check access to the lock file." {
+		t.Fatalf("refusal %#v reads %q", refused, err)
+	}
+	_, err = AcquireStateMigration(t.Context(), real)
+	requireStateRefusal(t, err, "ownership_lock_unavailable")
+	if waited := time.Since(started); waited >= ownershipLockWait {
+		t.Fatalf("waited %v for a holder that does not exist", waited)
+	}
+	if StateOwnershipHeld() {
+		t.Fatal("a refused entry kept a session")
+	}
+	// The cause is the file, not this program: once it is usable again the
+	// installed program gets its session.
+	if err := os.Chmod(path, FileMode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GuardStateRoot(real); err != nil {
+		t.Fatal(err)
+	}
+}

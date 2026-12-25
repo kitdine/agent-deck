@@ -178,3 +178,83 @@ func TestSessionAdmissionReadsOneStateOfAConcurrentUpgrade(t *testing.T) {
 		}
 	})
 }
+
+// Another program can commit its upgrade between any two reads of an opener.
+// Whichever side of it the opener sees, it never mistakes the pair for damaged.
+func TestVersionChecksDuringAnotherUpgrade(t *testing.T) {
+	ctx := t.Context()
+	root := oldSessionIndex(t)
+	core, err := Open(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	index, err := OpenSessions(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	reader, err := OpenReadOnly(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	for name, test := range map[string]struct {
+		old     string
+		upgrade func() error
+		db      *Store
+		check   func() error
+	}{
+		"opening the sessions": {storetest.SessionStorage1, func() error { return ensureSessionServingStorage(ctx, index.DB) }, index, func() error {
+			db, err := openWritableSQL(sqliteFileURI(index.path, "mode=rw&"+writablePragmas), "session")
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			return admitSessionStorage(ctx, db, root)
+		}},
+		"sessions beside the core": {storetest.SessionStorage1, func() error { return ensureSessionServingStorage(ctx, index.DB) }, index, func() error { return admitSessionPeer(ctx, root) }},
+		"the core": {storetest.CoreSchema42, func() error { return migrate(ctx, core.DB, migrations) }, core, func() error {
+			_, err := reader.StorageVersion(ctx)
+			return err
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const upgrades = 30
+			finished := make(chan error, 1)
+			go func() {
+				finished <- func() error {
+					for range upgrades {
+						// Each step is one commit: a reader never finds a layout
+						// that no program would leave.
+						tx, err := test.db.DB.BeginTx(ctx, nil)
+						if err != nil {
+							return err
+						}
+						if _, err = tx.ExecContext(ctx, test.old); err != nil {
+							return errors.Join(err, tx.Rollback())
+						}
+						if err = errors.Join(tx.Commit(), test.upgrade()); err != nil {
+							return err
+						}
+					}
+					return nil
+				}()
+			}()
+			var refused error
+			for {
+				if err := test.check(); refused == nil {
+					refused = err
+				}
+				select {
+				case err := <-finished:
+					if refused != nil || err != nil {
+						t.Fatalf("a check during another upgrade: %v; the upgrades: %v", refused, err)
+					}
+					return
+				default:
+				}
+			}
+		})
+	}
+}

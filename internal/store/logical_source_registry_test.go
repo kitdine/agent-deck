@@ -451,6 +451,54 @@ func TestContainerCommitRejectsStaleClaims(t *testing.T) {
 	}
 }
 
+// A container is held only when its whole current round was read and at least
+// one member waits for accounting evidence.
+func TestContainerHeldNeedsACompleteRead(t *testing.T) {
+	_, core, _ := servingTestStores(t)
+	round := newContainerRound(t, core, "r1", "lineage", "g1", 0, "a", "b")
+	if err := round.accept(t, core); err != nil {
+		t.Fatal(err)
+	}
+	held := func(change func(*InventoryContainer), want bool) {
+		t.Helper()
+		item := round.item
+		change(&item)
+		if err := inTransaction(t, core, func(tx *sql.Tx) error {
+			got, err := core.ContainerHeld(t.Context(), tx, round.id, item)
+			if err == nil && got != want {
+				t.Errorf("held = %t, want %t", got, want)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	same := func(*InventoryContainer) {}
+	held(same, false)
+	ownershipExec(t, core.DB, `INSERT INTO usage_correction_evidence(client,kind,evidence_key,thread_id,range_start,range_end,source_path,candidate_key,record_family)
+	  VALUES('opencode','pending','wait','a',0,1,?,'new','record')`, round.marks[0].Key.Stored)
+	if err := round.admit(t, core, 1); err != nil {
+		t.Fatal(err)
+	}
+	held(same, false) // "b" was not read yet.
+	if err := inTransaction(t, core, func(tx *sql.Tx) error {
+		return core.CommitLogicalCoverage(t.Context(), tx, round.id, registrySlot, round.marks[1], round.marks[1].CapturedToken)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	held(same, true)
+	held(func(item *InventoryContainer) { item.Capture.RegistrationVersion++ }, false)
+	held(func(item *InventoryContainer) { item.Capture.Generation = "g0" }, false)
+	held(func(item *InventoryContainer) { item.Manifest.MemberCount++ }, false)
+	if err := round.complete(t, core); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("completed a held container: %v", err)
+	}
+	if err := core.FinishInventory(t.Context(), round.id, "partial"); err != nil {
+		t.Fatal(err)
+	}
+	held(same, false)
+}
+
 func TestContainerLineageHistoryIsNeverReused(t *testing.T) {
 	_, core, _ := servingTestStores(t)
 	newContainerRound(t, core, "r1", "lineage", "g1", 0, "a").commit(t, core)

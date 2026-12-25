@@ -132,6 +132,8 @@ public enum HelperExecutionError: Error, Equatable, Sendable, LocalizedError {
     case invalidRecentLimit(Int)
     case launchFailed
     case timedOut
+    /// Another AgentDeck program kept the state for longer than this one waits.
+    case stateBusy
     case cancelled
     case nonZeroExit(Int32)
     case outputLimitExceeded
@@ -147,6 +149,8 @@ public enum HelperExecutionError: Error, Equatable, Sendable, LocalizedError {
             return "The embedded AgentDeck helper could not start."
         case .timedOut:
             return "The embedded AgentDeck helper timed out."
+        case .stateBusy:
+            return "Another AgentDeck program is upgrading or using AgentDeck data."
         case .cancelled:
             return "The desktop refresh was cancelled."
         case .nonZeroExit:
@@ -602,17 +606,19 @@ actor NativeOwnershipSession {
         let deadline = clock.now.advanced(by: restartWait)
         var upgraded = false
         while true {
+            var expired = HelperExecutionError.timedOut
             do {
                 if let root = try await enter(query: query, migrate: migrate, upgradedUnderLock: &upgraded) { return root }
             } catch is NativeStateBusy {
+                expired = .stateBusy
             } catch {
                 descriptor.release()
                 throw error
             }
             descriptor.release()
-            guard clock.now.advanced(by: restartDelay) < deadline else { throw HelperExecutionError.timedOut }
+            guard clock.now.advanced(by: restartDelay) < deadline else { throw expired }
             try await Task.sleep(for: restartDelay)
-            guard clock.now < deadline else { throw HelperExecutionError.timedOut }
+            guard clock.now < deadline else { throw expired }
         }
     }
 
@@ -657,7 +663,7 @@ actor NativeOwnershipSession {
                 }
                 try descriptor.checkOpen()
                 try Task.checkCancellation()
-                guard clock.now < deadline else { throw HelperExecutionError.timedOut }
+                guard clock.now < deadline else { throw HelperExecutionError.stateBusy }
                 try await Task.sleep(for: .milliseconds(10))
             }
             // Publish even the provisional descriptor to the synchronous
@@ -810,7 +816,9 @@ public struct EmbeddedHelperRunner: Sendable {
                 executableURL: embeddedHelperURL(),
                 arguments: ["--format", "json", "state", "migrate"],
                 environment: environment, timeout: Self.stateMigrationTimeout)
-            guard output.exitStatus == 0 else { throw HelperExecutionError.nonZeroExit(output.exitStatus) }
+            guard output.exitStatus == 0 else {
+                throw NativeStateBusy.isReported(in: output.stderr) ? HelperExecutionError.stateBusy : .nonZeroExit(output.exitStatus)
+            }
         })
     }
 
@@ -3763,6 +3771,7 @@ public final class DesktopRefreshCoordinator {
 				case let .nonZeroExit(status): helperKind = 6; exitStatus = Int64(status)
 				case .outputLimitExceeded: helperKind = 7
 				case .malformedOutput: helperKind = 8
+				case .stateBusy: helperKind = 9
 				}
 			}
 			PerfTrace.mark(.refreshFailed, PerfCount("issue", code), PerfCount("helper_kind", helperKind),

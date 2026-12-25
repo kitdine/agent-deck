@@ -493,7 +493,7 @@ func (s *Service) readClaudeTranscript(entry InventoryEntry) (data []byte, grown
 	}
 	defer file.Close()
 	data = make([]byte, entry.Size)
-	if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, 0, entry.Size), "usage", entry.Path, "discovery", "claude_requests"), data); err == nil {
+	if _, err = io.ReadFull(readset.Reader(s.verificationReader(file, 0, entry.Size), "usage", entry.Path, "discovery", "claude_requests"), data); err == nil {
 		if err = s.validateSnapshot(entry.Path, file, entry, 0, nil, 0, nil); err == nil {
 			info, err = s.stat(entry.Path)
 			grown = err == nil && info.Size() > entry.Size

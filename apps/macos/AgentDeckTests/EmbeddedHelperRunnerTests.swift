@@ -794,7 +794,7 @@ extension EmbeddedHelperRunnerTests {
         let session = NativeOwnershipSession(accountHome: { account }, lockWait: .milliseconds(30))
         defer { session.close() }
         do { _ = try await session.resolve { try await query.next() }; XCTFail("exclusive lock ignored") }
-        catch { XCTAssertEqual(error as? HelperExecutionError, .timedOut) }
+        catch { XCTAssertEqual(error as? HelperExecutionError, .stateBusy) }
         let calls = await query.calls
         XCTAssertEqual(calls, 1)
     }
@@ -1071,6 +1071,7 @@ extension EmbeddedHelperRunnerTests {
 			let name: String
 			let pending: [Bool]
 			var status: Int32 = 0
+			var reason: String?
 			let calls: [[String]]
 			let error: HelperExecutionError?
 		}
@@ -1080,10 +1081,13 @@ extension EmbeddedHelperRunnerTests {
 			Case(name: "pending under the lock", pending: [false, true, false], calls: [location, location, migrate, location, location], error: nil),
 			Case(name: "still pending", pending: [true], calls: [location, migrate, location], error: .timedOut),
 			Case(name: "always restored", pending: [false, true, false, true], calls: [location, location, migrate, location, location], error: .timedOut),
-			Case(name: "busy", pending: [true], status: 1, calls: [location, migrate], error: .nonZeroExit(1)),
+			Case(name: "failed", pending: [true], status: 1, calls: [location, migrate], error: .nonZeroExit(1)),
+			Case(name: "busy", pending: [true], status: 1, reason: "ownership_busy", calls: [location, migrate], error: .stateBusy),
+			Case(name: "refused", pending: [true], status: 1, reason: "receipt_other_executable", calls: [location, migrate], error: .nonZeroExit(1)),
+			Case(name: "lock unavailable", pending: [true], status: 1, reason: "ownership_lock_unavailable", calls: [location, migrate], error: .nonZeroExit(1)),
 		] {
 			let account = try ownershipTestAccount()
-			let process = MigratingHelperProcess(account: account, pending: item.pending, migrationStatus: item.status)
+			let process = MigratingHelperProcess(account: account, pending: item.pending, migrationStatus: item.status, migrationReason: item.reason)
 			let bundle = try makeEmbeddedHelperBundle(in: account.appendingPathComponent("bundle"))
 			let session = NativeOwnershipSession(accountHome: { account })
 			let runner = EmbeddedHelperRunner(appBundleURL: bundle, process: process, environment: ["HOME": account.path], ownershipSession: session)
@@ -1112,15 +1116,19 @@ extension EmbeddedHelperRunnerTests {
 			let answers: [StateLocationProcess.Answer]
 			let calls: Int?
 			let root: String?
+			var error = HelperExecutionError.malformedOutput
 		}
 		for item in [
 			Case(name: "busy once", answers: [.owned, .busy, .owned, .owned], calls: 4, root: ".agentdeck"),
 			Case(name: "ownership busy at the entry", answers: [.ownershipBusy, .owned, .owned], calls: 3, root: ".agentdeck"),
 			Case(name: "moved and back", answers: [.owned, .isolated, .owned, .owned], calls: 4, root: ".agentdeck"),
 			Case(name: "moved for good", answers: [.owned, .isolated], calls: 3, root: "isolated"),
-			Case(name: "always busy", answers: [.owned, .busy], calls: nil, root: nil),
-			Case(name: "always moving", answers: [.owned, .isolated, .owned, .isolated, .owned, .isolated, .owned, .isolated, .owned, .isolated, .owned, .isolated], calls: nil, root: nil),
+			Case(name: "always busy", answers: [.owned, .busy], calls: nil, root: nil, error: .stateBusy),
+			Case(name: "ownership always busy", answers: [.ownershipBusy], calls: nil, root: nil, error: .stateBusy),
+			Case(name: "always moving", answers: [.owned, .isolated, .owned, .isolated, .owned, .isolated, .owned, .isolated, .owned, .isolated, .owned, .isolated], calls: nil, root: nil, error: .timedOut),
 			Case(name: "other failure", answers: [.owned, .broken], calls: 2, root: nil),
+			// A lock file nobody holds but that cannot be opened: no waiting, not busy.
+			Case(name: "lock unavailable", answers: [.lockUnavailable], calls: 1, root: nil),
 		] {
 			let account = try ownershipTestAccount()
 			let process = StateLocationProcess(account: account, answers: item.answers)
@@ -1132,7 +1140,7 @@ extension EmbeddedHelperRunnerTests {
 				XCTAssertEqual(root.lastPathComponent, item.root, item.name)
 			} catch {
 				XCTAssertNil(item.root, "\(item.name): \(error)")
-				XCTAssertEqual(error as? HelperExecutionError, item.calls == nil ? .timedOut : .malformedOutput, item.name)
+				XCTAssertEqual(error as? HelperExecutionError, item.error, item.name)
 			}
 			let calls = await process.calls, heldBeforeRestart = await process.heldAtEntry
 			if let expected = item.calls { XCTAssertEqual(calls, expected, item.name) } else { XCTAssertLessThanOrEqual(calls, 8, item.name) }
@@ -1152,7 +1160,7 @@ extension EmbeddedHelperRunnerTests {
 			_ = try await runner.resolveStateRoot()
 			XCTFail("resolved a root nobody answered")
 		} catch {
-			XCTAssertEqual(error as? HelperExecutionError, .timedOut)
+			XCTAssertEqual(error as? HelperExecutionError, .stateBusy)
 		}
 		let calls = await process.calls
 		XCTAssertEqual(calls, 1)
@@ -1208,7 +1216,7 @@ private func exclusiveOwnershipIsFree(_ account: URL) throws -> Bool {
 
 /// A helper that answers location queries from a list, repeating the last.
 private actor StateLocationProcess: EmbeddedHelperProcess {
-	enum Answer { case owned, isolated, busy, ownershipBusy, broken }
+	enum Answer { case owned, isolated, busy, ownershipBusy, lockUnavailable, broken }
 	private let account: URL
 	private var answers: [Answer]
 	private var entry = true
@@ -1231,6 +1239,7 @@ private actor StateLocationProcess: EmbeddedHelperProcess {
 		switch answer {
 		case .busy: return try failure(["code": "state_busy", "message": "busy"])
 		case .ownershipBusy: return try failure(["code": "state_ownership_refused", "message": "refused", "details": ["resource": "state_root", "reason": "ownership_busy"]])
+		case .lockUnavailable: return try failure(["code": "state_ownership_refused", "message": "refused", "details": ["resource": "state_root", "reason": "ownership_lock_unavailable"]])
 		case .broken: return try failure(["code": "runtime_error", "message": "broken"])
 		case .owned, .isolated:
 			entry = answer == .isolated
@@ -1247,11 +1256,13 @@ private actor MigratingHelperProcess: EmbeddedHelperProcess {
 	private let account: URL
 	private var pending: [Bool]
 	private let migrationStatus: Int32
+	private let migrationReason: String?
 	private(set) var calls = [[String]]()
 	private(set) var exclusiveDuringMigration = [Bool]()
 	private(set) var migrationTimeout: Duration?
 
-	init(account: URL, pending: [Bool], migrationStatus: Int32) {
+	init(account: URL, pending: [Bool], migrationStatus: Int32, migrationReason: String?) {
+		self.migrationReason = migrationReason
 		self.account = account
 		self.pending = pending
 		self.migrationStatus = migrationStatus
@@ -1268,7 +1279,9 @@ private actor MigratingHelperProcess: EmbeddedHelperProcess {
 		}
 		exclusiveDuringMigration.append(try exclusiveOwnershipIsFree(account))
 		migrationTimeout = timeout
-		return HelperProcessOutput(exitStatus: migrationStatus, stdout: Data())
+		let stderr = try migrationReason.map { try JSONSerialization.data(withJSONObject: ["schema_version": 1, "error": [
+			"code": "state_ownership_refused", "message": "refused", "details": ["resource": "state_root", "reason": $0]] as [String: Any]] as [String: Any]) }
+		return HelperProcessOutput(exitStatus: migrationStatus, stdout: Data(), stderr: stderr ?? Data())
 	}
 }
 
