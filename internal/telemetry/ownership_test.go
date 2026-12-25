@@ -4,13 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/store"
+	"modernc.org/sqlite"
 )
 
 var receivedAt = time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
@@ -514,4 +518,730 @@ func TestI3OwnershipMissingSourceRetainsUsage(t *testing.T) {
 		}
 		checkI3Ledger(t, db.DB, key, "jsonl_owned", "jsonl_equivalent_execution", i3TakeoverEvent, i3Meter)
 	}
+}
+
+// TestI3AssemblyLedger fixtures. The writer below follows the T2 source
+// publication order inside one transaction: begin the thread's settlement,
+// admit each reduced execution, write only admitted facts with their source
+// row and request facts, finalize, then commit. Every expected ledger is
+// written from the inputs, not read through a production projection.
+const i3aThread = "019a1234-abcd-7000-8000-0000000000a6"
+
+const (
+	i3aRecordAt = "2026-10-29T11:00:00Z"
+	i3aModel    = "gpt-5.6-terra"
+	i3aDay      = "2026-10-29"
+)
+
+type i3aExec struct {
+	name, response string
+	// input, cached_input, output, cache_read, cache_creation, cache_write,
+	// cache_write_5m, cache_write_1h. OTel carries input, cached, output and
+	// cache_write only.
+	tokens [8]int
+	// model and at override the rollout fact only; empty keeps the OTel values.
+	model, at string
+}
+
+func (e i3aExec) nativeKey() string {
+	return fmt.Sprintf("codex:response:%s:execution:%s", i3aDigest(e.response), i3aThread)
+}
+
+func i3aDigest(response string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(response))) }
+
+func (e i3aExec) factModel() string {
+	if e.model != "" {
+		return e.model
+	}
+	return i3aModel
+}
+
+func (e i3aExec) factAt() string {
+	if e.at != "" {
+		return e.at
+	}
+	return i3aRecordAt
+}
+
+func i3aObserve(t *testing.T, db *store.Store, execs ...i3aExec) {
+	t.Helper()
+	batch := make([]store.TelemetryObservation, 0, len(execs))
+	for _, e := range execs {
+		v := e.tokens
+		in, cached, out, write := int64(v[0]), int64(v[1]), int64(v[2]), int64(v[5])
+		batch = append(batch, store.TelemetryObservation{Key: "obs-" + e.name, Source: "import", Producer: "codex_exec", ProducerVersion: "0.169.0",
+			Originator: "codex_exec", EventName: "codex.sse_event", EventKind: "response.completed", Transport: "sse",
+			RecordAt: i3aRecordAt, ReceivedAt: receivedAt.Format(time.RFC3339Nano), Model: i3aModel, ResponseID: e.response,
+			ThreadID: i3aThread, InputTokens: &in, CachedTokens: &cached, OutputTokens: &out, CacheWriteTokens: &write,
+			Metered: true, SupportEntry: "codex_exec/0.169.0/codex_exec/sse", State: "pending", Reason: "ownership_not_settled"})
+	}
+	if _, err := db.ApplyTelemetryObservations(context.Background(), batch, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const i3aSource = "/fixture/sessions/rollout-2026-10-29T11-00-00-" + i3aThread + ".jsonl"
+
+// i3aPublish publishes the executions of one rollout file. stop names an
+// interruption after Finalize: "rollback" ends the transaction uncommitted.
+// A non-empty inventory receives the source's coverage in the same
+// transaction, as a source publication commits it.
+func i3aPublish(t *testing.T, db *store.Store, stop, inventory string, execs ...i3aExec) []string {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := db.DB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	batch, err := store.BeginRolloutSettlement(ctx, tx, i3aThread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,session_id,client,source_kind)
+	  VALUES(?,'i',1,1,'',?,?,'codex','transcript') ON CONFLICT(path) DO NOTHING`, i3aSource, i3aThread, i3aThread); err != nil {
+		t.Fatal(err)
+	}
+	var admitted []string
+	for offset, e := range execs {
+		v := e.tokens
+		fact := store.RolloutExecution{Thread: i3aThread, ResponseDigest: i3aDigest(e.response),
+			Source: i3aSource, EventKey: e.nativeKey(), Family: "codex_response", Offset: int64(offset),
+			UsageEvidenceVector: store.UsageEvidenceVector{Session: i3aThread, Model: e.factModel(), EventAt: e.factAt(),
+				Input: int64(v[0]), CachedInput: int64(v[1]), Output: int64(v[2]), Read: int64(v[3]), Creation: int64(v[4]),
+				Write: int64(v[5]), Write5m: int64(v[6]), Write1h: int64(v[7])}}
+		admit, _, err := batch.Admit(ctx, tx, fact)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !admit {
+			continue
+		}
+		admitted = append(admitted, e.name)
+		if _, err := tx.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,
+		  cache_read_tokens,cache_creation_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens,source_path,source_offset)
+		  VALUES(?,'codex',?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING`,
+			fact.EventKey, i3aThread, e.response, e.factAt(), e.factModel(), v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], i3aSource, offset); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO usage_request_facts(event_key,facts_json) VALUES(?,'{"codex_rollout":{"scope":"execution","measured":true}}')
+		  ON CONFLICT(event_key) DO NOTHING`, fact.EventKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := batch.Finalize(ctx, tx, receivedAt.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if inventory != "" {
+		if err := store.CommitUsageSourceCoverage(ctx, tx, inventory, i3aSource, "i", "codex", 1, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stop == "rollback" {
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		return admitted
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	return admitted
+}
+
+type i3aLedgerWant struct {
+	events  map[string][8]int // every usage event of the session
+	meta    map[string]string // event -> "model UTC-day" when it is not the OTel default
+	links   map[string]string // observation -> contribution event
+	aliases map[string]string // removed contribution -> replacing execution, source and response digest
+	states  map[string]string // observation -> state/reason
+	pending map[string]string // pending candidate -> its full evidence payload
+	total   [8]int            // the session's eight columns
+}
+
+// i3aPayload renders a pending candidate as the fixture writes it: old keys,
+// source, family, response digest, model, UTC day and the eight columns.
+func i3aPayload(old, source, family, response, model, day string, v [8]int) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d,%d,%d,%d,%d,%d,%d,%d", old, source, family, i3aDigest(response), model, day, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])
+}
+
+func i3aCheckLedger(t *testing.T, db *store.Store, want i3aLedgerWant) {
+	t.Helper()
+	dump := func(query string, args ...any) map[string]string {
+		t.Helper()
+		rows, err := db.DB.Query(query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := map[string]string{}
+		for rows.Next() {
+			var k, v string
+			if err := rows.Scan(&k, &v); err != nil {
+				t.Fatal(err)
+			}
+			out[k] = v
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	same := func(what string, got, want map[string]string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s = %v want %v", what, got, want)
+		}
+		for k, v := range want {
+			if got[k] != v {
+				t.Fatalf("%s = %v want %v", what, got, want)
+			}
+		}
+	}
+	events := dump(`SELECT event_key, model||' '||substr(event_at,1,10)||' '||printf('%d,%d,%d,%d,%d,%d,%d,%d',input_tokens,cached_input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens)
+	  FROM usage_events WHERE client='codex' AND session_id=?`, i3aThread)
+	wantEvents := map[string]string{}
+	for k, v := range want.events {
+		meta := i3aModel + " " + i3aDay
+		if m, ok := want.meta[k]; ok {
+			meta = m
+		}
+		wantEvents[k] = fmt.Sprintf("%s %d,%d,%d,%d,%d,%d,%d,%d", meta, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])
+	}
+	same("events", events, wantEvents)
+	if n := ownershipCount(t, db, `SELECT count(*) FROM usage_events`); n != len(want.events) {
+		t.Fatalf("events outside the session: %d", n)
+	}
+	var total [8]int
+	if err := db.DB.QueryRow(`SELECT COALESCE(sum(input_tokens),0),COALESCE(sum(cached_input_tokens),0),COALESCE(sum(output_tokens),0),COALESCE(sum(cache_read_tokens),0),
+	  COALESCE(sum(cache_creation_tokens),0),COALESCE(sum(cache_write_tokens),0),COALESCE(sum(cache_write_5m_tokens),0),COALESCE(sum(cache_write_1h_tokens),0)
+	  FROM usage_events WHERE client='codex' AND session_id=?`, i3aThread).Scan(&total[0], &total[1], &total[2], &total[3], &total[4], &total[5], &total[6], &total[7]); err != nil {
+		t.Fatal(err)
+	}
+	if total != want.total {
+		t.Fatalf("session columns %v want %v", total, want.total)
+	}
+	same("links", dump(`SELECT observation_key,event_key FROM telemetry_contributions`), want.links)
+	same("aliases", dump(`SELECT evidence_key,canonical_key||'|'||source_path||'|'||source_evidence FROM usage_correction_evidence WHERE client='codex' AND kind='alias' AND thread_id=?`, i3aThread), want.aliases)
+	same("states", dump(`SELECT observation_key,state||'/'||reason FROM telemetry_observations WHERE thread_id=?`, i3aThread), want.states)
+	same("pending", dump(`SELECT candidate_key, old_keys||'|'||source_path||'|'||record_family||'|'||source_evidence||'|'||json_extract(candidate_json,'$.Model')||'|'||
+	  substr(json_extract(candidate_json,'$.EventAt'),1,10)||'|'||printf('%d,%d,%d,%d,%d,%d,%d,%d',json_extract(candidate_json,'$.Input'),json_extract(candidate_json,'$.CachedInput'),
+	  json_extract(candidate_json,'$.Output'),json_extract(candidate_json,'$.Read'),json_extract(candidate_json,'$.Creation'),json_extract(candidate_json,'$.Write'),
+	  json_extract(candidate_json,'$.Write5m'),json_extract(candidate_json,'$.Write1h'))
+	  FROM usage_correction_evidence WHERE client='codex' AND kind='pending' AND thread_id=?`, i3aThread), want.pending)
+	markers := 0
+	if len(want.links) > 0 {
+		markers = 1
+	}
+	if n := ownershipCount(t, db, `SELECT count(*) FROM telemetry_sessions WHERE client='codex' AND session_id=? AND source_kind='codex-otel-background'`, i3aThread); n != markers {
+		t.Fatalf("markers=%d want %d", n, markers)
+	}
+}
+
+func ownershipCount(t *testing.T, db *store.Store, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.DB.QueryRow(query, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func i3aSettle(t *testing.T, db *store.Store, want store.TelemetrySettleResult) {
+	t.Helper()
+	if got := settle(t, db, receivedAt.Add(SettleAfter)); got != want {
+		t.Fatalf("settle=%+v want %+v", got, want)
+	}
+}
+
+func i3aCounted(t *testing.T, execs ...i3aExec) *store.Store {
+	t.Helper()
+	db := i3aFresh(t)
+	i3aObserve(t, db, execs...)
+	i3aSettle(t, db, store.TelemetrySettleResult{Owned: len(execs), Restored: len(execs), Changed: true})
+	return db
+}
+
+var i3aRoots sync.Map // *store.Store -> state root
+
+func i3aFresh(t *testing.T) *store.Store {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	db, root := openStore(t)
+	i3aRoots.Store(db, root)
+	recordInventory(t, db, "inv", receivedAt.Add(time.Minute))
+	return db
+}
+
+// i3aProjected projects the session index from the committed core and reports
+// whether the thread is a projected OTel session.
+func i3aProjected(t *testing.T, db *store.Store) int {
+	t.Helper()
+	root, _ := i3aRoots.Load(db)
+	index, err := store.OpenSessions(context.Background(), root.(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer index.Close()
+	if err := ProjectSessionIndex(context.Background(), db, index); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := index.DB.QueryRow(`SELECT count(*) FROM session_metadata WHERE client='codex' AND session_id=? AND substr(source_path,1,5)='otel:'`, i3aThread).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// i3aCoverage finishes an empty inventory and reads the effective coverage.
+func i3aCoverage(t *testing.T, db *store.Store, id string) string {
+	t.Helper()
+	ctx := context.Background()
+	var epoch int64
+	if err := db.DB.QueryRow(`SELECT epoch FROM derived_snapshot_generation WHERE singleton=1`).Scan(&epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AcceptInventory(ctx, id, epoch, nil, receivedAt.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishInventory(ctx, id, "complete"); err != nil {
+		t.Fatal(err)
+	}
+	coverage, err := db.ReadSourceCoverage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return coverage.State
+}
+
+const (
+	i3aOwned    = "otel_owned/no_jsonl_evidence"
+	i3aReplaced = "jsonl_owned/jsonl_equivalent_execution"
+	i3aWaiting  = "pending/ownership_not_settled"
+)
+
+// TestI3AssemblyLedger derives each A6 branch from the same counted OTel
+// ledger and swaps the arrival order of OTel and rollout facts.
+func TestI3AssemblyLedger(t *testing.T) {
+	a := i3aExec{name: "A", response: "resp-A", tokens: [8]int{6, 1, 3, 0, 0, 1, 0, 0}}
+	b := i3aExec{name: "B", response: "resp-B", tokens: [8]int{4, 0, 2, 0, 0, 1, 0, 0}}
+	ten := [8]int{10, 1, 5, 0, 0, 2, 0, 0}
+	alias := func(e i3aExec) string { return e.nativeKey() + "|" + i3aSource + "|" + i3aDigest(e.response) }
+	t.Run("partialReplacement/otelFirst", func(t *testing.T) {
+		db := i3aCounted(t, a, b)
+		i3aCheckLedger(t, db, i3aLedgerWant{events: map[string][8]int{"otel:obs-A": a.tokens, "otel:obs-B": b.tokens},
+			links: map[string]string{"obs-A": "otel:obs-A", "obs-B": "otel:obs-B"}, states: map[string]string{"obs-A": i3aOwned, "obs-B": i3aOwned}, total: ten})
+		if n := i3aProjected(t, db); n != 1 {
+			t.Fatalf("counted session projected %d times", n)
+		}
+		if got := i3aPublish(t, db, "", "", a); len(got) != 1 {
+			t.Fatalf("admitted %v", got)
+		}
+		half := i3aLedgerWant{events: map[string][8]int{a.nativeKey(): a.tokens, "otel:obs-B": b.tokens},
+			links: map[string]string{"obs-B": "otel:obs-B"}, aliases: map[string]string{"otel:obs-A": alias(a)},
+			states: map[string]string{"obs-A": i3aReplaced, "obs-B": i3aOwned}, total: ten}
+		i3aCheckLedger(t, db, half)
+		// B still holds an OTel contribution, so the session stays projected.
+		if n := i3aProjected(t, db); n != 1 {
+			t.Fatalf("partially replaced session projected %d times", n)
+		}
+		i3aSettle(t, db, store.TelemetrySettleResult{})
+		i3aCheckLedger(t, db, half)
+		if got := i3aPublish(t, db, "", "", a, b); len(got) != 2 {
+			t.Fatalf("admitted %v", got)
+		}
+		full := i3aLedgerWant{events: map[string][8]int{a.nativeKey(): a.tokens, b.nativeKey(): b.tokens},
+			aliases: map[string]string{"otel:obs-A": alias(a), "otel:obs-B": alias(b)},
+			states:  map[string]string{"obs-A": i3aReplaced, "obs-B": i3aReplaced}, total: ten}
+		i3aCheckLedger(t, db, full)
+		if n := i3aProjected(t, db); n != 0 {
+			t.Fatalf("fully replaced session still projected %d times", n)
+		}
+		i3aSettle(t, db, store.TelemetrySettleResult{})
+		i3aCheckLedger(t, db, full)
+	})
+	t.Run("partialReplacement/jsonlFirst", func(t *testing.T) {
+		db := i3aFresh(t)
+		i3aPublish(t, db, "", "", a)
+		i3aCheckLedger(t, db, i3aLedgerWant{events: map[string][8]int{a.nativeKey(): a.tokens}, total: a.tokens})
+		i3aObserve(t, db, a, b)
+		i3aSettle(t, db, store.TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true})
+		i3aCheckLedger(t, db, i3aLedgerWant{events: map[string][8]int{a.nativeKey(): a.tokens, "otel:obs-B": b.tokens},
+			links: map[string]string{"obs-B": "otel:obs-B"}, states: map[string]string{"obs-A": i3aReplaced, "obs-B": i3aOwned}, total: ten})
+		if n := i3aProjected(t, db); n != 1 {
+			t.Fatalf("session with B counted by OTel projected %d times", n)
+		}
+		i3aPublish(t, db, "", "", a, b)
+		full := i3aLedgerWant{events: map[string][8]int{a.nativeKey(): a.tokens, b.nativeKey(): b.tokens},
+			aliases: map[string]string{"otel:obs-B": alias(b)}, states: map[string]string{"obs-A": i3aReplaced, "obs-B": i3aReplaced}, total: ten}
+		i3aCheckLedger(t, db, full)
+		if n := i3aProjected(t, db); n != 0 {
+			t.Fatalf("fully replaced session still projected %d times", n)
+		}
+		i3aSettle(t, db, store.TelemetrySettleResult{})
+		i3aCheckLedger(t, db, full)
+	})
+
+	x := i3aExec{name: "X", response: "resp-X", tokens: [8]int{10, 2, 5, 0, 0, 1, 0, 0}}
+	t.Run("equalTakeover/otelFirst", func(t *testing.T) {
+		db := i3aFresh(t)
+		i3aObserve(t, db, x)
+		// A settlement stopped before its commit leaves no trace and reruns.
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := db.SettleTelemetry(canceled, receivedAt.Add(SettleAfter), SettleAfter); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled settlement: %v", err)
+		}
+		i3aCheckLedger(t, db, i3aLedgerWant{states: map[string]string{"obs-X": i3aWaiting}})
+		i3aSettle(t, db, store.TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true})
+		counted := i3aLedgerWant{events: map[string][8]int{"otel:obs-X": x.tokens}, links: map[string]string{"obs-X": "otel:obs-X"},
+			states: map[string]string{"obs-X": i3aOwned}, total: x.tokens}
+		i3aCheckLedger(t, db, counted)
+		// A publication stopped before its commit removes nothing.
+		i3aPublish(t, db, "rollback", "", x)
+		i3aCheckLedger(t, db, counted)
+		replaced := i3aLedgerWant{events: map[string][8]int{x.nativeKey(): x.tokens}, aliases: map[string]string{"otel:obs-X": alias(x)},
+			states: map[string]string{"obs-X": i3aReplaced}, total: x.tokens}
+		// The committed takeover and its replays after the commit add nothing.
+		for range 2 {
+			i3aPublish(t, db, "", "", x)
+			i3aCheckLedger(t, db, replaced)
+			i3aSettle(t, db, store.TelemetrySettleResult{})
+			i3aCheckLedger(t, db, replaced)
+		}
+		i3aObserve(t, db, x)
+		i3aSettle(t, db, store.TelemetrySettleResult{})
+		i3aCheckLedger(t, db, replaced)
+		if state := i3aCoverage(t, db, "cov"); state != "complete" {
+			t.Fatalf("coverage after a proved takeover: %s", state)
+		}
+	})
+	t.Run("equalTakeover/jsonlFirst", func(t *testing.T) {
+		db := i3aFresh(t)
+		i3aPublish(t, db, "rollback", "", x)
+		i3aCheckLedger(t, db, i3aLedgerWant{})
+		i3aPublish(t, db, "", "", x)
+		i3aObserve(t, db, x)
+		replaced := i3aLedgerWant{events: map[string][8]int{x.nativeKey(): x.tokens}, states: map[string]string{"obs-X": i3aReplaced}, total: x.tokens}
+		i3aCheckLedger(t, db, replaced)
+		i3aSettle(t, db, store.TelemetrySettleResult{})
+		i3aCheckLedger(t, db, replaced)
+		i3aPublish(t, db, "", "", x)
+		i3aCheckLedger(t, db, replaced)
+	})
+
+	c10 := i3aExec{name: "C", response: "resp-C", tokens: [8]int{10, 0, 5, 0, 0, 0, 0, 0}}
+	c12 := i3aExec{name: "C", response: "resp-C", tokens: [8]int{12, 0, 5, 0, 0, 0, 0, 0}}
+	t.Run("unprovedConflict/otelFirst", func(t *testing.T) {
+		db := i3aCounted(t, c10)
+		if got := i3aPublish(t, db, "", "", c12); len(got) != 0 {
+			t.Fatalf("an unproved count was published: %v", got)
+		}
+		kept := i3aLedgerWant{events: map[string][8]int{"otel:obs-C": c10.tokens}, links: map[string]string{"obs-C": "otel:obs-C"},
+			states:  map[string]string{"obs-C": i3aOwned},
+			pending: map[string]string{c12.nativeKey(): i3aPayload(`["otel:obs-C"]`, i3aSource, "codex_response", "resp-C", i3aModel, i3aDay, c12.tokens)}, total: c10.tokens}
+		i3aCheckLedger(t, db, kept)
+		i3aSettle(t, db, store.TelemetrySettleResult{})
+		i3aCheckLedger(t, db, kept)
+		if state := i3aCoverage(t, db, "cov"); state != "partial" {
+			t.Fatalf("coverage with an unproved candidate: %s", state)
+		}
+	})
+	t.Run("unprovedConflict/jsonlFirst", func(t *testing.T) {
+		db := i3aFresh(t)
+		i3aPublish(t, db, "", "", c12)
+		i3aObserve(t, db, c10)
+		kept := i3aLedgerWant{events: map[string][8]int{c12.nativeKey(): c12.tokens}, states: map[string]string{"obs-C": i3aWaiting},
+			pending: map[string]string{"otel:obs-C": i3aPayload(fmt.Sprintf(`[%q]`, c12.nativeKey()), "otel:obs-C", "codex_otel", "resp-C", i3aModel, i3aDay, c10.tokens)}, total: c12.tokens}
+		i3aCheckLedger(t, db, kept)
+		i3aSettle(t, db, store.TelemetrySettleResult{})
+		i3aCheckLedger(t, db, kept)
+		if state := i3aCoverage(t, db, "cov"); state != "partial" {
+			t.Fatalf("coverage with an unproved candidate: %s", state)
+		}
+	})
+
+	// Same response and columns, another model or another UTC day: not the
+	// same execution, so neither order replaces or suppresses anything.
+	for _, other := range []struct {
+		name, model, at, meta string
+	}{
+		{"modelMismatch", "gpt-5.6-sol", "", "gpt-5.6-sol " + i3aDay},
+		{"dayMismatch", "", "2026-10-30T00:00:01Z", i3aModel + " 2026-10-30"},
+	} {
+		y := i3aExec{name: "Y", response: "resp-Y", tokens: [8]int{7, 1, 2, 0, 0, 1, 0, 0}}
+		fact := y
+		fact.model, fact.at = other.model, other.at
+		day := other.meta[len(other.meta)-10:]
+		t.Run(other.name+"/otelFirst", func(t *testing.T) {
+			db := i3aCounted(t, y)
+			if got := i3aPublish(t, db, "", "", fact); len(got) != 0 {
+				t.Fatalf("a different execution replaced the counted one: %v", got)
+			}
+			kept := i3aLedgerWant{events: map[string][8]int{"otel:obs-Y": y.tokens}, links: map[string]string{"obs-Y": "otel:obs-Y"},
+				states:  map[string]string{"obs-Y": i3aOwned},
+				pending: map[string]string{fact.nativeKey(): i3aPayload(`["otel:obs-Y"]`, i3aSource, "codex_response", "resp-Y", fact.factModel(), day, y.tokens)}, total: y.tokens}
+			i3aCheckLedger(t, db, kept)
+			i3aSettle(t, db, store.TelemetrySettleResult{})
+			i3aCheckLedger(t, db, kept)
+		})
+		t.Run(other.name+"/jsonlFirst", func(t *testing.T) {
+			db := i3aFresh(t)
+			i3aPublish(t, db, "", "", fact)
+			i3aObserve(t, db, y)
+			kept := i3aLedgerWant{events: map[string][8]int{fact.nativeKey(): y.tokens}, meta: map[string]string{fact.nativeKey(): other.meta},
+				states:  map[string]string{"obs-Y": i3aWaiting},
+				pending: map[string]string{"otel:obs-Y": i3aPayload(fmt.Sprintf(`[%q]`, fact.nativeKey()), "otel:obs-Y", "codex_otel", "resp-Y", i3aModel, i3aDay, y.tokens)}, total: y.tokens}
+			i3aCheckLedger(t, db, kept)
+			i3aSettle(t, db, store.TelemetrySettleResult{})
+			i3aCheckLedger(t, db, kept)
+		})
+	}
+
+	m := i3aExec{name: "M", response: "resp-M", tokens: [8]int{13, 3, 7, 0, 0, 2, 0, 0}}
+	counted := i3aLedgerWant{events: map[string][8]int{"otel:obs-M": m.tokens}, links: map[string]string{"obs-M": "otel:obs-M"},
+		states: map[string]string{"obs-M": i3aOwned}, total: m.tokens}
+	t.Run("checkpointOnly/otelFirst", func(t *testing.T) {
+		db := i3aCounted(t, m)
+		for _, step := range []struct{ name, sql string }{
+			{"checkpoint", `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,session_id,client,source_kind) VALUES('` + i3aSource + `','i',1,1,'','` + i3aThread + `','` + i3aThread + `','codex','transcript')`},
+			{"unfinished", `INSERT INTO inventory_runs(inventory_id,epoch,captured_at,source_count,state) VALUES('active',2,'2026-10-29T12:05:00Z',1,'pending');
+ INSERT INTO domain_coverage_heads(singleton,inventory_id) VALUES(1,'active');
+ INSERT INTO source_domain_checkpoints(inventory_id,source_path,identity,captured_end,state) VALUES('active','` + i3aSource + `','',0,'pending')`},
+			{"removed", `DELETE FROM usage_source_files WHERE path='` + i3aSource + `'`},
+		} {
+			if _, err := db.DB.Exec(step.sql); err != nil {
+				t.Fatalf("%s: %v", step.name, err)
+			}
+			i3aSettle(t, db, store.TelemetrySettleResult{})
+			i3aCheckLedger(t, db, counted)
+		}
+		// An unassessed source with Codex facts leaves identity pending: the pass
+		// commits nothing new and keeps every counted column.
+		if _, err := db.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,client,source_kind) VALUES('/fixture/unreadable.jsonl','i',1,1,'','codex','transcript');
+ INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES('other','codex','other','other',?,'m',1,1,'/fixture/unreadable.jsonl',0)`, i3aRecordAt); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := db.SettleTelemetry(context.Background(), receivedAt.Add(SettleAfter), SettleAfter); !errors.Is(err, store.ErrTelemetrySourceIdentityPending) || got != (store.TelemetrySettleResult{}) {
+			t.Fatalf("unreadable identity: %+v %v", got, err)
+		}
+		if _, err := db.DB.Exec(`DELETE FROM usage_events WHERE event_key='other'`); err != nil {
+			t.Fatal(err)
+		}
+		i3aCheckLedger(t, db, counted)
+	})
+	t.Run("checkpointOnly/checkpointFirst", func(t *testing.T) {
+		db := i3aFresh(t)
+		if _, err := db.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,thread_id,session_id,client,source_kind) VALUES(?,'i',1,1,'',?,?,'codex','transcript')`, i3aSource, i3aThread, i3aThread); err != nil {
+			t.Fatal(err)
+		}
+		i3aObserve(t, db, m)
+		i3aSettle(t, db, store.TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true})
+		i3aCheckLedger(t, db, counted)
+	})
+}
+
+// i3aTransactions pins the store's pool to one connection and counts every
+// write transaction that connection commits or rolls back. It is the actual
+// number of core transactions, observed by SQLite itself.
+func i3aTransactions(t *testing.T, db *store.Store) (commits, rollbacks *atomic.Int32) {
+	t.Helper()
+	commits, rollbacks = new(atomic.Int32), new(atomic.Int32)
+	db.DB.SetMaxOpenConns(1)
+	conn, err := db.DB.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Raw(func(raw any) error {
+		hooks := raw.(sqlite.HookRegisterer)
+		hooks.RegisterCommitHook(func() int32 { commits.Add(1); return 0 })
+		hooks.RegisterRollbackHook(func() { rollbacks.Add(1) })
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The probe proves later work runs on the hooked connection.
+	if _, err := db.DB.Exec(`UPDATE telemetry_journal_cursor SET segment=segment WHERE singleton=1`); err != nil {
+		t.Fatal(err)
+	}
+	if commits.Load() != 1 {
+		t.Fatalf("transaction probe counted %d commits", commits.Load())
+	}
+	commits.Store(0)
+	return commits, rollbacks
+}
+
+// TestI3WriterReconcilerEntries drives the import and receiver entries through
+// their shared Reconciler: each call prepares once and commits exactly one core
+// settlement transaction, even when it reuses one time, projects only when
+// counted usage or a preparation changed, and keeps a failed projection for
+// its retry.
+func TestI3WriterReconcilerEntries(t *testing.T) {
+	x := i3aExec{name: "X", response: "resp-X", tokens: [8]int{10, 2, 5, 0, 0, 1, 0, 0}}
+	for _, entry := range []string{"import", "receiver"} {
+		t.Run(entry, func(t *testing.T) {
+			db := i3aFresh(t)
+			i3aObserve(t, db, x)
+			commits, rollbacks := i3aTransactions(t, db)
+			var prepares, projections int
+			var prepareErr error
+			var prepared bool
+			projectErr := errors.New("projection unavailable")
+			failProjection := false
+			r := &Reconciler{Store: db, RefreshSessions: entry == "import",
+				Now: func() time.Time { return receivedAt.Add(SettleAfter) },
+				PrepareSources: func(context.Context) (bool, error) {
+					prepares++
+					return prepared, prepareErr
+				},
+				SessionsChanged: func(context.Context) error {
+					projections++
+					if failProjection {
+						return projectErr
+					}
+					return nil
+				}}
+			calls := 0
+			call := func(wantErr error, wantChanged bool, wantProjections int) {
+				t.Helper()
+				calls++
+				before := commits.Load()
+				result, err := r.Settle(context.Background())
+				if got := commits.Load() - before; got != 1 || rollbacks.Load() != 0 || prepares != calls {
+					t.Fatalf("call %d committed %d core transactions (rollbacks %d), prepares=%d", calls, got, rollbacks.Load(), prepares)
+				}
+				if !errors.Is(err, wantErr) || (wantErr == nil) != (err == nil) || result.Changed != wantChanged || projections != wantProjections {
+					t.Fatalf("err=%v want %v changed=%t want %t projections=%d want %d", err, wantErr, result.Changed, wantChanged, projections, wantProjections)
+				}
+			}
+			if entry == "import" {
+				// The import entry normalizes its records in one transaction first.
+				// This record is from an unadmitted originator and is only captured.
+				fields := completed("i3a-import", "5", "1")
+				for i := range fields {
+					if fields[i].key == "originator" {
+						fields[i] = s("originator", "Codex Desktop")
+					}
+				}
+				records, err := Decode([]byte(exportBody([]attr{s("service.name", "codex-app-server"), s("service.version", "0.165.0")}, fields)))
+				if err != nil || len(records) != 1 {
+					t.Fatalf("records=%d err=%v", len(records), err)
+				}
+				if applied, err := r.Import(context.Background(), records, receivedAt); err != nil || commits.Load() != 1 || applied.CaptureOnly != 1 {
+					t.Fatalf("import committed %d transactions (%+v): %v", commits.Load(), applied, err)
+				}
+				commits.Store(0)
+			}
+			// A counted change projects once.
+			call(nil, true, 1)
+			// Nothing changed: no projection, still one settlement.
+			call(nil, false, 1)
+			// A prepared change with incomplete identities projects and reports
+			// pending: callers publish it.
+			prepared, prepareErr = true, store.ErrTelemetrySourceIdentityPending
+			call(store.ErrTelemetrySourceIdentityPending, true, 2)
+			// An ordinary preparation error without a change neither projects
+			// nor reports a change.
+			prepared, prepareErr = false, errors.New("source query failed")
+			call(prepareErr, false, 2)
+			// A failed projection keeps the change for the next call, which
+			// projects it exactly once more and does not settle twice.
+			prepared, prepareErr, failProjection = true, nil, true
+			call(projectErr, true, 3)
+			prepared, failProjection = false, false
+			call(nil, true, 4)
+			call(nil, false, 4)
+			i3aCheckLedger(t, db, i3aLedgerWant{events: map[string][8]int{"otel:obs-X": x.tokens}, links: map[string]string{"obs-X": "otel:obs-X"},
+				states: map[string]string{"obs-X": i3aOwned}, total: x.tokens})
+		})
+	}
+}
+
+// TestI3WriterReceiverPublishes runs the receiver and records its Published
+// notifications against the settlement pass that made them. It notifies only
+// for a pass that succeeded or left identities pending with a counted change,
+// never for an unchanged pass or an ordinary error, and a change held back by
+// an ordinary error is published exactly once by the next pass.
+func TestI3WriterReceiverPublishes(t *testing.T) {
+	db := i3aFresh(t)
+	root, _ := i3aRoots.Load(db)
+	x := i3aExec{name: "X", response: "resp-X", tokens: [8]int{10, 2, 5, 0, 0, 1, 0, 0}}
+	i3aObserve(t, db, x)
+	if err := SaveConfig(root.(string), Config{Enabled: true, Port: freePort(t), RetentionDays: 7}); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	var prepares atomic.Int32
+	var mu sync.Mutex
+	var published []int32
+	enough := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	// Serve's result is read only after exited is closed.
+	var serveErr error
+	exited := make(chan struct{})
+	// Registered after every temporary directory of this test, so it runs
+	// before their removal: the receiver is cancelled and has returned before
+	// any directory it uses goes away. A receiver that overstays the bound is
+	// reported and still awaited, never left running beside the cleanup.
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(10 * time.Second):
+			t.Errorf("receiver did not stop within 10s of cancellation")
+			<-exited
+		}
+	})
+	go func() {
+		defer close(exited)
+		serveErr = Serve(ctx, ServeOptions{StateRoot: root.(string), Home: home, Store: db, SettleEvery: 10 * time.Millisecond,
+			Now: func() time.Time { return receivedAt.Add(SettleAfter) },
+			PrepareSources: func(context.Context) (bool, error) {
+				switch n := prepares.Add(1); n {
+				case 4:
+					return true, store.ErrTelemetrySourceIdentityPending
+				case 5:
+					return true, errors.New("later source query failed")
+				case 10:
+					close(enough)
+					return false, nil
+				default:
+					return false, nil
+				}
+			},
+			Published: func() {
+				mu.Lock()
+				published = append(published, prepares.Load())
+				mu.Unlock()
+			}})
+	}()
+	select {
+	case <-enough:
+	case <-exited:
+		t.Fatalf("receiver returned after %d settlement passes: %v", prepares.Load(), serveErr)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("receiver made %d settlement passes in 10s", prepares.Load())
+	}
+	cancel()
+	select {
+	case <-exited:
+		if serveErr != nil {
+			t.Fatal(serveErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("receiver did not stop within 5s of cancellation")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// Pass 1 counts X. Pass 4 projects a prepared change with identities
+	// pending. Pass 5's change is held by its ordinary error and published by
+	// pass 6. Every other pass changed nothing.
+	if fmt.Sprint(published) != "[1 4 6]" {
+		t.Fatalf("published after passes %v, want [1 4 6]", published)
+	}
+	i3aCheckLedger(t, db, i3aLedgerWant{events: map[string][8]int{"otel:obs-X": x.tokens}, links: map[string]string{"obs-X": "otel:obs-X"},
+		states: map[string]string{"obs-X": i3aOwned}, total: x.tokens})
 }

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -822,5 +823,299 @@ func TestI3OwnershipSessionIsolation(t *testing.T) {
 			"codex " + i3Thread + " 2026-10-01T01:02:01Z 2026-10-01T01:02:03Z",
 			"codex " + i3Other + " 2026-10-01T01:02:02Z 2026-10-01T01:02:02Z",
 		})
+	}
+}
+
+// TestI3Assembly* fixtures. Every expectation is written from the inputs and
+// the pairing rule of the versioned-client-adapters replacement criteria; none
+// is read back through a production projection.
+const i3aAt = "2026-10-01T01:02:03Z"
+
+func i3aThread(n int) string { return fmt.Sprintf("019a1234-abcd-7000-8000-%012d", 100+n) }
+
+func i3aNativeKey(response, thread string) string {
+	return fmt.Sprintf("codex:response:%x:execution:%s", sha256.Sum256([]byte(response)), thread)
+}
+
+// i3aObserve stores one admitted, pending OTel observation of 13/3/7/2.
+func i3aObserve(t *testing.T, db *sql.DB, key, thread, response string) {
+	t.Helper()
+	ownershipExec(t, db, `INSERT INTO telemetry_observations(observation_key,source,producer,producer_version,originator,event_name,event_kind,transport,record_at,observed_at,received_at,model,response_id,request_id,attempt_id,thread_id,source_class,input_tokens,cached_tokens,output_tokens,cache_write_tokens,metered,support_entry,state,reason)
+ VALUES(?,'import','codex_exec','0.169.0','codex_exec','codex.sse_event','response.completed','sse',?,'',?,'gpt-5',?,'','',?,'',13,3,7,2,1,'s','pending','ownership_not_settled')`, key, i3aAt, i3aAt, response, thread)
+}
+
+// i3aEvent stores a counted fact with input/3/7/2 in the eight token columns.
+func i3aEvent(t *testing.T, db *sql.DB, key, client, session, path string, input int) {
+	t.Helper()
+	ownershipExec(t, db, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,cache_write_tokens,source_path,source_offset)
+ VALUES(?,?,?,?,?,'gpt-5',?,3,7,2,?,5)`, key, client, session, key, i3aAt, input, path)
+}
+
+// i3aNative stores a measured rollout execution of thread at path.
+func i3aNative(t *testing.T, db *sql.DB, path, session, response, thread string, input int) string {
+	t.Helper()
+	key := i3aNativeKey(response, thread)
+	i3aEvent(t, db, key, "codex", session, path, input)
+	i3NativeFacts(t, db, key, path, thread, "execution", 1)
+	return key
+}
+
+type i3aRow struct {
+	client, session string
+	tokens          [8]int
+}
+
+// i3aMeter is 13/3/7/2 in the column order input, cached_input, output,
+// cache_read, cache_creation, cache_write, cache_write_5m, cache_write_1h.
+var i3aMeter = [8]int{13, 3, 7, 0, 0, 2, 0, 0}
+
+type i3aEvidenceCase struct {
+	name            string
+	n               int
+	setup           func(t *testing.T, db *sql.DB, root string, thread string) map[string]i3aRow
+	state, reason   string
+	pendingEvidence int
+}
+
+func i3aEvidenceCases() []i3aEvidenceCase {
+	src := func(t *testing.T, db *sql.DB, path string, session, thread, client any) {
+		ownershipExec(t, db, i3SourceRow, path, session, thread, client, "transcript")
+	}
+	owned, jsonl := "otel_owned", "jsonl_owned"
+	return []i3aEvidenceCase{
+		{"knownRollout", 1, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "s1.jsonl")
+			src(t, db, path, "parent1", thread, "codex")
+			return map[string]i3aRow{i3aNative(t, db, path, "parent1", "r1", thread, 13): {"codex", "parent1", i3aMeter}}
+		}, jsonl, "jsonl_equivalent_execution", 0},
+		{"upperCaseSavedThread", 2, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "s2.jsonl")
+			src(t, db, path, "parent2", strings.ToUpper(thread), "codex")
+			return map[string]i3aRow{i3aNative(t, db, path, "parent2", "r2", thread, 13): {"codex", "parent2", i3aMeter}}
+		}, jsonl, "jsonl_equivalent_execution", 0},
+		// Synthetic boundary, not an upgrade expectation: an unknown row is
+		// never evidence, so both facts count. The source row migration fills
+		// the client of every row with consistent Codex facts first; see
+		// migrationBackfill for the upgraded form of the same input.
+		{"unknownLegacyRow", 3, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "s3.jsonl")
+			src(t, db, path, "parent3", thread, nil)
+			return map[string]i3aRow{i3aNative(t, db, path, "parent3", "r3", thread, 13): {"codex", "parent3", i3aMeter}}
+		}, owned, "no_jsonl_evidence", 0},
+		{"otherClientSameID", 4, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "s4.jsonl")
+			src(t, db, path, thread, thread, "claude")
+			i3aEvent(t, db, "claude:r4", "claude", thread, path, 13)
+			return map[string]i3aRow{"claude:r4": {"claude", thread, i3aMeter}}
+		}, owned, "no_jsonl_evidence", 0},
+		{"nullThreadMetadataOnly", 5, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			src(t, db, filepath.Join(root, "s5.jsonl"), thread, nil, "codex")
+			return nil
+		}, owned, "no_jsonl_evidence", 0},
+		{"emptyThread", 6, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "s6.jsonl")
+			src(t, db, path, thread, "", "codex")
+			i3aEvent(t, db, "legacy6", "codex", thread, path, 13)
+			return map[string]i3aRow{"legacy6": {"codex", thread, i3aMeter}}
+		}, owned, "no_jsonl_evidence", 0},
+		{"lowercaseOTelOnly", 7, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			i3aEvent(t, db, "otel:foreign7", "codex", thread, "otel:foreign7", 13)
+			return map[string]i3aRow{"otel:foreign7": {"codex", thread, i3aMeter}}
+		}, owned, "no_jsonl_evidence", 0},
+		{"canonicalStoredThread", 8, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "gone8.jsonl")
+			return map[string]i3aRow{i3aNative(t, db, path, "parent8", "r8", thread, 13): {"codex", "parent8", i3aMeter}}
+		}, jsonl, "jsonl_equivalent_execution", 0},
+		{"orphanDetachedEvent", 9, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "gone9.jsonl")
+			i3aEvent(t, db, "legacy9", "codex", "parent9", path, 13)
+			ownershipExec(t, db, i3Detached, "legacy9", thread, path)
+			return map[string]i3aRow{"legacy9": {"codex", "parent9", i3aMeter}}
+		}, "pending", "ownership_not_settled", 1},
+		{"mixedDuplicateKeys", 10, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			a, b, c := filepath.Join(root, "s10a.jsonl"), filepath.Join(root, "s10b.jsonl"), filepath.Join(root, "s10c.jsonl")
+			src(t, db, a, "parent10", thread, "codex")
+			src(t, db, b, thread, thread, "claude")
+			src(t, db, c, thread, "", "codex")
+			i3aEvent(t, db, "claude:r10", "claude", thread, b, 13)
+			i3aEvent(t, db, "legacy10", "codex", thread, c, 13)
+			return map[string]i3aRow{
+				i3aNative(t, db, a, "parent10", "r10", thread, 13): {"codex", "parent10", i3aMeter},
+				"claude:r10": {"claude", thread, i3aMeter}, "legacy10": {"codex", thread, i3aMeter},
+			}
+		}, jsonl, "jsonl_equivalent_execution", 0},
+		{"otherResponse", 11, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "s11.jsonl")
+			src(t, db, path, "parent11", thread, "codex")
+			return map[string]i3aRow{i3aNative(t, db, path, "parent11", "r11-other", thread, 13): {"codex", "parent11", i3aMeter}}
+		}, owned, "no_jsonl_evidence", 0},
+		{"sameResponseOtherCount", 12, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "s12.jsonl")
+			src(t, db, path, "parent12", thread, "codex")
+			return map[string]i3aRow{i3aNative(t, db, path, "parent12", "r12", thread, 12): {"codex", "parent12", [8]int{12, 3, 7, 0, 0, 2, 0, 0}}}
+		}, "pending", "ownership_not_settled", 1},
+		{"unpublishedRollout", 13, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			ownershipExec(t, db, `INSERT INTO inventory_runs(inventory_id,epoch,captured_at,source_count,state) VALUES('active',2,'2026-10-02T01:00:00Z',1,'pending')
+ ON CONFLICT(inventory_id) DO NOTHING`)
+			ownershipExec(t, db, `INSERT INTO domain_coverage_heads(singleton,inventory_id) VALUES(1,'active') ON CONFLICT DO NOTHING`)
+			ownershipExec(t, db, `INSERT INTO source_domain_checkpoints(inventory_id,source_path,identity,captured_end,state) VALUES('active',?,'',0,'pending')`,
+				filepath.Join(root, "rollout-2026-10-01T12-13-14-"+thread+".jsonl"))
+			return nil
+		}, "pending", "ownership_not_settled", 0},
+		{"independentBesideMetadataGap", 14, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			src(t, db, filepath.Join(root, "rollout-2026-10-01T12-13-14-"+thread+".jsonl"), nil, nil, "codex")
+			return nil
+		}, owned, "no_jsonl_evidence", 0},
+		// unknownLegacyRow's input after the source row migration's backfill:
+		// the row's only facts are Codex, so it becomes a known transcript and
+		// the response counts once.
+		{"migrationBackfill", 15, func(t *testing.T, db *sql.DB, root, thread string) map[string]i3aRow {
+			path := filepath.Join(root, "s15.jsonl")
+			src(t, db, path, "parent15", thread, nil)
+			key := i3aNative(t, db, path, "parent15", "r15", thread, 13)
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if err := backfillSourceRowIdentity(context.Background(), tx); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if n := ownershipCount(t, db, `SELECT count(*) FROM usage_source_files WHERE path=? AND client='codex' AND source_kind='transcript'`, path); n != 1 {
+				t.Fatalf("backfill left the row unknown")
+			}
+			return map[string]i3aRow{key: {"codex", "parent15", i3aMeter}}
+		}, jsonl, "jsonl_equivalent_execution", 0},
+	}
+}
+
+// TestI3AssemblyEvidence settles each candidate identity once alone and once
+// in one shared ledger, where one pass resolves every thread through the same
+// transaction view. Only a known Codex rollout, a stored execution thread, or
+// detached evidence of the thread holds an observation back.
+func TestI3AssemblyEvidence(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	run := func(t *testing.T, cases []i3aEvidenceCase) {
+		root, s := originTestStore(t)
+		db := s.DB
+		i3Inventory(t, db)
+		events := map[string]i3aRow{}
+		var want TelemetrySettleResult
+		for _, c := range cases {
+			thread := i3aThread(c.n)
+			key := fmt.Sprintf("a%d", c.n)
+			i3aObserve(t, db, key, thread, fmt.Sprintf("r%d", c.n))
+			for k, row := range c.setup(t, db, root, thread) {
+				events[k] = row
+			}
+			if c.state == "otel_owned" {
+				events["otel:"+key] = i3aRow{"codex", thread, i3aMeter}
+				want.Owned++
+				want.Restored++
+				want.Changed = true
+			}
+		}
+		for pass, expected := range []TelemetrySettleResult{want, {}} {
+			got, err := s.SettleTelemetry(context.Background(), i3Now, time.Minute)
+			if err != nil || got != expected {
+				t.Fatalf("pass %d: settle=%+v err=%v want %+v", pass, got, err, expected)
+			}
+			i3aCheckEvents(t, db, events)
+			for _, c := range cases {
+				thread, key := i3aThread(c.n), fmt.Sprintf("a%d", c.n)
+				if n := ownershipCount(t, db, `SELECT count(*) FROM telemetry_observations WHERE observation_key=? AND thread_id=? AND state=? AND reason=?`, key, thread, c.state, c.reason); n != 1 {
+					t.Fatalf("%s: observation is not %s/%s", c.name, c.state, c.reason)
+				}
+				links, markers := 0, 0
+				if c.state == "otel_owned" {
+					links, markers = 1, 1
+				}
+				if n := ownershipCount(t, db, `SELECT count(*) FROM telemetry_contributions WHERE observation_key=? AND event_key=?`, key, "otel:"+key); n != links {
+					t.Fatalf("%s: links=%d want %d", c.name, n, links)
+				}
+				if n := ownershipCount(t, db, `SELECT count(*) FROM telemetry_sessions WHERE client='codex' AND session_id=? AND source_kind='codex-otel-background'`, thread); n != markers {
+					t.Fatalf("%s: markers=%d want %d", c.name, n, markers)
+				}
+				if n := ownershipCount(t, db, `SELECT count(*) FROM usage_correction_evidence WHERE client='codex' AND kind='pending' AND thread_id=? AND candidate_key=?`, thread, "otel:"+key); n != c.pendingEvidence {
+					t.Fatalf("%s: pending evidence=%d want %d", c.name, n, c.pendingEvidence)
+				}
+			}
+			if n := ownershipCount(t, db, `SELECT count(*) FROM usage_correction_evidence WHERE kind<>'detached'`); n != i3aPendingTotal(cases) {
+				t.Fatalf("correction evidence rows=%d", n)
+			}
+		}
+	}
+	cases := i3aEvidenceCases()
+	var shared []i3aEvidenceCase
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) { run(t, []i3aEvidenceCase{c}) })
+		// The backfill rewrites every row, so it stays out of the shared ledger
+		// that keeps an unknown row.
+		if c.name != "migrationBackfill" {
+			shared = append(shared, c)
+		}
+	}
+	t.Run("sharedLedger", func(t *testing.T) { run(t, shared) })
+}
+
+func i3aPendingTotal(cases []i3aEvidenceCase) int {
+	n := 0
+	for _, c := range cases {
+		n += c.pendingEvidence
+	}
+	return n
+}
+
+// i3aCheckEvents compares the whole event table and each session's eight
+// token columns with the fixture's own rows.
+func i3aCheckEvents(t *testing.T, db *sql.DB, want map[string]i3aRow) {
+	t.Helper()
+	rows, err := db.Query(`SELECT event_key,client,session_id,input_tokens,cached_input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens FROM usage_events`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got := map[string]i3aRow{}
+	sessions := map[[2]string][8]int{}
+	for rows.Next() {
+		var key string
+		var row i3aRow
+		v := &row.tokens
+		if err := rows.Scan(&key, &row.client, &row.session, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]); err != nil {
+			t.Fatal(err)
+		}
+		got[key] = row
+		sum := sessions[[2]string{row.client, row.session}]
+		for i := range sum {
+			sum[i] += v[i]
+		}
+		sessions[[2]string{row.client, row.session}] = sum
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	wantSessions := map[[2]string][8]int{}
+	for _, row := range want {
+		sum := wantSessions[[2]string{row.client, row.session}]
+		for i := range sum {
+			sum[i] += row.tokens[i]
+		}
+		wantSessions[[2]string{row.client, row.session}] = sum
+	}
+	if len(got) != len(want) || len(sessions) != len(wantSessions) {
+		t.Fatalf("events:\n%v\nwant:\n%v", got, want)
+	}
+	for key, row := range want {
+		if got[key] != row {
+			t.Fatalf("event %q = %+v want %+v", key, got[key], row)
+		}
+	}
+	for session, sum := range wantSessions {
+		if sessions[session] != sum {
+			t.Fatalf("session %v tokens=%v want %v", session, sessions[session], sum)
+		}
 	}
 }
