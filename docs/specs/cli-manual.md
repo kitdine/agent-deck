@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-20
+updated: 2026-12-24
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -641,6 +641,21 @@ Antigravity 优先读取主日志。主日志不可用时才以可识别的备�
 `source_proof_unverifiable`，与日志本身不可读的 `source_unreadable` 区分。
 原有结果保留，后续扫描会自动重试这些来源。
 
+AgentDeck 按文件结构识别各客户端的日志格式，不看客户端版本号。文件能正常解码，却没有
+任何一种已支持格式的结构时，按 `source_format_unrecognized` 报告：该来源本轮不计入新的
+用量或会话，已计入的用量和读取进度保持不变，扫描标记为部分完成。用量和会话各自报告，
+类别沿用来源所在目录（`codex_active`、`codex_archive`、`claude_project`，其余为
+`transcript`）。同一文件没有变化时不会反复读取正文，`usage rebuild` 也不重读它，
+同时返回通用的 `usage_source_rebuild_failed` 和带类别与相对路径的来源警告（例如
+`codex_active ".codex/sessions/x.jsonl": source_format_unrecognized`）；`watch` 不会因此
+反复重扫。文件变化或 AgentDeck 升级后支持的格式变化时重新判断，识别成功后已有记录
+只计一次。空文件或只含空白的明文日志正常完成，不报告问题；末尾还没写完的半行会等待后续内容。`doctor` 在来源检查里按类别和原因
+计数，菜单栏健康页在「无法读取的会话文件」下显示「AgentDeck 还不认识这个文件的格式。
+已计入的用量保留不变。」。两者都不显示文件内容或客户端版本。
+
+升级到核心 Schema 42 不会为补记来源身份而重读来源日志。只支持更早 Schema 的旧版无法打开
+升级后的核心库，桌面快照在升级后的首次发布中重新生成。
+
 只监视用量的 `watch --domains usage` 不会打开或创建会话库及其侧文件，也不会借用
 会话侧证明。
 
@@ -861,10 +876,18 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   metadata 被接受。该验证仍只读取 anchor 与本次 suffix，不回读完整历史前缀。
 - Truncate、replacement、identity change 或 anchor mismatch 只重建受影响 source，不能
   让一个文件的变化触发全部 usage sources 全量重扫。
-- Source reset/replacement 在单个 source transaction 内删除旧 events/run bindings、写入
-  新 events 并重建 session aggregation。源文件消失时，用量事件、工具记录、工作信号、
+- 已计入的用量不撤回，对所有客户端都成立。来源被截断、替换或改写时，在单个来源事务内
+  重新读取并逐条合并：重读后不再出现的已计记录不会被删除，而是脱离原来源继续计入，
+  保留原有的时间、Token、模型、项目、计价和归因；同一记录以后重新出现时按原键找回，
+  不重复计费；同一记录的原位修订按新值更新，旧副本或空字段不会覆盖已确认的新值。
+  工具记录和工作信号仍按来源重建。源文件消失时，用量事件、工具记录、工作信号、
   运行绑定和会话聚合继续保留。以后发现的副本按稳定键归位，不重复计费。会话搜索仍会移除
   已无文件支持的正文。
+- 改动无法判定是哪一笔时，保留已计入的量，新出现的候选暂不计入；能确认独立的新记录照常
+  计入，读取进度照常推进。此时用量覆盖为部分，报表警告 `source_coverage_partial`，
+  `usage diagnose --format json` 以 `usage_evidence_conflict` 给出暂缓的候选数，不列出键、
+  路径或内容。来源没有再变化时不会为此重读。
+- 归属按客户端区分。不同客户端的会话号相同时互不去重、互不接管，也不会互相撤销用量。
 - Scanner 保留 partial-line、stable event key、source mutation 和 exact run byte-range
   契约。性能优化不能通过跳过必要 mutation detection 获得。
 - `usage rebuild` 是显式全量验证/重建入口；它不再全局先删后扫，而是逐 source 在单个
@@ -1548,7 +1571,19 @@ ZIP（发布说明内嵌），不发送 AgentDeck 用量、账号或状态数据
 支持 text 与 JSON；成功输出到 stdout，错误到 stderr。成功诊断不表示历史完整。
 Codex Memories 明确 off 时无需采集；unknown 不阻止开启。Memories on 且未采集时
 提示 `codex_memories_usage_not_counted`。只保存用量、模型与必要身份，不保存提示、回答或工具输出。
-JSONL 与 OTel 按会话所有权互斥计量，不能因重复导入或双来源而重复累加。
+JSONL 与 OTel 按每条观测对账，同一次执行只计一次，不会因重复导入或双来源而重复累加。
+OTel 先计入时，JSONL 只与同一线程里可能是同一次执行的 OTel 用量比较；两边都有响应 ID
+且不同，或这条 OTel 没有响应 ID、由本机接收器收到的时间早于这次执行经核实的本机开始时间
+（它带记录时间时，记录时间还须有效且不晚于接收时间），都算不同执行。没有可能重叠的
+OTel 时，这条 JSONL 单独计入；只有唯一一条可能重叠、响应 ID 相同，且模型、UTC 记账日和
+各项 Token 都一致时，才由 JSONL 接替这条 OTel；其余情况保留已计入的 OTel，这条 JSONL
+暂不计入，等待进一步证据。JSONL 先计入时，只有两边都有响应 ID 且不同才算不同执行：
+没有响应 ID 且可能与之重叠的 OTel，以及响应 ID 唯一对上、模型、UTC 记账日和各项 Token
+都一致的 OTel，都不再计入，以后也不会重新计入；有可能重叠但对不上的 OTel 暂不计入；
+没有可能重叠的 OTel 按常规结算后计入，但同一线程仍有未发布来源检查点的旧式 Codex 日志用量时，它仍可能不计入。
+一条 JSONL 到达不会撤出整个会话的 OTel 用量；会话里的 OTel 用量全部被接替后，该会话才
+不再标记为 OTel 计量。仅有元数据不会抑制或替换 OTel 用量，删除来源也不会撤回任一方已
+计入的用量。
 
 ### 桌面应用
 
@@ -1569,7 +1604,8 @@ provider 切换和配额/提醒设置。
   监听本机端口。可选的配额刷新会让
   Go helper 启动已认证客户端探测，可能产生客户端的厂商网络流量。Go helper
   与既有 AgentDeck 状态始终是权威，应用持有的一切都是它们的可丢弃投影。
-- **升级后恢复旧快照**：核心 Schema 41 可在首次刷新前恢复符合条件的 Schema 40
+- **升级后恢复旧快照**：核心 Schema 42 改变了用量归属，只复用同为 Schema 42 的桌面
+  发布，升级后由首次发布重新生成。核心 Schema 41 可在首次刷新前恢复符合条件的 Schema 40
   桌面发布，仍显示为旧数据并保留该快照自己的日期和覆盖范围。同一状态根、两库身份、
   会话 schema、本地日期、时区、内容格式及编译计价指纹都须符合要求。新结果未准备好
   会话区时，只有两种构建保留同日有效且已有会话区的磁盘缓存，一种是只构建当天数据，
@@ -1862,10 +1898,10 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
    ```
 
    从核心 Schema 40 升到 41 时，确认 `data.database_schemas["agentdeck.sqlite3"]`
-   为 `40`。该字段只确认数据库格式。备份源由创建命令的状态目录决定。若创建时指定了 `--include-sessions`，
+   为 `40`；从 41 升到 42 时确认为 `41`。该字段只确认数据库格式。备份源由创建命令的状态目录决定。若创建时指定了 `--include-sessions`，
    确认 `data.database_schemas` 中也有 `sessions.sqlite3`。
 
-3. **确需退回时，先恢复到空目录。** 优先使用仍支持核心 Schema 41 的构建。需要旧版时，
+3. **确需退回时，先恢复到空目录。** 优先使用仍支持当前核心 Schema 的构建。需要旧版时，
    用匹配的旧版将所选升级前备份恢复到另一个空状态目录。
 
    ```bash
@@ -1881,7 +1917,9 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 本版使用 `--include-sessions` 时，只读打开所选状态目录下的会话库，目录名中的 `%41`
 按原文处理，不会改读名字中对应位置为 `A` 的目录。会话库不存在时不会创建它。
 
-只支持核心 Schema 40 的旧版无法打开 Schema 41 核心库，也无法恢复含该库的归档。
+只支持核心 Schema 40 的旧版无法打开 Schema 41 核心库，也无法恢复含该库的归档；只支持
+Schema 41 的旧版同样无法打开或恢复 Schema 42。备份保留已计入的用量、已确认的对应关系、
+脱离来源的记录和暂缓的候选；恢复后，暂缓的候选在新机器取得有效的本机证据之前仍保持暂缓。
 `backup inspect` 仍可能成功，恢复前请核对 `data.database_schemas`。独立会话库仍显示 Schema 1，
 因此这个版本号无法防止旧写者破坏新证明。避免在同一个状态根混用新旧 App 或 CLI。
 手工改低 schema 数字不能完成降级。
@@ -1930,13 +1968,14 @@ SQLite 正常轮转侧文件与客户端替换外部日志仍受支持。
 release/support identity，不是运行时领域 instant，因此保持固定 UTC 格式，并在字段名中
 明确标出 UTC。
 
-Doctor quick/full 使用同一 Core Schema 契约。当前最大支持版本为 41。只读路径读取
+Doctor quick/full 使用同一 Core Schema 契约。当前最大支持版本为 42。只读路径读取
 Schema 39 时为原生 Antigravity 字段补默认值或空值，读取缺少证明列的旧库时按无证明
 处理。39→40 和 40→41 各自在状态根锁内以单个事务迁移，失败回滚，已达到的版本跳过。
 40→41 为用量检查点增列并更新版本。旧检查点
-继续保护既有前缀，不回填证明，也不重扫历史。会话库按自己的列迁移处理，版本仍为 1。
+继续保护既有前缀，不回填证明，也不重扫历史。41→42 同样在状态根锁内以单个事务完成，
+不会为补记来源身份重读来源日志。会话库按自己的列迁移处理，版本仍为 1。
 超前版本在原库可写打开或创建原库侧车文件之前被拒绝。例如 Schema 99 报告
-`database` check、`schema_ahead`、`count=99` 和 `supported_count=41`，缺省
+`database` check、`schema_ahead`、`count=99` 和 `supported_count=42`，缺省
 `recovery_command`，文本提示升级 AgentDeck。
 
 v0.7.0 的历史支持版本是 35。当时旧 Schema 12 报告 `schema_outdated`、`count=12`、

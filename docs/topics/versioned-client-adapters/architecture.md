@@ -171,7 +171,7 @@ func ParseStored(stored string, row RowIdentity) (key Key, ok bool)
 
 ### 记录族与证明接口
 
-`UsageFamily` 给每条记录返回族、StableKey/DriftingKey 及可规范化的执行定位（客户端、规范执行线程、记账会话、可证范围、原生身份若有）。`CompareUsage` 只用经过验证的有限输入证明，返回 `SameExecution`、`Independent` 或 `Unproven` 及结构化证据引用。空缺钩子对异键默认 `Unproven`。T1 提供类型、`FindCommittedUsage(ctx, scope)` 和对照规则。scope 必须含客户端、规范会话、记录族与已知锚点或有限范围，查询返回符合边界的已提交活跃与脱离事实、规范键、计量和类型化证明引用；适配器提供族与证明（T8 补请求配对与归档）。T2 在统一写入事务消费结果、验客户端和范围并条件应用，不能只按新旧键不同就推断独立。所有证明限制为脱敏身份、Token、记录摘要和已证范围，不保存原文。
+`UsageFamily` 给每条记录返回族、StableKey/DriftingKey 及可规范化的执行定位（客户端、规范执行线程、记账会话、可证范围、原生身份若有）。`CompareUsage` 只用经过验证的有限输入证明，返回 `SameExecution`、`Independent` 或 `Unproven` 及结构化证据引用。空缺钩子对异键默认 `Unproven`。T1 提供类型、`FindCommittedUsage(ctx, scope)` 和对照规则。scope 必须含客户端、规范会话、记录族与已知锚点或有限范围，查询返回符合边界的已提交活跃与脱离事实、规范键、计量和类型化证明引用；适配器提供族与证明（T8 补请求配对与归档）。T1 的类型、`FindCommittedUsage` 与对照规则有直接测试：`internal/ingest/replay_test.go` 校验 `CompareUsage` 的默认结论，`internal/usage/format_registry_test.go` 在临时 SQLite 库上查询已提交的活跃与脱离事实，契约套件另以假适配器覆盖三种结论。只有数据库来源的快照与写入集成在任务 9、9a 用假结果和事务替身验收。本专题内文件来源仍走任务 4、5 在原写路上的比较，即逐笔合并、原生响应账本和待核，`FindCommittedUsage` 与 `CompareUsage` 在本专题没有生产调用方。数据库来源的持久逐笔写入口归 T2 `incremental-ingest` 任务 6a、6b 交付，按该专题的设计只接受带原生稳定主键的记录、异键之间不作比较；本句在版本装配时按 T2 的实际交付同步。任何入口都不能只按新旧键不同就推断独立。所有证明限制为脱敏身份、Token、记录摘要和已证范围，不保存原文。
 
 ## 格式登记
 
