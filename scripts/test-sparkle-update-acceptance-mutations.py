@@ -47,7 +47,7 @@ WIDGET_RUN = REHEARSAL + "test_rehearsal_51561150587_registration_logs_do_not_pr
 WIDGET_SUCCESS = REHEARSAL + "test_formal_install_external_request_proves_processing_despite_ignoring_note"
 WIDGET_ARRIVAL = REHEARSAL + "test_kind_specific_reload_date_is_manual_review_but_all_is_registration_noise"
 OTHER_FILES = {**dict.fromkeys(("Q01", "Q02", "Q03", "Q04", "Q05", "Q09", "Q10", "Q11", "Q12", "Q13", "Q15", "Q17",
-                              "Q18", "Q19", "Q20", "Q21", "Q22"), PROBES),
+                              "Q18", "Q19", "Q20", "Q21", "Q22", "X71"), PROBES),
                **dict.fromkeys(("Q06", "Q07", "Q08"), AUTH_SOURCE),
                **dict.fromkeys(("H05", "H20", "H21", "H22", "H23", "H25"), LOG), "X66": ACCEPTANCE_ENTRY}
 
@@ -129,7 +129,7 @@ MUTATIONS = [
      'record["first_seen"] <= packet["time"]', "ScenarioTests.test_system_proxy_path_needs_matching_name_and_bracketed_lifetime"),
     ("X39", "不核对抓包进程名与路径名", 'and record["path"] in allowed', '',
      "ScenarioTests.test_system_proxy_path_needs_matching_name_and_bracketed_lifetime"),
-    ("X40", "代理证据不保留原始行", 'safe_proxy_text(packet["raw_line"], private)', '""',
+    ("X40", "代理证据不保留原始行", 'row = {"raw": safe_proxy_text(packet["raw_line"], private), "pid":', 'row = {"raw": "", "pid":',
      "ScenarioTests.test_proxy_evidence_preserves_header_masks_local_data_and_aligns_table"),
     ("X41", "摘要省掉 PID 与路径表头", '"条数", "PID", "路径", "eproc", "依据"', '"条数", "eproc", "依据"',
      "ScenarioTests.test_proxy_evidence_preserves_header_masks_local_data_and_aligns_table"),
@@ -209,6 +209,20 @@ MUTATIONS = [
      'queries = [packet for packet in packets if resolver_control_query(packet, control)]',
      'queries = [packet for packet in packets if packet["effective_count"] and resolver_control_query(packet, control)]',
      "RunTests.test_shared_resolver_control_checks_its_packet_and_helper"),
+
+    ("X68", "先过滤缺解析器发送者的 nonce 查询",
+     'return (packet["direction"] != "in" and packet["target"][1] == 53',
+     'return (packet["proxy_sender"] == RESOLVER and packet["direction"] != "in" and packet["target"][1] == 53',
+     "RunTests.test_shared_resolver_control_checks_its_packet_and_helper"),
+    ("X69", "先过滤缺方向的 nonce 查询", 'return (packet["direction"] != "in" and packet["target"][1] == 53',
+     'return (packet["direction"] == "out" and packet["target"][1] == 53',
+     "RunTests.test_shared_resolver_control_checks_its_packet_and_helper"),
+    ("X70", "不保存归属未决的 nonce 报文", '            output.write(json.dumps(row, ensure_ascii=False) + "\\n")\n    return attributed',
+     '            if matches:\n                output.write(json.dumps(row, ensure_ascii=False) + "\\n")\n    return attributed',
+     "RunTests.test_shared_resolver_control_checks_its_packet_and_helper"),
+    ("X71", "允许混合登记中存在缺 Path 的 Widget",
+     'needs_path = entry[1] == "com.kitdine.agentdeck.widget"', 'needs_path = False',
+     "ScenarioTests.test_flow_rejects_a_pathless_widget_block_without_requiring_unique_prelaunch_registration"),
 
     # Controls and attribution.
     ("D01", "对照不看 curl 退出码", 'check(curl.returncode == 0, f"对照请求', 'check(True, f"对照请求', CONTROLS),

@@ -1045,6 +1045,28 @@ class ScenarioTests(unittest.TestCase):
                 self.assertEqual(artifacts.get(stem + ".txt"), None if fault == "artifact" else query["stdout"])
                 self.assertNotIn("widget-registration-after-first-launch.txt", artifacts)
 
+    def test_flow_rejects_a_pathless_widget_block_without_requiring_unique_prelaunch_registration(self):
+        widget = acceptance.WIDGET_ID
+        path = "/simulated/AgentDeck.app/Contents/PlugIns/AgentDeckWidget.appex"
+        complete = f"  {widget}(0.11.2)\n    Path = {path}\n    UUID = present\n"
+        incomplete = f"  {widget}(0.11.0)\n    UUID = missing-path\n"
+        original = Host.widget_registration_text
+
+        for snapshot, expected in ((complete + incomplete, "failed"), (incomplete + complete, "failed"),
+                                   (incomplete, "failed"), (complete + complete, "passed")):
+            with self.subTest(snapshot=snapshot):
+                def query(host, artifact=None):
+                    if artifact == "widget-registration-before-first-launch.txt":
+                        (host.work / "evidence" / artifact).write_text(snapshot)
+                        return snapshot
+                    return original(host, artifact)
+
+                with patch.object(Host, "widget_registration_text", query):
+                    result = self.outcome("flow")
+                self.assertEqual(result["status"], expected, result["reason"])
+                if expected == "failed":
+                    self.assertIn("could not determine Widget registration paths", result["reason"])
+
     def test_flow_rejects_foreign_registration_before_first_launch(self):
         artifacts = {}
         path = "/Applications/Other.app/Contents/PlugIns/AgentDeckWidget.appex"
@@ -1553,6 +1575,8 @@ class RunTests(unittest.TestCase):
             ({"extra": "Type65", "extra_origin": "eproc resolver-control:778, "}, "1/2 条"),
             ({"extra": "Type65", "extra_origin": "eproc resolver-control:777, "}, None),
             ({"extra": "AAAA", "extra_direction": "in"}, None),
+            ({"extra": "AAAA", "extra_meta": "svc fixture-private-host, out"}, "1/2 条"),
+            ({"extra": "Type65", "extra_meta": "proc mDNSResponder:300, eproc resolver-control:777"}, "1/2 条"),
             ({"time": 1000.125}, "未观察到"),
             ({"time": 1001.5}, "未观察到"),
             ({"unrelated": True}, "未观察到"),
@@ -1581,7 +1605,8 @@ class RunTests(unittest.TestCase):
                         if query_type := case.get("extra"):
                             eproc = case.get("extra_origin", "")
                             direction = case.get("extra_direction", "out")
-                            lines.append(f"1000.6 (proc mDNSResponder:300, {eproc}{direction}) "
+                            meta = case.get("extra_meta", f"proc mDNSResponder:300, {eproc}{direction}")
+                            lines.append(f"1000.6 ({meta}) "
                                          f"IP 192.168.1.2.50000 > 192.168.1.1.53: 1+ {query_type}? {name}. (70)")
 
                         def finish():
@@ -1594,8 +1619,9 @@ class RunTests(unittest.TestCase):
                     return contextlib.nullcontext(SimpleNamespace(pid=777, returncode=case["exit_code"], communicate=communicate))
 
                 def invoke():
-                    return acceptance.prove_proxy_attribution(work, Host(clock), capture_factory=factory,
-                                                              popen=launch, clock=clock)
+                    with patch.object(acceptance, "private_values", return_value={"fixture": "fixture-private-host"}):
+                        return acceptance.prove_proxy_attribution(work, Host(clock), capture_factory=factory,
+                                                                  popen=launch, clock=clock)
 
                 def open_capture(*_, **__):
                     clock.sleep(0.25)
@@ -1614,6 +1640,18 @@ class RunTests(unittest.TestCase):
                     saved = json.loads((work / "evidence/proxy-control.json").read_text())
                     self.assertEqual((saved["status"], saved["query_count"], saved["attributed_query_count"]),
                                      ("not_completed", 2, 1))
+                if case.get("extra_meta"):
+                    evidence = work / "evidence/resolver-control-queries.jsonl"
+                    self.assertTrue(evidence.is_file())
+                    rows = [json.loads(line) for line in evidence.read_text().splitlines()]
+                    self.assertEqual([row["attributed"] for row in rows], [True, False])
+                    self.assertIn(case["extra"] + "?", rows[1]["raw"])
+                    self.assertNotIn("fixture-private-host", rows[1]["raw"])
+                    if case["extra"] == "AAAA":
+                        self.assertIsNone(rows[1]["sender"])
+                        self.assertIn("<redacted>", rows[1]["raw"])
+                    else:
+                        self.assertIsNone(rows[1]["direction"])
                 if case["app"]:
                     factory.assert_not_called()
                 elif case["exit_code"]:

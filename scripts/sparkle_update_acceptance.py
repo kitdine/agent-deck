@@ -2325,17 +2325,33 @@ def free_port():
 
 
 def resolver_control_query(packet, control):
-    """Select every outgoing query for this nonce, including unmarked queries."""
-    return (packet["proxy_sender"] == RESOLVER and packet["direction"] == "out" and packet["target"][1] == 53
+    """Select possible outgoing queries before judging their pktap metadata."""
+    return (packet["direction"] != "in" and packet["target"][1] == 53
             and control["start"] <= packet["time"] <= control["end"]
             and control["name"] in [name.rstrip(",").rstrip(".").lower() for name in packet["queries"]])
 
 
 def resolver_control_matches(packet, control, history):
     """The actual system resolver named the known foreground client's PID."""
-    return (packet["effective_count"] == 1 and len(packet["effective_owners"]) == 1
+    return (packet["proxy_sender"] == RESOLVER and packet["direction"] == "out"
+            and packet["effective_count"] == 1 and len(packet["effective_owners"]) == 1
             and packet["effective_owners"][0][1] == control["pid"]
             and system_proxy_path(packet, history) is not None)
+
+
+def record_resolver_control_queries(work, queries, control, history):
+    private = private_values()
+    attributed = 0
+    with (work / "evidence/resolver-control-queries.jsonl").open("w", encoding="utf-8") as output:
+        for packet in queries:
+            matches = resolver_control_matches(packet, control, history)
+            attributed += matches
+            row = {"raw": safe_proxy_text(packet["raw_line"], private), "direction": packet["direction"],
+                   "sender": packet["proxy_sender"], "pid": packet["proxy_pid"], "path": system_proxy_path(packet, history),
+                   "effective_pids": [pid for _, pid in packet["effective_owners"]],
+                   "eproc_shape": eproc_shape(packet), "attributed": matches}
+            output.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return attributed
 
 
 def prove_proxy_attribution(work, host, *, capture_factory=Capture, popen=subprocess.Popen, clock=time):
@@ -2365,7 +2381,7 @@ def prove_proxy_attribution(work, host, *, capture_factory=Capture, popen=subpro
             packets = capture.finish()
         history = ctx.finish_proxy_paths(sampler)
         queries = [packet for packet in packets if resolver_control_query(packet, control)]
-        attributed = sum(resolver_control_matches(packet, control, history) for packet in queries)
+        attributed = record_resolver_control_queries(work, queries, control, history)
         demonstrated = bool(queries) and attributed == len(queries)
         outcome.update(query_count=len(queries), attributed_query_count=attributed)
         outcome["proxied"] = proxy_packet_evidence(work, "resolver-control", packets, 0, history, attribution_proven=demonstrated)
