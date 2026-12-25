@@ -488,7 +488,11 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 				}
 			}
 			if event.Facts.codexResponse.Measured && !plan.booked[event.Key] {
-				if prior := p.legacyReplayOldKeys[[2]string{event.SessionID, event.EventID}]; len(prior) > 0 && event.SourcePath == p.entry.Path {
+				prior := p.legacyReplayOldKeys[[2]string{event.SessionID, event.EventID}]
+				if len(prior) == 0 {
+					prior = p.unprovedLegacyKeys(event)
+				}
+				if len(prior) > 0 && event.SourcePath == p.entry.Path {
 					if err := plan.hold(ctx, tx, digest, event, prior); err != nil {
 						return err
 					}

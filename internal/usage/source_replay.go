@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -22,11 +23,17 @@ func detachUsageFact(ctx context.Context, tx *sql.Tx, client sourceid.Client, ke
 	if history == "" || offset < 0 || offset == math.MaxInt64 {
 		return errors.New("invalid historical usage source or range")
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE usage_events SET source_path=?
-		WHERE client=? AND event_key=? AND source_path=?`, history, client, key, path); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE usage_events SET source_path=?
+		WHERE client=? AND event_key=? AND source_path=?`, history, client, key, path)
+	if err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO usage_correction_evidence(
+	// The other form of a double write can already have replaced this event.
+	// Evidence for a key that is not an event makes a backup unrestorable.
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO usage_correction_evidence(
 		client,kind,evidence_key,thread_id,range_start,range_end,source_path,record_family,source_evidence)
 		VALUES(?,'detached',?,?,?,?,?,?,?) ON CONFLICT(client,kind,evidence_key) DO UPDATE SET
 		thread_id=excluded.thread_id,range_start=excluded.range_start,range_end=excluded.range_end,
@@ -93,6 +100,226 @@ func (p *preparedSource) detachMissingReplayFacts(ctx context.Context, tx *sql.T
 		}
 	}
 	return nil
+}
+
+// renameRederivedLegacy gives a stored legacy fact the key a newer parser
+// revision derives from the same record. Codex fork and subagent rollouts are
+// the known case: an older revision charged a child's own turns to the
+// inherited parent session, the current one to the child thread, and the
+// session is part of the legacy key.
+//
+// The source path and offset name the same bytes only inside the prefix this
+// read compared in full. There, a new legacy event at the offset must equal
+// the stored fact in every column, or the legacy half of a native double write
+// must have its time, tokens and model. Each side must hold one record at the
+// offset. The old key becomes an alias of the new one, so a later copy of it
+// is never counted again, and the same-key and double-write rules then settle
+// the fact once. An unfinished or damaged line elsewhere does not matter: the
+// checkpoint still moves to the current revision, so a pair skipped here would
+// stay counted twice.
+//
+// A pair that agrees without that proof, in a rewritten source or without a
+// known older revision, is neither merged nor added up. p.unprovedLegacy makes its new half wait.
+func (p *preparedSource) renameRederivedLegacy(ctx context.Context, tx *sql.Tx, prior []replayUsageFact, affected map[string][2]string) ([]replayUsageFact, error) {
+	if p.entry.Client != "codex" || !p.found || !p.reset {
+		return prior, nil
+	}
+	olderRevision := p.checkpoint.parserVersion != replayParserVersion &&
+		p.checkpoint.parserVersion < currentUsageRevision(p.entry.Client)
+	type derivation struct {
+		key, session, turn string
+		event              *Event
+		usage              *codexTokenVector
+		model              string
+	}
+	legacy := func(key string) bool { return strings.HasPrefix(key, "codex:") && codexResponseDigest(key) == "" }
+	derived := make(map[int64][]derivation)
+	present := make(map[string]bool, len(p.events))
+	for i := range p.events {
+		e := &p.events[i]
+		present[e.Key] = true
+		if e.SourcePath == p.entry.Path && legacy(e.Key) {
+			derived[e.SourceOffset] = append(derived[e.SourceOffset], derivation{key: e.Key, session: e.SessionID, turn: e.EventID, event: e})
+		}
+	}
+	for _, candidates := range p.codexResponses {
+		for _, c := range candidates {
+			if c.LegacyKey == "" {
+				continue
+			}
+			present[c.LegacyKey] = true
+			parts := strings.SplitN(strings.TrimPrefix(c.LegacyKey, "codex:"), ":", 3)
+			if c.Kind != codexExecution || c.Source != p.entry.Path || c.Usage == nil || len(parts) != 3 {
+				continue
+			}
+			derived[c.LegacyOffset] = append(derived[c.LegacyOffset], derivation{key: c.LegacyKey, session: parts[0], turn: parts[1], usage: c.Usage, model: c.Model})
+		}
+	}
+	stored := make(map[string]bool, len(prior))
+	// A detached row belongs to an earlier generation of the source, whose
+	// offsets this read did not verify. It can only make a record wait.
+	own, detached := make(map[int64][]int), make(map[int64][]int)
+	for i, fact := range prior {
+		stored[fact.key] = true
+		if !legacy(fact.key) {
+			continue
+		}
+		if fact.source == p.entry.Path {
+			own[fact.offset] = append(own[fact.offset], i)
+		} else if !present[fact.key] {
+			detached[fact.offset] = append(detached[fact.offset], i)
+		}
+	}
+	sameRecord := func(old store.UsageEvidenceVector, next derivation) bool {
+		if next.event != nil {
+			return sameLegacyMeasurement(old, *next.event)
+		}
+		return sameInstant(old.EventAt, p.codexLegacyTimes[next.key]) &&
+			next.usage.matchesAdmitted(map[string]int64{"input_tokens": old.Input,
+				"cached_input_tokens": old.CachedInput, "output_tokens": old.Output, "cache_write_tokens": old.Write}) &&
+			old.Read == 0 && old.Creation == 0 && old.Write5m == 0 && old.Write1h == 0 &&
+			(old.Model == "" || next.model == "" || old.Model == next.model)
+	}
+	for offset, news := range derived {
+		news = slices.CompactFunc(news, func(a, b derivation) bool { return a.key == b.key })
+		olds, proved := own[offset], olderRevision && offset < p.provedPrefix
+		proved = proved && len(olds) == 1 && len(news) == 1
+		for _, next := range news {
+			if stored[next.key] {
+				continue
+			}
+			for _, i := range slices.Concat(olds, detached[offset]) {
+				old := &prior[i]
+				if present[old.key] || !sameRecord(old.vector, next) {
+					continue
+				}
+				if !proved || old.source != p.entry.Path {
+					if p.unprovedLegacy == nil {
+						p.unprovedLegacy = make(map[string]string)
+					}
+					p.unprovedLegacy[next.key] = old.key
+					continue
+				}
+				var taken bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE event_key=?)
+				  OR EXISTS(SELECT 1 FROM usage_correction_evidence WHERE client='codex' AND kind='alias' AND evidence_key IN (?,?))`,
+					next.key, next.key, old.key).Scan(&taken); err != nil {
+					return nil, err
+				}
+				if taken {
+					continue
+				}
+				if err := renameLegacyFact(ctx, tx, old.key, next.key, next.session, next.turn, p.entry.Path, old.offset, old.session); err != nil {
+					return nil, err
+				}
+				// affected already holds the sessions this source was charged to.
+				affected["codex\x00"+next.session] = [2]string{"codex", next.session}
+				old.key, old.session, old.turn = next.key, next.session, next.turn
+				stored[next.key] = true
+				break
+			}
+		}
+	}
+	return prior, nil
+}
+
+// unprovedLegacyKeys returns the stored keys that event may repeat through its
+// legacy half in the source being read.
+func (p *preparedSource) unprovedLegacyKeys(event Event) []string {
+	var keys []string
+	for _, proof := range event.Facts.codexResponse.Representations {
+		if key := p.unprovedLegacy[proof.LegacyKey]; key != "" && proof.Source == p.entry.Path && !slices.Contains(keys, key) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// renamedKeyPrefix marks the alias row that lists, in old_keys, every key
+// renamed to the event it is an alias of. No event key has this form. Finding
+// the aliases of an event by canonical_key would read all of them.
+const renamedKeyPrefix = "codex-renamed:"
+
+// renameLegacyFact moves one counted row and what hangs on its key to a new
+// key in the publication transaction and records the old key as its alias.
+func renameLegacyFact(ctx context.Context, tx *sql.Tx, oldKey, newKey, session, turn, path string, offset int64, oldSession string) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,turn_index,
+	  input_tokens,cached_input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,cache_write_5m_tokens,cache_write_1h_tokens,
+	  cache_write_tokens,source_path,source_offset,run_id)
+	  SELECT ?,client,?,?,event_at,model,turn_index,input_tokens,cached_input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
+	  cache_write_5m_tokens,cache_write_1h_tokens,cache_write_tokens,source_path,source_offset,run_id
+	  FROM usage_events WHERE client='codex' AND event_key=? AND source_path=?`, newKey, session, turn, oldKey, path); err != nil {
+		return err
+	}
+	for _, table := range []string{"usage_request_facts", "usage_run_bindings"} {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET event_key=? WHERE event_key=?`, newKey, oldKey); err != nil {
+			return err
+		}
+	}
+	keys, err := moveRenamedKeys(ctx, tx, oldKey, newKey)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM usage_events WHERE client='codex' AND event_key=?`, oldKey); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(append(keys, oldKey))
+	if err != nil {
+		return err
+	}
+	for _, row := range [][2]string{{oldKey, "[]"}, {renamedKeyPrefix + newKey, string(encoded)}} {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO usage_correction_evidence(
+		  client,kind,evidence_key,thread_id,range_start,range_end,source_path,canonical_key,record_family,old_keys)
+		  VALUES('codex','alias',?,?,?,?,?,?,'codex-legacy',?)`,
+			row[0], oldSession, offset, offset+1, path, newKey, row[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// moveRenamedKeys points every key once renamed to oldKey at newKey, before
+// oldKey itself stops being an event, and returns those keys.
+func moveRenamedKeys(ctx context.Context, tx *sql.Tx, oldKey, newKey string) ([]string, error) {
+	var encoded string
+	err := tx.QueryRowContext(ctx, `DELETE FROM usage_correction_evidence
+	  WHERE client='codex' AND kind='alias' AND evidence_key=? RETURNING old_keys`, renamedKeyPrefix+oldKey).Scan(&encoded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	var keys []string
+	if err == nil {
+		err = json.Unmarshal([]byte(encoded), &keys)
+	}
+	for _, key := range keys {
+		if err == nil {
+			_, err = tx.ExecContext(ctx, `UPDATE usage_correction_evidence SET canonical_key=?
+			  WHERE client='codex' AND kind='alias' AND evidence_key=?`, newKey, key)
+		}
+	}
+	return keys, err
+}
+
+func sameInstant(a, b string) bool {
+	x, err := time.Parse(time.RFC3339Nano, a)
+	if err != nil {
+		return false
+	}
+	y, err := time.Parse(time.RFC3339Nano, b)
+	return err == nil && x.Equal(y)
+}
+
+// sameLegacyMeasurement compares every stored column. A stored time keeps
+// its normalized spelling and the parser yields the source's own, so the
+// instants are compared.
+func sameLegacyMeasurement(old store.UsageEvidenceVector, e Event) bool {
+	next := replayUsageVector(e)
+	next.Session = ""
+	if !sameInstant(old.EventAt, next.EventAt) {
+		return false
+	}
+	old.EventAt, next.EventAt = "", ""
+	return old == next
 }
 
 func pendingReplayFact(p *preparedSource, e Event, family string, oldKeys []string) store.PendingUsageEvidence {

@@ -56,7 +56,12 @@ func recognizeCodex(e StructuralEvidence) Verdict {
 			return Recognized
 		}
 	case "response_item":
-		switch p["type"] {
+		// The document, signal and tool parsers also accept a nested item.
+		item := p
+		if nested, ok := p["item"].(map[string]any); ok {
+			item = nested
+		}
+		switch item["type"] {
 		case "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "mcp_tool_call", "mcp_tool_call_output", "web_search_call", "web_search_call_output", "computer_call", "computer_call_output", "compaction", "image_generation_call":
 			return Recognized
 		}
@@ -212,6 +217,12 @@ func (c AntigravityCapture) Recognize(src Source, domain Domain) (string, error)
 	r := NewRecognition(src.Client, domain)
 	r.observe(StructuralEvidence{NativeRecord: c.ProofChange.Recognized, Complete: c.unknownRecord})
 	return r.Finish(src, c.pendingRecord, nil)
+}
+
+// Undecided reports a read without any native record whose unfinished tail
+// may still become one.
+func (c AntigravityCapture) Undecided() bool {
+	return c.pendingRecord && !c.ProofChange.Recognized
 }
 
 // HasRecord excludes blank lines and unfinished tails.

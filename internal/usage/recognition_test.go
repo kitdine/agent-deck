@@ -2,8 +2,10 @@ package usage
 
 import (
 	"encoding/json"
+	"fmt"
 	"github.com/kitdine/agent-deck/internal/ingest"
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
+	"github.com/kitdine/agent-deck/internal/platform"
 	"os"
 	"path/filepath"
 	"strings"
@@ -322,5 +324,248 @@ func TestRecognitionUsageUnknownThenPartial(t *testing.T) {
 				t.Fatal("completed record not counted exactly once", err)
 			}
 		})
+	}
+}
+
+// A rewrite is recognized from its own records, never from the format of the
+// generation it replaced.
+func TestRecognitionRewriteDropsPriorFormat(t *testing.T) {
+	for _, tc := range []struct{ name, path, body, format string }{
+		{"claude", ".claude/projects/p/x.jsonl", claudeUsageLine, ingest.FormatClaudeProjectJSONL},
+		{"codex", ".codex/sessions/x.jsonl", rolloutMeta(childThread) + rolloutUsage(childThread, 1, 10, "prior"), ingest.FormatCodexRollout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := identityService(t)
+			ctx := t.Context()
+			path := filepath.Join(s.Home, tc.path)
+			writeRolloutBytes(t, path, []byte(tc.body))
+			scanFacts(t, s)
+			format := func() string {
+				t.Helper()
+				c, err := loadUsageCheckpoint(ctx, s.Store.DB, path)
+				if err != nil || !c.found {
+					t.Fatal(c, err)
+				}
+				return c.formatID
+			}
+			counted := func() {
+				t.Helper()
+				if n := identityCount(t, s, "SELECT sum(input_tokens) FROM usage_events"); n != 10 {
+					t.Fatalf("counted input = %d, want 10", n)
+				}
+			}
+			if format() != tc.format {
+				t.Fatal("seed was not recognized")
+			}
+			unknown := func(body string) {
+				t.Helper()
+				writeRolloutBytes(t, path, []byte(body))
+				_, err := s.Scan(ctx)
+				issues := ingest.SourceIssues(err, s.Home)
+				if len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceFormatUnrecognized {
+					t.Fatalf("unknown rewrite was accepted: %v", err)
+				}
+				counted()
+			}
+			writeRolloutBytes(t, path, []byte("{}\n{"))
+			scanFacts(t, s)
+			counted()
+			unknown("{}\n{}\n")
+			// A blank rewrite is read to its end, with or without a final
+			// newline. What follows it is recognized on its own.
+			for _, blank := range []string{"\n   ", "\n \n"} {
+				writeRolloutBytes(t, path, []byte(tc.body))
+				scanFacts(t, s)
+				writeRolloutBytes(t, path, []byte(blank))
+				scanFacts(t, s)
+				if c, err := loadUsageCheckpoint(ctx, s.Store.DB, path); err != nil || c.cursor != int64(len(blank)) || c.formatID != "" {
+					t.Fatalf("blank rewrite: cursor %d of %d, format %q, %v", c.cursor, len(blank), c.formatID, err)
+				}
+				counted()
+				unknown(blank + "{}\n")
+				writeRolloutBytes(t, path, []byte(blank))
+				scanFacts(t, s)
+				writeRolloutBytes(t, path, []byte(blank+tc.body))
+				scanFacts(t, s)
+				if format() != tc.format {
+					t.Fatal("content after a blank rewrite was not recognized")
+				}
+				counted()
+			}
+			writeRolloutBytes(t, path, []byte(tc.body))
+			scanFacts(t, s)
+			if format() != tc.format {
+				t.Fatal("restored source was not recognized")
+			}
+			counted()
+			// The unchanged prefix of the same generation keeps its format.
+			appendSource(t, path, `{"type":"future"}`)
+			scanFacts(t, s)
+			if format() != tc.format {
+				t.Fatal("append lost the proved format")
+			}
+			counted()
+		})
+	}
+}
+
+func TestRecognitionAntigravityBlankPrefix(t *testing.T) {
+	unknown := func(t *testing.T, err error, home string) {
+		t.Helper()
+		if issues := ingest.SourceIssues(err, home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceFormatUnrecognized {
+			t.Fatalf("unknown transcript was accepted: %v", err)
+		}
+	}
+	whole := newUsageProofLog(t, "\n{}\n")
+	_, err := whole.s.Scan(t.Context())
+	unknown(t, err, whole.s.Home)
+
+	grown := newUsageProofLog(t, "\n")
+	grown.scan(t)
+	fixture.Log(t, grown.root, "cursor", platform.AntigravityPrimaryLog, "\n{}\n")
+	_, err = grown.s.Scan(t.Context())
+	unknown(t, err, grown.s.Home)
+}
+
+func TestRecognitionUsageNestedResponseItem(t *testing.T) {
+	const line = `{"type":"response_item","session_id":"s","payload":{"item":{"type":"message","role":"user","content":"hello"}}}` + "\n"
+	s := identityService(t)
+	path := filepath.Join(s.Home, ".codex/sessions/x.jsonl")
+	writeRolloutBytes(t, path, []byte(line))
+	if _, err := s.Scan(t.Context()); err != nil {
+		t.Fatal("first scan", err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, werr := f.WriteString(strings.Replace(line, "hello", "again", 1))
+	if err := f.Close(); err != nil || werr != nil {
+		t.Fatal(werr, err)
+	}
+	if _, err := s.Scan(t.Context()); err != nil {
+		t.Fatal("append", err)
+	}
+	if _, warnings, err := s.Rebuild(t.Context()); err != nil || len(warnings) != 0 {
+		t.Fatal("rebuild", warnings, err)
+	}
+}
+
+// Until a rewrite shows what it is, the tool calls and signals of the last
+// recognized generation stay beside its checkpoint.
+func TestRecognitionUndecidedRewriteKeepsToolsAndSignals(t *testing.T) {
+	claude := func(session, prompt string) string {
+		return claudeUser(session, "2026-08-27T00:00:00Z", prompt) + "\n" +
+			claudeAssistant(session, "m-"+session, "2026-08-27T00:00:05Z", claudeBash("t-"+session, "go test ./...")) + "\n"
+	}
+	codex := func(session, prompt string) string {
+		return `{"type":"session_meta","timestamp":"2026-08-27T00:00:00Z","payload":{"id":"` + session + `"}}` + "\n" +
+			`{"type":"turn_context","timestamp":"2026-08-27T00:00:00Z","payload":{"turn_id":"t-` + session + `","model":"gpt-5"}}` + "\n" +
+			`{"type":"response_item","timestamp":"2026-08-27T00:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"` + prompt + `"}]}}` + "\n" +
+			codexPatch("c-"+session, "2026-08-27T00:00:01Z", "/tmp/"+session+".go") + "\n"
+	}
+	for _, tc := range []struct {
+		name, path string
+		body       func(string, string) string
+	}{
+		{"claude", ".claude/projects/p/x.jsonl", claude},
+		{"codex", ".codex/sessions/x.jsonl", codex},
+		{"decompressed", ".codex/sessions/x.jsonl", codex},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := identityService(t)
+			ctx := t.Context()
+			path := filepath.Join(s.Home, tc.path)
+			rows := func() string {
+				t.Helper()
+				return fmt.Sprint(tableRows(t, s, "SELECT * FROM usage_tool_calls ORDER BY 1"), tableRows(t, s, "SELECT * FROM usage_work_signals ORDER BY 1,2,3"),
+					tableRows(t, s, "SELECT event_key,input_tokens FROM usage_events ORDER BY 1"))
+			}
+			prior, next := tc.body("prior", "fix the crash"), tc.body("next", "look at it")
+			if tc.name == "decompressed" {
+				writeRolloutBytes(t, path+".zst", rolloutEncoder(t).EncodeAll([]byte(prior), nil))
+				scanFacts(t, s)
+				if err := os.Remove(path + ".zst"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeRolloutBytes(t, path, []byte(prior))
+				scanFacts(t, s)
+			}
+			seed := rows()
+			if identityCount(t, s, "SELECT count(*) FROM usage_tool_calls") != 1 || identityCount(t, s, "SELECT count(*) FROM usage_work_signals") == 0 {
+				t.Fatal("seed", seed)
+			}
+			const lead = `{"type":"future"}` + "\n"
+			for _, tail := range []string{lead + `{"ty`, next[:20]} {
+				writeRolloutBytes(t, path, []byte(tail))
+				for _, step := range []string{"scan", "again", "rebuild", "after rebuild"} {
+					if step == "rebuild" {
+						if _, _, err := s.Rebuild(ctx); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						scanFacts(t, s)
+					}
+					if got := rows(); got != seed {
+						t.Fatalf("%s of %q left\n%s\nwant\n%s", step, tail, got, seed)
+					}
+				}
+			}
+			// An unknown generation is refused and keeps them as well.
+			writeRolloutBytes(t, path, []byte(lead+lead))
+			if _, err := s.Scan(ctx); len(ingest.SourceIssues(err, s.Home)) != 1 || rows() != seed {
+				t.Fatal("unknown generation", err, rows())
+			}
+			writeRolloutBytes(t, path, []byte(lead+next))
+			scanFacts(t, s)
+			for _, table := range []string{"usage_tool_calls", "usage_work_signals"} {
+				if identityCount(t, s, "SELECT count(*) FROM "+table+" WHERE session_id='prior'") != 0 ||
+					identityCount(t, s, "SELECT count(*) FROM "+table+" WHERE session_id='next'") == 0 {
+					t.Fatalf("%s was not replaced: %s", table, rows())
+				}
+			}
+		})
+	}
+}
+
+func TestRecognitionCompressedToBlankPlain(t *testing.T) {
+	s := codexTreeService(t)
+	path := treePath(s, "restore")
+	meta := treeMeta(t, treeParent, treeParent, nil)
+	event := treeUsage(t, treeParent, treeParent, "turn", "turn", "first", "gpt-5.4", treeTokens(900, 90, 9), nil)
+	writeRolloutBytes(t, path+".zst", rolloutEncoder(t).EncodeAll([]byte(meta+"\n"+event+"\n"), nil))
+	scan := func() usageCheckpoint {
+		t.Helper()
+		scanFacts(t, s)
+		if rows := treeInputs(treeLedger(t, s)); len(rows) != 1 || rows[0] != 900 {
+			t.Fatalf("counted inputs = %v", rows)
+		}
+		c, err := loadUsageCheckpoint(t.Context(), s.Store.DB, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	seed := scan()
+	if seed.formatID == "" || !ingest.CompressedIdentity(seed.identity) {
+		t.Fatal("expected recognized compressed checkpoint")
+	}
+	if err := os.Remove(path + ".zst"); err != nil {
+		t.Fatal(err)
+	}
+	blank := []byte("\n   ")
+	writeRolloutBytes(t, path, blank)
+	c := scan()
+	digest, err := ingest.ExtendPrefixFromSuffix(0, "", nil, blank)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.cursor != int64(len(blank)) || c.size != c.cursor || c.formatID != "" || c.hash != ingest.PackPrefix(hash(blank), digest, false) {
+		t.Fatalf("blank cursor %d of %d, format %q, proof %q", c.cursor, c.size, c.formatID, c.hash)
+	}
+	appendSource(t, path, meta)
+	if c := scan(); c.formatID != seed.formatID || c.cursor != int64(len(blank)+len(meta)+1) {
+		t.Fatalf("append cursor %d, format %q", c.cursor, c.formatID)
 	}
 }

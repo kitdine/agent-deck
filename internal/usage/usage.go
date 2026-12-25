@@ -1301,16 +1301,23 @@ type preparedSource struct {
 	forceRebuild    bool
 	r               map[string]int
 	// unchanged sources only commit coverage; nothing was read.
-	unchanged, checkpointOnly   bool
-	checkpoint                  usageCheckpoint
-	pendingReplay               ingest.UsageReplayCapture
-	localExecutionSource        bool
-	telemetrySettlement         *store.RolloutSettlement
-	publicationAt               time.Time
-	coverageInventoryID         string
-	legacyExecutionStarts       map[string]int64
-	legacyReplayOldKeys         map[[2]string][]string
+	unchanged, checkpointOnly bool
+	checkpoint                usageCheckpoint
+	pendingReplay             ingest.UsageReplayCapture
+	localExecutionSource      bool
+	telemetrySettlement       *store.RolloutSettlement
+	publicationAt             time.Time
+	coverageInventoryID       string
+	legacyExecutionStarts     map[string]int64
+	legacyReplayOldKeys       map[[2]string][]string
+	// provedPrefix is the end of the stored checkpoint's bytes that this read
+	// verified in full. A matching trailing anchor alone proves nothing.
+	provedPrefix                int64
+	codexLegacyTimes            map[string]string
+	unprovedLegacy              map[string]string
+	undecided                   bool
 	recognizedUsagePrefix       bool
+	emptyPlainGeneration        bool
 	formatID                    string
 	found, reset, sourceMutated bool
 	fullNativeReplay            bool
@@ -1443,6 +1450,18 @@ func (s *Service) checkpointCurrent(ctx context.Context, tx *sql.Tx, p *prepared
 		}
 	}
 	return current == p.checkpoint, nil
+}
+
+// Only a blank plain generation can cover bytes beyond the last newline.
+// There is no partial JSON token, and a later append still needs recognition.
+func (p *preparedSource) plainCursor(prior, offset int64, tail []byte, recognition ingest.Recognition) int64 {
+	blankTail := len(bytes.Trim(tail, " \t\r\n")) == 0
+	p.undecided = p.sourceMutated && p.formatID == "" && !blankTail
+	if p.formatID == "" && blankTail && !recognition.HasRecord() {
+		p.emptyPlainGeneration = prior == 0
+		return p.entry.Size
+	}
+	return offset
 }
 
 // prepareSource reads and reduces one source from its committed checkpoint. It
@@ -1618,6 +1637,12 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			return err
 		}
 		events, p.codexResponses = codex.reduce()
+		if found {
+			p.codexLegacyTimes = make(map[string]string, len(codex.legacy))
+			for _, old := range codex.legacy {
+				p.codexLegacyTimes[old.event.Key] = old.event.EventAt
+			}
+		}
 		p.legacyExecutionStarts = codex.legacyExecutionStarts
 		if pair := codex.tailPair; pair != nil {
 			var held bool
@@ -1702,7 +1727,15 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			return replayCodex()
 		}
 		p.codexTailPair = codex.tailPair
+		if found && !sourceMutated && (tryPrefix || cursor == capture.Cursor && ingest.MatchPrefix(oldHash, capture.Complete, false)) {
+			p.provedPrefix = fullyProvedPrefix(oldHash, cursor)
+		}
 		p.found, p.reset, p.sourceMutated = found, reset, sourceMutated
+		if !entry.source().Compressed() {
+			if end := p.plainCursor(prior, capture.Cursor, capture.Partial, recognition); end != capture.Cursor {
+				capture.Cursor, capture.Complete, capture.Incomplete = end, capture.Whole, false
+			}
+		}
 		p.state, p.priorStarted, p.events, p.tools = state, priorStarted, events, toolActivities
 		p.facts, p.cursor = facts, capture.Cursor
 		p.anchorHash = ingest.PackPrefix(capture.Complete.Anchor, capture.Complete.Digest, capture.Incomplete)
@@ -1755,6 +1788,9 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			return p, digestErr
 		}
 		appendOnly = ingest.MatchPrefix(oldHash, ingest.PrefixProof{Digest: observed}, false)
+	}
+	if appendOnly && checkFullPrefix {
+		p.provedPrefix = fullyProvedPrefix(oldHash, cursor)
 	}
 	sourceMutated := !appendOnly && found
 	reset := sourceMutated || reparse || (forceRebuild && found)
@@ -1855,14 +1891,8 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		}
 		p.codexTailPair = codex.tailPair
 	}
-	// A cursor is always the end of a complete record.  The unfinished suffix is
-	// deliberately re-read next time, so an interrupted write cannot be skipped.
-	// An all-whitespace generation has no partial JSON token. Its entire
-	// verified range can be covered. A later append still needs recognition.
-	if p.formatID == "" && checkpoint.formatID == "" && len(bytes.Trim(tail, " \t\r\n")) == 0 && !recognition.HasRecord() {
-		offset = entry.Size
-	}
-	cursor = offset
+	p.sourceMutated = sourceMutated
+	cursor = p.plainCursor(cursor, offset, tail, recognition)
 	anchorStart := max(int64(0), cursor-4096)
 	anchor := make([]byte, cursor-anchorStart)
 	if len(anchor) > 0 {
@@ -1886,7 +1916,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		// Reduce before the writer can split a first import into blocks.
 		events, p.claudeReplaySnapshots = finalClaudeReplayEvents(events)
 	}
-	p.found, p.reset, p.sourceMutated = found, reset, sourceMutated
+	p.found, p.reset = found, reset
 	p.state, p.priorStarted, p.events, p.tools = state, priorStarted, events, toolActivities
 	p.facts, p.cursor, p.anchorHash = facts, cursor, hash(anchor)
 	if client == "codex" {
@@ -2060,6 +2090,16 @@ func publishRequestFacts(ctx context.Context, tx *sql.Tx, path string, events []
 	return nil
 }
 
+// fullyProvedPrefix returns the end of a prefix whose every byte was compared
+// with the checkpoint. The caller has matched its digest, or its anchor when an
+// older checkpoint has no digest. The anchor covers a short prefix completely.
+func fullyProvedPrefix(checkpoint string, cursor int64) int64 {
+	if _, digest, _ := ingest.UnpackPrefix(checkpoint); digest == "" && cursor > 4096 {
+		return 0
+	}
+	return cursor
+}
+
 // publishPrepared writes one reduced source and its checkpoint in tx. The
 // caller has validated the captured range and owns the commit.
 func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSource) error {
@@ -2080,6 +2120,12 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		}
 		return store.CommitUsageSourceCoverage(ctx, tx, s.CoverageInventoryID, path, entry.Identity, entry.Client, entry.Size, coverage)
 	}
+	if p.undecided {
+		// Nothing in the rewritten source says what it is yet. Its facts,
+		// tool calls, signals and checkpoint stay those of the generation
+		// last recognized, so the next read compares against it again.
+		return store.CommitUsageSourceCoverage(ctx, tx, s.CoverageInventoryID, path, entry.Identity, entry.Client, entry.Size, coverage)
+	}
 	affected, err := affectedSessions(ctx, tx, path)
 	if err != nil {
 		return err
@@ -2095,6 +2141,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 			return err
 		}
 		if client == "codex" {
+			if prior, err = p.renameRederivedLegacy(ctx, tx, prior, affected); err != nil {
+				return err
+			}
 			legacyKeys = make(map[string]bool, len(prior))
 			for _, fact := range prior {
 				legacyKeys[fact.key] = true
@@ -2146,6 +2195,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		if !legacyKeys[event.Key] && booked[event.Key] == replayUnbooked {
 			pos := replayPosition(event, "codex_legacy")
 			old := slices.Concat(missingLegacy[[2]string{event.SessionID, event.EventID}], rewriteOverlap[pos], cumulativeGap[pos])
+			if key := p.unprovedLegacy[event.Key]; key != "" && event.SourcePath == path && !slices.Contains(old, key) {
+				old = append(old, key)
+			}
 			if len(old) > 0 {
 				if err := putReplayPending(ctx, tx, pendingReplayFact(p, event, "codex_legacy", old)); err != nil {
 					return err
@@ -2231,7 +2283,8 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	var formatID string
 	if p.formatID != "" {
 		formatID = p.formatID
-	} else if p.recognizedUsagePrefix || len(p.events) != 0 || len(p.codexResponses) != 0 {
+	} else if !p.emptyPlainGeneration && (p.recognizedUsagePrefix || len(p.events) != 0 || len(p.codexResponses) != 0) {
+		// Retained responses cannot establish the format of a blank rewrite.
 		if format, ok := ingest.DefaultRegistry().DefaultFormat(sourceid.Client(client)); ok {
 			formatID = format.ID
 		}
@@ -2247,10 +2300,13 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	  imported=usage_source_files.imported+excluded.imported,replaced=usage_source_files.replaced+excluded.replaced,
 	  malformed=usage_source_files.malformed+excluded.malformed,unsupported=usage_source_files.unsupported+excluded.unsupported,
 	  modified_at=excluded.modified_at,changed_at=excluded.changed_at,
-	  format_id=COALESCE(NULLIF(excluded.format_id,''),usage_source_files.format_id)`,
+	  format_id=CASE WHEN ? THEN excluded.format_id ELSE COALESCE(NULLIF(excluded.format_id,''),usage_source_files.format_id) END`,
 		path, entry.Identity, entry.Size, cursor, p.anchorHash, state.session, storedTurn, state.model, startedAt,
 		currentUsageRevision(client), string(cumulativeBytes), r["imported"], r["replaced"], r["malformed"], r["unsupported"],
-		entry.ModifiedAt, entry.ChangedAt, p.thread, proof, formatID)
+		entry.ModifiedAt, entry.ChangedAt, p.thread, proof, formatID,
+		// A whole read decides the format from its own records. Only an append
+		// to a proved prefix keeps what that prefix established.
+		p.fullUsageReplay())
 	if err != nil {
 		return err
 	}

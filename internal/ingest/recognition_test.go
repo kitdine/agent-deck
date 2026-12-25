@@ -8,6 +8,7 @@ import (
 func TestRecognitionStructures(t *testing.T) {
 	for _, tc := range []struct{ id, valid, invalid string }{
 		{FormatCodexRollout, `{"type":"response_item","payload":{"type":"message"}}`, `{"type":"event_msg","payload":{"type":"unrelated"}}`},
+		{FormatCodexRollout, `{"type":"response_item","session_id":"s","payload":{"item":{"type":"message"}}}`, `{"type":"response_item","session_id":"s","payload":{"item":{"type":"unrelated"}}}`},
 		{FormatCodexRollout, `{"type":"session_meta","payload":{"id":"x"}}`, `{"type":"session_meta","payload":{"id":5}}`},
 		{FormatCodexRollout, `{"type":"session_meta","payload":{"session_id":"x"}}`, `{"type":"event_msg","payload":"old"}`},
 		{FormatClaudeProjectJSONL, `{"type":"assistant","message":{"usage":{"input_tokens":1}}}`, `{"type":"assistant","message":{"usage":"old"}}`},
@@ -116,6 +117,9 @@ func TestRecognitionPreRepairCacheExpires(t *testing.T) {
 			old := DefaultRegistry().Formats()
 			for i := range old {
 				old[i].RecognizerVersion = 1
+				if old[i].ID == FormatCodexRollout {
+					old[i].RecognizerVersion = 2
+				}
 			}
 			key := failureGeneration(src) + "\x00" + MustRegistry(old...).recognitionKey(client, domain)
 			cache := NewFailureCache(map[string]FailedGeneration{src.Path: {Generation: key, Issue: SourceIssue{Reason: ReasonSourceFormatUnrecognized}, Domain: domain}})

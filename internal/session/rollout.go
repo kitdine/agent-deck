@@ -102,6 +102,10 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
+	undecided := undecidedGeneration(update.appendOnly, formatID, capture.Partial)
+	if undecided {
+		meta = Metadata{}
+	}
 	multi := len(update.results) > 1
 	if update.appendOnly {
 		multi = parserContextMulti(state.parserContext)
@@ -133,5 +137,8 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 		prefixHash: ingest.PackSessionPrefix(ingest.PackPrefix(head, capture.Complete.Digest, capture.Incomplete),
 			src.identity, state.prefixHash, state.identity, update.appendOnly),
 		tailHash: tail, partial: partial, parserContext: string(encoded)}
+	if undecided {
+		update.withhold()
+	}
 	return update, true, nil
 }

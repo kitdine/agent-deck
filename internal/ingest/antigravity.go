@@ -1115,8 +1115,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// Bound individual native records before decoding; the unresolved suffix
 	// is read again on the next observation without storing raw fragments.
 	reader := bufio.NewReaderSize(readset.Body(ctx, measuredAntigravity(io.NewSectionReader(f, cursor, src.Size-cursor), metrics), src.Path, cursor, false, metrics != nil, ""), 64<<10)
-	recognized := appendOnly
-	var unknownRecord, pendingRecord bool
+	var recognized, unknownRecord, pendingRecord bool
 	torn := 0
 	// Steps are numbered in order. When the lines torn between two numbered
 	// records are exactly the steps missing between them, each torn line held
@@ -1240,6 +1239,13 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			break
 		}
 	}
+	if appendOnly && !recognized {
+		// A matching digest proves only which bytes were read before. They can
+		// be blank, so look for the record that recognized them.
+		if recognized, err = antigravityRecognizedBefore(readset.At(f, readset.Domain(ctx), src.Path, "recognized_prefix"), start); err != nil {
+			return AntigravityCapture{}, err
+		}
+	}
 	// A full read with torn lines and no recognized record is not a transcript.
 	if (fallback || torn > 0) && !recognized {
 		return AntigravityCapture{}, errAntigravityTranscript
@@ -1323,6 +1329,23 @@ func antigravityPrefixTail(f io.ReaderAt, offset int64) (last int64, torn []int6
 		at += int64(len(line))
 		if err != nil {
 			return last, torn
+		}
+	}
+}
+
+// antigravityRecognizedBefore stops at the first native record before offset.
+func antigravityRecognizedBefore(f io.ReaderAt, offset int64) (bool, error) {
+	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, offset), 64<<10)
+	for {
+		line, err := readAntigravityLine(reader)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
+		}
+		if len(line) > 0 && line[len(line)-1] == '\n' && antigravityRecord(line, 0).Kind != "" {
+			return true, nil
+		}
+		if err != nil {
+			return false, nil
 		}
 	}
 }

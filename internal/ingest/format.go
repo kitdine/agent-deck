@@ -281,7 +281,7 @@ func builtinFormats() []Format {
 	return []Format{
 		{
 			ID: FormatCodexRollout, Client: sourceid.Codex, Kind: sourceid.Transcript,
-			Recognize: recognizeCodex, RecognizerVersion: 2,
+			Recognize: recognizeCodex, RecognizerVersion: 3,
 			Domains: []Domain{DomainUsage, DomainSession}, UsageFamily: codexUsageFamily,
 			Revisions: map[Domain]Revision{
 				DomainUsage:   {Current: 16, CompatibleSince: 16},

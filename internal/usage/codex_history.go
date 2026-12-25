@@ -454,6 +454,9 @@ func (alias codexLedgerAlias) finishDualWrite(ctx context.Context, tx *sql.Tx, a
 	  WHERE client='codex' AND kind='detached' AND evidence_key=?`, alias.old.key); err != nil {
 		return err
 	}
+	if _, err := moveRenamedKeys(ctx, tx, alias.old.key, alias.next); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM usage_events WHERE event_key=?", alias.old.key); err != nil {
 		return err
 	}
