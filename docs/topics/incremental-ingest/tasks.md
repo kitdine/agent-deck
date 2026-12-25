@@ -29,7 +29,7 @@ updated: 2026-12-24
 | 4. `session-plan` | [x] | [x] |
 | 5. `change-set` | [x] | [x] |
 | 6. `usage-coverage` | [x] | [x] |
-| 6a. `logical-record-pages` | [ ] | [ ] |
+| 6a. `logical-record-pages` | [x] | [x] |
 | 6b. `logical-current-projection` | [ ] | [ ] |
 | 7. `session-coverage` | [x] | [x] |
 | 8. `serving-batches` | [ ] | [ ] |
