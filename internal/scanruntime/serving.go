@@ -80,7 +80,15 @@ func finishAcceptedInventory(ctx context.Context, db *store.Store, id string, na
 // inventory finishes partial: coverage is not reported complete, and OTel
 // settlement, which the store defers for the same reason, cannot take this
 // inventory as proof that a conversation has no JSONL. The next round retries.
-func finishUsageInventory(ctx context.Context, core *store.Store, service *usage.Service, id string, nativePartial bool) error {
+func finishUsageInventory(ctx context.Context, core *store.Store, service *usage.Service, id string, nativePartial bool, inventories ...usage.Inventory) error {
+	for _, inv := range inventories {
+		ready, err := service.CheckClaudeHistory(ctx, inv)
+		if err != nil {
+			return err
+		}
+		nativePartial = nativePartial || !ready
+	}
+	nativePartial = nativePartial || len(service.HeldSources()) > 0
 	if _, err := service.PrepareSourceIdentities(ctx); err != nil {
 		_ = core.FinishInventory(ctx, id, "partial")
 		return err
@@ -291,20 +299,17 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	service := usage.New(core, r.home)
 	service.Failures, service.ProofRound = r.usageFailures, r.proofs
 	service.PreparedSources = sources
-	fullInventory, err := service.Inventory(ctx)
+	plan, err := service.PlanSources(ctx)
 	if err != nil {
 		fail(withStage("usage_inventory", err))
 		return
 	}
-	entries := map[string]usage.InventoryEntry{}
-	for _, entry := range fullInventory.Entries {
-		entries[entry.Path] = entry
-	}
+	fullInventory := plan.Inventory
 	now := time.Now()
 	if r.cacheNow != nil {
 		now = r.cacheNow()
 	}
-	batches := servingSourceBatches(sources, now)
+	batches := orderClaudePrerequisites(plan, servingSourceBatches(sources, now))
 	metadataOnly := false
 	if len(fullInventory.Added)+len(fullInventory.Appended)+len(fullInventory.Mutated)+len(fullInventory.Removed) == 0 {
 		unchanged, checkErr := session.PreparedSourcesUnchanged(ctx, sessions.DB, r.home, sources)
@@ -328,6 +333,11 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		return
 	}
 	if len(cleanup.retry) != 0 {
+		return
+	}
+	plan.Inventory = fullInventory
+	if err := service.RegisterClaudeHistory(ctx, fullInventory); err != nil {
+		fail(withStage("register_claude_history", err))
 		return
 	}
 	changes := map[string]int{"files": len(sources)}
@@ -368,7 +378,11 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		batchService.Progress = usageRoundProgress{round: r, serving: &usageProgress}
 		// Planning discovers differences using the full accepted set. Only this
 		// batch's plans must be sealed before its shared reader can start.
-		batchPlan, planErr := batchService.PlanForCoordinator(ctx, coordinator, fullInventory.Removed...)
+		batchPaths := make([]string, 0, len(batch))
+		for _, source := range ingest.DefaultRegistry().SourcesFor(ingest.DomainUsage, batch) {
+			batchPaths = append(batchPaths, source.Path)
+		}
+		batchPlan, planErr := plan.PlanForCoordinator(ctx, coordinator, batchPaths, index == 0)
 		err = withStage(batchStage("plan_usage"), planErr)
 		var sessionCurrent bool
 		if err == nil {
@@ -378,15 +392,6 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		if err != nil {
 			coordinator.Close()
 			break
-		}
-		inventory := fullInventory
-		inventory.Entries = make([]usage.InventoryEntry, 0, len(batch))
-		for _, source := range batch {
-			inventory.Entries = append(inventory.Entries, entries[source.Path])
-		}
-		if index != 0 {
-			inventory.PendingMissing = inventory.PendingMissing || len(inventory.Removed) != 0
-			inventory.Removed = nil
 		}
 		coordinator.Start(ctx)
 		catchup := r.planNativeCatchup(batch, batchPlan, sessionCurrent)
@@ -399,7 +404,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			defer wait.Done()
 			defer coordinator.ConsumerDone(ingest.ConsumerUsage)
 			defer perftrace.Span(perftrace.ScanUsage)()
-			batchChanges, usageErr = catchup.scanUsage(ctx, batchService, inventory)
+			batchChanges, usageErr = catchup.scanUsage(ctx, batchService, batchPlan)
 		}()
 		go func() {
 			defer wait.Done()
@@ -414,6 +419,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			catchup.sessionFinished()
 		}()
 		wait.Wait()
+		service.MergeHeldSources(batchService)
 		coordinator.Close()
 		if ingest.IsSourceReadError(usageErr) {
 			usageIssues = errors.Join(usageIssues, usageErr)
@@ -446,9 +452,18 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		scan.Sources += batchScan.Sources
 		scan.Documents += batchScan.Documents
 		scan.Skipped += batchScan.Skipped
-		metadataOnly = metadataOnly && usageIssues == nil && sessionIssues == nil
+		metadataOnly = metadataOnly && usageIssues == nil && sessionIssues == nil && len(service.HeldSources()) == 0
+		ready, checkErr := service.CheckClaudeHistory(ctx, fullInventory)
+		if checkErr != nil {
+			err = withStage(batchStage("claude_history"), checkErr)
+			break
+		}
+		if !ready {
+			metadataOnly = false
+			continue
+		}
 		if metadataOnly {
-			if err = withStage(batchStage("finish_usage_inventory"), finishUsageInventory(ctx, core, service, r.inventoryID, false)); err == nil {
+			if err = withStage(batchStage("finish_usage_inventory"), finishUsageInventory(ctx, core, service, r.inventoryID, false, fullInventory)); err == nil {
 				err = withStage(batchStage("finish_session_inventory"), finishAcceptedInventory(ctx, sessions, r.inventoryID, false))
 			}
 			if err != nil {
@@ -468,8 +483,9 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	// commit from other connections and needs no reservation from the plan.
 	rereads.Close()
 	if r.metrics != nil {
-		finishIngest(r.metrics.Counts()...)
+		finishIngest(append(r.metrics.Counts(), perftrace.Count{Key: "claude_dependency_body_bytes", Value: fullInventory.ClaudeDependencyBodyBytes()})...)
 	}
+	usageHeld := len(service.HeldSources()) > 0
 	if err == nil {
 		finishFinalize := perftrace.Span(perftrace.ScanUsage)
 		err = withStage("finalize_usage", service.FinalizeInventory(ctx, fullInventory, usageIssues))
@@ -513,7 +529,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 				sessions.FinishInventory(ctx, r.inventoryID, "partial"),
 			))
 		} else {
-			err = withStage("finish_usage_inventory", finishUsageInventory(ctx, core, service, r.inventoryID, false))
+			err = withStage("finish_usage_inventory", finishUsageInventory(ctx, core, service, r.inventoryID, usageHeld, fullInventory))
 			if err == nil {
 				err = withStage("finish_session_inventory", finishAcceptedInventory(ctx, sessions, r.inventoryID, false))
 			}

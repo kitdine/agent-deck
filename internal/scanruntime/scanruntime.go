@@ -1350,7 +1350,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				r.failUsage(withStage("mark_usage_failures", err), duration)
 				return
 			}
-			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial); err != nil {
+			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial, usageInventory); err != nil {
 				r.failUsage(withStage("finish_usage_inventory", err), duration)
 				return
 			}
@@ -1449,7 +1449,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	wait.Wait()
 	if r.metrics != nil {
 		coordinator.Close()
-		finishIngest(r.metrics.Counts()...)
+		finishIngest(append(r.metrics.Counts(), perftrace.Count{Key: "claude_dependency_body_bytes", Value: usageInventory.ClaudeDependencyBodyBytes()})...)
 	}
 }
 

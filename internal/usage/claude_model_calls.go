@@ -340,6 +340,9 @@ func (s *Service) prepareClaudeModelCalls(ctx context.Context, p *preparedSource
 	reason := readset.Why(p.found, outdated, p.forceRebuild, false, 0)
 	body := s.Metrics.MeasureRead(io.NewSectionReader(p.file, 0, entry.Size), ingest.ReadPlain)
 	data, err := io.ReadAll(readset.Body(readset.With(ctx, "usage", entry.Path, reason), body, entry.Path, 0, false, false, ""))
+	if entry.isClaudeCompanion() && p.found && p.forceRebuild && !entry.commandRebuild {
+		entry.claudeHistory.bodyBytes.Add(int64(len(data)))
+	}
 	if err != nil {
 		return err
 	}
@@ -399,7 +402,7 @@ func (s *Service) prepareClaudeModelCalls(ctx context.Context, p *preparedSource
 	}
 	counts.diagnose(p.r, earlier)
 	p.claudeCaptured = p.events
-	p.state = parseState{codexCumulative: map[string]map[string]int64{}, session: filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(entry.Path))))}
+	p.state = parseState{codexCumulative: map[string]map[string]int64{}, session: claudeCompanionSession(entry.Path)}
 	p.thread = sql.NullString{Valid: true}
 	return nil
 }

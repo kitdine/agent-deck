@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -273,13 +274,23 @@ func TestFormatRegistryRaisingOneFormatInOneDomainChangesNothingElse(t *testing.
 			for _, format := range after.Formats() {
 				original, _ := before.Format(format.ID)
 				for domain, revision := range format.Revisions {
-					if (format.ID != change.id || domain != change.domain) && !reflect.DeepEqual(revision, original.Revisions[domain]) {
+					if (format.ID != change.id || domain != change.domain) && !sameRegistryRevision(revision, original.Revisions[domain]) {
 						t.Fatalf("%s %s revision changed to %+v", format.ID, domain, revision)
 					}
 				}
 			}
 		})
 	}
+}
+
+// Function values cannot be compared with DeepEqual. Registration copies
+// steps verbatim, so compare the registered selectors as well as the data.
+func sameRegistryRevision(a, b Revision) bool {
+	return a.Current == b.Current && a.CompatibleSince == b.CompatibleSince &&
+		slices.EqualFunc(a.Steps, b.Steps, func(x, y ReplayStep) bool {
+			return x.FromMin == y.FromMin && x.FromMax == y.FromMax && x.Class == y.Class &&
+				reflect.ValueOf(x.Select).Pointer() == reflect.ValueOf(y.Select).Pointer()
+		})
 }
 
 func legacySourceClient(home, path string) string {

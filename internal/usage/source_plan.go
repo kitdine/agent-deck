@@ -28,6 +28,9 @@ type sourceDecision struct {
 	change                   sourceChange
 	body, standalone, replay bool
 	appendCursor             int64
+	content                  ingest.ContentProof
+	row                      ingest.SourceRow
+	listed                   bool
 	anchor                   string
 }
 
@@ -107,7 +110,7 @@ func (p *SourcePlan) NeedsBody(path string) bool { return p.sources[path].body }
 func (p *SourcePlan) Batch(paths []string, first bool) (Inventory, error) {
 	full := p.Inventory
 	batch := Inventory{Fingerprint: full.Fingerprint, ParserVersionReread: full.ParserVersionReread,
-		PendingMissing: full.PendingMissing || !first && len(full.Removed) > 0, hidden: full.hidden, plannedBatch: true}
+		history: full.history, PendingMissing: full.PendingMissing || !first && len(full.Removed) > 0, hidden: full.hidden, plannedBatch: true}
 	if first {
 		batch.Removed = full.Removed
 	}
@@ -141,6 +144,9 @@ const (
 )
 
 func (s *Service) classifySources(ctx context.Context, inventory *Inventory, decisions map[string]sourceDecision, subset bool) error {
+	if decisions == nil {
+		decisions = make(map[string]sourceDecision)
+	}
 	entries, err := s.inventoryEntries(ctx)
 	if err != nil {
 		return err
@@ -154,6 +160,8 @@ func (s *Service) classifySources(ctx context.Context, inventory *Inventory, dec
 		  AND ((p.target_kind='source' AND p.target_key=usage_source_files.path)
 		    OR (p.target_kind='session' AND p.target_key=usage_source_files.session_id
 		      AND NOT EXISTS(SELECT 1 FROM json_each(p.completed_sources) WHERE value=usage_source_files.path))))
+		  , CASE WHEN COALESCE(client,'') IN ('','claude') THEN
+	      EXISTS(SELECT 1 FROM usage_claude_request_sources r WHERE r.path=usage_source_files.path) ELSE 0 END
 		FROM usage_source_files WHERE source_kind<>'db-session'`)
 	if err != nil {
 		return err
@@ -165,13 +173,14 @@ func (s *Service) classifySources(ctx context.Context, inventory *Inventory, dec
 		parserVersion                         int
 		client, kind, format, session, prefix string
 		replayClients                         []string
+		listed                                bool
 	}
 	stored := map[string]storedEntry{}
 	for rows.Next() {
 		var path string
 		var item storedEntry
 		var nativeTurn, replayClients string
-		if err = rows.Scan(&path, &item.identity, &item.size, &item.cursor, &item.modified, &item.changedAt, &item.parserVersion, &nativeTurn, &item.client, &item.kind, &item.format, &item.session, &item.prefix, &replayClients); err != nil {
+		if err = rows.Scan(&path, &item.identity, &item.size, &item.cursor, &item.modified, &item.changedAt, &item.parserVersion, &nativeTurn, &item.client, &item.kind, &item.format, &item.session, &item.prefix, &replayClients, &item.listed); err != nil {
 			return err
 		}
 		if replayClients != "[]" {
@@ -184,7 +193,7 @@ func (s *Service) classifySources(ctx context.Context, inventory *Inventory, dec
 		}
 		stored[path] = item
 	}
-	if err = rows.Err(); err != nil {
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
 	parserVersionRereads := 0
@@ -244,7 +253,7 @@ func (s *Service) classifySources(ctx context.Context, inventory *Inventory, dec
 			entry.trace = readset.Why(found, revision, recovery || entry.forceReplay, false, 0)
 		}
 		prior := usageCheckpoint{identity: previous.identity, changed: previous.changedAt}
-		d := sourceDecision{index: i, replay: recovery || entry.forceReplay,
+		d := sourceDecision{index: i, row: row, content: content, listed: previous.listed, replay: recovery || entry.forceReplay,
 			standalone: entry.readError != nil || entry.native != nil || entry.format == ingest.FormatClaudeModelCalls || standaloneRollout(*entry, prior) || ingest.CompressedIdentity(entry.Identity)}
 		switch {
 		case !found:
@@ -268,9 +277,7 @@ func (s *Service) classifySources(ctx context.Context, inventory *Inventory, dec
 			}
 		}
 		d.body = d.change != unchanged
-		if decisions != nil {
-			decisions[path] = d
-		}
+		decisions[path] = d
 	}
 	for path, previous := range stored {
 		inventory.PendingMissing = inventory.PendingMissing || previous.changedAt == -1
@@ -290,6 +297,9 @@ func (s *Service) classifySources(ctx context.Context, inventory *Inventory, dec
 		}
 	}
 	if !subset { // A batch only plans what the full inventory found.
+		if err := s.planClaudeHistory(ctx, inventory, decisions); err != nil {
+			return err
+		}
 		if err := s.markDueClaudeReplays(ctx, inventory, round); err != nil {
 			return err
 		}

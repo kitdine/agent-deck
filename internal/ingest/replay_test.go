@@ -324,3 +324,21 @@ func TestDomainManifestDigest(t *testing.T) {
 		t.Fatal("manifest digest merges field boundaries")
 	}
 }
+
+func TestClaudeCompatibleReplayNeedsAnExplicitDependencyRequest(t *testing.T) {
+	row := claudeRow("/archive.jsonl", "actual-session", 16)
+	inputs := ReplayInputs{Content: ContentUnchanged, Dependencies: DependencySet{
+		Client: sourceid.Claude, Domain: DomainUsage, Members: []sourceid.Key{row.Key}, Complete: true,
+	}}
+	if plan := ReplayFor(row, DomainUsage, inputs); !plan.SkipBody || plan.Class != ReplayNone {
+		t.Fatalf("an ordinary closure replayed a compatible source: %+v", plan)
+	}
+	inputs.SelectCompatible = true
+	if plan := ReplayFor(row, DomainUsage, inputs); plan.SkipBody || plan.Class != ReplayFull {
+		t.Fatalf("an explicit dependency left the legacy source unindexed: %+v", plan)
+	}
+	inputs.Dependencies.Members = nil
+	if plan := ReplayFor(row, DomainUsage, inputs); !plan.SkipBody || plan.Class != ReplayNone {
+		t.Fatalf("an unrelated source was selected: %+v", plan)
+	}
+}

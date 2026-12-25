@@ -547,15 +547,12 @@ func TestClaudeCompactHoldsAnUnnumberedOverlap(t *testing.T) {
 					return
 				}
 				// The end of the message brings its request.
+				const replacements = "SELECT replaced FROM usage_source_files WHERE path=?"
+				before := identityCount(t, s, replacements, record)
 				appendSource(t, transcript, claudeLine{"s", "m1", request, 5, 7}.String())
 				scanFacts(t, s)
-				if callFirst {
-					assertCounts(t, s, map[string]int{`SELECT count(*) FROM usage_events`: events, claudePendingTotal: 0})
-				} else {
-					// T5 owns the same-round dispatch of a now-decidable sidecar.
-					if changes := scanFacts(t, s); changes["replaced"] != 0 {
-						t.Fatalf("targeted decision counted a forced rebuild: %v", changes)
-					}
+				if after := identityCount(t, s, replacements, record); after != before {
+					t.Fatalf("targeted decision changed the companion's replacements from %d to %d", before, after)
 				}
 				assertCounts(t, s, map[string]int{`SELECT count(*) FROM usage_events`: events, claudePendingTotal: 0,
 					claudeUsageTotal: 20*(events-1) + 21 - 4})
@@ -683,7 +680,7 @@ func TestClaudeCompactRebuildCountsCheckpointedSourceOnce(t *testing.T) {
 
 // A held call asks for another round until it was decided, and a watch that
 // sees no changed file still makes that round.
-func TestClaudeCompactOpenDecisionKeepsTheWatchDue(t *testing.T) {
+func TestClaudeCompactUpgradeSettlesBeforeWatchFingerprint(t *testing.T) {
 	s := identityService(t)
 	record, transcript := claudeRecordPath(s, "s"), claudeProjectPath(s, "s.jsonl")
 	writeSource(t, transcript, claudeLine{"s", "m1", "", 5, 1}.String())
@@ -702,14 +699,14 @@ func TestClaudeCompactOpenDecisionKeepsTheWatchDue(t *testing.T) {
 		t.Fatal("an open overlap keeps the watch busy")
 	}
 	appendSource(t, transcript, claudeLine{"s", "m1", "r2", 5, 2}.String())
-	scanFacts(t, s)
-	if settled() {
-		t.Fatal("the call that can be decided now is forgotten")
-	}
 	reads := countBodyReads(s)
 	scanFacts(t, s)
-	if paths := reads.take(); countPath(paths, record) != 1 || countPath(paths, transcript) != 0 || !settled() {
+	if paths := reads.take(); countPath(paths, record) != 1 || countPath(paths, transcript) != 1 || !settled() {
 		t.Fatalf("the deciding round read %v", paths)
+	}
+	scanFacts(t, s)
+	if paths := reads.take(); len(paths) != 0 {
+		t.Fatalf("the settled successor round read %v", paths)
 	}
 	assertCounts(t, s, map[string]int{`SELECT count(*) FROM usage_events`: 2, claudePendingTotal: 0})
 	assertClaudeStable(t, s)
@@ -1180,9 +1177,12 @@ func TestClaudeCompactWaitsForMissingProof(t *testing.T) {
 			if err != nil && !ingest.IsSourceReadError(err) {
 				t.Fatal(err)
 			}
-			assertCounts(t, s, map[string]int{claudeUsageTotal: 20, claudePendingTotal: 1})
-			if n := identityCount(t, s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending' AND source_evidence=?`, claudeUnread+old); n != 1 {
-				t.Fatal("an unreadable historical message was ruled out by its cache split")
+			assertCounts(t, s, map[string]int{claudeUsageTotal: 20, claudePendingTotal: 0})
+			if n := identityCount(t, s, `SELECT count(*) FROM usage_replay_pending WHERE target_kind='source' AND target_key=?`, record); n != 1 {
+				t.Fatal("the companion lost its replay obligation")
+			}
+			if n := identityCount(t, s, `SELECT count(*) FROM usage_source_files WHERE path=?`, record); n != 0 {
+				t.Fatal("the companion consumed its checkpoint before the old evidence was readable")
 			}
 			if err := os.Chmod(old, 0o600); err != nil {
 				t.Fatal(err)

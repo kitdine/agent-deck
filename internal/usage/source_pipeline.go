@@ -107,6 +107,9 @@ func (s *Service) admitSource(ctx context.Context, tx *sql.Tx, p *preparedSource
 
 // admitUnchanged asks for a source whose facts are already counted.
 func (s *Service) admitUnchanged(ctx context.Context, tx *sql.Tx, entry InventoryEntry) (held bool, err error) {
+	if held, err := s.holdClaudeCompanion(ctx, tx, entry); err != nil || held {
+		return held, err
+	}
 	if s.Admission == nil {
 		return false, nil
 	}
@@ -146,6 +149,8 @@ type usagePublication struct {
 	stats           map[string]int
 	unchanged       bool
 	held, unbound   bool
+	claudeSessions  map[string]bool
+	claudeFromStart bool
 }
 
 func (w *usageWriter) begin() error { return w.start(nil) }
@@ -269,7 +274,10 @@ func (w *usageWriter) end(rows int, cause error) {
 		}
 		if cause != nil {
 			w.failedPublication(result.entry, cause)
-		} else if w.applied != nil {
+			continue
+		}
+		result.entry.claudeHistory.observe(result.entry, result.claudeSessions, result.claudeFromStart)
+		if w.applied != nil {
 			w.applied(result)
 		}
 	}
@@ -470,9 +478,20 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 		return false, err
 	}
 	result := usagePublication{entry: p.entry, stats: p.r, unchanged: p.unchanged, held: p.held, unbound: p.unbound}
+	if !p.unchanged && !p.held && !p.unbound && p.cursor == p.entry.Size {
+		result.claudeSessions, result.claudeFromStart = p.claudeSessions, p.claudeFromStart
+	}
 	if p.entry.native != nil {
 		result.captureConflict = p.captureConflict
 		result.validate = p.validateCaptured
+	} else if p.entry.isClaudeCompanion() && !p.held {
+		entry := p.entry
+		result.validate = func() error {
+			if err := entry.claudeHistory.validate(entry.Path); err != nil {
+				return ingest.SourceFailure(entry.source(), err)
+			}
+			return nil
+		}
 	} else if len(p.codexPeers) > 0 {
 		source, peers := p.entry.source(), p.codexPeers
 		result.validate = func() error {
@@ -494,7 +513,7 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 // database it writes. It may carry only what has no part in proofs.
 func (w *usageWriter) unverified() bool { return unverifiedBatch(w.guard) }
 
-func (w *usageWriter) publish(p *preparedSource) error {
+func (w *usageWriter) publish(p *preparedSource) (err error) {
 	if p.unchanged {
 		var err error
 		if p.held, err = w.s.admitUnchanged(w.ctx, w.tx, p.entry); err != nil || p.held {
@@ -503,6 +522,12 @@ func (w *usageWriter) publish(p *preparedSource) error {
 		return w.s.commitUnchangedCoverageTx(w.ctx, w.tx, p.entry)
 	}
 	if err := p.validate(); err != nil {
+		return err
+	}
+	if p.held, err = w.s.holdClaudeCompanion(w.ctx, w.tx, p.entry); err != nil || p.held {
+		if p.held {
+			p.r = newSourceStats()
+		}
 		return err
 	}
 	if err := w.publishPrefix(p); err != nil {
