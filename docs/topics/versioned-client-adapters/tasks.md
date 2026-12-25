@@ -33,7 +33,7 @@ created: 2026-12-19
 | 8. `health-unrecognized-copy` | [x] | [x] |
 | 9. `adapter-conformance` | [x] | [x] |
 | 9a. `opencode-conformance` | [x] | [x] |
-| 10. `corpus-reconciliation` | [ ] | [ ] |
+| 10. `corpus-reconciliation` | [x] | [x] |
 | 11. `contract-reconciliation` | [ ] | [ ] |
 
 ## 顺序与并行
