@@ -229,7 +229,8 @@ func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 	}
 	if version >= ClaudeRequestIndexSchemaVersion {
 		var ready bool
-		if err := db.QueryRowContext(ctx, `SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('usage_claude_requests','usage_claude_request_sources')`).Scan(&ready); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('usage_claude_requests','usage_claude_request_sources'))
+		  AND EXISTS (SELECT 1 FROM pragma_table_xinfo('usage_claude_requests') WHERE name='corrections_json')`).Scan(&ready); err != nil {
 			return 0, err
 		}
 		if !ready {

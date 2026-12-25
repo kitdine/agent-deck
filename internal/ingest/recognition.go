@@ -124,6 +124,16 @@ func recognizeAntigravity(e StructuralEvidence) Verdict {
 	return e.otherwise()
 }
 
+// recognizeClaudeModelCalls accepts any record of a model call. Which calls
+// count is decided by the usage reader.
+func recognizeClaudeModelCalls(e StructuralEvidence) Verdict {
+	attachment, _ := e.Value["attachment"].(map[string]any)
+	if e.Value["type"] == "attachment" && attachment["type"] == "model_call" {
+		return Recognized
+	}
+	return e.otherwise()
+}
+
 func fileKind(client string) sourceid.Kind {
 	if client == Antigravity {
 		return sourceid.Conversation
@@ -131,16 +141,25 @@ func fileKind(client string) sourceid.Kind {
 	return sourceid.Transcript
 }
 
-func (r *Registry) recognitionKey(client string, domain Domain) string {
+// sourceKind is the kind of the formats src can hold.
+func (r *Registry) sourceKind(src Source) sourceid.Kind {
+	if format, ok := r.Format(src.Format); ok {
+		return format.Kind
+	}
+	return fileKind(src.Client)
+}
+
+func (r *Registry) recognitionKey(src Source, domain Domain) string {
+	client, kind := src.Client, r.sourceKind(src)
 	var parts []string
 	for _, f := range r.formats {
-		if string(f.Client) == client && f.Kind == fileKind(client) && f.Serves(domain) {
+		if string(f.Client) == client && f.Kind == kind && f.Serves(domain) {
 			rev := f.Revisions[domain]
 			parts = append(parts, fmt.Sprintf("%q:%d:%d:%d:%d", f.ID, f.RecognizerVersion, len(parts), rev.Current, rev.CompatibleSince))
 		}
 	}
 	sort.Strings(parts)
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q:%q:%q:%q", client, fileKind(client), domain, parts))))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q:%q:%q:%q", client, kind, domain, parts))))
 }
 
 // Recognition folds complete records as the decoder delivers them. A batch
@@ -148,6 +167,7 @@ func (r *Registry) recognitionKey(client string, domain Domain) string {
 // cost no further probes.
 type Recognition struct {
 	client   string
+	kind     sourceid.Kind
 	domain   Domain
 	registry *Registry
 	complete bool
@@ -155,7 +175,13 @@ type Recognition struct {
 }
 
 func NewRecognition(client string, domain Domain) Recognition {
-	return Recognition{client: client, domain: domain, registry: DefaultRegistry()}
+	return NewSourceRecognition(Source{Client: client}, domain)
+}
+
+// NewSourceRecognition probes only the formats of the kind discovery gave src.
+func NewSourceRecognition(src Source, domain Domain) Recognition {
+	registry := DefaultRegistry()
+	return Recognition{client: src.Client, kind: registry.sourceKind(src), domain: domain, registry: registry}
 }
 
 func (r *Recognition) Observe(v map[string]any) {
@@ -168,7 +194,7 @@ func (r *Recognition) observe(e StructuralEvidence) {
 		if f.ID == r.match {
 			break
 		}
-		if string(f.Client) == r.client && f.Kind == fileKind(r.client) && f.Serves(r.domain) && f.Recognize != nil && f.Recognize(e) == Recognized {
+		if string(f.Client) == r.client && f.Kind == r.kind && f.Serves(r.domain) && f.Recognize != nil && f.Recognize(e) == Recognized {
 			r.match = f.ID
 			break
 		}

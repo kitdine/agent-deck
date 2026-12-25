@@ -53,7 +53,7 @@ func TestClaudeModelCallPairingAndMalformed(t *testing.T) {
 	input := readClaudeModelCallFixture(t, "pairing")
 	// Exercise CRLF offsets and a last line without a newline.
 	input = bytes.ReplaceAll(bytes.TrimSuffix(input, []byte("\n")), []byte("\n"), []byte("\r\n"))
-	got, counts := parseClaudeModelCalls(input, claudeCallFixtureSession)
+	got, _, counts := parseClaudeModelCalls(input, claudeCallFixtureSession)
 	assertClaudeCallCounts(t, counts, claudeModelCallCounts{
 		Malformed: 4, NonModelCall: 2, Unprovable: 2, Candidate: 2,
 	}, 2, 2)
@@ -113,7 +113,7 @@ func TestClaudeModelCallEligibility(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, counts := parseClaudeModelCalls([]byte(tc.record), tc.directory)
+			got, _, counts := parseClaudeModelCalls([]byte(tc.record), tc.directory)
 			assertClaudeCallCounts(t, counts, tc.want, tc.ignored, tc.unsupported)
 			if len(got) != 0 {
 				t.Fatalf("got %d candidates, want 0", len(got))
@@ -157,7 +157,7 @@ func TestClaudeModelCallTokenValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record := claudeCallTestSend("fixture-sent", "fixture-model") + claudeCallTestReturn("fixture-sent", "req-test", tc.usage, claudeCallFixtureAt)
-			got, counts := parseClaudeModelCalls([]byte(record), claudeCallFixtureSession)
+			got, _, counts := parseClaudeModelCalls([]byte(record), claudeCallFixtureSession)
 			if tc.want == nil {
 				assertClaudeCallCounts(t, counts, claudeModelCallCounts{Unprovable: 1}, 0, 1)
 				if len(got) != 0 {
@@ -216,7 +216,7 @@ func TestClaudeModelCallDeduplication(t *testing.T) {
 			first := claudeCallTestReturn("first", "req", tc.firstUsage, claudeCallFixtureAt)
 			next := claudeCallTestReturn("second", "req", tc.nextUsage, tc.nextTime)
 			unrelated := claudeCallTestReturn("second", "unrelated", increased, claudeCallFixtureAt)
-			got, counts := parseClaudeModelCalls([]byte(sends+first+next+first+unrelated), claudeCallFixtureSession)
+			got, _, counts := parseClaudeModelCalls([]byte(sends+first+next+first+unrelated), claudeCallFixtureSession)
 			wantCounts, wantUnsupported := claudeModelCallCounts{Candidate: 2}, 0
 			if tc.ambiguous {
 				wantCounts, wantUnsupported = claudeModelCallCounts{Ambiguous: 1, Candidate: 1}, 1
@@ -248,7 +248,7 @@ func TestClaudeModelCallDeduplication(t *testing.T) {
 		send := claudeCallTestSend("fixture-split", "fixture-model")
 		first := claudeCallTestReturn("fixture-split", "req-split", splitAll1h, claudeCallFixtureAt)
 		next := claudeCallTestReturn("fixture-split", "req-split", splitAll5m, "2001-01-03T02:00:00Z")
-		got, counts := parseClaudeModelCalls([]byte(send+first+next), claudeCallFixtureSession)
+		got, _, counts := parseClaudeModelCalls([]byte(send+first+next), claudeCallFixtureSession)
 		assertClaudeCallCounts(t, counts, claudeModelCallCounts{Ambiguous: 1}, 0, 1)
 		if len(got) != 0 {
 			t.Fatalf("got %d candidates, want 0", len(got))
@@ -277,7 +277,7 @@ func TestClaudeModelCallSameParentReturns(t *testing.T) {
 		{"InvalidTimeAfterValid", invalid, claudeModelCallCounts{Unprovable: 1, Candidate: 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, counts := parseClaudeModelCalls([]byte(send+first+tc.later+unrelated), claudeCallFixtureSession)
+			got, _, counts := parseClaudeModelCalls([]byte(send+first+tc.later+unrelated), claudeCallFixtureSession)
 			assertClaudeCallCounts(t, counts, tc.wantCounts, 0, tc.wantCounts.Ambiguous+tc.wantCounts.Unprovable)
 			if len(got) != tc.wantCounts.Candidate {
 				t.Fatalf("got %d candidates, want %d", len(got), tc.wantCounts.Candidate)
@@ -298,7 +298,7 @@ func TestClaudeModelCallSameParentReturns(t *testing.T) {
 }
 
 func TestClaudeModelCallRequestFacts(t *testing.T) {
-	got, counts := parseClaudeModelCalls(readClaudeModelCallFixture(t, "facts"), claudeCallFixtureSession)
+	got, _, counts := parseClaudeModelCalls(readClaudeModelCallFixture(t, "facts"), claudeCallFixtureSession)
 	assertClaudeCallCounts(t, counts, claudeModelCallCounts{Candidate: 9}, 0, 0)
 	if len(got) != 9 {
 		t.Fatalf("got %d candidates, want 9", len(got))

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -341,8 +342,8 @@ func TestClaudeRequestIndexHoldsADisputedRepeat(t *testing.T) {
 		`SELECT count(*) FROM usage_events WHERE event_key='claude:s:m2'`: 0})
 }
 
-// No model call is counted yet, but its key and row must already stop the
-// message of the same request from being added beside it.
+// A counted model call and its message are never added. The message takes the
+// place of a call with the same counts, and any other call stays.
 func TestClaudeRequestIndexKeepsACountedModelCall(t *testing.T) {
 	callKey, ok := ingest.ClaudeCallKey("s", "r1")
 	if !ok {
@@ -358,14 +359,14 @@ func TestClaudeRequestIndexKeepsACountedModelCall(t *testing.T) {
 		"other counts":           {true, claudeLine{"s", "m1", "r1", 6, 1}, 20, 1},
 		"another request":        {true, claudeLine{"s", "m1", "r2", 5, 1}, 40, 0},
 		"another session":        {true, claudeLine{"t", "m1", "r1", 5, 1}, 40, 0},
-		"message with no number": {true, claudeLine{"s", "m1", "", 5, 1}, 40, 0},
+		"message with no number": {true, claudeLine{"s", "m1", "", 5, 1}, 20, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := identityService(t)
 			identityExec(t, s, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,source_path,source_offset)
 			  VALUES(?,'claude','s','r1','2026-12-20T12:00:30Z','claude-opus-5-5',10,5,3,2,'/calls',1)`, callKey)
 			if tc.indexed {
-				identityExec(t, s, `INSERT INTO usage_claude_requests VALUES('s',?,'compact',?)`, claudeRequestDigest("r1"), callKey)
+				identityExec(t, s, `INSERT INTO usage_claude_requests(session_id,request_digest,owner,event_key) VALUES('s',?,'compact',?)`, claudeRequestDigest("r1"), callKey)
 			}
 			writeSource(t, claudeProjectPath(s, "s.jsonl"), tc.line.String())
 			for range 2 {
@@ -373,8 +374,12 @@ func TestClaudeRequestIndexKeepsACountedModelCall(t *testing.T) {
 				assertCounts(t, s, map[string]int{claudeUsageTotal: tc.total, claudePendingTotal: tc.pending})
 				rebuildUsage(t, s)
 			}
-			if n := identityCount(t, s, `SELECT count(*) FROM usage_events WHERE event_key=?`, callKey); n != 1 {
-				t.Fatal("the counted call was replaced")
+			calls := 1
+			if strings.HasPrefix(name, "same counts") {
+				calls = 0
+			}
+			if n := identityCount(t, s, `SELECT count(*) FROM usage_events WHERE event_key=?`, callKey); n != calls {
+				t.Fatalf("the call is counted %d times, want %d", n, calls)
 			}
 		})
 	}
@@ -389,7 +394,7 @@ func TestClaudeRequestIndexColdConflictUsesTheOrdinaryPath(t *testing.T) {
 	}
 	callKey, _ := ingest.ClaudeCallKey("s", "r1")
 	row := func(session, request, owner, key string) string {
-		return fmt.Sprintf(`INSERT INTO usage_claude_requests VALUES('%s','%s','%s','%s')`, session, claudeRequestDigest(request), owner, key)
+		return fmt.Sprintf(`INSERT INTO usage_claude_requests(session_id,request_digest,owner,event_key) VALUES('%s','%s','%s','%s')`, session, claudeRequestDigest(request), owner, key)
 	}
 	storedCall := `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,source_path,source_offset) VALUES('` + callKey + `','claude','s','r1','2026-12-20T12:00:00Z','m','/calls',0)`
 	for name, tc := range map[string]struct {
@@ -1645,6 +1650,11 @@ func TestClaudeRequestIndexOldTranscriptIsReadOnce(t *testing.T) {
 		listed   bool
 		detached int
 	}{
+		// Its revision needs no replay, but its checkpoint is not one of a
+		// transcript and proves nothing about it.
+		"the format of model calls": {func(t *testing.T, s *Service, old string) {
+			identityExec(t, s, `UPDATE usage_source_files SET format_id=?,parser_version=1 WHERE path=?`, ingest.FormatClaudeModelCalls, old)
+		}, false, 0},
 		"no format": {func(t *testing.T, s *Service, old string) {
 			identityExec(t, s, `UPDATE usage_source_files SET format_id=''`)
 		}, true, 0},
@@ -1699,6 +1709,39 @@ func TestClaudeRequestIndexOldTranscriptIsReadOnce(t *testing.T) {
 					"n0": claudeRequestKnown, "n1": claudeRequestKnown, "n2": claudeRequestKnown})
 			}
 		})
+	}
+}
+
+// The bytes read only to check older messages are measured.
+func TestClaudeRequestIndexMeasuresTheCheckOfAnOldTranscript(t *testing.T) {
+	s := identityService(t)
+	old := claudeProjectPath(s, "old.jsonl")
+	lines := make([]string, 0, 40)
+	for i := range 40 {
+		lines = append(lines, claudeLine{"s", fmt.Sprint("m", i), fmt.Sprint("r", i), i + 1, i}.String())
+	}
+	writeSource(t, old, lines...)
+	scanFacts(t, s)
+	forgetClaudeRequests(t, s)
+	identityExec(t, s, `UPDATE usage_source_files SET parser_version=17`)
+	info, err := os.Stat(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Metrics = &ingest.Metrics{}
+	writeSource(t, claudeProjectPath(s, "new.jsonl"), claudeLine{"s", "n", "new", 5, 50}.String())
+	reads := countBodyReads(s)
+	scanFacts(t, s)
+	if n := countPath(reads.take(), old); n != 1 {
+		t.Fatalf("the old transcript was read %d times", n)
+	}
+	first := ingestCounts(s.Metrics)
+	if first["verification_read_bytes"] < info.Size() {
+		t.Fatalf("checking %d bytes was measured as %v", info.Size(), first)
+	}
+	scanFacts(t, s)
+	if again := ingestCounts(s.Metrics); !maps.Equal(again, first) {
+		t.Fatalf("an unchanged scan read %v after %v", again, first)
 	}
 }
 

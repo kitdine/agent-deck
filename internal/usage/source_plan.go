@@ -245,7 +245,7 @@ func (s *Service) classifySources(ctx context.Context, inventory *Inventory, dec
 		}
 		prior := usageCheckpoint{identity: previous.identity, changed: previous.changedAt}
 		d := sourceDecision{index: i, replay: recovery || entry.forceReplay,
-			standalone: entry.readError != nil || entry.native != nil || standaloneRollout(*entry, prior) || ingest.CompressedIdentity(entry.Identity)}
+			standalone: entry.readError != nil || entry.native != nil || entry.format == ingest.FormatClaudeModelCalls || standaloneRollout(*entry, prior) || ingest.CompressedIdentity(entry.Identity)}
 		switch {
 		case !found:
 			d.change = added

@@ -71,8 +71,8 @@ func registerClaudeRequest(ctx context.Context, tx ingestionExecutor, e Event) e
 // lookupClaudeRequestSQL finds another event that already counts a request,
 // through the index, under the key of a model call or by the alias of the
 // asking message, unless the asking event is itself stored.
-const lookupClaudeRequestSQL = `SELECT e.event_key,` + claudeVectorColumns + `
-FROM usage_events e
+const lookupClaudeRequestSQL = `SELECT e.event_key,` + claudeVectorColumns + `,f.facts_json
+FROM usage_events e LEFT JOIN usage_request_facts f ON f.event_key=e.event_key
 WHERE e.event_key IN ((SELECT event_key FROM usage_claude_requests WHERE session_id=?1 AND request_digest=?2),?3,
     (SELECT canonical_key FROM usage_correction_evidence WHERE client='claude' AND kind='alias' AND evidence_key=?4))
   AND e.client='claude' AND e.event_key<>?4 AND NOT EXISTS(SELECT 1 FROM usage_events WHERE event_key=?4)
@@ -111,8 +111,9 @@ func claudeRequestHolder(ctx context.Context, tx ingestionExecutor, e Event) (ke
 		callKey, _ = ingest.ClaudeCallKey(e.SessionID, e.RequestID)
 	}
 	var held store.UsageEvidenceVector
+	var facts RequestFacts
 	err = tx.QueryRowContext(ctx, lookupClaudeRequestSQL, e.SessionID, digest, callKey, e.Key).Scan(
-		append([]any{&key}, claudeVectorTargets(&held)...)...)
+		append(append([]any{&key}, claudeVectorTargets(&held)...), &facts)...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -124,18 +125,45 @@ func claudeRequestHolder(ctx context.Context, tx ingestionExecutor, e Event) (ke
 		return "", false, err
 	}
 	next.Session = ""
-	held.EventAt, _, _ = strings.Cut(held.EventAt, "T")
+	held.EventAt = usageDay(held.EventAt)
+	if isClaudeCall(key) != isClaudeCall(e.Key) {
+		// The two records have their own times. The one that stays decides the day.
+		next.EventAt = held.EventAt
+		if claudeCacheSplit(e.Facts) != claudeCacheSplit(&facts) {
+			return key, false, nil
+		}
+	}
 	return key, held == next, nil
+}
+
+const (
+	claudeCacheSplit5m = 1 << iota
+	claudeCacheSplit1h
+	claudeCacheSplitBoth = claudeCacheSplit5m | claudeCacheSplit1h
+)
+
+// claudeCacheSplit distinguishes explicit zero from an unreported split.
+func claudeCacheSplit(f *RequestFacts) (fields uint8) {
+	if f != nil {
+		if f.CacheWrite5m != nil {
+			fields |= claudeCacheSplit5m
+		}
+		if f.CacheWrite1h != nil {
+			fields |= claudeCacheSplit1h
+		}
+	}
+	return fields
 }
 
 const aliasClaudeRequestSQL = `INSERT INTO usage_correction_evidence(
   client,kind,evidence_key,thread_id,range_start,range_end,source_path,canonical_key,record_family)
-VALUES('claude','alias',?,?,?,?,?,?,'claude-message') ON CONFLICT(client,kind,evidence_key) DO NOTHING`
+VALUES('claude','alias',?,?,?,?,?,?,?) ON CONFLICT(client,kind,evidence_key) DO NOTHING`
 
-// aliasClaudeRequest keeps the association of a message that is not counted
+// aliasClaudeRequest keeps the association of an event that is not counted
 // with the event that counts its request.
 func aliasClaudeRequest(ctx context.Context, tx ingestionExecutor, e Event, holder string) error {
-	_, err := tx.ExecContext(ctx, aliasClaudeRequestSQL, e.Key, e.SessionID, e.SourceOffset, e.SourceOffset+1, e.SourcePath, holder)
+	family := ingest.DefaultRegistry().UsageFamily(ingest.FactIdentity{Client: sourceid.Claude, EventKey: e.Key}).Name
+	_, err := tx.ExecContext(ctx, aliasClaudeRequestSQL, e.Key, e.SessionID, e.SourceOffset, e.SourceOffset+1, e.SourcePath, holder, family)
 	return err
 }
 
@@ -148,9 +176,13 @@ func claudeRequestsOverlap(ctx context.Context, tx *sql.Tx, events []Event) (boo
 	var requests [][4]string
 	var keys []string
 	unnumbered := make(map[string]bool)
+	var calls []Event
 	for _, e := range events {
 		if e.Client != "claude" {
 			continue
+		}
+		if isClaudeCall(e.Key) {
+			calls = append(calls, e)
 		}
 		keys = append(keys, e.Key)
 		if e.RequestID == "" {
@@ -199,8 +231,16 @@ func claudeRequestsOverlap(ctx context.Context, tx *sql.Tx, events []Event) (boo
 		var overlap bool
 		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_claude_requests WHERE session_id=? AND owner=?)`,
 			session, claudeCompactOwner).Scan(&overlap)
+		if err == nil && !overlap {
+			overlap, err = claudeSessionHasCalls(ctx, tx, session)
+		}
 		if err != nil || overlap {
 			return overlap, err
+		}
+	}
+	for _, e := range calls {
+		if overlaps, err := claudeOverlaps(ctx, tx, e); err != nil || len(overlaps) != 0 {
+			return true, err
 		}
 	}
 	return false, nil
@@ -222,8 +262,8 @@ func (s *Service) newClaudeRound(inventory Inventory) *claudeRound {
 	r := &claudeRound{root: filepath.Join(s.Home, claudeProjects), entries: map[string]InventoryEntry{},
 		names: map[string]InventoryEntry{}, hidden: map[string]bool{}}
 	for _, entry := range inventory.Entries {
-		if entry.Client != string(sourceid.Claude) {
-			continue
+		if entry.Client != string(sourceid.Claude) || entry.format != "" {
+			continue // A file of model calls is not a transcript.
 		}
 		r.entries[entry.Path] = entry
 		name := filepath.Base(entry.Path)
@@ -574,8 +614,8 @@ func (p *preparedSource) settleClaudeRequests(ctx context.Context, tx *sql.Tx) e
 }
 
 // holdClaudeRepeats compares p's new messages with the unchecked events of
-// the transcripts that could not be read. All records of a request carry the
-// same measurement, so a message with another one is independent.
+// the transcripts that could not be read. Cross-format observations need an
+// execution identity to rule out overlap, even when measurements differ.
 func (p *preparedSource) holdClaudeRepeats(ctx context.Context, tx *sql.Tx) error {
 	p.claudeHeld = nil
 	if len(p.claudeUnread) == 0 {
@@ -600,6 +640,14 @@ func (p *preparedSource) holdClaudeRepeats(ctx context.Context, tx *sql.Tx) erro
 	}
 	defer rows.Close()
 	old := make(map[store.UsageEvidenceVector]heldClaudeEvent)
+	sessions := make(map[string]heldClaudeEvent)
+	add := func(held heldClaudeEvent, path, key string) heldClaudeEvent {
+		if held.unread == "" {
+			held.unread = path
+		}
+		held.old = append(held.old, key)
+		return held
+	}
 	for rows.Next() {
 		var session, path, key string
 		var vector store.UsageEvidenceVector
@@ -608,12 +656,8 @@ func (p *preparedSource) holdClaudeRepeats(ctx context.Context, tx *sql.Tx) erro
 		}
 		vector.Session = session
 		vector.EventAt, _, _ = strings.Cut(vector.EventAt, "T")
-		held := old[vector]
-		if held.unread == "" {
-			held.unread = path
-		}
-		held.old = append(held.old, key)
-		old[vector] = held
+		old[vector] = add(old[vector], path, key)
+		sessions[session] = add(sessions[session], path, key)
 	}
 	if err := rows.Err(); err != nil || len(old) == 0 {
 		return err
@@ -627,6 +671,9 @@ func (p *preparedSource) holdClaudeRepeats(ctx context.Context, tx *sql.Tx) erro
 			return err
 		}
 		held, repeats := old[vector]
+		if isClaudeCall(e.Key) {
+			held, repeats = sessions[e.SessionID]
+		}
 		if !repeats {
 			continue
 		}
@@ -705,6 +752,13 @@ func (s *Service) markDueClaudeReplays(ctx context.Context, inventory *Inventory
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	calls, err := dueClaudeCalls(ctx, s.Store.DB)
+	if err != nil {
+		return err
+	}
+	for path, ready := range calls {
+		due[path] = due[path] || ready
 	}
 	for i := range inventory.Entries {
 		entry := &inventory.Entries[i]

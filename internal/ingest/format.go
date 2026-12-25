@@ -314,6 +314,7 @@ func builtinFormats() []Format {
 			// A sent record and its return can span two reads, so any change
 			// reads the file from the start.
 			ID: FormatClaudeModelCalls, Client: sourceid.Claude, Kind: sourceid.Sidecar,
+			Recognize: recognizeClaudeModelCalls, RecognizerVersion: 1,
 			Domains: []Domain{DomainUsage}, FullOnChange: true,
 			Revisions: map[Domain]Revision{DomainUsage: {Current: 1, CompatibleSince: 1}},
 			Category:  formatIssueCategory, Display: formatIssueDisplay,

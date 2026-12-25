@@ -518,8 +518,9 @@ func (w *usageWriter) publish(p *preparedSource) error {
 // with the last block, so a crash leaves no checkpoint and the next scan
 // imports the source again over the committed prefix. A rewritten or reset
 // source is never split: its replacement must not become visible in parts.
+// Nor is a file of model calls, which may hold the calls of many messages.
 func (w *usageWriter) publishPrefix(p *preparedSource) error {
-	if p.found || p.reset || p.entry.native != nil || ingest.CompressedIdentity(p.entry.Identity) || len(p.events)+len(p.tools) <= writeTxRows {
+	if p.found || p.reset || p.entry.native != nil || p.entry.format == ingest.FormatClaudeModelCalls || ingest.CompressedIdentity(p.entry.Identity) || len(p.events)+len(p.tools) <= writeTxRows {
 		return nil
 	}
 	if err := w.commit(); err != nil {
@@ -763,7 +764,7 @@ func (s *Service) commitUnchangedCoverageTx(ctx context.Context, tx *sql.Tx, ent
 	var cursor int64
 	var parserVersion int
 	err := tx.QueryRowContext(ctx, `SELECT cursor,parser_version FROM usage_source_files WHERE path=? AND identity=? AND size=? AND modified_at=? AND changed_at=?`, entry.Path, entry.Identity, entry.Size, entry.ModifiedAt, entry.ChangedAt).Scan(&cursor, &parserVersion)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && usageParserOutdated(entry.Client, parserVersion) {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && entry.usageRevision().Outdated(parserVersion) {
 		return errUsageSourceChanged
 	}
 	if err != nil {
