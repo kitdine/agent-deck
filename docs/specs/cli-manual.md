@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-17
+updated: 2026-12-20
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -139,7 +139,7 @@ Claude。`provider add|update`、`credential add|update` 的 `--clients` 任一�
 `shell env antigravity` 以及 `usage hook` 的 `antigravity` 都返回各入口现有的
 `invalid_argument` 文案并退出 `2`，拒绝发生在配置、凭据或进程副作用之前。
 `provider status [name]` 保持两端矩阵。AgentDeck 不为 Antigravity 创建 provider
-选择、运行绑定或推断的 provider 行，菜单栏 Provider 页脚与切换也只覆盖两端。
+选择、运行绑定或推断的 provider 行。菜单栏顶栏的 Provider 切换只覆盖 Codex 和 Claude。
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
@@ -1510,12 +1510,23 @@ prompt/response、tool argument/result 或 machine identity。
 contract tests 与后续 `AgentDeckShared` Swift `Codable` decoder tests 必须读取
 同一文件，不能维护两份样例。
 
-**没有更新检查。** 早期版本曾在此规定一个 opt-in 的 GitHub latest stable
-release 检查，v0.5.0 在实现之前将其撤回，且没有任何替代物。桌面应用不发起
-更新请求。Swift 应用不直接发起 HTTP 或读取客户端凭据；开启订阅配额读取后，
-内嵌 CLI 的探测会启动已认证的 Codex/Claude 客户端，人员显式手动或到期的计划读取还可
-按 Antigravity 额度规则启动官方 `agy`，客户端可能与厂商服务通信。没有任何菜单项、偏好或文案提到应用更新，应用也从不下载、安装、
-替换、重启或请求提权。
+**应用更新（Sparkle 2）。** 官方发布构建的 `AgentDeck.app` 使用 Sparkle 2 的
+标准行为检查、下载、校验并原位替换新的正式版，交互安装后重启应用（「退出时安装」不主动
+重启）；当前用户无法写入安装位置时，Sparkle 安装器可请求 macOS 管理员授权。入口位于菜单栏图标右键菜单的「检查更新…」
+（后台发现更新且未在前台显示时为「有可用更新…」）以及设置「通用」页的「应用更新」组。
+未经用户同意不发出任何更新请求，同意来源只有三种：第二次启动时的 Sparkle 标准询问、
+设置中的「自动检查更新」开关、以及用户主动点击「检查更新…」。前两种同意定时自动检查；
+第三种只同意这一次检查（以及用户在随后的标准窗口中选择安装时下载对应更新包），不改变
+自动检查开关，也不算同意后续自动检查（若尚未答复首次询问，下次启动仍会照常询问）。
+系统信息上报保持关闭，请求仅访问本仓库 GitHub Release 的 `appcast.xml` 与对应正式版
+ZIP（发布说明内嵌），不发送 AgentDeck 用量、账号或状态数据；「自动下载并安装」开关
+默认关闭。仅官方发布构建包含更新器；开发构建、本地构建与普通自动化测试不含更新器，也
+不显示菜单项与设置组。CLI 不提供 `update` 命令；跨核心 schema 升级不做自动本机备份，
+安装成功不等于数据可降级（见[升级前备份与退回](#升级前备份与退回)）。Homebrew Cask
+用户可同时使用应用内更新与 Homebrew 两种升级方式（Cask 声明 `auto_updates true`）。
+除上述 Sparkle 更新请求外，Swift 应用不直接发起 HTTP，也从不直接读取客户端凭据；
+开启订阅配额读取后，内嵌 CLI 的探测会启动已认证的 Codex/Claude 客户端，人员显式手动
+或到期的计划读取还可按 Antigravity 额度规则启动官方 `agy`，客户端可能与厂商服务通信。
 
 ### OTel 用量采集
 
@@ -1553,7 +1564,8 @@ provider 切换和配额/提醒设置。
   导入计数和统计阶段。通过校验的发布可在刷新进行中交付；失败时保留最新可展示的
   快照和重试入口。关闭 popover 只分离显示，
   worker 继续，重开后读取当前 coordinator state。它不解析 text 输出、不直接读
-  数据库，也不直接发起 HTTP 或读取凭据。显式启用的 OTel 接收由受管 helper
+  数据库、不直接读取凭据，除官方发布构建经用户同意发出的 Sparkle 更新请求外，也不直接发起
+  HTTP。显式启用的 OTel 接收由受管 helper
   监听本机端口。可选的配额刷新会让
   Go helper 启动已认证客户端探测，可能产生客户端的厂商网络流量。Go helper
   与既有 AgentDeck 状态始终是权威，应用持有的一切都是它们的可丢弃投影。
@@ -1582,12 +1594,14 @@ provider 切换和配额/提醒设置。
   扫描、只刷新额度和重开面板不会改变本轮提示。退出后不会补显旧数。会话单独失败且进程退出与终态一致时，
   有效用量提示仍可显示，保留失败说明和重试。有可展示的快照时沿用它自己的日期，
   没有数据的首次失败不生成日期。参见[菜单栏中英文标本](../../prototype/README.md#菜单栏本轮用量汇总)。
-- **菜单栏表面**：quota、usage、breakdown、attribution、sessions 五个面板，加上
-  不受筛选的 rhythm 区块、承载刷新、Widget 发布、schema 与 health 详情的通知条，
-  以及 provider 页脚。成功数据时间、完整刷新尝试与 Widget 发布状态相互独立：
+- **菜单栏表面**：弹窗宽度固定为 420 点。quota、usage、breakdown、attribution、
+  sessions 五个面板，加上不受筛选的 rhythm 区块。通知条显示刷新、Widget 发布和 schema
+  等提示，部分提示可打开「运行状况」详情。页脚仅有右下角的「运行状况」入口。
+  成功数据时间、完整刷新尝试与 Widget 发布状态相互独立：
   running/失败保留已有数据，Widget 发布失败不会把当前菜单栏数据标为 stale 或 badge。
-  client（All、Codex、Claude、Antigravity）与 period 两个筛选器统辖适用的数据面板，
-  provider 页脚仍只有两端。三个 work-signal 模块读取所选
+  client（All、Codex、Claude、Antigravity）与 period 两个筛选器统辖适用的数据面板。
+  顶栏的 Provider 按钮在同一弹窗内打开切换页，可查看 Codex 和 Claude 当前使用的
+  provider 与连接方式。三个 work-signal 模块读取所选
   Client x Period item，渲染 captured summary cards 与 Activity、Workflow、Tooling
   details；每族只有在自身 unavailable 时保留 `Not captured yet`，可读但无该族数据的
   scope 使用 empty 或 `—`，不隐藏同 scope 已捕获的 sibling families。
@@ -1611,7 +1625,10 @@ provider 切换和配额/提醒设置。
 - **设置**：常规偏好包括自动更新本地数据（沿用原周期刷新偏好的存储：已存的值，包括
   明确的关闭，继续保留；没有存值时为开启，与此前版本一直进行的文件监听一致）、菜单栏显示值（cost / tokens / icon）、菜单栏范围（全部 client 或
   跟随面板筛选）与开机启动。开机启动控件渲染的是 `SMAppService` 报告的状态，
-  而非开关的意图，因此系统拒绝是可见的而不是被默认成功。配额设置另有
+  而非开关的意图，因此系统拒绝是可见的而不是被默认成功。官方发布构建在「通用」页
+  菜单栏组之后另提供「应用更新」组，包含「自动检查更新」开关、「自动下载并安装」开关
+  （默认关闭；自动检查关闭时显示为关且禁用）、当前版本、上次检查时间与「检查更新…」按钮，
+  直接绑定 Sparkle 设置；开发构建、本地构建与普通自动化测试不显示该组。配额设置另有
   读取开关、读取间隔（后台探测的基础间隔）、状态行授权、提醒开关、阈值和重置通知六项控件；依赖
   读取或系统通知权限的控件会显示不可用状态，不将关闭或失败解释为零配额。
   额度客户端为三个独立复选框（Codex、Claude 默认选中，至少保留一项）；状态行授权、
@@ -1722,6 +1739,12 @@ doctor 使用既有 `receipt_missing`，下一安装不需接管即可登记。
 且有效回执已登记完全相同的 helper 路径和 channel 时，才不改回执而成功退出。
 因此会话占用期间的这一升级仍可成功，ID/时间保持原值；正常取锁后重登则生成新值。
 该放行不适用于其他路径、方式、formula 或 make/本地 App。
+
+Cask 声明 `auto_updates true`，Homebrew Cask 用户可同时使用应用内 Sparkle 更新与
+Homebrew 两种升级方式：Homebrew 升级由 Homebrew 替换并执行 `postflight` 登记；
+应用内 Sparkle 更新在同路径原位替换 bundle，不执行 `postflight`，保留原有回执与
+helper/补全链接，因此 `brew info` 与 Caskroom 记录的版本可能落后于实际版本。Sparkle
+更新后再执行 `brew upgrade` 的行为由 Homebrew 处理。
 
 ### Cask 故障排查与已知限制
 

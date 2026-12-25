@@ -49,6 +49,6 @@ T5 装配前，三条仅限 T1 场景的 CSS 在旧原型中预览最终页脚�
 ```sh
 node --test src/sourceHealth.test.js src/i18n.test.js
 npm run build:single
-node tools/menubar-specimens.mjs --source-health
+node tools/menubar-specimens.mjs --source-health --out specimens/versioned-client-adapters
 node tools/menubar-specimens.mjs --source-health --check
 ```

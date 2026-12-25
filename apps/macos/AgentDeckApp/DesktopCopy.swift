@@ -9,7 +9,6 @@ enum DesktopCopy {
 	static let schemaSignalCause = "Database version %1$lld · this app supports %2$lld"
 	static let schemaSignalRecovery = "Upgrade AgentDeck to open this database"
 	static let schemaSignalSectionUnavailable = "Unavailable · AgentDeck is older than its database"
-	static let schemaSignalFooter = "Unavailable · app is older"
 	static let schemaSignalSwitchUnavailable = "Switching is unavailable while AgentDeck is older than its database"
 	static let badgedSchemaSignal = "AgentDeck — older than its database"
 	static let schemaSignalHookDropped = "%1$lld Hook deliveries were dropped while this AgentDeck could not open its database"
@@ -500,9 +499,8 @@ enum DesktopCopy {
 	static let warningSessionsCloseFailed = "The session index did not close cleanly. The sessions already loaded are still shown. If this persists, check AgentDeck diagnostics."
 	static let warningUnknown = "Some snapshot details may be unavailable. If this persists after refreshing, check AgentDeck diagnostics."
 
-	// Footer and provider switching.
-	static let footerProviders = "Providers"
-	static let footerProviderUnavailable = "Provider unavailable"
+	// Provider switching.
+	static let pickerProviderUnavailable = "Provider unavailable"
 	static let switchingUnavailable = "Switching unavailable"
 	static let switchNoOptions = "No available switches"
 	static let switchMenuTitle = "Switch provider"
@@ -520,7 +518,6 @@ enum DesktopCopy {
 	static let switchCancel = "Cancel"
 	static let switchDismiss = "Dismiss"
 	static let switchInFlight = "Switching…"
-	static let switchOptionBlocked = "Switch in progress"
 	static let switchFailed = "Switch failed · %@"
 	static let switchFailedDetail = "The switch did not complete. AgentDeck state is unchanged as far as the helper reported."
 	static let switchIndeterminate = "The switch result could not be confirmed"
@@ -555,6 +552,8 @@ enum DesktopCopy {
 	// Menu-bar item menu.
 	static let menuShows = "Menu bar shows"
 	static let menuSettings = "Settings…"
+	static let menuCheckForUpdates = "Check for Updates…"
+	static let menuUpdateAvailable = "Update Available…"
 	static let menuAbout = "About AgentDeck"
 	static let menuQuit = "Quit AgentDeck"
 
@@ -566,6 +565,14 @@ enum DesktopCopy {
 	static let settingsLoginItemNote = "Registered as a system login item; no background daemon is installed"
 	static let settingsLoginItemRefused = "Could not change the login item"
 	static let settingsLoginItemApproval = "Waiting for approval in System Settings"
+	static let settingsAppUpdates = "App Updates"
+	static let settingsCheckAutomatically = "Automatically check for updates"
+	static let settingsCheckAutomaticallyNote = "Checks GitHub for a new release once a day. Requests contain no usage or account data."
+	static let settingsInstallAutomatically = "Automatically download and install"
+	static let settingsInstallAutomaticallyNote = "Downloads new versions and installs them when AgentDeck quits."
+	static let settingsAppVersion = "Version %@"
+	static let settingsLastChecked = "Last checked: %@"
+	static let settingsNotChecked = "Not checked yet"
 	static let settingsAutomaticUpdate = "Automatically update local data"
 	static let settingsAutomaticUpdateNote =
 		"Update when logs change, without an interval. Manual updates remain available when off; OTel is controlled separately."
@@ -964,7 +971,7 @@ enum DesktopCopy {
 		hourRangeShort,
 		listLess,
 		freshnessJustNow,
-		schemaSignalNotice, schemaSignalCause, schemaSignalRecovery, schemaSignalSectionUnavailable, schemaSignalFooter, schemaSignalSwitchUnavailable, badgedSchemaSignal, schemaSignalHookDropped, schemaSignalHookDroppedOne,
+		schemaSignalNotice, schemaSignalCause, schemaSignalRecovery, schemaSignalSectionUnavailable, schemaSignalSwitchUnavailable, badgedSchemaSignal, schemaSignalHookDropped, schemaSignalHookDroppedOne,
 		loading, scanWaiting, scanChecking, scanImporting, scanStatistics, scanFinished,
 		offline, failing, partial, emptyToday, emptySnapshot,
 		freshnessLastUpdated, retry, refreshNow, refreshTimedOut,
@@ -1045,12 +1052,12 @@ enum DesktopCopy {
 		warningUsageUnavailable, warningSessionsUnavailable,
 		warningHealthUnavailable, warningStateCloseFailed, warningWorkSignalsUnavailable, warningSubscriptionUnavailable,
 		warningSessionsCloseFailed, warningUnknown,
-		footerProviders, footerProviderUnavailable, switchingUnavailable,
+		pickerProviderUnavailable, switchingUnavailable,
 		switchNoOptions, switchMenuTitle, switchNow, switchReady,
 		switchChooseTarget, switchChooseTargetOne, switchDirect, switchWrapper,
 		switchConfirmDirect, switchConfirmWrapper, switchConfirmCredentialDirect,
 		switchConfirmCredentialWrapper, switchConfirm, switchCancel,
-		switchDismiss, switchInFlight, switchOptionBlocked, switchFailed,
+		switchDismiss, switchInFlight, switchFailed,
 		switchFailedDetail, switchIndeterminate, switchIndeterminateDetail,
 		switchSucceeded, reasonCredentialMissing, reasonCredentialClientMismatch,
 		pickerEntry, pickerCurrentProvider, pickerLastRead, pickerSearch,
@@ -1059,10 +1066,14 @@ enum DesktopCopy {
 		pickerConfirm, pickerClose, pickerRequested, pickerNoMatches,
 		pickerOnlyUnavailable, pickerUnconfirmedDetail, pickerSwitchingTo, pickerReadingRoute,
 		reasonWrapperNotConfigured, reasonAlreadySelected, reasonUnknown,
-		menuShows, menuSettings, menuAbout, menuQuit,
+		menuShows, menuSettings, menuCheckForUpdates, menuUpdateAvailable, menuAbout, menuQuit,
 		settingsTitle, settingsGroupGeneral, settingsGroupMenuBar,
 		settingsLoginItem, settingsLoginItemNote, settingsLoginItemRefused,
 		settingsLoginItemApproval, settingsAutomaticUpdate,
+		settingsAppUpdates, settingsCheckAutomatically,
+		settingsCheckAutomaticallyNote, settingsInstallAutomatically,
+		settingsInstallAutomaticallyNote, settingsAppVersion,
+		settingsLastChecked, settingsNotChecked,
 		settingsAutomaticUpdateNote, settingsGroupLiveUsage, settingsOTel, settingsOTelHint, settingsOTelPrivacy, settingsOTelViewConfiguration, settingsOTelHideConfiguration, settingsOTelPreviewNote, settingsOTelOff, settingsOTelUnknown, settingsOTelUnknownHint, settingsOTelUnconfigured, settingsOTelSetup, settingsOTelReady, settingsOTelCaptureOnly, settingsOTelCaptureHint, settingsOTelDisconnected, settingsOTelMemoriesOff, settingsOTelMemoriesOffHint, settingsOTelMemoriesStopped, settingsOTelMemoriesStoppedHint, settingsOTelNotCounted, settingsOTelNotCountedHint, settingsOTelConsentTitle, settingsOTelConsentFile, settingsOTelConsentBody, settingsOTelWriteAndOn, settingsOTelSelfConfigure, settingsOTelConflict, settingsOTelReceiverOnly, settingsOTelWritten, settingsOTelRefused, settingsOTelSelfConfigured, settingsOTelRemoved, settingsOTelRestoreIncomplete, settingsOTelUserConfigKept,
 		settingsMenuBarValue,
 		settingsMenuBarValueNote, settingsMenuBarValueCost,

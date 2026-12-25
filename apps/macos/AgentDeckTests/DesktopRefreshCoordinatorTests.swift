@@ -844,6 +844,22 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		XCTAssertEqual(try store.read().subscription, AppGroupSubscriptionV1(freshSubscription), "the App Group projection widgets read must also carry the fresher figures")
 	}
 
+	func testAutomaticTriggersStayPeriodicAndOnlyButtonGrantsExplicitQuota() async throws {
+		let snapshot = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		let triggers: [DesktopFullRefreshTrigger] = [.startup, .wake, .sourceChange, .periodic, .keyboardRefresh, .manual, .providerSwitch]
+		let quota = RecordingQuotaRefresher()
+		let host = ScriptedSnapshotRefresher(responses: Array(repeating: .snapshot(snapshot), count: triggers.count + 1))
+		let coordinator = DesktopRefreshCoordinator(host: host, quotaRefresher: quota, snapshotStore: nil)
+		let clock = RefreshTestClock(coordinator)
+		for (index, trigger) in triggers.enumerated() {
+			await clock.advance(to: index * 60)?.value
+			await coordinator.requestFullRefresh(trigger: trigger)
+		}
+		await coordinator.requestExplicitManualRefresh()
+		let calls = await quota.calls
+		XCTAssertEqual(calls, [.periodic, .periodic, .periodic, .periodic, .legacy, .legacy, .legacy, .explicit])
+	}
+
 	func testUserRefreshRequestsManualQuotaBeforeReadingTheSnapshot() async throws {
 		let complete = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let quotaRefresher = RecordingQuotaRefresher()
@@ -2031,6 +2047,14 @@ private enum CacheReplacementError: Error {
 }
 
 private actor RecordingQuotaRefresher: DesktopQuotaRefreshing {
+	enum Request { case periodic, legacy, explicit }
+	private(set) var calls: [Request] = []
+
+	func refreshExplicitQuota() async -> [DesktopQuotaAlertV1] {
+		calls.append(.explicit)
+		return alerts
+	}
+
 	private var manualValues = [Bool]()
 	private var acknowledgements = [[String]]()
 	private let alerts: [DesktopQuotaAlertV1]
@@ -2040,6 +2064,7 @@ private actor RecordingQuotaRefresher: DesktopQuotaRefreshing {
 	}
 
 	func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1] {
+		calls.append(manual ? .legacy : .periodic)
 		manualValues.append(manual)
 		return alerts
 	}

@@ -258,10 +258,59 @@ final class DesktopCopyTests: XCTestCase {
 		}
 	}
 
-	/// The version withdrew the update check entirely, so no shipped string may
-	/// offer one. "Updated <relative>" is freshness, not an update check, which
-	/// is why the assertion names phrases rather than the word.
+	func testAppUpdateMenuCopyMatchesReviewedEnglishAndChinese() throws {
+		let expected: [String: [String: String]] = [
+			"en": [
+				DesktopCopy.menuCheckForUpdates: "Check for Updates…",
+				DesktopCopy.menuUpdateAvailable: "Update Available…",
+				DesktopCopy.settingsAppUpdates: "App Updates",
+				DesktopCopy.settingsCheckAutomatically: "Automatically check for updates",
+				DesktopCopy.settingsCheckAutomaticallyNote: "Checks GitHub for a new release once a day. Requests contain no usage or account data.",
+				DesktopCopy.settingsInstallAutomatically: "Automatically download and install",
+				DesktopCopy.settingsInstallAutomaticallyNote: "Downloads new versions and installs them when AgentDeck quits.",
+				DesktopCopy.settingsAppVersion: "Version %@",
+				DesktopCopy.settingsLastChecked: "Last checked: %@",
+				DesktopCopy.settingsNotChecked: "Not checked yet",
+			],
+			"zh-Hans": [
+				DesktopCopy.menuCheckForUpdates: "检查更新…",
+				DesktopCopy.menuUpdateAvailable: "有可用更新…",
+				DesktopCopy.settingsAppUpdates: "应用更新",
+				DesktopCopy.settingsCheckAutomatically: "自动检查更新",
+				DesktopCopy.settingsCheckAutomaticallyNote: "每天向 GitHub 检查一次新的正式版。请求不含本机用量或账号数据。",
+				DesktopCopy.settingsInstallAutomatically: "自动下载并安装",
+				DesktopCopy.settingsInstallAutomaticallyNote: "下载新版本，在退出 AgentDeck 时安装。",
+				DesktopCopy.settingsAppVersion: "当前版本 %@",
+				DesktopCopy.settingsLastChecked: "上次检查：%@",
+				DesktopCopy.settingsNotChecked: "尚未检查",
+			],
+		]
+		for (language, values) in expected {
+			let localized = try bundle(language)
+			for (key, value) in values {
+				XCTAssertEqual(localized.localizedString(forKey: key, value: nil, table: nil), value)
+			}
+		}
+	}
+
+	/// Only the approved T6 app-update keys may offer an update check; every
+	/// other shipped string remains forbidden from advertising one.
+	/// "Updated <relative>" is freshness, not an update check, which is why the
+	/// assertion names phrases rather than the word.
 	func testNoStringOffersAnUpdateCheck() throws {
+		let allowedUpdateKeys: Set<String> = [
+			DesktopCopy.menuCheckForUpdates,
+			DesktopCopy.menuUpdateAvailable,
+			DesktopCopy.settingsAppUpdates,
+			DesktopCopy.settingsCheckAutomatically,
+			DesktopCopy.settingsCheckAutomaticallyNote,
+			DesktopCopy.settingsInstallAutomatically,
+			DesktopCopy.settingsInstallAutomaticallyNote,
+			DesktopCopy.settingsAppVersion,
+			DesktopCopy.settingsLastChecked,
+			DesktopCopy.settingsNotChecked,
+		]
+		XCTAssertTrue(allowedUpdateKeys.isSubset(of: Set(DesktopCopy.allKeys)))
 		let forbidden = [
 			"check for update", "checking for update", "latest version",
 			"new version", "release page", "download page",
@@ -269,7 +318,7 @@ final class DesktopCopyTests: XCTestCase {
 		]
 		for identifier in ["en", "zh-Hans"] {
 			let localized = try bundle(identifier)
-			for key in DesktopCopy.allKeys {
+			for key in DesktopCopy.allKeys where !allowedUpdateKeys.contains(key) {
 				let value = localized.localizedString(forKey: key, value: key, table: nil).lowercased()
 				for phrase in forbidden {
 					XCTAssertFalse(value.contains(phrase), "\(key) offers an update check in \(identifier)")
@@ -352,6 +401,16 @@ extension DesktopCopyTests {
 		]
 	}
 
+	func testPickerUnavailableCopySurvivesRemovalOfProviderSummary() throws {
+		for (language, expected) in [("en", "Provider unavailable"), ("zh-Hans", "服务商不可用")] {
+			let localized = try bundle(language)
+			XCTAssertEqual(localized.localizedString(forKey: DesktopCopy.pickerProviderUnavailable, value: nil, table: nil), expected)
+			for key in ["Providers", "Unavailable · app is older", "Switch in progress"] {
+				XCTAssertEqual(localized.localizedString(forKey: key, value: "missing", table: nil), "missing")
+			}
+		}
+	}
+
 	func testEnglishCountCopyHasASingularFormAndChineseReadsTheSame() throws {
 		let english = try bundle("en")
 		let chinese = try bundle("zh-Hans")
@@ -374,10 +433,9 @@ extension DesktopCopyTests {
 		let lines = try sources.flatMap { file in
 			try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map { (file.lastPathComponent, String($0)) }
 		}
-		// A column heading over a number, and a choice only offered between two or more.
+		// A column heading over a number.
 		let exempt = [
 			("MenuBarViewModel.swift", "label: t(DesktopCopy.heroCalls)"),
-			("MenuBarViewModel.swift", "t(DesktopCopy.switchChooseTarget, Int64(choices.count))"),
 		]
 		for copy in Self.countCopy {
 			let plural = try NSRegularExpression(pattern: "DesktopCopy\\.\(copy.name)s?(?![A-Za-z])")

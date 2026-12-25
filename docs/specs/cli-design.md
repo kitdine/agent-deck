@@ -1,7 +1,7 @@
 ---
 status: active
-version: 53
-updated: 2026-12-17
+version: 54
+updated: 2026-12-20
 created: 2026-07-14
 ---
 
@@ -91,7 +91,9 @@ The first release will not:
   Releases and a personal Homebrew tap as defined in Release and Distribution.
   The v0.5.0 desktop application is the one signed and notarized artifact,
   because macOS refuses to run an unnotarized bundle a user downloaded; it is
-  still installed per-user and never requests privilege;
+  not a system-wide privileged installer, though in-app Sparkle updates may
+  request macOS administrator authorization when replacing an installation the
+  current user cannot write to;
 - maintain compatibility aliases for the legacy Python and Bash commands.
 
 ### Withdrawn directions and standing principles
@@ -142,10 +144,12 @@ Superseded:
   user superseded that withdrawal: automatic updating is to be implemented, with
   the update check folded into it, under Beads `ad-auto-update`. The earlier
   decision reflected the absence of an update capability rather than a rejection
-  of one. Until a topic changes this contract, the Desktop Snapshot Contract's
-  "There is no update discovery" rule describes current behavior, and
-  reintroduction still needs its own requirement, surface contract, and privacy
-  analysis.
+  of one. On 2026-12-20 the product owner decided to adopt Sparkle 2's standard
+  behavior for checking, downloading, verifying, replacing, relaunching, and
+  presenting update windows in official release builds of the desktop app,
+  superseding the "There is no update discovery" rule; see
+  [Desktop Snapshot Contract](#desktop-snapshot-contract) and
+  [Desktop Channel](#desktop-channel).
 
 Standing principles:
 
@@ -605,21 +609,37 @@ dist/AgentDeck_<tag>_universal.zip
 dist/AgentDeck_<tag>_checksums.txt
 ```
 
-`make package-macos-app` signs the built bundle inside-out — nested code sealed
-before the enclosing signature — submits a scratch ZIP carrier, and staples and
-validates the bundle before copying it into the DMG. The finished DMG is then
-submitted, stapled, and validated independently; its ticket is keyed to the disk
-image rather than to the bundle inside it. The published ZIP is assembled last
-from that same stapled bundle, so neither direct-download artifact needs the
-network to clear Gatekeeper on first launch. Missing credentials fail the run
-rather than leaving an unnotarized artifact that looks released, and
-notarization is refused outright under the ad-hoc identity.
+Every stable release (`vX.Y.Z`) also publishes its own `appcast.xml` release
+asset. `CFBundleVersion` (and Sparkle's `sparkle:version`) is derived
+deterministically from the release tag's semantic version so higher versions
+always exceed lower ones and release candidates sort below their corresponding
+stable release. Release packaging injects the Sparkle feed URL and EdDSA public
+key into `AgentDeck.app/Contents/Info.plist` before signing; Debug builds, local
+builds, and ordinary automated tests carry neither key and include no updater.
+
+`make package-macos-app` signs the built bundle inside-out — nested code
+(the embedded helper, Sparkle's internal components before `Sparkle.framework`,
+and the Widget extension) sealed before the enclosing App signature — submits a
+scratch ZIP carrier, and staples and validates the bundle before
+copying it into the DMG. The finished DMG is then submitted, stapled, and
+validated independently; its ticket is keyed to the disk image rather than to
+the bundle inside it. The published ZIP is assembled last from that same stapled
+bundle, so neither direct-download artifact needs the network to clear
+Gatekeeper on first launch. For every stable release, the release workflow signs
+that final ZIP with Sparkle EdDSA and generates `appcast.xml` with embedded
+Markdown release notes (without signing the XML feed itself); only the highest
+published stable release is marked `latest` on GitHub Releases so
+`releases/latest/download/appcast.xml` serves as the active feed. Release
+candidates are published as prereleases and do not publish an `appcast.xml`.
+Missing credentials fail the run rather than leaving an unnotarized artifact
+that looks released, and notarization is refused outright under the ad-hoc
+identity.
 
 `kitdine/tap/agentdeck-app` is the desktop Cask and `agentdeck-app-rc` its
-opt-in RC channel, mirroring the two CLI formulae. The Cask installs
-`AgentDeck.app` and exposes the embedded helper and the three shell completions
-packaged inside the bundle, so a Cask install provides the `agentdeck` command
-too.
+opt-in RC channel, mirroring the two CLI formulae. The Cask declares
+`auto_updates true`, installs `AgentDeck.app`, and exposes the embedded helper
+and the three shell completions packaged inside the bundle, so a Cask install
+provides the `agentdeck` command too.
 
 Exactly one installation may own that command, and the exclusion is declared in
 two places because Homebrew supports only one of them as a stanza:
@@ -630,16 +650,28 @@ the two-command migration. That migration — `brew uninstall agentdeck` then
 `brew install --cask agentdeck-app` — leaves `~/.agentdeck` untouched in either
 direction, and a Cask uninstall removes App-owned artifacts only.
 
-The Cask's postflight registers the installed helper as `homebrew_cask`; it does
-not use takeover or publish files through the helper. Homebrew owns App
-publication, replacement, rollback and deletion outside AgentDeck's ownership
-lock. Same-path, same-channel upgrades are not ownership handoffs: a matching
-path remains installed without comparing binary generations or hashes.
-Postflight still requests the exclusive lock first. Only when it is refused as
-`owner_running`, the channel is `homebrew_cask`, no staged source is supplied,
-and a valid existing receipt already matches that exact executable and channel,
-registration exits `0` without changing the receipt or its ID/time. Otherwise
-normal refusal applies. Successful locked registration writes a fresh ID/time.
+Homebrew operations and in-app Sparkle updates follow distinct replacement and
+registration paths:
+
+- **Homebrew operations (`install`/`upgrade`/`reinstall`).** Homebrew owns App
+  publication, replacement, rollback, and deletion outside AgentDeck's ownership
+  lock, and the Cask's `postflight` registers the installed helper as
+  `homebrew_cask`; it does not use takeover or publish files through the helper.
+  Same-path, same-channel upgrades are not ownership handoffs: a matching path
+  remains installed without comparing binary generations or hashes. `postflight`
+  still requests the exclusive lock first. Only when it is refused as
+  `owner_running`, the channel is `homebrew_cask`, no staged source is supplied,
+  and a valid existing receipt already matches that exact executable and
+  channel, registration exits `0` without changing the receipt or its ID/time.
+  Otherwise normal refusal applies. Successful locked registration writes a
+  fresh ID/time.
+- **In-app Sparkle updates.** Sparkle replaces the bundle at the same path
+  without running `postflight`, preserving the existing installation receipt
+  (installation ID, timestamp, and channel) and helper/completion links. Because
+  Homebrew does not run during an in-app update, `brew info` and the Caskroom
+  recorded version may lag behind the actually installed bundle version. How a
+  subsequent `brew upgrade` behaves with `auto_updates true` is governed by
+  Homebrew and is not separately verified by AgentDeck.
 
 The Cask uninstaller quits the App, conditionally unregisters the exact Widget
 path and lets Homebrew remove the App and linked artifacts. Homebrew upgrades
@@ -849,7 +881,7 @@ exit `2` and the existing per-entry message, refused before any configuration,
 credential, or process side effect. AgentDeck creates no provider selection or
 run binding for Antigravity and stores no provider row for it; its usage is
 attributed to the built-in `official` provider (see Antigravity pricing). The
-menu-bar provider footer and switcher stay two-client.
+Provider switcher in the menu-bar header is for Codex and Claude only.
 
 Authentication is decided by which provider is selected, not by a separate
 setting. A custom provider always writes its selected credential into client
@@ -3205,16 +3237,29 @@ projection of today's committed state when available, and normal publishing
 can regenerate the cache. A future core schema is rejected. Valid v1 exports
 and App Group snapshots continue to decode under their own protocols.
 
-**There is no update discovery.** An opt-in check against the GitHub latest
-stable release API was specified here and then withdrawn from v0.5.0 before it
-was built. Nothing replaced it: the desktop application issues no network
-request of any kind, which is a boundary property rather than only a dropped
-feature — the whole desktop surface reads local state through the CLI and
-nothing else. The app offers no menu item or preference to check for a new release.
-Compatibility messages can advise upgrading AgentDeck. The app never downloads, installs, replaces,
-relaunches, or requests privilege.
-Reintroducing a check needs its own requirement, surface contract, and privacy
-analysis.
+**In-app desktop updates (Sparkle 2).** Official release builds of the desktop
+application use Sparkle 2's standard behavior to check for, download, verify,
+and install newer stable releases and relaunch the app. Update network requests
+require user consent from one of three sources: Sparkle's standard prompt on the
+second launch, the automatic-check toggle in Settings, or the user explicitly
+clicking "Check for Updates…". The first two consent to scheduled automatic
+checks; the third consents only to that single check (and downloading the
+referenced ZIP if the user chooses to install in Sparkle's standard window),
+does not change the automatic-check setting, does not authorize future automatic
+checks, and leaves an unanswered second-launch prompt to appear as usual.
+Without such consent, no update request is issued. Production builds request
+only `appcast.xml` from this repository's GitHub Releases and the final ZIP
+referenced for that tag (release notes are embedded, with no external
+release-notes request); system profiling is disabled, no AgentDeck state is
+sent, and automatic download-and-install is off by default. Debug builds, local
+builds, and ordinary automated tests include no updater. Sparkle's installer
+replaces the running `.app` bundle in place, relaunches the app after an
+interactive install, and may request macOS administrator authorization when
+replacing an installation the current user cannot write to. The CLI provides no
+`update` command, cross-core-schema upgrades do not perform automatic local
+backups, and a successful app replacement does not imply that migrated data can
+be downgraded. All other desktop data paths remain unchanged and read local
+state exclusively through the embedded CLI.
 
 ### Desktop Application
 
@@ -3242,7 +3287,8 @@ write action; it holds no state of its own that matters.
   the retry state. Closing the popover detaches only its presentation while the helper and
   worker continue; reopening observes current coordinator state without replaying
   every event. The app parses no text output, reads no
-  database directly, opens no port, and makes no network request. The Go helper
+  database directly, opens no port, and makes no network request outside the
+  Sparkle update requests defined under Desktop Snapshot Contract. The Go helper
   and the existing AgentDeck state stay authoritative; everything the app holds
   is a disposable projection of them.
 - **Historical import.** During an active scan with a displayable publication,
@@ -3268,9 +3314,8 @@ write action; it holds no state of its own that matters.
   Today retains its date, and the status is announced as preparation. This
   state requires the serving coverage header and no explicit usage-read
   failure. It ends when the scan stops or usable data is published.
-  Quota follows its own availability rules. The count
-  stays on one line within the status, including at 280 points. The English
-  status ends with “You can keep using AgentDeck.”
+  Quota follows its own availability rules. The file count stays together if
+  the status wraps. The English status ends with “You can keep using AgentDeck.”
   The status disappears when those historical windows are available or the
   scan completes or fails. Existing refresh failure and retry controls still
   apply. A refresh over an available set of historical windows uses the
@@ -3326,8 +3371,8 @@ write action; it holds no state of its own that matters.
   identity rules across the menu bar and Widget. See [Subscription Quota](#subscription-quota)
   and [macOS Widgets](#macos-widgets) for the size-specific Widget layouts.
   An unknown percentage keeps an empty track and `—`, and the raw
-  `remaining_amount` is never shown. Client filters list All,
-  Codex, Claude, Antigravity with full names at 280 and 420 points.
+  `remaining_amount` is never shown. The menu-bar client filter shows the full
+  names All, Codex, Claude, and Antigravity.
 - **Quota refresh triggers.** The helper's `desktop quota-refresh` has four
   priorities, lowest first: `--local-only`; no flag (periodic); hidden
   `--legacy-manual`; `--manual`, and the explicit flags are mutually exclusive.
@@ -3350,16 +3395,17 @@ write action; it holds no state of its own that matters.
   and any queued source-change full refresh follows the shared periodic quota
   gate.
 - **Menu-bar surface.** Quota, usage, breakdown, attribution, and sessions share
-  one header, a notice strip, and a footer with the published Codex and Claude
-  Provider summary and Health. The header's Provider button opens a search-first
-  page in the same popover. The page pins the selected client's current Provider and
+  one header, a notice strip, and a footer with only the Health control at the
+  right. The header's Provider button opens a search-first page in the same
+  popover. The page pins the selected client's current Provider and
   connection method, searches Provider and credential names, and separates
   available groups from unavailable options and their reasons. Returning
   restores the prior panel, client, period, Health state, and scroll position.
-  Widths are 280 and 420 points. Client and period filters govern the applicable
-  panels. Successful-data age, full-refresh attempt, and Widget publication state
-  remain independent: prior data stays visible while running or failed, and a
-  Widget publication failure never marks current menu-bar data stale or badged.
+  The popover is fixed at 420 points wide. Client and period filters govern
+  the applicable panels. Successful-data age, full-refresh attempt, and Widget
+  publication state remain independent: prior data stays visible while running
+  or failed, and a Widget publication failure never marks current menu-bar data
+  stale or badged.
   The header carries the age of the snapshot alone; past six hours it says it is
   the last one. A refresh over data already shown is a thin line under the title
   bar, drawn only once the helper has reported progress.
@@ -3422,8 +3468,8 @@ write action; it holds no state of its own that matters.
   one error notice opening Health, after offline/failing notices. It suppresses
   only `provider_unavailable` / `usage_unavailable`;
   independent warnings, including `sessions_unavailable`, remain. The
-  health-count notice remains when another check did not pass. Unavailable panel bodies,
-  Provider summary and read-only switching page name the cause. Selection,
+  health-count notice remains when another check did not pass. The bodies of
+  unavailable panels and the read-only Provider page name the cause. Selection,
   confirmation, and retry cannot write while the signal is present. Health discloses localized
   upgrade prose and, when both numbers are present, the version pair, without a
   copy button;
@@ -3457,12 +3503,16 @@ write action; it holds no state of its own that matters.
   provider-switch, and Settings-commit requests remain available either way and
   are never delayed by these limits. Quota refresh keeps its own single-flight
   lane and schedule and never requests a data update.
-- **Settings.** General Settings has exactly four preferences: automatic local-data updates (stored
+- **Settings.** General Settings provides four core preferences: automatic local-data updates (stored
   under the former periodic-refresh preference: a stored value, including an
   explicit off, is kept; an absent value is on, matching the file watching
   earlier builds always ran), the menu-bar value
   (cost, tokens, or icon), the menu-bar scope (all clients, or follow the
-  panel filter), and start at login. The login-item control renders what
+  panel filter), and start at login; official release builds with the Sparkle
+  updater also show an App Updates group in General Settings (automatic update
+  checks, automatic download-and-install defaulting off, and manual "Check for
+  Updates…", bound directly to Sparkle) and a matching menu-bar right-click
+  entry. The login-item control renders what
   `SMAppService` reports, never what the toggle intended, so a refusal is
   visible rather than silently assumed. Quota Settings separately exposes
   reading, the base background probe interval, StatusLine consent, alerts, the
@@ -4971,9 +5021,14 @@ commands such as `provider recover`, `usage rebuild`, `session rebuild`, or
 - Keep indexed visible conversation text isolated in `sessions.sqlite3`.
 - Redact credentials from rollback backups and diagnostics.
 - Do not expose network ports or change host networking.
-- Permit network access only for an explicit price update or an opt-in desktop
-  stable-release update check. Both are user-initiated or explicitly enabled,
-  send no local state, and are off by default in the desktop app.
+- Permit network access only for an explicit price update or the Sparkle 2
+  desktop updates defined for official release builds (requiring user consent
+  via Sparkle's second-launch prompt, the automatic-check toggle in Settings, or
+  an explicit manual "Check for Updates…" action; requesting only the
+  repository's release `appcast.xml` and referenced final ZIP, with system
+  profiling disabled, no AgentDeck state sent, and automatic
+  download-and-install off by default; or, in isolated acceptance-only builds,
+  the acceptance script's loopback feed and test archive).
 - Use synthetic logs, temporary homes, and fake credentials in tests.
 
 ## Performance and Platform Constraints
@@ -5188,6 +5243,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 54 | 2026-12-20 | Adopts Sparkle 2 standard behavior for in-app stable updates in official release builds of the desktop app: replaces the no-update-discovery rule with consent-gated appcast/ZIP update requests, no system profiling or AgentDeck state transmission, default-off automatic download-and-install, no updater in Debug/local/test builds, no CLI `update` command, no automatic cross-schema backup or data-downgrade guarantee, tag-derived `CFBundleVersion`, per-stable-release `appcast.xml` with EdDSA ZIP signing and highest-stable-only `latest`, Cask `auto_updates true`, and distinct Homebrew `postflight` versus in-app Sparkle replacement/receipt semantics. |
 | 53 | 2026-12-17 | Records the observed WidgetKit behavior and the limits of the in-place upgrade check. |
 | 52 | 2026-12-16 | Clarifies Codex replay, interval deduplication and downgrade limits, repeated home paths, atomic lock publication, Claude quota progress, literal session backup paths and Linux build scope. |
 | 51 | 2026-12-15 | Documents model identity evidence and how it appears in invocation details, usage reports, the menu bar and Trust Widgets. Defines catalog-age confirmation, update attempts, health and publication behavior. |

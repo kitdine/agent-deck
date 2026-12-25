@@ -41,7 +41,7 @@ export function runMeasure() {
 
     // 被 ellipsis 吃掉的一行文字，容器并没有被裁，上面两条都看不见它。
     // 面板里凡是 text-overflow:ellipsis 的元素都在这里逐个量一遍，报出还差多少像素——
-    // 「这一行在窄边界会不会被截断」于是成为标本阶段能判定的问题，而不是留给真机观察。
+    // 「这一行在可用宽度内会不会被截断」于是成为标本阶段能判定的问题，而不是留给真机观察。
     const seen = new Set();
     document.querySelectorAll(".popover, .settings-window, .quota-flyout, .stage-controls, .stage-body, .board").forEach((root) => {
       root.querySelectorAll("*").forEach((node) => {
@@ -50,7 +50,6 @@ export function runMeasure() {
         const style = getComputedStyle(node);
         if (style.textOverflow !== "ellipsis") return;
         // 与上一条同一个排除：clip-path 掐成 1px 的标签是留给读屏的，不是被截断的。
-        // tab 标签在 280pt 正是这个形态，少了这一条会报出五个必然的假阳性。
         if (style.clipPath !== "none") return;
         const over = node.scrollWidth - node.clientWidth;
         if (over <= 1) return;

@@ -325,10 +325,16 @@ a:focus-visible {
   text-align: left;
 }
 
-.menubar-menu button:hover,
-.submenu button:hover {
+.menubar-menu button:hover:not(:disabled),
+.submenu button:hover:not(:disabled) {
   background: var(--info);
   color: #fff;
+}
+
+.menubar-menu button:disabled,
+.submenu button:disabled {
+  color: var(--dim);
+  cursor: default;
 }
 
 .menubar-menu small {
@@ -367,7 +373,7 @@ a:focus-visible {
   position: relative;
   display: flex;
   flex-direction: column;
-  /* 420 是常规宽度；280 是实现里 AGENTDECK_TEST_WIDTH 的窄边界，由舞台的宽度开关切换 */
+  /* Popover 和独立载入占位共享固定宽度。 */
   width: var(--popover-w, 420px);
   height: 760px;
   margin-top: 10px;
@@ -487,15 +493,6 @@ a:focus-visible {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
-.narrow .segmented.clients.is-agy > button {
-  padding-inline: 2px;
-  font-size: 10px;
-}
-
-.narrow .segmented.clients.is-agy > button b {
-  font-size: 11px;
-}
-
 .segmented.periods {
   grid-template-columns: repeat(3, 1fr);
   margin-top: 6px;
@@ -595,10 +592,6 @@ a:focus-visible {
   line-height: 1;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
-}
-
-.popover.narrow .hero-amount > strong {
-  font-size: 25px;
 }
 
 .hero > div:first-child {
@@ -737,25 +730,6 @@ button.hint-icon {
   color: var(--accent);
 }
 
-/* 窄边界：五个标签在任何语言下都放不进 280pt，所以只留图标。
-   标签仍在 aria-label 里，读屏顺序不变；截断成「归」或「Attrib…」比没有更糟。 */
-.popover.narrow .tabs button {
-  gap: 0;
-}
-
-/* 头部在 280pt 英文下装不下「AgentDeck ＋ 更新时刻 ＋ ↻ Refresh」，刷新的文字
-   会顶出面板右缘。按钮的 aria-label 本来就带「Refresh ⌘R」，所以这段文字对读屏
-   是冗余的，也是头部最宽的可选项——与 tab 栏、每模型窗口标签、服务商页脚同一条
-   规则：窄边界下限定语让位给事实。 */
-.popover.narrow > header .refresh > span {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
 /* 进行中的扫描：标题栏下沿的一条细线，不占行高。 */
 .scan-line {
   position: relative;
@@ -813,43 +787,6 @@ button.hint-icon {
 
 @media (prefers-reduced-motion: reduce) {
   .scan-line-track i.is-indeterminate { width: 100%; animation: none; }
-}
-
-/* 失败态还要容纳真实数据年龄与 Retry。两者都不能被删掉来换空间，
-   所以窄宽只压缩品牌、间距和按钮 padding；完整标签仍由控件自己提供。 */
-.popover.narrow > header {
-  gap: 4px;
-  padding-inline: 9px;
-}
-
-.popover.narrow > header .brand {
-  gap: 4px;
-}
-
-.popover.narrow > header .brand strong {
-  font-size: 13px;
-}
-
-.popover.narrow > header .header-right {
-  gap: 4px;
-  min-width: 0;
-}
-
-.popover.narrow > header .freshness {
-  font-size: 10px;
-}
-
-.popover.narrow > header .refresh.failed {
-  gap: 3px;
-}
-
-.popover.narrow .tabs button .tab-label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
 }
 
 .scroll {
@@ -972,14 +909,7 @@ button.hint-icon {
   margin-top: 10px;
 }
 
-/* MB-Q-F1：四列在 280pt 下每列只剩约 52pt，而「15–17 时」要 54pt——量具原话是
-   short by 11px。折成两行两列，四项一个都不少；三列的网格宽裕，所以规则只针对
-   dense 的那一种，不去动本来就放得下的。 */
-.popover.narrow .stat-grid[data-dense="1"] {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.popover:not(.narrow) .stat-grid[data-fit-last] {
+.popover .stat-grid[data-fit-last] {
   grid-template-columns: repeat(3, minmax(0, 1fr)) max-content;
 }
 
@@ -1318,28 +1248,6 @@ button.hint-icon {
   color: var(--dim);
 }
 
-/* 280 放不下三列：改成三条左右对齐的行，标签与数值都完整。 */
-.popover.narrow .signal-grid {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.popover.narrow .signal-card {
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-}
-
-.popover.narrow .signal-card > span svg:last-child {
-  display: none;
-}
-
-.popover.narrow .data-row > div:first-child {
-  grid-template-columns: minmax(0, 1fr) auto 40px;
-  gap: 6px;
-}
-
 .signal-card strong.pending-flag {
   color: var(--dim);
   font-weight: 500;
@@ -1429,14 +1337,6 @@ button.hint-icon {
   min-height: 14px;
   color: var(--good);
   font-size: 10px;
-}
-
-.popover[data-width="280"] .health-copy-action {
-  grid-template-columns: 1fr;
-}
-
-.popover[data-width="280"] .health-copy-action button {
-  justify-self: stretch;
 }
 
 .list-row b {
@@ -1684,9 +1584,12 @@ button.hint-icon {
 
 /* ------------------------------------------------------------ 提示条 / 底栏 */
 
-.provider-usage > footer {
+.health-footer {
   position: relative;
+  display: flex;
+  justify-content: flex-end;
   flex: 0 0 auto;
+  min-height: 38px;
   border-top: 1px solid var(--line-soft);
   border-radius: 0 0 var(--radius-lg) var(--radius-lg);
   background: var(--surface);
@@ -1700,7 +1603,6 @@ button.hint-icon {
   justify-content: center;
   width: 34px;
   border: 0;
-  border-left: 1px solid var(--line-soft);
   border-radius: 0 0 var(--radius-lg) 0;
   background: transparent;
   color: var(--dim);
@@ -1726,34 +1628,8 @@ button.hint-icon {
   background: var(--bad);
 }
 
-.footer-main {
-  position: relative;
-  display: flex;
-}
-
 .provider-usage { display: contents; }
 .provider-usage[hidden] { display: none; }
-
-.provider-summary {
-  display: flex;
-  flex: 1 1 auto;
-  gap: 8px;
-  align-items: center;
-  min-width: 0;
-  min-height: 38px;
-  padding: 0 12px;
-}
-
-.popover.narrow .provider-summary > span { display: none; }
-.provider-summary > span { color: var(--dim); font-size: 11px; }
-.provider-summary > strong {
-  min-width: 0;
-  font-size: 11px;
-  font-weight: 560;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 
 .unavailable {
   display: flex;
@@ -3091,7 +2967,7 @@ button.notice:hover {
 
 /* ---------------------------------------------------------------- 额度 */
 
-/* 每个客户端一张卡。两个客户端并排会把 280px 宽度挤爆，所以永远纵向堆叠。 */
+/* 每个客户端一张卡。按客户端纵向堆叠。 */
 .quota-client + .quota-client {
   margin-top: 0;
 }
@@ -3130,18 +3006,6 @@ button.notice:hover {
   color: var(--dim);
   text-align: right;
   white-space: nowrap;
-}
-
-.popover.narrow .quota-client .card-head small {
-  flex: 0 0 auto;
-  max-width: 115px;
-  white-space: normal;
-}
-
-.popover.narrow .quota-client .card-head:has(.quota-plan:not(.is-compact)) small {
-  flex: 0 0 auto;
-  max-width: 115px;
-  white-space: normal;
 }
 
 /* 官方重置次数与本地观察到的重置：两行同构但各带标题，
@@ -3594,12 +3458,6 @@ button.notice:hover {
   min-width: 0;
   flex: 0 1 auto;
   color: var(--dim);
-}
-
-/* 280 pt 窄边界：保留可见的简短标签，长邮箱按规则省略。 */
-.popover.narrow .quota-identity-label {
-  flex: 0 0 auto;
-  white-space: nowrap;
 }
 
 .quota-alerts-note {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
@@ -251,6 +252,62 @@ func TestServingGenerationReaderBudgetAndCancellation(t *testing.T) {
 	if _, err := reader.Read(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel ignored: %v", err)
 	}
+}
+
+func TestServingGenerationReaderBudgetOverride(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(func() { _ = CloseReadPools() })
+		root, _, _ := servingTestStores(t)
+		start := time.Now()
+		defaultReader, err := OpenServingGenerationReader(t.Context(), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer defaultReader.Close()
+		deadline, ok := defaultReader.ctx.Deadline()
+		if !ok || deadline.Sub(start) != 200*time.Millisecond {
+			t.Fatalf("default identity budget = %v, want 200ms", deadline.Sub(start))
+		}
+
+		ctx := WithServingIdentityBudget(t.Context(), time.Second)
+		slowReader, err := OpenServingGenerationReader(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer slowReader.Close()
+
+		// One identity observation arrives 300 ms after opening both readers.
+		// The duration is virtual, so scheduler load cannot change the outcome.
+		<-time.After(300 * time.Millisecond)
+		if _, err := defaultReader.Read(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("default reader survived past 200ms: %v", err)
+		}
+		want, err := slowReader.Read()
+		if err != nil || want.StateIdentity == "" {
+			t.Fatalf("injected budget did not permit the slow read: %+v, %v", want, err)
+		}
+
+		// Make the one-shot entry point wait inside its own identity budget.
+		db, free := holdIdentityConnection(t, root)
+		waits := db.Stats().WaitCount
+		var got ServingGeneration
+		var readErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			got, readErr = ReadServingGeneration(ctx, root)
+		}()
+		synctest.Wait()
+		if db.Stats().WaitCount <= waits {
+			t.Fatal("ReadServingGeneration did not wait for the identity connection")
+		}
+		<-time.After(300 * time.Millisecond)
+		free()
+		<-done
+		if readErr != nil || got != want {
+			t.Fatalf("injected budget did not permit ReadServingGeneration after 300ms: got %+v, want %+v, %v", got, want, readErr)
+		}
+	})
 }
 
 // holdIdentityConnection occupies the process identity pool's only connection
