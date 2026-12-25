@@ -26,7 +26,7 @@ updated: 2026-12-19
 | 3. `usage-plan` | [x] | [x] |
 | 4. `session-plan` | [x] | [x] |
 | 5. `change-set` | [ ] | [ ] |
-| 6. `usage-coverage` | [ ] | [ ] |
+| 6. `usage-coverage` | [x] | [x] |
 | 7. `session-coverage` | [ ] | [ ] |
 | 8. `serving-batches` | [ ] | [ ] |
 | 9. `serving-publication` | [ ] | [ ] |
