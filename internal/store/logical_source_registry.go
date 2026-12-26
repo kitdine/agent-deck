@@ -77,8 +77,9 @@ var containerRegistryStatements = []string{
 // opencode_session_state is one row per database session that a history page
 // or a current projection has seen. The history columns are the sweep's resume
 // position, its frozen upper bound and its completion receipt; head_evidence
-// keeps the two axes' head receipts apart under "history" and "current". The
-// current columns belong to the current projection and stay pending here.
+// keeps the two axes' head receipts apart under "history" and "current", and
+// names the current projection being staged under "stage". The current columns
+// belong to the current projection and stay pending here.
 //
 // opencode_record_state holds the published current and retained record sets,
 // and history records without a date. An undated record is unique by key and
@@ -728,6 +729,11 @@ func (s *Store) InvalidateContainer(ctx context.Context, inventoryID string, fai
 			return ErrCoverageConflict
 		}
 		if registered {
+			if singleSlotLineage(client) {
+				if err := demoteOpenCodeCurrent(ctx, tx, slot); err != nil {
+					return err
+				}
+			}
 			// A history sweep never continues on an object that a round could
 			// not observe; its committed pages and receipts stay.
 			if err := s.recordAvailability(ctx, tx, `UPDATE logical_container_registrations SET version=version+1,availability=?,availability_revision=(SELECT revision FROM serving_generation WHERE singleton=1),
