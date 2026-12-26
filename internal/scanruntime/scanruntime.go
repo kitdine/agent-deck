@@ -829,6 +829,11 @@ func (s *server) launchRoundLocked(round *round) {
 	round.launched = true
 	round.diagnostics = s.diagnostics
 	round.onTerminal = func(result Result) error { return s.completeRound(round, result) }
+	round.waiting = func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.pending != nil
+	}
 	workCtx, cancel := context.WithCancel(s.ctx)
 	round.mu.Lock()
 	round.cancelWork = cancel
@@ -953,13 +958,15 @@ func (s *server) idle() bool {
 }
 
 type round struct {
-	id          string
-	home        string
-	metrics     *ingest.Metrics // set only while measurement recording is on
-	observation uint64
-	predecessor *round
-	onTerminal  func(Result) error
-	launched    bool // protected by server.mu; registration alone is not launch
+	id      string
+	home    string
+	metrics *ingest.Metrics // set only while measurement recording is on
+	// transactions samples the driver transactions since the round started.
+	transactions func() []perftrace.Count
+	observation  uint64
+	predecessor  *round
+	onTerminal   func(Result) error
+	launched     bool // protected by server.mu; registration alone is not launch
 	// diagnostics is the worker's private failure log; in-process rounds
 	// have none.
 	diagnostics *diagnosticLog
@@ -976,6 +983,19 @@ type round struct {
 	// serving batch. The lenders must see the caches the writers update.
 	proofs                         *store.AntigravityProofRound
 	usageFailures, sessionFailures *ingest.FailureCache
+
+	// registry decides which formats serve a domain; nil is the default one.
+	registry *ingest.Registry
+	// companions is nil while no client has sources that depend on others.
+	companions *companionSource
+	// databases are the container slots to read. No client has one yet.
+	databases       []*databaseSource
+	databaseOutcome databaseOutcome
+	// discovered fingerprints the captured discovery for a database slice.
+	discovered      string
+	nextSourceCheck time.Time
+	// waiting reports a round queued behind this one.
+	waiting func() bool
 
 	done               chan struct{}
 	usageDone          chan struct{}
@@ -1065,6 +1085,7 @@ func (r *round) executeWith(ctx context.Context, stateRoot string, lockHeld bool
 		perftrace.Mark(perftrace.JobStart)
 		if perftrace.Enabled() {
 			r.metrics = &ingest.Metrics{}
+			r.transactions = perftrace.MeasureTransactions()
 		}
 		resourcesBefore := currentProcessResources()
 		if run == nil {
@@ -1118,7 +1139,7 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 		r.beforeDiscovery()
 	}
 	finishDiscovery := perftrace.Span(perftrace.ScanDiscovery)
-	sources, discoverErr := ingest.Discover(r.home)
+	sources, discoverErr := ingest.DiscoverWithMetrics(ctx, r.home, r.metrics)
 	finishDiscovery(perftrace.Count{Key: "sources", Value: int64(len(sources))})
 	r.setDiscovery(time.Since(discoverStarted).Milliseconds())
 	// Admission and capability selection share this boundary. A serving request
@@ -1132,6 +1153,9 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 		r.setUsage(failedUsage(discoverErr, 0))
 		r.setSession(failedSession(discoverErr, 0))
 		return
+	}
+	if len(r.databases) > 0 {
+		r.discovered = ingest.FingerprintSources(sources)
 	}
 	if r.afterDiscovery != nil {
 		r.afterDiscovery(sources)
@@ -1228,36 +1252,61 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		sessionsErr = withStage(domainStage("abandon_round_inventories", true), sessionsErr)
 	}
 	r.inventoryID = roundInventoryID(r.id, coreAccepted || sessionsAccepted)
+	databases := (*roundDatabases)(nil)
 	if coreErr == nil {
-		coreErr = withStage(domainStage("accept_inventory", false), acceptDomainInventory(ctx, core, r.inventoryID, sources, false, started))
+		databases, coreErr = r.captureDatabases(ctx, core, sessions)
+		coreErr = withStage("capture_databases", coreErr)
+	}
+	defer databases.close()
+	if coreErr == nil {
+		coreErr = withStage(domainStage("accept_inventory", false), r.acceptDomainInventory(ctx, core, sources, databases, false, started))
 	}
 	if sessionsErr == nil {
-		sessionsErr = withStage(domainStage("accept_inventory", true), acceptDomainInventory(ctx, sessions, r.inventoryID, sources, true, started))
+		sessionsErr = withStage(domainStage("accept_inventory", true), r.acceptDomainInventory(ctx, sessions, sources, databases, true, started))
 	}
 
+	var usageService *usage.Service
+	var planUsage, planSessions *store.Store
+	totalSources := len(sources)
+	usageProgress := servingDomainProgress{base: DomainProgress{State: "processing", Total: &totalSources}, publish: func(p DomainProgress) { r.setDomainProgress(true, p) }}
+	if coreErr == nil {
+		planUsage = core
+		usageService = r.usageService(core, &usageProgress)
+	}
+	if sessionsErr == nil {
+		planSessions = sessions
+	}
+	plan, usagePlanErr, sessionPlanErr := r.planRound(ctx, sources, planUsage, planSessions, usageService)
+	kind := ingest.BatchConfirmation
+	if len(plan.bodies()) > 0 {
+		kind = ingest.BatchBody
+	}
+	r.metrics.RecordBatch(kind)
 	coordinator := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true, Metrics: r.metrics})
 	defer coordinator.Close()
-	var usageService *usage.Service
 	var usageInventory usage.Inventory
-	usagePlanErr := coreErr
-	if coreErr == nil {
-		usageService = usage.New(core, r.home)
-		usageService.CoverageInventoryID = r.inventoryID
-		usageService.PreparedSources = sources
-		usageService.Coordinator = coordinator
-		usageService.Failures, usageService.ProofRound = r.usageFailures, r.proofs
-		usageInventory, usagePlanErr = usageService.PlanForCoordinator(ctx, coordinator)
-		usagePlanErr = withStage("plan_usage", usagePlanErr)
-	} else {
+	queue := newServingQueue(plan, started)
+	switch {
+	case coreErr != nil:
 		usagePlanErr = withStage("seal_skipped_usage", sealSkippedSources(coordinator, sources, ingest.ConsumerUsage))
 		if usagePlanErr == nil {
 			usagePlanErr = coreErr
 		}
+	case usagePlanErr == nil:
+		usageService.Coordinator = coordinator
+		members := r.usagePaths(queue.take(servingStep{sources: sources}).usage)
+		skipUsageExcept(coordinator, sources, members)
+		usageInventory, usagePlanErr = plan.usage.PlanForCoordinator(ctx, coordinator, members, true)
 	}
-	sessionPlanErr := sessionsErr
+	if coreErr == nil {
+		usagePlanErr = withStage("plan_usage", usagePlanErr)
+	}
+	indexed := r.formats().SourcesFor(ingest.DomainSession, sources)
 	var sessionCurrent bool
 	if sessionsErr == nil {
-		sessionCurrent, sessionPlanErr = planSessionScan(ctx, sessions, r.home, sources, coordinator, nil)
+		if sessionPlanErr == nil {
+			sessionCurrent, sessionPlanErr = planSessionScan(ctx, plan, sessions, r.home, indexed, coordinator)
+		}
 		sessionPlanErr = withStage("plan_session", sessionPlanErr)
 	} else {
 		sessionPlanErr = withStage("seal_skipped_session", sealSkippedSources(coordinator, sources, ingest.ConsumerSession))
@@ -1297,11 +1346,17 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	if r.beforeImport != nil && !cleanup.superseded {
 		r.beforeImport()
 	}
-	if err := cleanup.resolve(ctx, r.home, core, sessions, r.proofs, &usageInventory); err != nil {
+	removals := &usage.Inventory{}
+	if plan.usage != nil {
+		removals = &plan.usage.Inventory
+	}
+	if err := cleanup.resolve(ctx, r.home, core, sessions, r.proofs, removals, r.metrics); err != nil {
 		r.failUsage(withStage("native_cleanup", err), 0)
 		r.failSession(withStage("native_cleanup", err), 0)
 		return
 	}
+	// The usage batch was cut from the plan before the cleanup settled removals.
+	usageInventory.Removed = removals.Removed
 	if len(cleanup.retry) != 0 {
 		return
 	}
@@ -1324,22 +1379,39 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		peerErr := <-receive
 		return errors.Join(scanErr, peerErr), nativeErr != nil || peerErr != nil
 	}
+	// Databases follow the file work of both domains, and the session
+	// inventory ends after they have committed.
+	filesIndexed, databasesDone := make(chan struct{}), make(chan struct{})
+	finishFiles, finishDatabases := sync.OnceFunc(func() { close(filesIndexed) }), sync.OnceFunc(func() { close(databasesDone) })
+	if databases.empty() || usagePlanErr != nil {
+		finishDatabases()
+	}
+	if sessionPlanErr != nil {
+		finishFiles()
+	}
 	var wait sync.WaitGroup
 	wait.Add(1)
 	if usagePlanErr == nil {
-		usageService.Progress = usageRoundProgress{round: r}
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
+			defer finishDatabases()
 			defer perftrace.Span(perftrace.ScanUsage)()
 			started := time.Now()
 			changes, scanErr := catchup.scanUsage(ctx, usageService, usageInventory)
-			duration := time.Since(started).Milliseconds()
 			coordinator.ConsumerDone(ingest.ConsumerUsage)
+			usageService.Coordinator = nil
+			scanErr = r.scanReleasedUsage(ctx, core, queue, usageService, &usageProgress, changes, scanErr)
+			duration := time.Since(started).Milliseconds()
 			issues, nativePartial := coverageIssues(scanErr, usageNative, sessionNative)
 			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 				finishDomainInventory(core, r.inventoryID, scanErr)
 				r.failUsage(withStage("scan_usage", scanErr), duration)
+				return
+			}
+			if err := usageService.FinalizeInventory(ctx, plan.usage.Inventory, errors.Join(scanErr, queue.withheldFailure())); err != nil {
+				finishDomainInventory(core, r.inventoryID, err)
+				r.failUsage(withStage("finalize_usage", err), duration)
 				return
 			}
 			if err := core.SaveSourceFailures(ctx, ingest.ConsumerUsage, usageService.Failures, sources); err != nil {
@@ -1350,7 +1422,20 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				r.failUsage(withStage("mark_usage_failures", err), duration)
 				return
 			}
-			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial); err != nil {
+			if !databases.empty() {
+				<-filesIndexed
+				if len(plan.bodies())+len(plan.usage.Inventory.Removed) > 0 {
+					// The files' results are not held back by a time slice.
+					r.publishFinalServing(ctx, stateRoot)
+				}
+				if err := databases.scan(ctx, core, planSessions, false); err != nil {
+					finishDomainInventory(core, r.inventoryID, err)
+					r.failUsage(withStage("scan_databases", err), duration)
+					return
+				}
+				finishDatabases()
+			}
+			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial || !plan.companions.complete() || databases.partial(ingest.DomainUsage)); err != nil {
 				r.failUsage(withStage("finish_usage_inventory", err), duration)
 				return
 			}
@@ -1389,13 +1474,13 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
+			defer finishFiles()
 			// Ends when the scan returns, before the wait for usage below.
 			finishSession := perftrace.Span(perftrace.ScanSession)
 			started := time.Now()
-			scan, scanErr := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{
-				PreparedSources: sources, Coordinator: coordinator, Progress: sessionRoundProgress{round: r},
-				CoverageInventoryID: r.inventoryID, Failures: r.sessionFailures, ProofRound: r.proofs,
-			})
+			options := r.sessionOptions(plan, indexed, coordinator)
+			options.Progress = sessionRoundProgress{round: r}
+			scan, scanErr := session.ScanWithOptions(ctx, sessions.DB, r.home, options)
 			scan.Documents += cleanup.documents
 			scan.Removed += cleanup.removed
 			finishSession()
@@ -1407,11 +1492,13 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				r.failSession(withStage("scan_session", scanErr), time.Since(started).Milliseconds())
 				return
 			}
+			finishFiles()
+			<-databasesDone
 			if err := sessions.MarkInventorySourceFailures(ctx, r.inventoryID, issues); err != nil {
 				r.failSession(withStage("mark_session_failures", err), time.Since(started).Milliseconds())
 				return
 			}
-			if err := finishAcceptedInventory(ctx, sessions, r.inventoryID, nativePartial); err != nil {
+			if err := finishAcceptedInventory(ctx, sessions, r.inventoryID, nativePartial || databases.partial(ingest.DomainSession)); err != nil {
 				r.failSession(withStage("finish_session_inventory", err), time.Since(started).Milliseconds())
 				return
 			}
@@ -1453,18 +1540,57 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	}
 }
 
-// A native reader skips the shared stream even when it has work. Preserve
-// the session planner's unchanged-set result for native inventories instead
-// of inferring it from a sealed skip. Mixed plans still use the shared reader.
-func planSessionScan(ctx context.Context, sessions *store.Store, home string, sources []ingest.Source, coordinator *ingest.Coordinator, unreadable map[string]bool) (bool, error) {
-	for _, src := range sources {
-		if src.Native == nil {
-			return false, session.PlanForCoordinatorWithUnreadablePaths(ctx, sessions.DB, home, sources, coordinator, unreadable)
+// scanReleasedUsage reads the dependent sources that the evidence committed so
+// far releases, until no further one is, and confirms what is left. issues are
+// the recoverable failures of the scans before it.
+func (r *round) scanReleasedUsage(ctx context.Context, core *store.Store, queue *servingQueue, service *usage.Service, progress *servingDomainProgress, changes map[string]int, issues error) error {
+	if r.companions == nil {
+		return issues
+	}
+	for issues == nil || ingest.IsSourceReadError(issues) {
+		if err := r.planCompanions(ctx, queue.plan, core); err != nil {
+			return err
+		}
+		step, ok := queue.next()
+		if !ok {
+			progress.base = progress.current
+			progress.finishBatch(queue.waiting())
+			break
+		}
+		kind := ingest.BatchConfirmation
+		if len(step.body) > 0 {
+			kind = ingest.BatchBody
+		}
+		r.metrics.RecordBatch(kind)
+		inventory, err := queue.plan.usage.Batch(r.usagePaths(step.usage), false)
+		if err != nil {
+			return err
+		}
+		progress.base = progress.current
+		more, err := service.ScanInventory(ctx, inventory)
+		if err != nil && !ingest.IsSourceReadError(err) {
+			return err
+		}
+		issues = errors.Join(issues, err)
+		for key, value := range more {
+			if key != "files" {
+				changes[key] += value
+			}
 		}
 	}
-	current, err := session.PreparedSourcesUnchanged(ctx, sessions.DB, home, sources)
-	if err != nil && !ingest.IsSourceReadError(err) {
-		return false, err
+	return issues
+}
+
+// A native reader skips the shared stream even when it has work. Preserve
+// the session plan's unchanged result for native sources instead of
+// inferring it from a sealed skip. Mixed plans still use the shared reader.
+func planSessionScan(ctx context.Context, plan *changeSet, sessions *store.Store, home string, sources []ingest.Source, coordinator *ingest.Coordinator) (bool, error) {
+	current := true
+	for _, src := range sources {
+		if src.Native == nil {
+			return false, session.PlanForCoordinatorWithReplays(ctx, sessions.DB, home, sources, coordinator, plan.sessions.UnreadablePaths, plan.sessionsPending)
+		}
+		current = current && plan.sessions.Reusable[src.Path]
 	}
 	return current, sealSkippedSources(coordinator, sources, ingest.ConsumerSession)
 }
@@ -1715,6 +1841,10 @@ func (r *round) markEnd() {
 	r.mu.Unlock()
 	if r.metrics != nil {
 		counts = append(counts, r.metrics.Counts()...)
+		counts = append(counts, r.metrics.ClassifiedCounts()...)
+	}
+	if r.transactions != nil {
+		counts = append(counts, r.transactions()...)
 	}
 	perftrace.Mark(perftrace.ScanEnd, counts...)
 }
@@ -2057,6 +2187,11 @@ func selectLocalRoundLocked(stateRoot, home string, scope Scope, now func() time
 func launchLocalRoundLocked(stateRoot string, r *round) {
 	r.launched = true
 	r.onTerminal = func(Result) error { return completeLocalRound(stateRoot, r) }
+	r.waiting = func() bool {
+		localRounds.Lock()
+		defer localRounds.Unlock()
+		return localRounds.pending[stateRoot] != nil
+	}
 	workCtx, cancel := context.WithCancel(context.Background())
 	r.mu.Lock()
 	r.cancelWork = cancel

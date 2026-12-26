@@ -2,6 +2,7 @@ package scanruntime
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -283,12 +284,16 @@ func checkAppendScheduling(t *testing.T, truncated bool) {
 		c := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true})
 		defer c.Close()
 		svc := usage.New(db.core, home)
-		svc.PreparedSources, svc.Failures = sources, r.usageFailures
-		inv, err := svc.PlanForCoordinator(ctx, c)
+		svc.Failures = r.usageFailures
+		changes, usageErr, sessionErr := r.planRound(ctx, sources, db.core, db.sessions, svc)
+		if err := errors.Join(usageErr, sessionErr); err != nil {
+			t.Fatal(err)
+		}
+		inv, err := changes.usage.PlanForCoordinator(ctx, c, sourcePaths(sources), true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		current, err := planSessionScan(ctx, db.sessions, home, sources, c, nil)
+		current, err := planSessionScan(ctx, changes, db.sessions, home, sources, c)
 		if err != nil {
 			t.Fatal(err)
 		}

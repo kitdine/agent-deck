@@ -337,6 +337,13 @@ func PlanHidden(home string, sources []Source, known []string) ([]Source, []stri
 // a symbolic link; its sources keep the root's own spelling. Links below a root
 // to directories are not followed.
 func Discover(home string) ([]Source, error) {
+	return DiscoverWithMetrics(context.Background(), home, nil)
+}
+
+// DiscoverWithMetrics is Discover for a scan round. It counts the snapshots of
+// native databases it copies and stops when ctx is done, also inside a copy. A
+// stopped discovery returns no sources.
+func DiscoverWithMetrics(ctx context.Context, home string, metrics *Metrics) ([]Source, error) {
 	roots := discoveryRoots(home)
 	jobs, results := make(chan discoveryRoot), make(chan Source)
 	var wait sync.WaitGroup
@@ -347,6 +354,9 @@ func Discover(home string) ([]Source, error) {
 			for root := range jobs {
 				// The trailing separator resolves a root that is a link.
 				_ = filepath.WalkDir(root.path+string(filepath.Separator), func(path string, entry fs.DirEntry, walkErr error) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					path = filepath.Clean(path)
 					if path == root.path && walkErr == nil && !entry.IsDir() {
 						// A looping root may be observed as the link itself.
@@ -411,7 +421,13 @@ func Discover(home string) ([]Source, error) {
 		}
 		sources = append(sources, source)
 	}
-	sources = append(sources, discoverAntigravity(home)...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sources = append(sources, discoverAntigravity(ctx, home, metrics)...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sortSources(sources)
 	return sources, nil
 }
@@ -687,7 +703,8 @@ func (c *Coordinator) Plan(path, consumer string, read ReadRange) error {
 			return ErrPlanMismatch
 		}
 		anchor := make([]byte, read.Start-read.AnchorStart)
-		_, err = io.ReadFull(readset.Reader(io.NewSectionReader(readerAt, read.AnchorStart, int64(len(anchor))), consumer, entry.source.Path, "prefix_verify", "plan_anchor"), anchor)
+		anchorReader := readset.Reader(io.NewSectionReader(readerAt, read.AnchorStart, int64(len(anchor))), consumer, entry.source.Path, "prefix_verify", "plan_anchor")
+		_, err = io.ReadFull(c.metrics.MeasureRead(anchorReader, ReadVerification), anchor)
 		closeErr := file.Close()
 		if err != nil {
 			return anchorFailure(err)
@@ -948,7 +965,7 @@ func (c *Coordinator) read(ctx context.Context, source Source, readRange ReadRan
 		for peak := c.metrics.peak.Load(); active > peak && !c.metrics.peak.CompareAndSwap(peak, active); peak = c.metrics.peak.Load() {
 		}
 		defer func() { c.metrics.sourceNS.Add(time.Since(start).Nanoseconds()); c.metrics.active.Add(-1) }()
-		input = measuredInput{Reader: input, metrics: c.metrics}
+		input = c.metrics.MeasureRead(input, ReadPlain)
 	}
 	if readset.Enabled {
 		input = c.traceInput(input, source.Path, readRange)

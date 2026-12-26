@@ -306,7 +306,7 @@ var errAntigravityPrivateCopy = errors.New("Antigravity private copy failed")
 
 // A successful lookup also returns a check against the exact files copied.
 // A generation can affect agreement even when no field is filled in.
-func antigravityGenerations(ctx context.Context, paths platform.AntigravityPaths, root, id string) (map[int64]antigravityGeneration, antigravityGenerationStatus, func() error) {
+func antigravityGenerations(ctx context.Context, paths platform.AntigravityPaths, root, id string, metrics *Metrics) (map[int64]antigravityGeneration, antigravityGenerationStatus, func() error) {
 	if !platform.AntigravityConversationID(id) {
 		return nil, antigravityGenerationDone, nil
 	}
@@ -333,7 +333,7 @@ func antigravityGenerations(ctx context.Context, paths platform.AntigravityPaths
 	defer os.RemoveAll(temp)
 	// SQLite opens only a private copy, as for the summary database.
 	private := filepath.Join(temp, "conversation.db")
-	if err := copyAntigravityConversationSnapshot(ctx, paths, file, private, before); err != nil {
+	if err := copyAntigravityConversationSnapshot(ctx, paths, file, private, before, metrics); err != nil {
 		if errors.Is(err, errAntigravityPrivateCopy) {
 			return nil, antigravityGenerationCopyFailed, nil
 		}
@@ -462,13 +462,13 @@ func sameAntigravityConversationFile(before, after os.FileInfo) bool {
 		before.ModTime().Equal(after.ModTime()) && beforeChange == afterChange
 }
 
-func copyAntigravityConversationSnapshot(ctx context.Context, paths platform.AntigravityPaths, file, private string, before antigravityConversationFiles) error {
+func copyAntigravityConversationSnapshot(ctx context.Context, paths platform.AntigravityPaths, file, private string, before antigravityConversationFiles, metrics *Metrics) error {
 	for i, suffix := range antigravityConversationSuffixes[:antigravityJournal] {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if before[i] != nil {
-			if err := copyAntigravityConversation(ctx, paths, file+suffix, private+suffix, before[i]); err != nil {
+			if err := copyAntigravityConversation(ctx, paths, file+suffix, private+suffix, before[i], metrics); err != nil {
 				return err
 			}
 		}
@@ -494,7 +494,7 @@ func (before antigravityConversationFiles) validate(paths platform.AntigravityPa
 	return nil
 }
 
-func copyAntigravityConversation(ctx context.Context, paths platform.AntigravityPaths, path, target string, expected os.FileInfo) error {
+func copyAntigravityConversation(ctx context.Context, paths platform.AntigravityPaths, path, target string, expected os.FileInfo, metrics *Metrics) error {
 	f, err := paths.OpenConversationDB(path)
 	if err != nil {
 		return err
@@ -508,7 +508,8 @@ func copyAntigravityConversation(ctx context.Context, paths platform.Antigravity
 	if err != nil {
 		return errors.Join(errAntigravityPrivateCopy, err)
 	}
-	_, err = io.CopyN(out, readset.Reader(f, readset.Domain(ctx), path, "discovery", "generation_snapshot"), before.Size())
+	snapshot := contextReader{ctx, metrics.MeasureRead(readset.Reader(f, readset.Domain(ctx), path, "discovery", "generation_snapshot"), ReadSnapshot)}
+	_, err = io.CopyN(out, snapshot, before.Size())
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
@@ -537,7 +538,7 @@ func (c *antigravityCompletion) load() {
 	if !c.loaded {
 		c.loaded = true
 		snapshot := c.source.generationSnapshotKey()
-		c.generations, c.status, c.validateGenerations = c.source.loadGenerations(c.ctx)
+		c.generations, c.status, c.validateGenerations = c.source.loadGenerations(c.ctx, c.metrics)
 		if c.status.retry() {
 			c.failureKey = snapshot
 		}
@@ -601,12 +602,12 @@ func (a *AntigravitySource) conversationDB() (root, id string, ok bool) {
 		platform.AntigravityLogPath(root, id, filepath.Base(a.observation.Path)) == a.observation.Path
 }
 
-func (a *AntigravitySource) loadGenerations(ctx context.Context) (map[int64]antigravityGeneration, antigravityGenerationStatus, func() error) {
+func (a *AntigravitySource) loadGenerations(ctx context.Context, metrics *Metrics) (map[int64]antigravityGeneration, antigravityGenerationStatus, func() error) {
 	root, id, ok := a.conversationDB()
 	if !ok {
 		return nil, antigravityGenerationDone, nil
 	}
-	return antigravityGenerations(ctx, a.paths, root, id)
+	return antigravityGenerations(ctx, a.paths, root, id, metrics)
 }
 
 // This fingerprint only schedules a retry. The no-follow snapshot reader

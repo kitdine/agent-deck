@@ -27,11 +27,11 @@ func (c *nativeCleanup) withhold() {
 	c.paths = nil
 }
 
-func (c *nativeCleanup) resolve(ctx context.Context, home string, core, sessions *store.Store, round *store.AntigravityProofRound, inventory *usage.Inventory) error {
+func (c *nativeCleanup) resolve(ctx context.Context, home string, core, sessions *store.Store, round *store.AntigravityProofRound, inventory *usage.Inventory, metrics *ingest.Metrics) error {
 	if len(c.paths) == 0 {
 		return nil
 	}
-	proof := ingest.CaptureAntigravityDeletion(home)
+	proof := ingest.CaptureAntigravityDeletionWithMetrics(ctx, home, metrics)
 	resolved := make(map[string]bool, len(c.paths))
 	var retry []string
 	for _, path := range c.paths {

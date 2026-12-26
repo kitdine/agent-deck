@@ -157,6 +157,17 @@ func TestIngestionCountersMeasureActualRereads(t *testing.T) {
 			t.Fatalf("%s markers = %d, want 1 for a single-source append", stage, got)
 		}
 	}
+	// The classified reads and the driver transactions belong to the same
+	// marker. The anchors that prove the append are no body reads.
+	if counts["plain_read_bytes"] != counts["read_bytes"] || counts["verification_read_bytes"] <= 0 || counts["snapshot_read_bytes"] != 0 || counts["log_read_bytes"] != 0 {
+		t.Fatalf("append reads are not classified: %v", counts)
+	}
+	if counts["body_batches"] != 1 || counts["priority_body_batches"] != 0 || counts["confirmation_batches"] != 0 {
+		t.Fatalf("an ordinary append is not one body batch: %v", counts)
+	}
+	if got := int64(len(txStages(records))); counts["transactions"] < got || got == 0 {
+		t.Fatalf("scan.end reports %d transactions, the trace %d", counts["transactions"], got)
+	}
 	// One reduce and one publishing write per domain. Coverage and removal
 	// reconciliation also go through the guarded writers, which trace them as
 	// writes with no rows: here one for usage and one for sessions.
