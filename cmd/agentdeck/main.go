@@ -420,6 +420,9 @@ func main() {
 		os.Exit(1)
 	}
 	platform.SetInstallationResolver(resolver)
+	if len(os.Args) > 1 && os.Args[1] == residentCommand {
+		os.Exit(runResidentCommand(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
 	if os.Getenv(perftrace.EnvOut) != "" && !slices.Contains(os.Args[1:], "watch") {
 		traceReady := make(chan struct{})

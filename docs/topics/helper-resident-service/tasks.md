@@ -21,7 +21,7 @@ updated: 2026-12-20
 | --- | --- | --- |
 | 1. `load-control` | [ ] | [ ] |
 | 2. `read-contract` | [x] | [x] |
-| 3. `pipe-server` | [ ] | [ ] |
+| 3. `pipe-server` | [x] | [x] |
 | 4. `pipe-client` | [ ] | [ ] |
 | 5. `read-routing` | [ ] | [ ] |
 | 6. `refresh-intent` | [ ] | [ ] |
