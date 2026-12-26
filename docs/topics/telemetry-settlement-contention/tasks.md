@@ -24,7 +24,7 @@ updated: 2026-12-24
 | 1. `lock-and-ownership-oracle` | [x] | [x] |
 | 2. `indexed-source-evidence` | [x] | [x] |
 | 3. `t2-writer-compatibility` | [x] | [x] |
-| 4. `a6-independent-acceptance` | [ ] | [ ] |
+| 4. `a6-independent-acceptance` | [x] | [x] |
 | 5. `freeze-t4-baseline` | [ ] | [ ] |
 
 ### 1. `lock-and-ownership-oracle`
