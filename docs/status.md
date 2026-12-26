@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-08-25
-updated: 2026-12-19
+updated: 2026-12-26
 ---
 
 # AgentDeck Project Status
@@ -15,6 +15,14 @@ is recorded on the Beads version-planning issues; the retired roadmap is
 provenance only.
 
 ## Current State
+
+The [v0.11.0 contract](topics/v0-11-0-contract/tasks.md) is in assembly.
+[PR #164](https://github.com/kitdine/agent-deck/pull/164) brought Claude
+compaction accounting, its incremental ingestion prerequisites and telemetry
+settlement changes to `main` at `874a9963` (core schema 44). The
+[assembly record](topics/v0-11-0-contract/reviews/assemble.md) identifies
+the reviewed commits. The remaining ingestion work, the T4 performance
+baseline and final release checks are still open.
 
 Stable [v0.10.0](https://github.com/kitdine/agent-deck/releases/tag/v0.10.0)
 and v0.10.0-rc.1 shipped from the same main commit,
