@@ -3,6 +3,7 @@
 //   node tools/menubar-specimens.mjs --only '^reset'    只出匹配的图
 //   node tools/menubar-specimens.mjs --catalog --check  核对 README 和现行目录并逐项检查页面
 //   node tools/menubar-specimens.mjs --usage-round --check  检查本轮用量提示
+//   node tools/menubar-specimens.mjs --source-health --check  检查来源健康标本
 //   node tools/menubar-specimens.mjs --t5 --check       检查 T5 专题标本
 // 先 npm run build:single。用系统 Chrome（CHROME 可改路径），没有其他依赖。
 import { spawn } from "node:child_process";
@@ -18,15 +19,18 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const option = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const check = args.includes("--check");
-const round = args.includes("--usage-round") ? await import("./usage-round-specimens.mjs") : null;
+const sourceHealth = args.includes("--source-health");
+if (sourceHealth && args.includes("--usage-round")) throw new Error("--source-health and --usage-round select different specimen sets");
+const round = sourceHealth ? await import("./source-health-specimens.mjs")
+  : args.includes("--usage-round") ? await import("./usage-round-specimens.mjs") : null;
 const t5 = args.includes("--t5");
 const catalog = check && !round && !t5;
 if (args.includes("--catalog") && !catalog) throw new Error("--catalog requires --check and selects the current menu bar cases only");
-if (t5 && round) throw new Error("--t5 and --usage-round select different specimen sets");
+if (t5 && round) throw new Error("--t5 selects a different specimen set from --usage-round and --source-health");
 const only = option("--only") && new RegExp(option("--only"));
 const shelf = t5
   ? resolve(root, "../docs/topics/menubar-popover-simplification/ux/prototype")
-  : join(root, "specimens", "usage-round");
+  : join(root, "specimens", round?.shelf ?? "usage-round");
 const outputDir = option("--out");
 if (args.includes("--out") && (!outputDir || outputDir.startsWith("--"))) throw new Error("--out requires a directory");
 const preview = join(root, "preview.html");

@@ -60,7 +60,7 @@ func TestSessionOnlyWatchClassifiesWhileIdentityIsPending(t *testing.T) {
 	defer core.Close()
 	missing := filepath.Join(home, ".codex", "sessions", "unreadable-copy.jsonl")
 	writeCohortFile(t, missing, "{}\n")
-	if _, err := core.DB.Exec(`INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash) VALUES(?,'old',0,0,'')`, missing); err != nil {
+	if _, err := core.DB.Exec(`INSERT INTO usage_source_files(client,source_kind,path,identity,size,cursor,prefix_hash) VALUES('codex','transcript',?,'old',0,0,'')`, missing); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := core.DB.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset)

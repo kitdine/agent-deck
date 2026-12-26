@@ -34,7 +34,13 @@ func servingSchema40Fixture(t *testing.T) (Service, *store.Store, *store.Store) 
 	if _, err := session.Scan(t.Context(), sessions.DB, s.Home); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := core.DB.Exec(`ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
+	if _, err := core.DB.Exec(`DROP TABLE usage_correction_evidence;
+		DROP TABLE usage_replay_pending;
+		ALTER TABLE usage_source_files DROP COLUMN client;
+		ALTER TABLE usage_source_files DROP COLUMN source_kind;
+		ALTER TABLE usage_source_files DROP COLUMN format_id;
+		ALTER TABLE usage_source_files DROP COLUMN adapter_cursor;
+		ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
 		UPDATE schema_metadata SET version=40`); err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +50,7 @@ func servingSchema40Fixture(t *testing.T) (Service, *store.Store, *store.Store) 
 	return s, core, sessions
 }
 
-func publish40AndUpgrade(t *testing.T, s Service) (ServingSnapshot, *store.Store) {
+func publish40AndUpgrade(t *testing.T, s Service, core *store.Store) (ServingSnapshot, *store.Store) {
 	t.Helper()
 	ctx := proofServingContext(t)
 	req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
@@ -58,11 +64,10 @@ func publish40AndUpgrade(t *testing.T, s Service) (ServingSnapshot, *store.Store
 		t.Fatalf("schema 40 read: %+v, %v", read.Header, err)
 	}
 	before := servingFileDigest(t, s.StateRoot)
-	core, err := store.Open(ctx, s.StateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { core.Close() })
+	// Exercise the historical 40→41 serving exception independently of
+	// today's migration, which proceeds from 41 to 42.
+	projectionSQL(t, core, `ALTER TABLE usage_source_files ADD COLUMN antigravity_proof BLOB;
+		UPDATE schema_metadata SET version=41`)
 	want := full.Header.Generation
 	want.CoreSchema = 41
 	if got, err := store.ReadServingGeneration(ctx, s.StateRoot); err != nil || got != want || servingFileDigest(t, s.StateRoot) != before {
@@ -93,8 +98,8 @@ func leaveUnscannedSource(t *testing.T, s Service) {
 
 func TestAntigravityProofServingRetainsFullPublication(t *testing.T) {
 	ctx := proofServingContext(t)
-	s, _, _ := servingSchema40Fixture(t)
-	full, _ := publish40AndUpgrade(t, s)
+	s, core, _ := servingSchema40Fixture(t)
+	full, _ := publish40AndUpgrade(t, s, core)
 	req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 	want := full.Header
 	want.Freshness = "stale"
@@ -160,8 +165,8 @@ func TestAntigravityProofServingSessionProjectionFailure(t *testing.T) {
 	for _, prior := range []string{"full 40", "missing", "invalid 40", "full 41"} {
 		t.Run(prior, func(t *testing.T) {
 			ctx := proofServingContext(t)
-			s, _, _ := servingSchema40Fixture(t)
-			full, _ := publish40AndUpgrade(t, s)
+			s, core, _ := servingSchema40Fixture(t)
+			full, _ := publish40AndUpgrade(t, s, core)
 			req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 			path := filepath.Join(s.StateRoot, servingFilename)
 			digest := servingFileDigest(t, s.StateRoot)
@@ -229,8 +234,8 @@ func TestAntigravityProofServingUncertainPredecessor(t *testing.T) {
 		test := func(t *testing.T) {
 			// Close the process-owned SQLite pools before leaving the virtual clock.
 			t.Cleanup(func() { _ = store.CloseReadPools() })
-			s, _, _ := servingSchema40Fixture(t)
-			full, _ := publish40AndUpgrade(t, s)
+			s, core, _ := servingSchema40Fixture(t)
+			full, _ := publish40AndUpgrade(t, s, core)
 			digest := servingFileDigest(t, s.StateRoot)
 			req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 			ctx, cancel := context.WithCancel(proofServingContext(t))
@@ -345,8 +350,8 @@ func TestAntigravityProofServingReadDisposition(t *testing.T) {
 }
 
 func TestAntigravityProofServingRechecksGeneration(t *testing.T) {
-	s, _, _ := servingSchema40Fixture(t)
-	_, core := publish40AndUpgrade(t, s)
+	s, core, _ := servingSchema40Fixture(t)
+	_, core = publish40AndUpgrade(t, s, core)
 	reader := s
 	reader.Now = func() time.Time {
 		if err := core.MintDerivedSnapshotEpoch(t.Context()); err != nil {
@@ -362,7 +367,7 @@ func TestAntigravityProofServingRechecksGeneration(t *testing.T) {
 func TestAntigravityProofServingReprojectsSubscription(t *testing.T) {
 	s, core, _ := servingSchema40Fixture(t)
 	projectionSeed(t, core, s.now())
-	full, current := publish40AndUpgrade(t, s)
+	full, current := publish40AndUpgrade(t, s, core)
 	if len(subscriptionFor(t, full.Payload.Data.Subscription, "claude").Windows) == 0 {
 		t.Fatal("no cached observation to invalidate")
 	}
@@ -396,11 +401,11 @@ func TestAntigravityProofServingRevisionAndPricing(t *testing.T) {
 			s.Location = time.FixedZone("fixture", -4*60*60)
 			s.Now = func() time.Time { return now }
 			full, err := s.PublishServingSnapshot(ctx, Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}, false)
-			if err != nil || full.Header.Freshness != "current" || full.Header.Generation.CoreSchema != 41 || full.Payload.Data.Pricing == nil {
+			if err != nil || full.Header.Freshness != "current" || full.Header.Generation.CoreSchema != 42 || full.Payload.Data.Pricing == nil {
 				t.Fatalf("initial publication: %+v, %v", full.Header, err)
 			}
 			if got, err := s.ReadServingSnapshot(ctx); err != nil || got.Header != full.Header {
-				t.Fatalf("expected fresh 41 control before %s change: %+v, %v", reason, got.Header, err)
+				t.Fatalf("expected fresh 42 control before %s change: %+v, %v", reason, got.Header, err)
 			}
 			switch reason {
 			case "usage":
@@ -441,7 +446,7 @@ func TestAntigravityProofServingDoesNotRelaxDerivedCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc, err := readDerivedSnapshotCache(s.derivedSnapshotCachePath())
-	if err != nil || doc.Header.SchemaVersion != 41 {
+	if err != nil || doc.Header.SchemaVersion != 42 {
 		t.Fatalf("current derived cache: %v", err)
 	}
 	core, err := store.OpenReadOnly(ctx, root)
@@ -487,7 +492,7 @@ func TestAntigravityProofServingRejectsInvalidPredecessors(t *testing.T) {
 VALUES('codex:response:fixture','codex','conflict','turn','2026-10-12T09:00:00Z','','fixture',10);
 INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fixture',
 '{"source":"codex_jsonl","association":"rollout_response","codex_rollout":{"scope":"execution","measured":false,"warning":"session_tree_response_conflict"}}');`)
-	full, _ := publish40AndUpgrade(t, s)
+	full, _ := publish40AndUpgrade(t, s, core)
 	if !slices.Contains(full.Payload.Data.Usage.Warnings, treeConflictWarning) {
 		t.Fatal("missing schema 40 warning control")
 	}
@@ -555,7 +560,7 @@ INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fix
 		{"session epoch", func(p *ServingSnapshot) { p.Header.Generation.SessionEpoch++ }},
 		{"session schema", func(p *ServingSnapshot) { p.Header.Generation.SessionSchema++ }},
 		{"skipped client scope", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = 39 }},
-		{"future", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = 42 }},
+		{"future", func(p *ServingSnapshot) { p.Header.Generation.CoreSchema = 43 }},
 		{"envelope schema", func(p *ServingSnapshot) { p.Payload.SchemaVersion++ }},
 		{"command", func(p *ServingSnapshot) { p.Payload.Command = "desktop.bootstrap" }},
 		{"payload wire", func(p *ServingSnapshot) { p.Payload.Data.WireVersion++ }},

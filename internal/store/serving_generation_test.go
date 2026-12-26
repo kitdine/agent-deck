@@ -35,7 +35,7 @@ func TestAntigravityProofServingGenerationBoundaries(t *testing.T) {
 	ctx := t.Context()
 	root, core, sessions := servingTestStores(t)
 	initial, err := ReadServingGeneration(ctx, root)
-	if err != nil || initial.CoreSchema != 41 || initial.SessionSchema != 1 {
+	if err != nil || initial.CoreSchema != 42 || initial.SessionSchema != 1 {
 		t.Fatalf("current generation: %+v, %v", initial, err)
 	}
 	ownershipExec(t, sessions.DB, "UPDATE serving_generation SET schema_version=2")
@@ -43,11 +43,11 @@ func TestAntigravityProofServingGenerationBoundaries(t *testing.T) {
 		t.Fatal("accepted unsupported session schema")
 	}
 	ownershipExec(t, sessions.DB, "UPDATE serving_generation SET schema_version=1")
-	ownershipExec(t, core.DB, "UPDATE schema_metadata SET version=42")
+	ownershipExec(t, core.DB, "UPDATE schema_metadata SET version=43")
 	for _, read := range []func(context.Context, string) (ServingGeneration, error){ReadServingGeneration, VerifyServingGeneration} {
 		var ahead *SchemaAhead
-		if _, err := read(ctx, root); !errors.As(err, &ahead) || ahead.Stored != 42 || ahead.Supported != 41 {
-			t.Fatalf("expected schema_ahead 42/41, got %v", err)
+		if _, err := read(ctx, root); !errors.As(err, &ahead) || ahead.Stored != 43 || ahead.Supported != 42 {
+			t.Fatalf("expected schema_ahead 43/42, got %v", err)
 		}
 	}
 }

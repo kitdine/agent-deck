@@ -1236,7 +1236,7 @@ extension EmbeddedHelperRunnerTests {
 				stdout = usageRoundStream(scan: scan, session: "failed", partial: true, failure: "unknown_schema")
 				stderr = usageRoundFailure(scan: scan)
 			}
-			let snapshot = try servingCoordinatorFixture(id: "retry", full: true, generationChanges: ["core_schema": 41])
+			let snapshot = try servingCoordinatorFixture(id: "retry", full: true, generationChanges: ["core_schema": 42])
 			let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 			let prefix = scan ? Data() : try usageRoundPublication(snapshot)
 			let retry = prefix + usageRoundStream(scan: scan, count: "0", round: "retry")

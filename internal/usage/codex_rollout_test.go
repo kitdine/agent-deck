@@ -960,6 +960,9 @@ func TestCodexRolloutAttributionGuardianTransferRewriteAndOrder(t *testing.T) {
 					!row[0].measured || row[0].model != "gpt-5.4" {
 					t.Fatalf("child-only facts: %+v", row)
 				}
+				identityExec(t, s, `INSERT INTO usage_runs(id,client,provider,multiplier,started_at,ended_at,exact,ambiguity_reason)
+				  VALUES(82,'codex','official','1','2026-11-12T02:59:00Z','2026-11-12T03:01:00Z',1,'');
+				  INSERT INTO usage_run_bindings(event_key,run_id) SELECT event_key,82 FROM usage_events`)
 				writeSource(t, parent, parentLines...)
 			} else {
 				writeSource(t, parent, parentLines...)
@@ -986,6 +989,11 @@ func TestCodexRolloutAttributionGuardianTransferRewriteAndOrder(t *testing.T) {
 				row[0].input != 100 || row[0].output != 10 || row[0].model != "gpt-5.4" {
 				t.Fatalf("transferred ledger: %+v", row)
 			}
+			if childFirst {
+				if n := identityCount(t, s, "SELECT count(*) FROM usage_run_bindings WHERE event_key=? AND run_id=82", row[0].key); n != 1 {
+					t.Fatalf("equivalent canonical key did not inherit the run binding: %d", n)
+				}
+			}
 			prices, err := s.PriceInvocations(context.Background(), InvocationPricingFilter{Client: "codex"})
 			if err != nil || len(prices.Invocations) != 1 || prices.Invocations[0].APIEquivalent.Amount == nil ||
 				prices.Invocations[0].ObservedModel != "gpt-5.4" {
@@ -994,8 +1002,12 @@ func TestCodexRolloutAttributionGuardianTransferRewriteAndOrder(t *testing.T) {
 			rebuildTreeLedger(t, s)
 			writeSource(t, child, childLines[:1]...)
 			scanFacts(t, s)
-			if row = treeLedger(t, s); len(row) != 1 || row[0].owner != treeParent || row[0].scope != codexGuardian || row[0].input != 100 {
-				t.Fatalf("remaining parent evidence after rewrite: %+v", row)
+			charged := row
+			if row = treeLedger(t, s); !slices.Equal(row, charged) {
+				t.Fatalf("truncation changed the charged execution: %+v -> %+v", charged, row)
+			}
+			if n := identityCount(t, s, `SELECT count(*) FROM usage_events WHERE source_path GLOB 'detached:codex:*'`); n != 1 {
+				t.Fatalf("truncation detached %d executions", n)
 			}
 			writeSource(t, child, childLines...)
 			scanFacts(t, s)
@@ -1003,8 +1015,8 @@ func TestCodexRolloutAttributionGuardianTransferRewriteAndOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			scanFacts(t, s)
-			if row = treeLedger(t, s); len(row) != 1 || row[0].owner != treeParent || row[0].scope != codexGuardian {
-				t.Fatalf("remaining parent evidence after removal: %+v", row)
+			if row = treeLedger(t, s); !slices.Equal(row, charged) {
+				t.Fatalf("removal changed the charged execution: %+v -> %+v", charged, row)
 			}
 		})
 	}
@@ -1027,21 +1039,31 @@ func TestCodexRolloutAttributionConflictsRetainOccurrenceAndIndependentExecution
 			appendSource(t, path, newUse(second))
 			scanFacts(t, s)
 			got := treeLedger(t, s)
-			if len(got) != 1 || got[0].measured || got[0].input != 0 || got[0].warning != codexResponseConflict {
-				t.Fatalf("conflict ledger: %+v", got)
+			if len(got) != 1 || !got[0].measured || got[0].input != first || got[0].warning != codexResponseConflict {
+				t.Fatalf("conflict changed the charged invocation: %+v", got)
 			}
 			ctx := context.Background()
-			if global, err := s.events(ctx, "codex", ""); err != nil || len(global) != 0 {
-				t.Fatalf("conflict was treated as a measured global invocation: %v %v", global, err)
+			if global, err := s.events(ctx, "codex", ""); err != nil || len(global) != 1 {
+				t.Fatalf("global total lost its charged invocation: %v %v", global, err)
 			}
-			if own, pg, err := s.SessionInvocations(ctx, "codex", treeParent, 1, 10, false); err != nil || len(own) != 0 || pg.Total != 0 {
-				t.Fatalf("conflict was treated as an own invocation: %v %+v %v", own, pg, err)
+			if own, pg, err := s.SessionInvocations(ctx, "codex", treeParent, 1, 10, false); err != nil || len(own) != 1 || pg.Total != 1 {
+				t.Fatalf("own total lost its charged invocation: %v %+v %v", own, pg, err)
+			}
+			if n := identityCount(t, s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`); n != 1 {
+				t.Fatalf("conflict has %d pending candidates", n)
 			}
 			rebuildTreeLedger(t, s)
 			appendSource(t, path, treeJSON(t, treeAt, "event_msg", map[string]any{
 				"type": "raw_response_completed", "response_id": "same", "token_usage": treeTokens(120, 10, 1),
 			}))
 			scanFacts(t, s)
+			wantPending := 1
+			if reverse {
+				wantPending = 0
+			}
+			if n := identityCount(t, s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`); n != wantPending {
+				t.Fatalf("raw proof resolved %d pending candidates, want %d remaining", n, wantPending)
+			}
 			other := treePath(s, "independent")
 			writeSource(t, other, treeMeta(t, treeOther, treeOther, nil),
 				treeUsage(t, treeOther, treeOther, "z-turn", "z-turn", "same", "gpt-5.4", treeTokens(50, 2, 1), nil))
@@ -1052,7 +1074,8 @@ func TestCodexRolloutAttributionConflictsRetainOccurrenceAndIndependentExecution
 			for _, row := range treeLedger(t, s) {
 				byOwner[row.owner] = row
 			}
-			if len(byOwner) != 3 || byOwner[treeParent].input != 120 || byOwner[treeParent].warning != "" ||
+			if len(byOwner) != 3 || byOwner[treeParent].input != first ||
+				(byOwner[treeParent].warning != "") != !reverse ||
 				byOwner[treeOther].input != 50 || byOwner[treeOther].scope != codexExecution ||
 				byOwner[treeChild].measured || byOwner[treeChild].warning != codexResponseConflict {
 				t.Fatalf("proof or cross-root settlement incorrect: %+v", byOwner)
@@ -1072,14 +1095,13 @@ func TestCodexRolloutAttributionUnplacedResponseCountsOnce(t *testing.T) {
 	writeSource(t, treePath(s, "unrelated"), treeMeta(t, independent, independent, nil),
 		treeUsage(t, independent, independent, "own", "own", "contested", "gpt-5.4", treeTokens(42, 1, 1), nil))
 	scanFacts(t, s)
-	byScope := map[string]treeReadRow{}
-	for _, row := range treeLedger(t, s) {
-		byScope[row.scope] = row
-	}
-	if len(treeLedger(t, s)) != 2 || byScope["unplaced"].input != 100 || !byScope["unplaced"].measured ||
-		byScope["unplaced"].warning != codexResponseConflict || byScope[codexExecution].owner != independent ||
-		byScope[codexExecution].input != 42 {
-		t.Fatalf("unplaced and independent ledger: %+v", byScope)
+	rows := treeLedger(t, s)
+	if len(rows) != 2 || !slices.ContainsFunc(rows, func(r treeReadRow) bool {
+		return r.owner == treeChild && r.scope == codexExecution && r.input == 100 && r.measured && r.warning == codexResponseConflict
+	}) || !slices.ContainsFunc(rows, func(r treeReadRow) bool {
+		return r.owner == independent && r.scope == codexExecution && r.input == 42 && r.measured
+	}) {
+		t.Fatalf("contested response changed its charged execution or blocked the independent one: %+v", rows)
 	}
 	rebuildTreeLedger(t, s)
 }
@@ -1654,9 +1676,9 @@ func TestCodexRolloutAttributionCompactionSearchStopsAtNextRequest(t *testing.T)
 }
 
 // A capture that ends before the declared start of own history publishes what
-// the records' shape shows. Once the source holds that record the declaration
-// decides, and what the earlier capture published has to go.
-func TestCodexRolloutAttributionRereadRetractsWithdrawnResponses(t *testing.T) {
+// the records' shape shows. The later declaration changes active attribution
+// and retains any already charged occurrence as historical usage.
+func TestCodexRolloutAttributionReplayDetachesInheritedResponses(t *testing.T) {
 	created, err := time.Parse(time.RFC3339, treeAt)
 	if err != nil {
 		t.Fatal(err)
@@ -1676,7 +1698,6 @@ func TestCodexRolloutAttributionRereadRetractsWithdrawnResponses(t *testing.T) {
 	whole := codexTreeService(t)
 	writeSource(t, treePath(whole, "child"), append(slices.Clone(prefix), own...)...)
 	scanFacts(t, whole)
-	want := treeLedgerState(t, whole)
 	if got := treeLedger(t, whole); len(got) != 1 || got[0].input != 180 || got[0].owner != treeChild {
 		t.Fatalf("whole read: %+v", got)
 	}
@@ -1698,15 +1719,18 @@ func TestCodexRolloutAttributionRereadRetractsWithdrawnResponses(t *testing.T) {
 			}
 			appendSource(t, path, own...)
 			scanFacts(t, s)
-			if got := treeLedgerState(t, s); !slices.Equal(got, want) {
-				t.Fatalf("reread kept what it no longer yields:\n got %v\nwant %v", got, want)
+			if got := treeInputs(treeLedger(t, s)); !slices.Equal(got, []int64{180, 500}) {
+				t.Fatalf("replay lost inherited history or local usage: %v", got)
+			}
+			if n := identityCount(t, s, `SELECT count(*) FROM usage_events WHERE input_tokens=500 AND source_path GLOB 'detached:codex:*'`); n != 1 {
+				t.Fatalf("inherited charge was not detached: %d", n)
 			}
 			if rows := tableRows(t, s, fmt.Sprint(`SELECT count(*) FROM usage_source_files WHERE parser_version=`, ParserVersion)); !slices.Equal(rows, []string{"1"}) {
 				t.Fatalf("source not at the current parser version: %v", rows)
 			}
 			rebuildTreeLedger(t, s)
-			if got := treeLedgerState(t, s); !slices.Equal(got, want) {
-				t.Fatalf("rebuild differs from the whole read:\n got %v\nwant %v", got, want)
+			if got := treeInputs(treeLedger(t, s)); !slices.Equal(got, []int64{180, 500}) {
+				t.Fatalf("rebuild changed historical usage: %v", got)
 			}
 		})
 	}
@@ -1887,6 +1911,11 @@ func TestCodexRolloutAttributionRereadRetractsFromAnotherSourcesRow(t *testing.T
 	}
 	appendSource(t, requester, own...)
 	scanFacts(t, s)
+	digest := codexDigest("shared-review")
+	for i, row := range want {
+		want[i] = strings.Replace(row, codexLedgerKey(digest, codexExecution, treeChild),
+			codexLedgerKey(digest, codexGuardian, treeOther), 1)
+	}
 	if got := treeLedgerState(t, s); !slices.Equal(got, want) {
 		t.Fatalf("the reread left its representation in the other source's row:\n got %v\nwant %v", got, want)
 	}

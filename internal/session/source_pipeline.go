@@ -408,7 +408,7 @@ func (w *sessionWriter) finishTransaction(rows int, committed bool) {
 	if committed && w.report != nil {
 		for _, pending := range w.pending {
 			p := pending.prepared
-			w.report(p.changed, p.documents, nil)
+			w.report(p.changed && !p.update.retained(), p.documents, nil)
 		}
 	}
 	w.pending = nil
@@ -611,8 +611,7 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 		w.rereads.recordFallback(update)
 	}
 	p.documents = prefix + docs
-	partial := int64(len(p.update.state.partial))
-	cursor := ingest.CoverageOffset(p.src.identity, p.src.size, p.update.state.cursor-partial)
+	cursor := sessionCoverageOffset(p.src.identity, p.src.size, p.update.state.cursor, p.update.state.partial)
 	return store.CommitSourceCoverage(w.ctx, w.tx, w.inventoryID, p.src.path, p.src.identity, p.src.size, cursor)
 }
 
@@ -932,7 +931,7 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 		func(index int) ingest.Reduced[*preparedUpdate] {
 			src := paths[index]
 			src.proofRound = scan.ProofRound
-			if err := failures.Known(src.observed()); err != nil {
+			if err := failures.KnownFor(src.observed(), ingest.DomainSession); err != nil {
 				if coordinator != nil {
 					coordinator.Discard(src.path, ingest.ConsumerSession)
 				}

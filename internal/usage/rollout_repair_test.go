@@ -295,10 +295,85 @@ VALUES('parent-call','codex','parent-session','a','2026-10-01T00:00:00Z','gpt-5'
 	identityObservation(t, s, "same-child", childThread)
 	identityObservation(t, s, "unrelated-thread", otherThread)
 	settled, err := identitySettle(s)
-	if err != nil || settled.Owned != 1 || settled.Retracted != 1 {
+	if err != nil || settled.Owned != 1 || settled.Retracted != 0 {
 		t.Fatalf("unregistered filename evidence owned=%+v error=%v", settled, err)
 	}
 	if got := identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE observation_key='same-child' AND state='jsonl_owned'`); got != 1 {
 		t.Fatal("canonical compressed path did not reserve its thread")
+	}
+	if got := identityCount(t, s, `SELECT count(*) FROM telemetry_contributions WHERE observation_key='same-child'`); got != 0 {
+		t.Fatalf("legacy orphan guard allowed %d duplicate contributions", got)
+	}
+	if got := identityCount(t, s, `SELECT count(*) FROM usage_events WHERE event_key='parent-call' AND input_tokens=9 AND output_tokens=1`); got != 1 {
+		t.Fatal("admission guard changed historical usage")
+	}
+}
+
+func TestRolloutCanonicalOrphanOnlyGuardsNewTelemetryOwnership(t *testing.T) {
+	s := identityService(t)
+	identityInventory(t, s)
+	identityObservation(t, s, "already-counted", childThread)
+	if result, err := identitySettle(s); err != nil || result.Owned != 1 {
+		t.Fatalf("seed ownership: %+v, %v", result, err)
+	}
+	path := filepath.Join(s.Home, ".codex", "archived_sessions", "rollout-2026-10-01T00-00-00-"+childThread+".jsonl.zst")
+	identityExec(t, s, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset)
+	  VALUES('parent-call','codex','parent-session','a','2026-10-01T00:00:00Z','gpt-5',9,1,?,0)`, path)
+	identityObservation(t, s, "new-child", childThread)
+	identityObservation(t, s, "new-unrelated", otherThread)
+	result, err := identitySettle(s)
+	if err != nil || result.Owned != 1 || result.Retracted != 0 {
+		t.Fatalf("guard settlement: %+v, %v", result, err)
+	}
+	for q, want := range map[string]int{
+		`SELECT count(*) FROM telemetry_contributions WHERE observation_key IN ('already-counted','new-unrelated')`: 2,
+		`SELECT count(*) FROM telemetry_contributions WHERE observation_key='new-child'`:                            0,
+		`SELECT count(*) FROM telemetry_observations WHERE observation_key='new-child' AND state='jsonl_owned'`:     1,
+		`SELECT count(*) FROM usage_correction_evidence`:                                                            0,
+	} {
+		if got := identityCount(t, s, q); got != want {
+			t.Fatalf("%s = %d, want %d", q, got, want)
+		}
+	}
+}
+
+func TestRolloutCanonicalOrphanRequiresPositiveLegacyFact(t *testing.T) {
+	type fact struct {
+		key   string
+		input int
+	}
+	native := fact{codexLedgerKey(codexDigest("guardian-only"), codexGuardian, childThread), 9}
+	zero := fact{"codex:parent:zero", 0}
+	for _, tc := range []struct {
+		name  string
+		facts []fact
+	}{
+		{"native_only", []fact{native}},
+		{"zero_legacy_only", []fact{zero}},
+		{"positive_native_and_zero_legacy", []fact{native, zero}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := identityService(t)
+			identityInventory(t, s)
+			path := filepath.Join(s.Home, ".codex", "archived_sessions", "rollout-2026-10-01T00-00-00-"+childThread+".jsonl.zst")
+			for _, event := range tc.facts {
+				identityExec(t, s, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset)
+					VALUES(?,'codex','parent-session','a','2026-10-01T00:00:00Z','gpt-5',?,?,0)`, event.key, event.input, path)
+				if event.key == native.key {
+					identityExec(t, s, `INSERT INTO usage_request_facts(event_key,facts_json)
+						VALUES(?,'{"codex_rollout":{"scope":"guardian","measured":true}}')`, event.key)
+				}
+			}
+			identityObservation(t, s, "new-child", childThread)
+			result, err := identitySettle(s)
+			if err != nil || result.Owned != 1 || result.Retracted != 0 {
+				t.Fatalf("ineligible orphan changed admission: %+v, %v", result, err)
+			}
+			if n := identityCount(t, s, `SELECT count(*) FROM telemetry_observations o
+				JOIN telemetry_contributions c USING(observation_key) JOIN usage_events e ON e.event_key=c.event_key
+				WHERE o.observation_key='new-child' AND o.state='otel_owned'`); n != 1 {
+				t.Fatalf("new OTel observation has %d counted facts, want one", n)
+			}
+		})
 	}
 }

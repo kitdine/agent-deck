@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 )
 
 func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src source, state sourceState, found bool) (sourceUpdate, bool, error) {
@@ -35,7 +36,11 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 			consume = reducer.consume
 		}
 		var err error
-		capture, err = ingest.ReadRollout(ctx, observation, func(path string) (io.ReadCloser, error) {
+		readCtx := ctx
+		if readset.Enabled {
+			readCtx = readset.With(ctx, "session", src.path, readset.SessionReason(src.rebuild, found, state.parserVersion != sourceParserVersion(src.client), prior))
+		}
+		capture, err = ingest.ReadRollout(readCtx, observation, func(path string) (io.ReadCloser, error) {
 			return os.Open(path)
 		}, prior, partial, verify, consume)
 		if err == nil {
@@ -84,6 +89,23 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 	if err != nil {
 		return sourceUpdate{}, false, ingest.SourceFailure(observation, err)
 	}
+	var priorFormat string
+	var prior int64
+	if update.appendOnly {
+		prior = state.cursor - int64(len(state.partial))
+		priorFormat = sessionFormat(state.parserContext)
+	}
+	formatID, err := meta.recognition.FinishAppend(ctx, observation, prior, priorFormat, capture.Partial)
+	if formatID == "" {
+		formatID = priorFormat
+	}
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
+	undecided := undecidedGeneration(update.appendOnly, formatID, capture.Partial)
+	if undecided {
+		meta = Metadata{}
+	}
 	multi := len(update.results) > 1
 	if update.appendOnly {
 		multi = parserContextMulti(state.parserContext)
@@ -92,7 +114,7 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 			multi = multi || result.SessionID != priorID
 		}
 	}
-	encoded, err := json.Marshal(parserContext{Metadata: meta, ProjectPriority: meta.projectPriority, Multi: multi, CodexTreeOwner: meta.codexTreeOwner})
+	encoded, err := json.Marshal(parserContext{FormatID: formatID, Metadata: meta, ProjectPriority: meta.projectPriority, Multi: multi, CodexTreeOwner: meta.codexTreeOwner})
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
@@ -115,5 +137,8 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 		prefixHash: ingest.PackSessionPrefix(ingest.PackPrefix(head, capture.Complete.Digest, capture.Incomplete),
 			src.identity, state.prefixHash, state.identity, update.appendOnly),
 		tailHash: tail, partial: partial, parserContext: string(encoded)}
+	if undecided {
+		update.withhold()
+	}
 	return update, true, nil
 }

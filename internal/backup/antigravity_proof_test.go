@@ -229,6 +229,7 @@ func TestAntigravityProofPortable(t *testing.T) {
 			// Synthesize the previous layouts. Only the core schema number changes.
 			if tc.oldCore {
 				version = store.AntigravitySchemaVersion
+				removeSourceRowIdentityFixture(t, source.service.Core.DB)
 				execAll(t, source.service.Core.DB, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
 					UPDATE schema_metadata SET version=40`, "PRAGMA wal_checkpoint(TRUNCATE)")
 			}

@@ -76,7 +76,7 @@ func cohortOTelExport(conversation string) string {
 	resource := "[" + attr("service.name", "codex-app-server") + "," + attr("service.version", "0.165.0") + "]"
 	record := "[" + strings.Join([]string{
 		attr("event.name", "codex.sse_event"), attr("event.kind", "response.completed"), attr("model", "gpt-5.4"),
-		attr("originator", "codex-tui"), attr("conversation.id", conversation),
+		attr("originator", "codex-tui"), attr("conversation.id", conversation), attr("response.id", "resp-"+conversation),
 		count("input_token_count", "1000"), count("output_token_count", "10"), count("cached_token_count", "0"),
 	}, ",") + "]"
 	return fmt.Sprintf(`{"resourceLogs":[{"resource":{"attributes":%s},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1793272990000000000","body":{"stringValue":"x"},"attributes":%s}]}]}]}`, resource, record)
@@ -531,15 +531,18 @@ func TestIntegratedAcceptanceIncrementalEqualsFullRebuild(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	writeCohortFile(t, filepath.Join(c.home, ".codex", "sessions", "2026", "10", "29", "rollout-2026-10-29T11-23-00-"+cohortOTel+".jsonl"), codexRollout(cohortOTel))
+	// Only a matching response with the complete counted vector can take over.
+	late, _, _ := strings.Cut(codexRollout(cohortOTel), `{"timestamp":"`+cohortDay+`T09:00:01Z"`)
+	late += fmt.Sprintf(`{"timestamp":"%sT11:23:10Z","type":"token_usage_record","payload":{"thread_id":%q,"session_id":%q,"turn_id":"turn-1","root_turn_id":"turn-1","response_id":%q,"model":"gpt-5.4","usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":10,"total_tokens":1010}}}`+"\n", cohortDay, cohortOTel, cohortOTel, "resp-"+cohortOTel)
+	writeCohortFile(t, filepath.Join(c.home, ".codex", "sessions", "2026", "10", "29", "rollout-2026-10-29T11-23-00-"+cohortOTel+".jsonl"), late)
 	c.run(t, "--format", "json", "scan")
 
 	revoked := baseOracle().with("codex/"+cohortOTel, "work")
 	c.assertSurfaces(t, "incremental", revoked)
 	events, totals := c.usageIdentity(t, "incremental")
 	// The session's rollout is now the usage source: its single turn replaces
-	// the OTel record instead of adding to it (1582 - 1010 + 77 + 22).
-	if totals["events"] != float64(6) || totals["sessions"] != float64(5) || totals["tokens"] != float64(671) {
+	// the OTel record instead of adding to it (1582 - 1010 + 1010 + 22).
+	if totals["events"] != float64(6) || totals["sessions"] != float64(5) || totals["tokens"] != float64(1604) {
 		t.Fatalf("late rollout double counted or lost usage: %#v", totals)
 	}
 

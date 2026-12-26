@@ -431,6 +431,7 @@ enum DesktopCopy {
 		"rollout_invalid": "The file is damaged.",
 		"rollout_truncated_or_empty": "The file is incomplete or empty.",
 		"rollout_limit_exceeded": "The file exceeds the size limit.",
+		"source_format_unrecognized": "AgentDeck doesn’t recognize this file’s format yet. Usage already counted is kept.",
 		"source_permission_denied": "AgentDeck has no permission to read it.",
 		"source_proof_unverifiable": "AgentDeck couldn’t verify the database connection. Antigravity sources were skipped this scan and will be retried automatically.",
 		"source_changed": "The file changed during the scan.",
