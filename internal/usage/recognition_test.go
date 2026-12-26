@@ -427,6 +427,96 @@ func TestRecognitionAntigravityBlankPrefix(t *testing.T) {
 	unknown(t, err, grown.s.Home)
 }
 
+func TestRecognitionAntigravityUnknownPrefixColdParity(t *testing.T) {
+	const unknown = "{}\n"
+	native := fixture.Planner(1, 11, "")
+	for _, tc := range []struct {
+		name, prefix, tail, reason, coverage string
+		append                               bool
+		events                               int
+		legacy                               bool
+	}{
+		{"append_blank_to_legacy_checkpoint", unknown, "\n", ingest.ReasonSourceFormatUnrecognized, "partial", true, 0, true},
+		{"replace_with_blank_line", unknown, " \n", ingest.ReasonSourceFormatUnrecognized, "partial", false, 0, false},
+		{"replace_with_whitespace_at_eof", unknown, "  ", ingest.ReasonSourceFormatUnrecognized, "partial", false, 0, false},
+		{"unknown_followed_by_blank_prefix_line", unknown + "\n", " \n", ingest.ReasonSourceFormatUnrecognized, "partial", false, 0, false},
+		{"remove_half_line", unknown, "", ingest.ReasonSourceFormatUnrecognized, "partial", false, 0, false},
+		{"append_newline", unknown, "{\n", "source_unreadable", "partial", true, 0, false},
+		{"append_newline_and_blank_line", unknown, "{\n\n", "source_unreadable", "partial", true, 0, false},
+		{"append_to_unfinished_line", unknown, "{ ", "", "partial", true, 0, false},
+		{"finish_as_unknown", unknown, "{}\n", ingest.ReasonSourceFormatUnrecognized, "partial", true, 0, false},
+		{"finish_as_native", unknown, native, "", "complete", true, 1, false},
+		{"blank_prefix_and_suffix", "\n", " \n", "", "complete", false, 0, false},
+		{"native_prefix_and_torn_suffix", unknown + native, "{\n", "", "complete", true, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			grown := newUsageProofLog(t, tc.prefix+"{")
+			grown.scan(t)
+			if tc.legacy {
+				// Older readers could checkpoint a complete unknown record.
+				// Seed the same prefix proof and observation before appending.
+				fixture.Log(t, grown.root, "cursor", platform.AntigravityPrimaryLog, tc.prefix)
+				observation := grown.source(t)
+				identityExec(t, grown.s, `UPDATE usage_source_files SET size=?, modified_at=?, changed_at=? WHERE path=?`,
+					observation.Size, observation.ModifiedAt, observation.ChangedAt, grown.path)
+			}
+			seed := grown.checkpoint(t)
+			if seed.cursor != int64(len(tc.prefix)) {
+				t.Fatalf("initial checkpoint = %d, want %d", seed.cursor, len(tc.prefix))
+			}
+			if tc.append {
+				fixture.Append(t, grown.path, strings.TrimPrefix(tc.tail, "{"))
+			} else {
+				fixture.Log(t, grown.root, "cursor", platform.AntigravityPrimaryLog, tc.prefix+tc.tail)
+			}
+			cold := identityService(t)
+			cold.Home = grown.s.Home
+			check := func(s *Service, stage string) {
+				t.Helper()
+				inv, err := s.Inventory(ctx)
+				if err != nil || len(inv.Entries) != 1 || inv.Entries[0].Path != grown.path {
+					t.Fatalf("%s inventory = %+v, %v", stage, inv.Entries, err)
+				}
+				acceptUsageCoverage(t, s, stage, inv)
+				_, scanErr := s.ScanInventory(ctx, inv)
+				issues := ingest.SourceIssues(scanErr, s.Home)
+				if tc.reason == "" && scanErr != nil ||
+					tc.reason != "" && (len(issues) != 1 || issues[0].Reason != tc.reason) {
+					t.Errorf("%s issues = %v, want reason %q (scan error: %v)", stage, issues, tc.reason, scanErr)
+				}
+				cov, err := s.Store.ReadSourceCoverage(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				state := "partial"
+				if cov.Committed == 1 {
+					state = "complete"
+				}
+				if err := s.Store.FinishInventory(ctx, stage, state); err != nil {
+					t.Fatal(err)
+				}
+				cov, err = s.Store.ReadSourceCoverage(ctx)
+				if err != nil || cov.State != tc.coverage {
+					t.Errorf("%s coverage = %q, want %q: %v", stage, cov.State, tc.coverage, err)
+				}
+				if events := identityCount(t, s, "SELECT count(*) FROM usage_events"); events != tc.events {
+					t.Errorf("%s events = %d, want %d", stage, events, tc.events)
+				}
+			}
+			check(grown.s, "incremental")
+			check(cold, "cold")
+			if tc.reason != "" {
+				after := grown.checkpoint(t)
+				if after.cursor != seed.cursor || after.hash != seed.hash || after.formatID != seed.formatID {
+					t.Errorf("rejected source changed its cursor, prefix hash or format: cursor %d -> %d, format %q -> %q",
+						seed.cursor, after.cursor, seed.formatID, after.formatID)
+				}
+			}
+		})
+	}
+}
+
 func TestRecognitionUsageNestedResponseItem(t *testing.T) {
 	const line = `{"type":"response_item","session_id":"s","payload":{"item":{"type":"message","role":"user","content":"hello"}}}` + "\n"
 	s := identityService(t)
