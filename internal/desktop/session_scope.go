@@ -143,23 +143,32 @@ func unavailableSessionScopeView(defaults sessionorigin.DefaultScope, selection 
 // never scans, creates or migrates state, and never opens a classification
 // source: the classification it shows is the one already committed to core.
 func (s Service) SessionScopeView(ctx context.Context, request SessionScopeRequest) (SessionScopeView, error) {
-	if err := request.Validate(); err != nil {
-		return SessionScopeView{}, err
-	}
-	root, err := platform.GuardStateRoot(s.StateRoot)
+	now, err := s.prepareSessionScopeRead(request)
 	if err != nil {
 		return SessionScopeView{}, err
-	}
-	s.StateRoot = root
-	now := s.now().UTC()
-	if !request.AsOf.IsZero() {
-		now = request.AsOf.UTC()
 	}
 	core, coreErr := store.OpenReadOnly(ctx, s.StateRoot)
 	if coreErr == nil {
 		defer core.Close()
 	}
 	return s.sessionScopeView(ctx, core, coreErr, readSessionScopeDefault(ctx, core, coreErr), request, now, nil), nil
+}
+
+// prepareSessionScopeRead validates both read entry points and binds each
+// request to a physical root and one instant before opening either database.
+func (s *Service) prepareSessionScopeRead(request SessionScopeRequest) (time.Time, error) {
+	if err := request.Validate(); err != nil {
+		return time.Time{}, err
+	}
+	root, err := platform.GuardStateRoot(s.StateRoot)
+	if err != nil {
+		return time.Time{}, err
+	}
+	s.StateRoot = root
+	if !request.AsOf.IsZero() {
+		return request.AsOf.UTC(), nil
+	}
+	return s.now().UTC(), nil
 }
 
 // SessionScopeBatchClients and SessionScopeBatchPeriods are every client and
@@ -240,17 +249,9 @@ func (s Service) SessionScopeBatch(ctx context.Context, request SessionScopeRequ
 
 func (s Service) sessionScopeBatch(ctx context.Context, request SessionScopeRequest, budget *sessionScopeVerifyBudget) (SessionScopeBatch, error) {
 	request.Client, request.Period = SessionScopeBatchClients[0], SessionScopeBatchPeriods[0]
-	if err := request.Validate(); err != nil {
-		return SessionScopeBatch{}, err
-	}
-	root, err := platform.GuardStateRoot(s.StateRoot)
+	now, err := s.prepareSessionScopeRead(request)
 	if err != nil {
 		return SessionScopeBatch{}, err
-	}
-	s.StateRoot = root
-	now := s.now().UTC()
-	if !request.AsOf.IsZero() {
-		now = request.AsOf.UTC()
 	}
 	core, coreErr := store.OpenReadOnly(ctx, s.StateRoot)
 	if coreErr == nil {

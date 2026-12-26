@@ -20,7 +20,7 @@ updated: 2026-12-20
 | Task | Dev | Review |
 | --- | --- | --- |
 | 1. `load-control` | [ ] | [ ] |
-| 2. `read-contract` | [ ] | [ ] |
+| 2. `read-contract` | [x] | [x] |
 | 3. `pipe-server` | [ ] | [ ] |
 | 4. `pipe-client` | [ ] | [ ] |
 | 5. `read-routing` | [ ] | [ ] |

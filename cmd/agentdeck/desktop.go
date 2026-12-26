@@ -76,11 +76,7 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 			if opts.format != "json" {
 				return &inputError{err: errors.New("desktop snapshot requires --format json")}
 			}
-			stateRoot, err := opts.stateRoot()
-			if err != nil {
-				return err
-			}
-			home, err := userHomeDir()
+			service, err := desktopCommandReadService(opts)
 			if err != nil {
 				return err
 			}
@@ -88,15 +84,9 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			service := desktop.Service{
-				RegistrationProbe: doctorRegistrationProbe,
-				StateRoot:         stateRoot,
-				Home:              home,
-				Workdir:           workdir,
-				Vault:             newCredentialVault(stateRoot),
-				Now:               desktopNow,
-				Location:          displayLocation(),
-			}
+			service.RegistrationProbe = doctorRegistrationProbe
+			service.Workdir = workdir
+			service.Vault = newCredentialVault(service.StateRoot)
 			if wireVersion == desktop.ServingWireVersion {
 				if stream {
 					return &inputError{err: errors.New("serving snapshot does not use the v1 chunk stream")}
@@ -153,6 +143,20 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 	return command
 }
 
+// desktopCommandReadService resolves the finite commands' state root without
+// requesting the upgrade used by the scan commands.
+func desktopCommandReadService(opts *commandOptions) (desktop.Service, error) {
+	stateRoot, err := opts.stateRoot()
+	if err != nil {
+		return desktop.Service{}, err
+	}
+	home, err := userHomeDir()
+	if err != nil {
+		return desktop.Service{}, err
+	}
+	return desktop.Service{StateRoot: stateRoot, Home: home, Now: desktopNow, Location: displayLocation()}, nil
+}
+
 // newDesktopSessionScopeCommand reads one explicit session-scope selection
 // from committed state. It is the App's read path for a selection other than
 // the one a publication carries, and the explicit-selection read a consumer
@@ -185,15 +189,10 @@ func newDesktopSessionScopeCommand(opts *commandOptions) *cobra.Command {
 			if err := request.Validate(); err != nil {
 				return &inputError{err: err}
 			}
-			stateRoot, err := opts.stateRoot()
+			service, err := desktopCommandReadService(opts)
 			if err != nil {
 				return err
 			}
-			home, err := userHomeDir()
-			if err != nil {
-				return err
-			}
-			service := desktop.Service{StateRoot: stateRoot, Home: home, Now: desktopNow, Location: displayLocation()}
 			if batch {
 				views, err := service.SessionScopeBatch(cmd.Context(), request)
 				if err != nil {

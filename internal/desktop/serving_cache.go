@@ -196,39 +196,73 @@ func (s Service) PublishObservedSnapshot(ctx context.Context, request Request, t
 // ReadOrBootstrapServingSnapshot never starts ingestion or creates state. A
 // damaged/missing serving file falls back only to committed today's facts.
 func (s Service) ReadOrBootstrapServingSnapshot(ctx context.Context, request Request) (ServingSnapshot, error) {
+	snapshot, fallback, err := s.readServingHit(ctx, request)
+	if err != nil || fallback == servingNoFallback {
+		return snapshot, err
+	}
+	return s.prepareServingSnapshot(ctx, request, fallback == servingBootstrapToday, false)
+}
+
+// ReadResidentServingSnapshot returns a verified publication projected for this
+// request. A false hit with no error asks the caller to use the finite command
+// once. The resident read never builds a snapshot or fills in missing rows.
+func (s Service) ReadResidentServingSnapshot(ctx context.Context, request Request) (snapshot ServingSnapshot, hit bool, err error) {
+	snapshot, fallback, err := s.readServingHit(ctx, request)
+	return snapshot, err == nil && fallback == servingNoFallback, err
+}
+
+type servingFallback uint8
+
+const (
+	servingNoFallback servingFallback = iota
+	servingBootstrapToday
+	servingFillSessions
+)
+
+// readServingHit sets the physical root on the request's service copy so the
+// finite fallback, when needed, uses the same root.
+func (s *Service) readServingHit(ctx context.Context, request Request) (ServingSnapshot, servingFallback, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingNoFallback, err
 	}
 	s.StateRoot = root
 	if err := request.Validate(); err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingNoFallback, err
 	}
-	if snapshot, err := s.ReadServingSnapshot(ctx); err == nil {
-		s.refreshLockHealth(&snapshot.Payload.Data.Health)
-		// A persisted publication may carry null or absent checks; native
-		// readers decode them as a required array. Serve [] without
-		// touching the summary or the persisted bytes.
-		if snapshot.Payload.Data.Health.Checks == nil {
-			snapshot.Payload.Data.Health.Checks = []HealthCheck{}
-		}
-		sessions := &snapshot.Payload.Data.Sessions
-		if view := snapshot.Payload.Data.SessionScopeView; view != nil && request.RecentLimit < len(view.Recent) {
-			view.Recent = view.Recent[:request.RecentLimit]
-		}
-		if request.RecentLimit < len(sessions.Items) {
-			sessions.Items = sessions.Items[:request.RecentLimit]
-		} else if len(sessions.Items) < min(request.RecentLimit, sessions.Total) {
-			// The publication holds fewer rows than this request can see, and
-			// only the session index has them. Serve them without persisting,
-			// so one caller's limit never narrows or widens the shared snapshot.
-			return s.prepareServingSnapshot(ctx, request, false, false)
-		}
-		return snapshot, nil
-	} else if errors.Is(err, store.ErrSchemaAhead) {
-		return ServingSnapshot{}, err
+	snapshot, err := s.ReadServingSnapshot(ctx)
+	if servingReadRefused(err) {
+		return ServingSnapshot{}, servingNoFallback, err
 	}
-	return s.prepareServingSnapshot(ctx, request, true, false)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ServingSnapshot{}, servingNoFallback, ctxErr
+	}
+	if err != nil {
+		return ServingSnapshot{}, servingBootstrapToday, nil
+	}
+	s.refreshLockHealth(&snapshot.Payload.Data.Health)
+	// Native readers require an array, including for older publications that
+	// omitted checks or stored null.
+	if snapshot.Payload.Data.Health.Checks == nil {
+		snapshot.Payload.Data.Health.Checks = []HealthCheck{}
+	}
+	sessions := &snapshot.Payload.Data.Sessions
+	if view := snapshot.Payload.Data.SessionScopeView; view != nil && request.RecentLimit < len(view.Recent) {
+		view.Recent = view.Recent[:request.RecentLimit]
+	}
+	if request.RecentLimit < len(sessions.Items) {
+		sessions.Items = sessions.Items[:request.RecentLimit]
+	} else if len(sessions.Items) < min(request.RecentLimit, sessions.Total) {
+		// Only the session index has the missing rows. The finite path can
+		// fill them in without widening the shared publication.
+		return ServingSnapshot{}, servingFillSessions, nil
+	}
+	return snapshot, servingNoFallback, nil
+}
+
+func servingReadRefused(err error) bool {
+	var refused *platform.ErrStateOwnershipRefused
+	return errors.Is(err, store.ErrSchemaAhead) || errors.As(err, &refused)
 }
 
 func (s Service) prepareServingSnapshot(ctx context.Context, request Request, todayOnly, persist bool) (ServingSnapshot, error) {
@@ -560,6 +594,8 @@ func (s Service) readServingSnapshot(ctx context.Context, expected *store.Servin
 		if old.UsageRevision != final.UsageRevision {
 			s.reprojectPriceFreshness(ctx, core.DB, &snapshot.Payload.Data.Health, now)
 		}
+	} else if servingReadRefused(err) {
+		return ServingSnapshot{}, servingUnconfirmed, err
 	}
 	// Revision differences retain readable, honestly dated data. Native consumers
 	// use the committed generation and coverage rather than treating it as fresh.
