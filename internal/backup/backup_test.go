@@ -27,6 +27,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/store/storetest"
 )
 
 func syntheticMachineIdentity(value string) credentialvault.MachineIdentity {
@@ -406,7 +407,7 @@ func TestBackupIncludesSessionsOnlyWhenRequested(t *testing.T) {
 	if !contains(manifest.Included, sessionsName) {
 		t.Fatalf("included = %#v", manifest.Included)
 	}
-	if manifest.DatabaseSchemas[sessionsName] != sessionSnapshotSchemaVersion {
+	if manifest.DatabaseSchemas[sessionsName] != store.ServingStorageVersion {
 		t.Fatalf("session schema = %#v", manifest.DatabaseSchemas)
 	}
 	target := filepath.Join(t.TempDir(), "restored")
@@ -1371,7 +1372,7 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 	before := captureSource(t, source.core.DB)
 	archive := source.archive(t, true)
 	manifest, entries, err := readEncrypted(archive, "passphrase")
-	if err != nil || manifest.DatabaseSchemas[coreName] != store.CurrentSchemaVersion || manifest.DatabaseSchemas[sessionsName] != 1 {
+	if err != nil || manifest.DatabaseSchemas[coreName] != store.CurrentSchemaVersion || manifest.DatabaseSchemas[sessionsName] != store.ServingStorageVersion {
 		t.Fatalf("backup schema manifest = %v: %v", manifest.DatabaseSchemas, err)
 	}
 	exported := openCoreBytes(t, entries[coreName])
@@ -1446,7 +1447,7 @@ func TestAntigravityBackupRoundTripPreservesPortableOriginsAndHistory(t *testing
 
 func removeSourceRowIdentityFixture(t *testing.T, db *sql.DB) {
 	t.Helper()
-	execAll(t, db, `DROP TABLE usage_correction_evidence;
+	execAll(t, db, storetest.CoreSchema42, `DROP TABLE usage_correction_evidence;
 		DROP TABLE usage_replay_pending;
 		ALTER TABLE usage_source_files DROP COLUMN client;
 		ALTER TABLE usage_source_files DROP COLUMN source_kind;

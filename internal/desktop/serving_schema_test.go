@@ -1,17 +1,18 @@
 package desktop
 
 import (
-	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/store/storetest"
 )
 
 func TestServingCoreSchemaCompatibility(t *testing.T) {
-	for current := 0; current <= 43; current++ {
-		for stored := 0; stored <= 43; stored++ {
-			want := (stored == current && current > 0 && current <= 42) ||
+	for current := 0; current <= 45; current++ {
+		for stored := 0; stored <= 45; stored++ {
+			want := (stored == current && current > 0 && current <= 44) ||
 				(current >= 32 && current <= 36 && stored >= 31 && stored < current) ||
 				(stored == 37 && current == 38) ||
 				((stored == 37 || stored == 38) && current == 39) ||
@@ -23,137 +24,135 @@ func TestServingCoreSchemaCompatibility(t *testing.T) {
 	}
 }
 
-func TestServingClaudeLocalQuotaSchemaRetainsCompatiblePredecessors(t *testing.T) {
-	s, core, _ := newServingFixture(t)
-	seedServingUsage(t, s, core)
-	ctx := context.Background()
-	request := Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}
-	full, err := s.PublishServingSnapshot(ctx, request, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := core.DB.ExecContext(ctx, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
-		UPDATE schema_metadata SET version=?`, store.ClaudeLocalQuotaSchemaVersion); err != nil {
-		t.Fatal(err)
-	}
-	unsafePlan := "legacy-unsafe@example.test"
-	full.Payload.Data.Subscription = SubscriptionSnapshot{
-		Available: true, Reading: true, Clients: []SubscriptionClient{{Client: "codex", Plan: &unsafePlan}},
-	}
-	for _, schema := range []int{37, 38} {
-		full.Header.Generation.CoreSchema = schema
-		retained, err := encodeServingSnapshot(full)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := writeServingSnapshot(s.StateRoot, retained); err != nil {
-			t.Fatal(err)
-		}
-		old, err := s.ReadServingSnapshot(ctx)
-		if err != nil || old.Header.PublicationID != full.Header.PublicationID || old.Header.Freshness != "stale" {
-			t.Fatalf("schema %d publication should remain readable and stale: %v", schema, err)
-		}
-		for _, client := range old.Payload.Data.Subscription.Clients {
-			if client.Plan != nil && *client.Plan == unsafePlan {
-				t.Fatalf("schema %d retained cached plan instead of reprojecting subscription", schema)
+func TestServingGenerationRequiresCurrentStorageOnBothSides(t *testing.T) {
+	for stored := 0; stored <= 3; stored++ {
+		for current := 0; current <= 3; current++ {
+			got := compatibleServingGeneration(store.ServingGeneration{CoreSchema: store.CurrentSchemaVersion, SessionSchema: stored},
+				store.ServingGeneration{CoreSchema: store.CurrentSchemaVersion, SessionSchema: current})
+			if want := stored == 2 && current == 2; got != want {
+				t.Errorf("stored storage %d, current storage %d: compatible=%v, want %v", stored, current, got, want)
 			}
 		}
 	}
-	// End at 36 so the bootstrap below must rebuild that publication.
-	for _, schema := range []int{40, 30, 31, 32, 33, 34, 35, 36} {
-		full.Header.Generation.CoreSchema = schema
-		data, err := encodeServingSnapshot(full)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := writeServingSnapshot(s.StateRoot, data); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
-			t.Fatalf("stored schema %d, live schema %d: %v", schema, store.ClaudeLocalQuotaSchemaVersion, err)
-		}
-	}
-	bootstrap, err := s.ReadOrBootstrapServingSnapshot(ctx, request)
-	if err != nil || bootstrap.Header.Generation.CoreSchema != 39 || bootstrap.Header.PublicationID == full.Header.PublicationID {
-		t.Fatalf("existing bootstrap used old publication: %v", err)
-	}
-	rebuilt, err := s.PublishServingSnapshot(ctx, request, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	read, err := s.ReadServingSnapshot(ctx)
-	if err != nil || read.Header.Generation.CoreSchema != 39 || read.Header.PublicationID != rebuilt.Header.PublicationID {
-		t.Fatalf("rebuilt current publication was not readable: schema %d, err %v", read.Header.Generation.CoreSchema, err)
-	}
 }
 
-func TestServingAntigravitySchemaRequiresSameVersionPublication(t *testing.T) {
-	s, core, _ := servingSchema40Fixture(t)
-	ctx := context.Background()
-	request := Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}
-	full, err := s.PublishServingSnapshot(ctx, request, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	read, err := s.ReadServingSnapshot(ctx)
-	if err != nil || read.Header.Generation.CoreSchema != 40 || read.Header.Generation.SessionSchema != 1 ||
-		read.Header.PublicationID != full.Header.PublicationID || !read.Header.SessionPrepared ||
-		!read.Payload.Data.Usage.Available || !read.Payload.Data.Sessions.Available {
-		t.Fatalf("schema 40 publication did not serve both domains: %+v, %v", read.Header, err)
-	}
-	for _, schema := range []int{43, 42, 41, 37, 38, 39} {
-		full.Header.Generation.CoreSchema = schema
-		data, err := encodeServingSnapshot(full)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := writeServingSnapshot(s.StateRoot, data); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
-			t.Fatalf("stored schema %d was accepted by core 40: %v", schema, err)
-		}
-	}
-	bootstrap, err := s.ReadOrBootstrapServingSnapshot(ctx, request)
-	if err != nil || bootstrap.Header.Generation.CoreSchema != 40 || bootstrap.Header.PublicationID == full.Header.PublicationID {
-		t.Fatalf("bootstrap kept the schema 39 publication: %+v, %v", bootstrap.Header, err)
-	}
-	if _, err := core.DB.ExecContext(ctx, `UPDATE schema_metadata SET version=43`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, store.ErrSchemaAhead) {
-		t.Fatalf("live schema ahead: %v", err)
-	}
-	if _, err := s.ReadOrBootstrapServingSnapshot(ctx, request); !errors.Is(err, store.ErrSchemaAhead) {
-		t.Fatalf("bootstrap masked schema ahead: %v", err)
-	}
-}
-
-func TestServingSourceRowIdentitySchemaRejectsPriorPublication(t *testing.T) {
-	s, core, _ := newServingFixture(t)
+// A state root of an older release stays unchanged on disk: its publication is
+// not served and no new one is made from it until both databases are upgraded.
+func TestServingOldStoragePairIsNeitherReadNorPublished(t *testing.T) {
+	s, core, sessions := newServingFixture(t)
 	seedServingUsage(t, s, core)
 	ctx := t.Context()
-	request := Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}
+	request := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 	full, err := s.PublishServingSnapshot(ctx, request, false)
-	if err != nil || full.Header.Generation.CoreSchema != 42 {
-		t.Fatalf("current publication: %+v, %v", full.Header, err)
-	}
-	previous := full
-	previous.Header.Generation.CoreSchema = 41
-	previous.Header.PublicationID = "previous-core"
-	data, err := encodeServingSnapshot(previous)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeServingSnapshot(s.StateRoot, data); err != nil {
+	projectionSQL(t, core, storetest.CoreSchema42)
+	projectionSQL(t, sessions, storetest.SessionStorage1)
+	for _, schema := range []int{store.AntigravityProofSchemaVersion, store.SourceRowIdentitySchemaVersion} {
+		projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, schema)
+		generation, err := store.ReadServingGeneration(ctx, s.StateRoot)
+		if err != nil || generation.CoreSchema != schema || generation.SessionSchema != 1 {
+			t.Fatalf("old pair is not readable for inspection: %+v, %v", generation, err)
+		}
+		old := full
+		old.Header.Generation = generation
+		data, err := encodeServingSnapshot(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeServingSnapshot(s.StateRoot, data); err != nil {
+			t.Fatal(err)
+		}
+		before := servingFileDigest(t, s.StateRoot)
+		if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+			t.Fatalf("schema %d publication was served: %v", schema, err)
+		}
+		if _, err := s.ReadOrBootstrapServingSnapshot(ctx, request); !errors.Is(err, store.ErrMigrationRequired) {
+			t.Fatalf("schema %d bootstrap: %v", schema, err)
+		}
+		if _, err := s.PublishServingSnapshot(ctx, request, false); !errors.Is(err, store.ErrMigrationRequired) {
+			t.Fatalf("schema %d publication: %v", schema, err)
+		}
+		if after, err := store.ReadServingGeneration(ctx, s.StateRoot); err != nil || after != generation || servingFileDigest(t, s.StateRoot) != before {
+			t.Fatalf("schema %d state changed: %+v, %v", schema, after, err)
+		}
+	}
+	// Half an upgrade is not readable either.
+	projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, store.SourceRowIdentitySchemaVersion)
+	upgraded, err := store.Open(ctx, s.StateRoot)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
-		t.Fatalf("schema 42 served a stored schema 41 publication: %v", err)
+	upgraded.Close()
+	before := servingFileDigest(t, s.StateRoot)
+	if _, err := s.ReadServingSnapshot(ctx); err == nil {
+		t.Fatal("served a publication from a mixed pair")
+	}
+	if _, err := s.PublishServingSnapshot(ctx, request, false); !errors.Is(err, store.ErrMigrationRequired) || servingFileDigest(t, s.StateRoot) != before {
+		t.Fatalf("published from a mixed pair: %v", err)
+	}
+	index, err := store.OpenSessions(ctx, s.StateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	index.Close()
+	rebuilt, err := s.PublishServingSnapshot(ctx, request, false)
+	if err != nil || rebuilt.Header.Generation.CoreSchema != store.CurrentSchemaVersion || rebuilt.Header.Generation.SessionSchema != store.ServingStorageVersion ||
+		rebuilt.Header.PublicationID == full.Header.PublicationID || !rebuilt.Payload.Data.Usage.Available {
+		t.Fatalf("rebuilt publication: %+v, %v", rebuilt.Header, err)
+	}
+	if !reflect.DeepEqual(rebuilt.Payload.Data.Usage.Tokens, full.Payload.Data.Usage.Tokens) {
+		t.Fatalf("upgrade changed committed usage: %v, want %v", rebuilt.Payload.Data.Usage.Tokens, full.Payload.Data.Usage.Tokens)
+	}
+}
+
+func TestServingIncrementalIngestSchemaRequiresSameVersionPublication(t *testing.T) {
+	s, core, sessions := servingPredecessorFixture(t)
+	ctx := t.Context()
+	request := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
+	full, err := s.PublishServingSnapshot(ctx, request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := s.ReadServingSnapshot(ctx)
+	if err != nil || read.Header.Generation.CoreSchema != 44 || read.Header.Generation.SessionSchema != 2 ||
+		read.Header.PublicationID != full.Header.PublicationID || !read.Header.SessionPrepared ||
+		!read.Payload.Data.Usage.Available || !read.Payload.Data.Sessions.Available {
+		t.Fatalf("schema 44 publication did not serve both domains: %+v, %v", read.Header, err)
+	}
+	for _, stored := range []struct{ core, session int }{{45, 2}, {43, 2}, {42, 2}, {41, 2}, {40, 1}, {44, 1}, {44, 3}, {43, 1}} {
+		full.Header.Generation.CoreSchema, full.Header.Generation.SessionSchema = stored.core, stored.session
+		data, err := encodeServingSnapshot(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeServingSnapshot(s.StateRoot, data); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
+			t.Fatalf("stored %+v was accepted by core 44: %v", stored, err)
+		}
 	}
 	bootstrap, err := s.ReadOrBootstrapServingSnapshot(ctx, request)
-	if err != nil || bootstrap.Header.Generation.CoreSchema != 42 || bootstrap.Header.PublicationID == previous.Header.PublicationID ||
+	if err != nil || bootstrap.Header.Generation.CoreSchema != 44 || bootstrap.Header.PublicationID == full.Header.PublicationID ||
 		!bootstrap.Payload.Data.Usage.Available {
-		t.Fatalf("schema 42 bootstrap: %+v, %v", bootstrap.Header, err)
+		t.Fatalf("bootstrap kept an older publication: %+v, %v", bootstrap.Header, err)
+	}
+	for _, ahead := range []struct {
+		db              *store.Store
+		newer, restored string
+	}{
+		{core, `UPDATE schema_metadata SET version=45`, `UPDATE schema_metadata SET version=44`},
+		{sessions, `UPDATE serving_generation SET schema_version=3`, `UPDATE serving_generation SET schema_version=2`},
+	} {
+		projectionSQL(t, ahead.db, ahead.newer)
+		if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, store.ErrSchemaAhead) {
+			t.Fatalf("%s: %v", ahead.newer, err)
+		}
+		if _, err := s.ReadOrBootstrapServingSnapshot(ctx, request); !errors.Is(err, store.ErrSchemaAhead) {
+			t.Fatalf("bootstrap masked %s: %v", ahead.newer, err)
+		}
+		projectionSQL(t, ahead.db, ahead.restored)
 	}
 }

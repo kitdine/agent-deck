@@ -305,7 +305,12 @@ func (r *pricingRead) visitPage(ctx context.Context, filter InvocationPricingFil
 	add := func(clause string, value any) {
 		clauses, args = append(clauses, clause), append(args, value)
 	}
-	if filter.Client != "" || exactPartition {
+	if exactPartition {
+		// A partition is one day. The unary plus keeps SQLite on the
+		// event_at index: it would otherwise prefer (client, session_id) and
+		// read every event of the client for each partition.
+		add("+e.client=?", filter.Client)
+	} else if filter.Client != "" {
 		add("e.client=?", filter.Client)
 	}
 	if filter.SessionID != "" {

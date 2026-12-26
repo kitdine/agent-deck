@@ -370,6 +370,46 @@ final class WidgetTimelineTests: XCTestCase {
 		XCTAssertTrue(model(.magnitude, .codex, .today, after: 24 * 60 * 60).qualifiers.contains(.old))
 	}
 
+	// The public batch stays at version 1 whatever storage its host reads from.
+	// "snapshot-partial" is unchanged since hosts read storage version 1.
+	func testPublicV1BatchesFromBothServingStorageVersions() throws {
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let reader = WidgetSnapshotReader(directoryURL: directory)
+		let url = directory.appendingPathComponent(WidgetSnapshotReader.fileName)
+		XCTAssertThrowsError(try reader.read()) { XCTAssertEqual($0 as? WidgetLoadFailure, .missing) }
+
+		// Both orders: an upgrade, and an older host after a restored backup.
+		for name in ["snapshot-partial", "snapshot-complete", "snapshot-partial"] {
+			let batch = AppGroupDesktopSnapshotV1(envelope: try widgetEnvelopeFixture(name))
+			try store.write(batch)
+			XCTAssertEqual(try store.read(), batch, name)
+			let shown = try reader.read()
+			XCTAssertEqual(shown.schemaVersion, 1, name)
+			XCTAssertEqual(shown.generatedAt, batch.generatedAt, name)
+			XCTAssertEqual(shown, try widgetFixture(name), name)
+			let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+			XCTAssertNil(raw["header"], "the private serving generation leaked into the public batch")
+		}
+
+		var future = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+		future["schema_version"] = 2
+		try JSONSerialization.data(withJSONObject: future).write(to: url)
+		XCTAssertThrowsError(try reader.read()) {
+			XCTAssertEqual($0 as? WidgetLoadFailure, .unsupportedSchemaVersion(found: 2))
+		}
+		// A private serving publication is no public batch, whatever its pair.
+		for session in [1, 2] {
+			let generation = ["core_schema": 43, "session_schema": session]
+			try JSONSerialization.data(withJSONObject: ["header": ["format_version": 1, "generation": generation], "payload": ["schema_version": 1]]).write(to: url)
+			XCTAssertThrowsError(try reader.read()) {
+				XCTAssertEqual($0 as? WidgetLoadFailure, .unreadable(category: .decode))
+			}
+		}
+	}
+
 	func testAllProviderFamiliesUseInjectedInvocationTime() {
 		let invocation = Date(timeIntervalSince1970: 42_000)
 		let loader = WidgetSnapshotLoader(loadOutcome: { .failed(.missing) })

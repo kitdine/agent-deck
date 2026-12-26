@@ -271,4 +271,4 @@ func (r *Registry) Dependencies(client sourceid.Client, session string, domain D
 
 // ErrReplayDomainUnsupported rejects a persistent replay marker for a domain
 // whose pending table does not exist in this database.
-var ErrReplayDomainUnsupported = errors.New("replay marker domain is not supported in the core database")
+var ErrReplayDomainUnsupported = errors.New("replay marker domain is not supported in this database")

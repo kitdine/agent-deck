@@ -364,6 +364,21 @@ var migrations = []migration{
 	}},
 	{version: SourceRowIdentitySchemaVersion, statements: append(sourceRowIdentityStatements,
 		`DROP TRIGGER IF EXISTS telemetry_jsonl_retracts_otel`), apply: backfillSourceRowIdentity},
+	{version: IncrementalIngestSchemaVersion, apply: migrateIncrementalIngest},
+	// The Claude request index starts empty: a stored event carries no request
+	// ID, so only a new read of its source can supply one. A request is kept as
+	// a SHA-256 digest beside the event that counts it. A listed source was read
+	// from its start by a build that records requests.
+	{version: ClaudeRequestIndexSchemaVersion, statements: []string{
+		`CREATE TABLE usage_claude_requests (
+			session_id TEXT NOT NULL CHECK(session_id<>''),
+			request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+			owner TEXT NOT NULL CHECK(owner IN ('assistant','compact')),
+			event_key TEXT NOT NULL CHECK(event_key<>''),
+			PRIMARY KEY(session_id,request_digest)
+		) WITHOUT ROWID`,
+		`CREATE TABLE usage_claude_request_sources (path TEXT NOT NULL PRIMARY KEY CHECK(path<>'')) WITHOUT ROWID`,
+	}},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (
@@ -791,6 +806,12 @@ func migrate(ctx context.Context, db *sql.DB, ordered []migration) error {
 				return fmt.Errorf("migration %d: %w", migration.version, err)
 			}
 		}
+		if migration.version == IncrementalIngestSchemaVersion {
+			if err := noteSessionUpgrade(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("migration %d: %w", migration.version, err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, "UPDATE schema_metadata SET version = ?", migration.version); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("migration %d: %w", migration.version, err)
@@ -859,6 +880,13 @@ func bootstrapAndMigrate(ctx context.Context, db *sql.DB, ordered []migration) e
 			return fmt.Errorf("migration %d: %w", migration.version, err)
 		}
 		version = migration.version
+	}
+	// A session index can be older than the core that is created beside it.
+	if version >= IncrementalIngestSchemaVersion {
+		if err := noteSessionUpgrade(ctx, tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 	}
 	return tx.Commit()
 }

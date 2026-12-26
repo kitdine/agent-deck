@@ -249,12 +249,18 @@ func TestAdapterRecordProofConformance(t *testing.T) {
 }
 
 func TestSidecarReplayInterfaceConformance(t *testing.T) {
+	for _, formatID := range []string{sidecarFormat, ingest.FormatClaudeModelCalls} {
+		t.Run(formatID, func(t *testing.T) { sidecarReplayConformance(t, formatID) })
+	}
+}
+
+func sidecarReplayConformance(t *testing.T, formatID string) {
 	registry := ingest.MustRegistry(append(ingest.DefaultRegistry().Formats(),
 		fixtureFormat(sourceid.Claude, sourceid.Sidecar, sidecarFormat))...)
 	main := ingest.SourceRow{Key: sourceid.PathKey(sourceid.Claude, sourceid.Transcript, "/synthetic/conformance/A.jsonl"),
 		FormatID: ingest.FormatClaudeProjectJSONL, Session: "A", Revision: 16}
 	sidecar := ingest.SourceRow{Key: sourceid.PathKey(sourceid.Claude, sourceid.Sidecar, "/synthetic/conformance/A/calls.jsonl"),
-		FormatID: sidecarFormat, Session: "A", Revision: 1}
+		FormatID: formatID, Session: "A", Revision: 1}
 	t.Run("OnlyUsageAndLateEvidenceClosure", func(t *testing.T) {
 		unrelated := main
 		unrelated.Key.Stored, unrelated.Session = "/synthetic/conformance/B.jsonl", "B"
@@ -501,6 +507,54 @@ func TestSidecarReplayInterfaceConformance(t *testing.T) {
 			t.Fatalf("failed marks left pending state: %+v, %v", got, err)
 		}
 	})
+}
+
+// A session replay is completed by the registry that scheduled it: a client
+// only that registry knows has its whole closure cleared, member by member.
+func TestSessionReplayCompletesThroughItsRegistry(t *testing.T) {
+	format := fixtureFormat(sourceid.OpenCode, sourceid.DBSession, databaseFormat)
+	format.Domains = append(format.Domains, ingest.DomainSession)
+	format.Revisions[ingest.DomainSession] = ingest.Revision{Current: 1, CompatibleSince: 1}
+	registry := ingest.MustRegistry(append(ingest.DefaultRegistry().Formats(), format)...)
+	_, state := isolated(t)
+	db, err := store.OpenSessions(t.Context(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	keys := []sourceid.Key{logicalKey(t, "alpha", "S"), logicalKey(t, "beta", "S")}
+	for _, key := range keys {
+		for _, insert := range []string{
+			`INSERT INTO session_sources(source_path,identity,cursor,size,modified_at,prefix_hash,priority,parser_version,scanned_at)
+			  VALUES(?,'fixture',0,0,0,'',0,1,'2026-12-23T00:00:00Z')`,
+			`INSERT INTO session_metadata(source_path,client,session_id,parser_version,first_at,last_at) VALUES(?,'opencode','S',1,'','')`,
+		} {
+			if _, err := db.DB.ExecContext(t.Context(), insert, key.Stored); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	pending := func(want int) {
+		t.Helper()
+		var got int
+		if err := db.DB.QueryRowContext(t.Context(), `SELECT count(*) FROM session_replay_pending`).Scan(&got); err != nil || got != want {
+			t.Fatalf("%d pending session requests, want %d: %v", got, want, err)
+		}
+	}
+	inTx(t, db.DB, true, func(tx *sql.Tx) error {
+		return registry.MarkSessionReplayWithEvidence(t.Context(), tx, sourceid.OpenCode, "S", ingest.DomainSession, ingest.ReasonEvidence, "proof")
+	})
+	pending(3) // The session and its two members.
+	for i, key := range keys {
+		captured, err := ingest.CaptureReplay(t.Context(), db.DB, key, "S", ingest.DomainSession)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inTx(t, db.DB, true, func(tx *sql.Tx) error {
+			return registry.CompleteReplay(t.Context(), tx, key, captured, ingest.DomainSession)
+		})
+		pending([]int{2, 0}[i])
+	}
 }
 
 func inTx(t *testing.T, db *sql.DB, commit bool, act func(*sql.Tx) error) {

@@ -520,14 +520,24 @@ type desktopQuotaRefreshFlight struct {
 var desktopManualQuotaRefreshes sync.Map // physical state root ID -> *desktopQuotaRefreshFlight
 
 func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger quota.Trigger) error {
+	var idle desktopQuotaRefreshResult
+	if settled, err := opts.settleStored(ctx, func(core *store.Store) (done bool, err error) {
+		idle, done = idleDesktopQuotaRefresh(ctx, core, trigger)
+		return done, nil
+	}); err != nil {
+		return err
+	} else if settled {
+		return writeEnvelope(opts.stdout, opts.format, "desktop.quota-refresh", idle, false, []string{})
+	}
+	// An upgrade takes longer than a refresh may.
+	stateRoot, err := opts.upgradedStateRoot(ctx)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(ctx, quota.RefreshTimeout)
 	defer cancel()
 	if quota.RefreshLockWait(ctx) <= 0 {
 		return store.ErrStateBusy
-	}
-	stateRoot, err := opts.stateRoot()
-	if err != nil {
-		return err
 	}
 	root, err := quota.OpenRefreshCore(ctx, stateRoot)
 	if err != nil {
@@ -542,6 +552,28 @@ func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger q
 		return err
 	}
 	return writeEnvelope(opts.stdout, opts.format, "desktop.quota-refresh", result, len(warnings) > 0, warnings)
+}
+
+// idleDesktopQuotaRefresh is collectDesktopQuotaRefresh for an older core, as
+// long as no client may be read and no alert is recorded.
+func idleDesktopQuotaRefresh(ctx context.Context, core *store.Store, trigger quota.Trigger) (result desktopQuotaRefreshResult, idle bool) {
+	home, err := userHomeDir()
+	if err != nil {
+		return result, false
+	}
+	settings, err := quota.LoadSettings(ctx, core)
+	if err != nil {
+		return result, false
+	}
+	outcome, idle := quotaRefreshService("", home).IdleQuotaRefresh(ctx, core, home, settings)
+	if !idle {
+		return result, false
+	}
+	if trigger == quota.TriggerLocalOnly {
+		outcome.GateReasons[quota.ClientCodex] = quota.ReasonProbeDisabled
+	}
+	result, err = desktopQuotaAlertEnvelope(ctx, quota.NewStore(core.DB), quota.RefreshCycle{}, nil, home, settings, outcome, time.Now())
+	return result, err == nil
 }
 
 func runDesktopQuotaRefreshFlight(ctx context.Context, rootID string, trigger quota.Trigger, refresh func() (desktopQuotaRefreshResult, []string, error)) (desktopQuotaRefreshResult, []string, error) {
@@ -643,7 +675,16 @@ func runDesktopQuotaAlertsAck(ctx context.Context, opts *commandOptions, ids []s
 	if err := quota.ValidateAlertIDs(ids); err != nil {
 		return &inputError{err: err}
 	}
-	stateRoot, err := opts.stateRoot()
+	accepted := 0
+	if settled, err := opts.settleStored(ctx, func(core *store.Store) (done bool, err error) {
+		accepted, done, err = quota.SettledAcknowledgements(ctx, core, ids)
+		return done, err
+	}); err != nil {
+		return err
+	} else if settled {
+		return writeResult(opts.stdout, opts.format, "desktop.quota-alerts.ack", desktopQuotaAlertsAckResult{Acknowledged: accepted})
+	}
+	stateRoot, err := opts.upgradedStateRoot(ctx)
 	if err != nil {
 		return err
 	}
@@ -656,7 +697,7 @@ func runDesktopQuotaAlertsAck(ctx context.Context, opts *commandOptions, ids []s
 	if err != nil {
 		return err
 	}
-	accepted, err := root.AcknowledgeAlerts(ctx, home, ids, time.Now(), desktop.ClaudeAlertProviderEligible)
+	accepted, err = root.AcknowledgeAlerts(ctx, home, ids, time.Now(), desktop.ClaudeAlertProviderEligible)
 	if err != nil {
 		return err
 	}

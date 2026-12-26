@@ -547,6 +547,9 @@ func sessionSourcesWithUnreadablePaths(home string, prepared []ingest.Source, un
 	if unreadable == nil {
 		unreadable = UnreadableSourcePaths(prepared)
 	}
+	// The protection above keeps every observation; only formats that serve
+	// the session domain are read.
+	prepared = ingest.SourcesFor(ingest.DomainSession, prepared)
 	paths := make([]source, 0, len(prepared))
 	for _, item := range prepared {
 		paths = append(paths, source{client: item.Client, path: item.Path, home: home, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native, unreadablePaths: unreadable})
@@ -2547,6 +2550,26 @@ func Exclude(ctx context.Context, db *sql.DB, kind, value string) error {
 	}
 	return tx.Commit()
 }
+
+// ExclusionSettled reports, without writing, that Exclude would change nothing.
+func ExclusionSettled(ctx context.Context, db *sql.DB, kind, value string) (settled bool, err error) {
+	column := map[string]string{"project": "project", "path": "source_path", "session": "session_id", "client": "client"}[kind]
+	if column == "" {
+		return false, nil
+	}
+	if kind == "project" || kind == "path" {
+		value = filepath.Clean(value)
+	}
+	query := `SELECT EXISTS(SELECT 1 FROM session_exclusions WHERE kind=? AND value=?) AND NOT EXISTS(SELECT 1 FROM session_metadata WHERE ` + column + `=?)`
+	args := []any{kind, value, value}
+	if kind != "project" { // Documents name no project of their own.
+		query += ` AND NOT EXISTS(SELECT 1 FROM session_documents WHERE ` + column + `=?)`
+		args = append(args, value)
+	}
+	err = db.QueryRowContext(ctx, query, args...).Scan(&settled)
+	return settled, err
+}
+
 func excluded(ctx context.Context, executor sessionExecutor, m Metadata) (bool, error) {
 	rows, err := executor.QueryContext(ctx, "SELECT kind,value FROM session_exclusions")
 	if err != nil {

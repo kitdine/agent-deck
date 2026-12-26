@@ -90,6 +90,21 @@ func lockQuotaControl(ctx context.Context, opts *commandOptions) (*quotaControl,
 	return &quotaControl{root: root, home: home, lock: lock, manager: manager, snapshot: snapshot}, nil
 }
 
+// upgradeForWrite upgrades older state once a request has passed its checks
+// and nothing has been written. The upgrade needs the locks and the settings
+// read so far to be given up, so restart tells the caller to begin again.
+func (c *quotaControl) upgradeForWrite(ctx context.Context, opts *commandOptions) (restart bool, err error) {
+	pending, err := store.StateMigrationPending(ctx, c.root)
+	if err != nil || !pending {
+		return false, err
+	}
+	if err := c.lock.Release(); err != nil {
+		return false, err
+	}
+	_, err = opts.upgradedStateRoot(ctx)
+	return true, err
+}
+
 func readQuotaControlSettings(ctx context.Context, root string) (quotaControlSnapshot, error) {
 	if _, err := os.Lstat(filepath.Join(root, "agentdeck.sqlite3")); errors.Is(err, os.ErrNotExist) {
 		return quotaControlSnapshot{Settings: quota.DefaultSettings()}, nil
@@ -221,6 +236,11 @@ func runDesktopQuotaSettings(ctx context.Context, opts *commandOptions, apply fu
 			return fail(fmt.Errorf("quota status-line restore failed: %s", result.Error))
 		}
 	}
+	if restart, err := control.upgradeForWrite(ctx, opts); err != nil {
+		return err
+	} else if restart {
+		return runDesktopQuotaSettings(ctx, opts, apply)
+	}
 	core, err := store.Open(ctx, control.root)
 	if err != nil {
 		return err
@@ -317,10 +337,44 @@ func runDesktopQuotaStatusLineForClient(ctx context.Context, opts *commandOption
 			return write(current.AntigravityStatusLineConsent, antigravityControlFailure(string(reason)))
 		}
 	}
+	if control.statusLineWritesCore(client, enable) {
+		if restart, err := control.upgradeForWrite(ctx, opts); err != nil {
+			return err
+		} else if restart {
+			return runDesktopQuotaStatusLineForClient(ctx, opts, operation, client)
+		}
+	}
 	if client == quota.ClientAntigravity {
 		return control.changeAntigravityStatusLine(ctx, enable, write)
 	}
 	return control.changeClaudeStatusLine(ctx, enable, write)
+}
+
+// statusLineWritesCore reports whether a request goes on to write the core. It
+// does not when the switch already is in the requested state or when the
+// client's settings file refuses the change.
+func (c *quotaControl) statusLineWritesCore(client quota.Client, enable bool) bool {
+	consent := c.snapshot.CaptureConsent(client)
+	if client == quota.ClientClaude {
+		switch preview := c.manager.ClaudeStatusLinePreview(); preview.Owner {
+		case "unknown":
+			return false
+		case "other":
+			return !enable && consent
+		case "self":
+			// An enabled route of a replaced executable is installed anew.
+			return enable != consent || !enable || !*preview.FingerprintMatches
+		}
+		return enable || consent
+	}
+	change, result := c.manager.PlanAntigravityStatusLine(enable, consent)
+	switch {
+	case result.Outcome == usagehook.OutcomeFailed:
+		return false
+	case change != nil || enable != consent:
+		return true
+	}
+	return enable && !c.snapshot.antigravityCaptureReady
 }
 
 func antigravityControlFailure(reason string) usagehook.Result {
@@ -336,6 +390,12 @@ func (c *quotaControl) changeAntigravityStatusLine(ctx context.Context, enable b
 	}
 	if !enable && change == nil && !prior.AntigravityStatusLineConsent {
 		return write(enable, result)
+	}
+	if older, err := store.StateMigrationPending(ctx, c.root); err != nil {
+		return err
+	} else if older {
+		// Only a switch that is on and ready keeps older state here.
+		return write(prior.AntigravityStatusLineConsent, result)
 	}
 	core, err := store.Open(ctx, c.root)
 	if err != nil {
@@ -397,8 +457,9 @@ func (c *quotaControl) changeClaudeStatusLine(ctx context.Context, enable bool, 
 	if err != nil {
 		return err
 	}
-	if result.Outcome == usagehook.OutcomeFailed || (result.Outcome == usagehook.OutcomeUnchanged || result.Outcome == usagehook.OutcomeAbsent) &&
-		enable == prior.StatusLineConsent {
+	untouched := result.Outcome == usagehook.OutcomeUnchanged || result.Outcome == usagehook.OutcomeAbsent ||
+		result.Outcome == usagehook.OutcomeRestoreIncomplete && result.Configuration == usagehook.ConfigurationModified
+	if result.Outcome == usagehook.OutcomeFailed || untouched && enable == prior.StatusLineConsent {
 		return write(prior.StatusLineConsent, result)
 	}
 	rollback := func(cause error) error {

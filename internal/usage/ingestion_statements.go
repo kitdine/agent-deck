@@ -56,7 +56,7 @@ type ingestionStatements struct{ statements map[string]*sql.Stmt }
 
 func prepareIngestion(ctx context.Context, tx *sql.Tx) (*ingestionStatements, error) {
 	p := &ingestionStatements{statements: make(map[string]*sql.Stmt)}
-	for _, q := range []string{lookupUsageEventSQL, lookupUnresolvedReplaySQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL, nameAntigravityToolReplaySQL, nameAntigravityRequestToolsSQL, lookupAntigravityToolRequestModelSQL} {
+	for _, q := range []string{lookupUsageEventSQL, lookupUnresolvedReplaySQL, lookupClaudeRequestSQL, registerClaudeRequestSQL, aliasClaudeRequestSQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL, nameAntigravityToolReplaySQL, nameAntigravityRequestToolsSQL, lookupAntigravityToolRequestModelSQL} {
 		s, e := tx.PrepareContext(ctx, q)
 		if e != nil {
 			p.Close()

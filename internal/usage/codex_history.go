@@ -72,7 +72,7 @@ func mergeCodexHistory(ctx context.Context, tx *sql.Tx, digest string, previous 
 			continue
 		}
 		if shouldDetach(row) && !strings.HasPrefix(row.path, "detached:") && !codexChargeStillPresent(row, active) {
-			if err := detachUsageFact(ctx, tx, sourceid.Codex, row.key, row.path, row.session, "codex_response", row.offset); err != nil {
+			if err := detachUsageFact(ctx, tx, sourceid.Codex, row.key, row.path, row.session, "codex_response", row.offset, 0); err != nil {
 				return codexReplayMerge{}, err
 			}
 		}
@@ -384,9 +384,16 @@ func (p codexReplayMerge) publishAliases(ctx context.Context, tx *sql.Tx, events
 		if alias.old.key == alias.next || targetIsAlias {
 			return store.ErrUsageEvidenceChanged
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE usage_correction_evidence SET canonical_key=?
-		  WHERE client='codex' AND kind='alias' AND canonical_key=? AND evidence_key<>?`, alias.next, alias.old.key, alias.next); err != nil {
-			return err
+		// Aliases of a replaced response move to the response that replaces it.
+		// Only a legacy key renamed by a parser upgrade is an alias of a
+		// replaced legacy key, and finishDualWrite has already moved those
+		// through their renamedKeyPrefix row. Looking for them here would read
+		// the whole alias table for each response of a double write.
+		if codexResponseDigest(alias.old.key) != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE usage_correction_evidence SET canonical_key=?
+			  WHERE client='codex' AND kind='alias' AND canonical_key=? AND evidence_key<>?`, alias.next, alias.old.key, alias.next); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO usage_correction_evidence(
 		  client,kind,evidence_key,thread_id,range_start,range_end,source_path,canonical_key,record_family,source_evidence)
@@ -399,10 +406,43 @@ func (p codexReplayMerge) publishAliases(ctx context.Context, tx *sql.Tx, events
 	return nil
 }
 
+// publishFreshAliases records the legacy keys of responses this source has
+// just inserted, as publishAliases does for one response. Nothing was booked
+// under those keys, so there is no run to move and no earlier alias to follow.
+func publishFreshAliases(ctx context.Context, tx *sql.Tx, aliases []codexLedgerAlias) error {
+	batch := coldSQLBatch{tx: tx, columns: 10, suffix: ` ON CONFLICT(client,kind,evidence_key) DO NOTHING`, prefix: `INSERT INTO usage_correction_evidence(
+	  client,kind,evidence_key,thread_id,range_start,range_end,source_path,canonical_key,record_family,source_evidence) VALUES`}
+	for part := range slices.Chunk(aliases, 128) {
+		next := make([]string, len(part))
+		for i, alias := range part {
+			next[i] = alias.next
+		}
+		raw, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		var targetIsAlias bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM json_each(?) j CROSS JOIN usage_correction_evidence a
+		  ON a.client='codex' AND a.kind='alias' AND a.evidence_key=j.value)`, string(raw)).Scan(&targetIsAlias); err != nil {
+			return err
+		}
+		if targetIsAlias {
+			return store.ErrUsageEvidenceChanged
+		}
+		for _, alias := range part {
+			if err := batch.add(ctx, "codex", "alias", alias.old.key, alias.old.session, alias.old.offset, alias.old.offset+1,
+				alias.old.path, alias.next, "codex_response", codexResponseDigest(alias.next)); err != nil {
+				return err
+			}
+		}
+	}
+	return batch.flush(ctx)
+}
+
 // The reducer proves a one-to-one pairing between the legacy and native
 // records of a double write. Only an already booked equivalent vector can
 // change keys under that proof.
-func (p *preparedSource) matchCommittedDualWrite(ctx context.Context, tx *sql.Tx, e Event, claims map[string]int) (codexLedgerAlias, bool, error) {
+func (p *preparedSource) matchCommittedDualWrite(ctx context.Context, tx *sql.Tx, e Event, claims map[string]int, booked map[string]bool) (codexLedgerAlias, bool, error) {
 	if !e.Facts.codexResponse.Measured || e.Facts.codexResponse.Scope != codexExecution || e.SourcePath != p.entry.Path {
 		return codexLedgerAlias{}, false, nil
 	}
@@ -412,13 +452,16 @@ func (p *preparedSource) matchCommittedDualWrite(ctx context.Context, tx *sql.Tx
 			continue
 		}
 		old := codexLedgerRow{key: key, evidence: codexResponseEvidence{Scope: codexExecution, Measured: true}}
-		err := tx.QueryRowContext(ctx, `SELECT session_id,event_id,source_path,event_at,source_offset,model,
+		err := sql.ErrNoRows
+		if exists, claimed := booked[key]; exists || !claimed {
+			err = tx.QueryRowContext(ctx, `SELECT session_id,event_id,source_path,event_at,source_offset,model,
 		  input_tokens,cached_input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
 		  cache_write_5m_tokens,cache_write_1h_tokens,cache_write_tokens
 		  FROM usage_events WHERE client='codex' AND event_key=? AND event_key NOT GLOB 'codex:response:*'`, key).
-			Scan(&old.session, &old.turn, &old.path, &old.at, &old.offset, &old.model, &old.vector.Input,
-				&old.vector.CachedInput, &old.vector.Output, &old.vector.Read, &old.vector.Creation,
-				&old.vector.Write5m, &old.vector.Write1h, &old.vector.Write)
+				Scan(&old.session, &old.turn, &old.path, &old.at, &old.offset, &old.model, &old.vector.Input,
+					&old.vector.CachedInput, &old.vector.Output, &old.vector.Read, &old.vector.Creation,
+					&old.vector.Write5m, &old.vector.Write1h, &old.vector.Write)
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			if claims[key] != 1 {
 				continue

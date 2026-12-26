@@ -1090,7 +1090,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	digest := newPrefixDigest()
 	appendOnly := false
 	if cursor > 0 && cursor <= src.Size && prefix != "" {
-		if _, err = io.CopyN(digest, readset.Proof(ctx, f, src.Path, "native_prefix"), cursor); err != nil {
+		if _, err = io.CopyN(digest, readset.Proof(ctx, f, src.Path, false, "native_prefix"), cursor); err != nil {
 			return AntigravityCapture{}, err
 		}
 		appendOnly = digest.proof().Digest == prefix

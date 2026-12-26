@@ -245,6 +245,7 @@ func (r *Registry) ClientRevision(client string, domain Domain) Revision {
 const (
 	FormatCodexRollout          = "codex-rollout/v1"
 	FormatClaudeProjectJSONL    = "claude-project-jsonl/v1"
+	FormatClaudeModelCalls      = "claude_model_calls"
 	FormatAntigravityTranscript = "antigravity-transcript/v1"
 	FormatCodexOTel             = "codex-otel/v1"
 )
@@ -272,6 +273,12 @@ func formatIssueDisplay(home string, key sourceid.Key) string {
 // adopting it rereads nothing. Codex accepts only its current usage revision;
 // Claude and Antigravity accept 9 through 16, and their version 8 (and Claude
 // version 7) only gains request facts.
+//
+// Claude usage revision 17 also records the request of each message. Revisions
+// 9 through 16 stay compatible, so raising it rereads nothing by itself. The
+// revision proves nothing about requests either: an append records it after
+// reading only the new part. usage_claude_request_sources lists the sources
+// that were read from their start.
 func builtinFormats() []Format {
 	transcriptGone := func(client string) func(Probe, sourceid.Key) bool {
 		return func(p Probe, key sourceid.Key) bool {
@@ -295,12 +302,21 @@ func builtinFormats() []Format {
 			Recognize: recognizeClaude, RecognizerVersion: 2,
 			Domains: []Domain{DomainUsage, DomainSession}, UsageFamily: claudeUsageFamily,
 			Revisions: map[Domain]Revision{
-				DomainUsage: {Current: 16, CompatibleSince: 9, Steps: []ReplayStep{
+				DomainUsage: {Current: 17, CompatibleSince: 9, Steps: []ReplayStep{
 					{FromMin: 7, FromMax: 8, Class: ReplayFactsOnly},
 				}},
 				DomainSession: {Current: 6, CompatibleSince: 6},
 			},
 			Category: formatIssueCategory, Display: formatIssueDisplay,
+			Gone: transcriptGone(string(sourceid.Claude)),
+		},
+		{
+			// A sent record and its return can span two reads, so any change
+			// reads the file from the start.
+			ID: FormatClaudeModelCalls, Client: sourceid.Claude, Kind: sourceid.Sidecar,
+			Domains: []Domain{DomainUsage}, FullOnChange: true,
+			Revisions: map[Domain]Revision{DomainUsage: {Current: 1, CompatibleSince: 1}},
+			Category:  formatIssueCategory, Display: formatIssueDisplay,
 			Gone: transcriptGone(string(sourceid.Claude)),
 		},
 		{

@@ -43,7 +43,7 @@ func TestFormatRegistryOwnsNestedCollections(t *testing.T) {
 				}
 				current, _ := registry.Format(FormatClaudeProjectJSONL)
 				revision := current.Revisions[DomainUsage]
-				if !current.Serves(DomainUsage) || revision.Current != 16 || !revision.FactsOnly(7) {
+				if !current.Serves(DomainUsage) || revision.Current != 17 || !revision.FactsOnly(7) {
 					t.Fatalf("caller changed registry: domains = %v, usage revision = %+v", current.Domains, revision)
 				}
 			})
@@ -67,6 +67,7 @@ func TestFormatRegistryBuiltinSourceIssueHooks(t *testing.T) {
 		{FormatCodexRollout, home + "/.codex/archived_sessions/rollout.jsonl", "codex_archive", ".codex/archived_sessions/rollout.jsonl"},
 		{FormatCodexRollout, home + "/.codex/sessions-old/rollout.jsonl", "transcript", "rollout.jsonl"},
 		{FormatClaudeProjectJSONL, home + "/.claude/projects/p/session.jsonl", "claude_project", ".claude/projects/p/session.jsonl"},
+		{FormatClaudeModelCalls, home + "/.claude/projects/p/s/subagents/model-calls/calls.jsonl.record", "claude_project", ".claude/projects/p/s/subagents/model-calls/calls.jsonl.record"},
 		{FormatAntigravityTranscript, home + "/.gemini/antigravity-cli/brain/session/transcript.jsonl", "transcript", "transcript.jsonl"},
 		{FormatCodexOTel, "otel:codex/thread", "transcript", "thread"},
 	} {
@@ -96,16 +97,19 @@ func TestFormatRegistryBuiltinRevisionsAreThePreRegistryValues(t *testing.T) {
 		factsFrom   []int
 		usageFamily bool
 		gone        bool
+		whole       bool
 	}
 	wants := map[string]want{
 		FormatCodexRollout: {sourceid.Codex, sourceid.Transcript, []Domain{DomainUsage, DomainSession},
-			&Revision{Current: 16, CompatibleSince: 16}, Revision{Current: 7, CompatibleSince: 7}, nil, true, true},
+			&Revision{Current: 16, CompatibleSince: 16}, Revision{Current: 7, CompatibleSince: 7}, nil, true, true, false},
 		FormatClaudeProjectJSONL: {sourceid.Claude, sourceid.Transcript, []Domain{DomainUsage, DomainSession},
-			&Revision{Current: 16, CompatibleSince: 9}, Revision{Current: 6, CompatibleSince: 6}, []int{7, 8}, true, true},
+			&Revision{Current: 17, CompatibleSince: 9}, Revision{Current: 6, CompatibleSince: 6}, []int{7, 8}, true, true, false},
+		FormatClaudeModelCalls: {sourceid.Claude, sourceid.Sidecar, []Domain{DomainUsage},
+			&Revision{Current: 1, CompatibleSince: 1}, Revision{}, nil, false, true, true},
 		FormatAntigravityTranscript: {sourceid.Antigravity, sourceid.Conversation, []Domain{DomainUsage, DomainSession},
-			&Revision{Current: 16, CompatibleSince: 9}, Revision{Current: 6, CompatibleSince: 6}, []int{8}, true, true},
+			&Revision{Current: 16, CompatibleSince: 9}, Revision{Current: 6, CompatibleSince: 6}, []int{8}, true, true, false},
 		FormatCodexOTel: {sourceid.Codex, sourceid.Telemetry, []Domain{DomainSession},
-			nil, Revision{Current: 6, CompatibleSince: 6}, nil, false, false},
+			nil, Revision{Current: 6, CompatibleSince: 6}, nil, false, false, false},
 	}
 	formats := DefaultRegistry().Formats()
 	if len(formats) != len(wants) {
@@ -116,7 +120,7 @@ func TestFormatRegistryBuiltinRevisionsAreThePreRegistryValues(t *testing.T) {
 		if !ok {
 			t.Fatalf("unexpected format %q", format.ID)
 		}
-		if format.Client != w.client || format.Kind != w.kind || !reflect.DeepEqual(format.Domains, w.domains) || format.FullOnChange {
+		if format.Client != w.client || format.Kind != w.kind || !reflect.DeepEqual(format.Domains, w.domains) || format.FullOnChange != w.whole {
 			t.Errorf("%s identity = %s/%s %v fullOnChange=%t", format.ID, format.Client, format.Kind, format.Domains, format.FullOnChange)
 		}
 		if (format.UsageFamily != nil) != w.usageFamily || (format.Gone != nil) != w.gone || format.CompareUsage != nil {
@@ -236,7 +240,7 @@ func TestFormatRegistryRaisingOneFormatInOneDomainChangesNothingElse(t *testing.
 		domain   Domain
 		revision Revision
 	}{
-		{"claude usage", FormatClaudeProjectJSONL, "claude", DomainUsage, Revision{Current: 17, CompatibleSince: 17, Steps: []ReplayStep{{FromMin: 9, FromMax: 16, Class: ReplayFull}}}},
+		{"claude usage", FormatClaudeProjectJSONL, "claude", DomainUsage, Revision{Current: 18, CompatibleSince: 18, Steps: []ReplayStep{{FromMin: 9, FromMax: 17, Class: ReplayFull}}}},
 		{"claude session", FormatClaudeProjectJSONL, "claude", DomainSession, Revision{Current: 7, CompatibleSince: 7}},
 		{"codex usage", FormatCodexRollout, "codex", DomainUsage, Revision{Current: 17, CompatibleSince: 17}},
 		{"antigravity session", FormatAntigravityTranscript, "antigravity", DomainSession, Revision{Current: 7, CompatibleSince: 7}},

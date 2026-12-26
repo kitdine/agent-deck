@@ -23,6 +23,23 @@ func newLocalQuotaSampleCommand(opts *commandOptions) *cobra.Command {
 		if err != nil {
 			return quota.SampleResult{}, err
 		}
+		var home string
+		if client != quota.ClientCodex && action != quota.SampleCancel {
+			if dir, err := userHomeDir(); err == nil {
+				home = dir
+			}
+		}
+		service := quotaRefreshService(stateRoot, home)
+		var result quota.SampleResult
+		if settled, err := opts.settleStored(ctx, func(core *store.Store) (done bool, err error) {
+			result, done, err = service.CheckQuotaSample(ctx, core, action, client, sessionID)
+			return done, err
+		}); err != nil || settled {
+			return result, err
+		}
+		if stateRoot, err = opts.upgradedStateRoot(ctx); err != nil {
+			return quota.SampleResult{}, err
+		}
 		var core *store.Store
 		if client != quota.ClientAntigravity {
 			core, err = store.Open(ctx, stateRoot)
@@ -31,13 +48,6 @@ func newLocalQuotaSampleCommand(opts *commandOptions) *cobra.Command {
 			}
 			defer core.Close()
 		}
-		var home string
-		if client != quota.ClientCodex && action != quota.SampleCancel {
-			if dir, err := userHomeDir(); err == nil {
-				home = dir
-			}
-		}
-		service := quotaRefreshService(stateRoot, home)
 		return service.SampleQuota(ctx, core, quotaSampleLockTimeout, action, client, sessionID)
 	})
 }

@@ -15,7 +15,24 @@ import (
 	"github.com/kitdine/agent-deck/internal/platform"
 )
 
-const ServingStorageVersion = 1
+// ServingStorageVersion is the layout of the coverage tables that both the
+// core and the session database carry. Version 2 adds logical members and
+// their containers; a version 1 writer cannot express either.
+const ServingStorageVersion = 2
+
+const (
+	servingStorageV1 = 1
+	// servingSchemaVersion is the migration that created the coverage tables.
+	servingSchemaVersion = 31
+)
+
+var (
+	// ErrMigrationRequired reports a state root whose databases must be
+	// upgraded together before an ordinary writer may use them.
+	ErrMigrationRequired = fmt.Errorf("%w: the state databases need an upgrade; close other AgentDeck programs and run agentdeck state migrate", ErrStateBusy)
+	// errServingStorageMixed reports a pair where only one database was upgraded.
+	errServingStorageMixed = fmt.Errorf("%w: only one state database is upgraded", ErrMigrationRequired)
+)
 
 // ServingGeneration is a committed vector, not a source cursor or a derived
 // cache dirty bit. Revisions advance even while the computation cache is dirty.
@@ -29,13 +46,20 @@ type ServingGeneration struct {
 	SessionRevision int64  `json:"session_revision"`
 }
 
+// initializeServingStorage is migration 31. Its layout is fixed: migration 43
+// upgrades it, also while a new database runs through every step.
 func initializeServingStorage(ctx context.Context, tx *sql.Tx) error {
-	if err := createServingStorage(ctx, tx); err != nil {
+	if err := execStatements(ctx, tx, servingStorageV1Statements); err != nil {
 		return err
 	}
-	tables := append(append([]string{}, derivedSnapshotGenerationTables...), "settings", "quota_envelopes", "domain_coverage_heads", "source_domain_checkpoints")
-	return installServingRevisionTriggers(ctx, tx, tables)
+	return installServingRevisionTriggers(ctx, tx, coreServingRevisionTables())
 }
+
+func coreServingRevisionTables() []string {
+	return append(append([]string{}, derivedSnapshotGenerationTables...), "settings", "quota_envelopes", "domain_coverage_heads", "source_domain_checkpoints")
+}
+
+var sessionServingRevisionTables = []string{"session_sources", "session_metadata", "session_exclusions", "domain_coverage_heads", "source_domain_checkpoints", "inventory_containers"}
 
 func ensureSessionServingStorage(ctx context.Context, db *sql.DB) error {
 	tx, err := db.BeginTx(ctx, nil)
@@ -48,7 +72,22 @@ func ensureSessionServingStorage(ctx context.Context, db *sql.DB) error {
 	if _, err = tx.ExecContext(ctx, `DELETE FROM session_sources WHERE 0`); err != nil {
 		return err
 	}
-	if err = createServingStorage(ctx, tx); err != nil {
+	version, err := servingStorageVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	switch version {
+	case 0:
+		statements := append([]string{servingGenerationTable, `INSERT INTO serving_generation(singleton,schema_version,revision) VALUES (1,2,0)`, inventoryRunsTable, coverageHeadsTable}, servingStorageV2Statements...)
+		err = execStatements(ctx, tx, append(statements, sessionLogicalStatements...))
+	case servingStorageV1:
+		if err = upgradeServingStorage(ctx, tx); err == nil {
+			err = execStatements(ctx, tx, sessionLogicalStatements)
+		}
+	default:
+		err = validateSessionLogicalStorage(ctx, tx)
+	}
+	if err != nil {
 		return err
 	}
 	// session_documents is FTS5. Its content shadow table must carry no
@@ -61,32 +100,332 @@ func ensureSessionServingStorage(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 	}
-	if err = installServingRevisionTriggers(ctx, tx, []string{"session_sources", "session_metadata", "session_exclusions", "domain_coverage_heads", "source_domain_checkpoints"}); err != nil {
+	if err = installServingRevisionTriggers(ctx, tx, sessionServingRevisionTables); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func createServingStorage(ctx context.Context, tx *sql.Tx) error {
-	for _, statement := range []string{
-		`CREATE TABLE IF NOT EXISTS serving_generation (singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0))`,
-		`INSERT OR IGNORE INTO serving_generation(singleton,schema_version,revision) VALUES (1,1,0)`,
-		`CREATE TABLE IF NOT EXISTS inventory_runs (inventory_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, captured_at TEXT NOT NULL, source_count INTEGER NOT NULL CHECK(source_count>=0), state TEXT NOT NULL CHECK(state IN ('pending','complete','partial','paused','failed','update_pending')))`,
-		`CREATE TABLE IF NOT EXISTS source_domain_checkpoints (inventory_id TEXT NOT NULL REFERENCES inventory_runs(inventory_id), source_path TEXT NOT NULL, identity TEXT NOT NULL, captured_end INTEGER NOT NULL CHECK(captured_end>=0), committed_end INTEGER NOT NULL DEFAULT 0 CHECK(committed_end>=0), state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','complete','failed')), PRIMARY KEY(inventory_id,source_path))`,
-		`CREATE TABLE IF NOT EXISTS domain_coverage_heads (singleton INTEGER PRIMARY KEY CHECK(singleton=1), inventory_id TEXT NOT NULL REFERENCES inventory_runs(inventory_id))`,
-	} {
+const (
+	servingGenerationTable = `CREATE TABLE serving_generation (singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema_version INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0))`
+	inventoryRunsTable     = `CREATE TABLE inventory_runs (inventory_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, captured_at TEXT NOT NULL, source_count INTEGER NOT NULL CHECK(source_count>=0), state TEXT NOT NULL CHECK(state IN ('pending','complete','partial','paused','failed','update_pending')))`
+	coverageHeadsTable     = `CREATE TABLE domain_coverage_heads (singleton INTEGER PRIMARY KEY CHECK(singleton=1), inventory_id TEXT NOT NULL REFERENCES inventory_runs(inventory_id))`
+)
+
+var servingStorageV1Statements = []string{
+	servingGenerationTable,
+	`INSERT INTO serving_generation(singleton,schema_version,revision) VALUES (1,1,0)`,
+	inventoryRunsTable,
+	`CREATE TABLE source_domain_checkpoints (inventory_id TEXT NOT NULL REFERENCES inventory_runs(inventory_id), source_path TEXT NOT NULL, identity TEXT NOT NULL, captured_end INTEGER NOT NULL CHECK(captured_end>=0), committed_end INTEGER NOT NULL DEFAULT 0 CHECK(committed_end>=0), state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','complete','failed')), PRIMARY KEY(inventory_id,source_path))`,
+	coverageHeadsTable,
+}
+
+// servingStorageV2Statements adds the version 2 tables beside the unchanged
+// run and head tables. A file member is bound by byte offsets, a logical
+// member by a token that is only compared for equality; neither kind may
+// carry the other's bound. A logical member belongs to one accepted container.
+var servingStorageV2Statements = []string{
+	`CREATE TABLE inventory_containers (
+		inventory_id TEXT NOT NULL REFERENCES inventory_runs(inventory_id),
+		client TEXT NOT NULL CHECK(client<>''),
+		container_slot TEXT NOT NULL CHECK(container_slot<>''),
+		format_id TEXT NOT NULL DEFAULT '',
+		format_revision INTEGER NOT NULL DEFAULT 0,
+		registration_version INTEGER NOT NULL CHECK(registration_version>=0),
+		committed_version INTEGER NOT NULL DEFAULT 0 CHECK(committed_version>=0),
+		lineage_state TEXT NOT NULL DEFAULT '' CHECK(lineage_state IN ('','observed_empty','first_admission','known_lineage')),
+		lineage TEXT NOT NULL DEFAULT '',
+		generation TEXT NOT NULL DEFAULT '',
+		projection_digest TEXT NOT NULL DEFAULT '',
+		member_count INTEGER NOT NULL DEFAULT 0 CHECK(member_count>=0),
+		members_digest TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','admitted','complete','missing','unreadable','unproven')),
+		PRIMARY KEY(inventory_id,client,container_slot))`,
+	`CREATE TABLE source_domain_checkpoints (
+		inventory_id TEXT NOT NULL REFERENCES inventory_runs(inventory_id),
+		source_path TEXT NOT NULL,
+		identity TEXT NOT NULL,
+		captured_end INTEGER,
+		committed_end INTEGER DEFAULT 0,
+		state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','complete','failed')),
+		bound_kind TEXT NOT NULL DEFAULT 'bytes' CHECK(bound_kind IN ('bytes','logical')),
+		captured_token TEXT,
+		committed_token TEXT,
+		container_client TEXT,
+		container_slot TEXT,
+		PRIMARY KEY(inventory_id,source_path),
+		FOREIGN KEY(inventory_id,container_client,container_slot) REFERENCES inventory_containers(inventory_id,client,container_slot),
+		CHECK(CASE bound_kind
+			WHEN 'bytes' THEN captured_end IS NOT NULL AND captured_end>=0 AND committed_end IS NOT NULL AND committed_end>=0
+				AND captured_token IS NULL AND committed_token IS NULL AND container_client IS NULL AND container_slot IS NULL
+			ELSE captured_end IS NULL AND committed_end IS NULL AND captured_token IS NOT NULL AND captured_token<>''
+				AND (committed_token IS NULL OR committed_token=captured_token) AND (state<>'complete' OR committed_token IS NOT NULL)
+				AND container_client IS NOT NULL AND container_slot IS NOT NULL END))`,
+}
+
+// sessionLogicalStatements exist only in the session database. Cursors of
+// logical sources never share the file rows of session_sources, whose cleanup
+// goes by path.
+var sessionLogicalStatements = []string{
+	`CREATE TABLE session_logical_cursors (
+		source_key TEXT PRIMARY KEY,
+		client TEXT NOT NULL CHECK(client<>''),
+		source_kind TEXT NOT NULL CHECK(source_kind<>''),
+		format_id TEXT NOT NULL CHECK(format_id<>''),
+		revision INTEGER NOT NULL CHECK(revision>0),
+		lineage TEXT NOT NULL CHECK(lineage<>''),
+		committed_generation TEXT NOT NULL CHECK(committed_generation<>''),
+		adapter_cursor TEXT NOT NULL CHECK(length(CAST(adapter_cursor AS BLOB))<=65536))`,
+	`CREATE TABLE session_replay_pending (
+		generation INTEGER PRIMARY KEY AUTOINCREMENT,
+		client TEXT NOT NULL,
+		domain TEXT NOT NULL CHECK(domain='session'),
+		target_kind TEXT NOT NULL CHECK(target_kind IN ('source','session')),
+		target_key TEXT NOT NULL,
+		reasons TEXT NOT NULL,
+		evidence_digest TEXT NOT NULL,
+		completed_sources TEXT NOT NULL DEFAULT '[]',
+		UNIQUE(client,domain,target_kind,target_key))`,
+}
+
+func execStatements(ctx context.Context, tx *sql.Tx, statements []string) error {
+	for _, statement := range statements {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return err
 		}
 	}
-	var version int
-	if err := tx.QueryRowContext(ctx, `SELECT schema_version FROM serving_generation WHERE singleton=1`).Scan(&version); err != nil {
+	return nil
+}
+
+// The recognized layouts, as name, type, NOT NULL and primary key position.
+var (
+	servingSharedColumns = map[string]string{
+		"serving_generation":    "singleton INTEGER 0 1,schema_version INTEGER 1 0,revision INTEGER 1 0",
+		"inventory_runs":        "inventory_id TEXT 0 1,epoch INTEGER 1 0,captured_at TEXT 1 0,source_count INTEGER 1 0,state TEXT 1 0",
+		"domain_coverage_heads": "singleton INTEGER 0 1,inventory_id TEXT 1 0",
+	}
+	servingCheckpointColumns = map[int]string{
+		servingStorageV1: "inventory_id TEXT 1 1,source_path TEXT 1 2,identity TEXT 1 0,captured_end INTEGER 1 0,committed_end INTEGER 1 0,state TEXT 1 0",
+		ServingStorageVersion: "inventory_id TEXT 1 1,source_path TEXT 1 2,identity TEXT 1 0,captured_end INTEGER 0 0,committed_end INTEGER 0 0,state TEXT 1 0," +
+			"bound_kind TEXT 1 0,captured_token TEXT 0 0,committed_token TEXT 0 0,container_client TEXT 0 0,container_slot TEXT 0 0",
+	}
+	servingContainerColumns = "inventory_id TEXT 1 1,client TEXT 1 2,container_slot TEXT 1 3,format_id TEXT 1 0,format_revision INTEGER 1 0," +
+		"registration_version INTEGER 1 0,committed_version INTEGER 1 0,lineage_state TEXT 1 0,lineage TEXT 1 0,generation TEXT 1 0," +
+		"projection_digest TEXT 1 0,member_count INTEGER 1 0,members_digest TEXT 1 0,state TEXT 1 0"
+	sessionLogicalColumns = map[string]string{
+		"session_logical_cursors": "source_key TEXT 0 1,client TEXT 1 0,source_kind TEXT 1 0,format_id TEXT 1 0,revision INTEGER 1 0,lineage TEXT 1 0,committed_generation TEXT 1 0,adapter_cursor TEXT 1 0",
+		"session_replay_pending":  "generation INTEGER 0 1,client TEXT 1 0,domain TEXT 1 0,target_kind TEXT 1 0,target_key TEXT 1 0,reasons TEXT 1 0,evidence_digest TEXT 1 0,completed_sources TEXT 1 0",
+	}
+)
+
+func requireColumns(ctx context.Context, db sqliteRowQueryer, table, want string) error {
+	var got string
+	err := db.QueryRowContext(ctx, `SELECT coalesce(group_concat(name||' '||upper(type)||' '||[notnull]||' '||pk,','),'')
+	  FROM (SELECT * FROM pragma_table_xinfo(?) ORDER BY cid)`, table).Scan(&got)
+	if err != nil {
 		return err
 	}
-	if version != ServingStorageVersion {
-		return errors.New("unsupported serving storage version")
+	if got != want {
+		return fmt.Errorf("%w: unrecognized %s layout", ErrUnknownSchema, table)
 	}
 	return nil
+}
+
+type snapshotBeginner interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}
+
+// inReadSnapshot runs read on one state of the database, so an upgrade that
+// another process commits meanwhile is seen entirely or not at all. The
+// snapshot is released before it returns.
+func inReadSnapshot(ctx context.Context, db snapshotBeginner, read func(sqliteRowQueryer) error) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return read(tx)
+}
+
+// servingStorageVersion returns the recorded version after checking that the
+// tables have that version's layout. It returns 0 only when none of the tables
+// exists, so a damaged database is never taken for one that predates them.
+// The caller reads it in one transaction.
+func servingStorageVersion(ctx context.Context, db sqliteRowQueryer) (int, error) {
+	var tables int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table'
+	  AND name IN ('serving_generation','inventory_runs','source_domain_checkpoints','domain_coverage_heads','inventory_containers')`).Scan(&tables); err != nil || tables == 0 {
+		return 0, err
+	}
+	if err := requireColumns(ctx, db, "serving_generation", servingSharedColumns["serving_generation"]); err != nil {
+		return 0, err
+	}
+	var version sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT schema_version FROM serving_generation WHERE singleton=1)`).Scan(&version); err != nil {
+		return 0, err
+	}
+	if version.Int64 > ServingStorageVersion {
+		return 0, &SchemaAhead{Stored: int(version.Int64), Supported: ServingStorageVersion}
+	}
+	checkpoints, known := servingCheckpointColumns[int(version.Int64)]
+	if !known {
+		return 0, fmt.Errorf("%w: serving storage version", ErrUnknownSchema)
+	}
+	for _, table := range []string{"inventory_runs", "domain_coverage_heads"} {
+		if err := requireColumns(ctx, db, table, servingSharedColumns[table]); err != nil {
+			return 0, err
+		}
+	}
+	if err := requireColumns(ctx, db, "source_domain_checkpoints", checkpoints); err != nil {
+		return 0, err
+	}
+	containers := ""
+	if version.Int64 == ServingStorageVersion {
+		containers = servingContainerColumns
+	}
+	return int(version.Int64), requireColumns(ctx, db, "inventory_containers", containers)
+}
+
+func validateSessionLogicalStorage(ctx context.Context, db sqliteRowQueryer) error {
+	for table, columns := range sessionLogicalColumns {
+		if err := requireColumns(ctx, db, table, columns); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// StorageVersion returns the coverage storage version of an open database, or 0
+// for one that predates coverage. It fails for a damaged layout, for a core
+// whose coverage storage contradicts its schema version, and with SchemaAhead
+// for a newer layout.
+func (s *Store) StorageVersion(ctx context.Context) (int, error) {
+	var version, schema int
+	err := inReadSnapshot(ctx, s.DB, func(db sqliteRowQueryer) (err error) {
+		if version, err = servingStorageVersion(ctx, db); err != nil {
+			return err
+		}
+		if !s.isSessionIndex() {
+			return db.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&schema)
+		}
+		if version == ServingStorageVersion {
+			err = validateSessionLogicalStorage(ctx, db)
+		}
+		return err
+	})
+	if s.isSessionIndex() {
+		return version, err
+	}
+	if err != nil {
+		return 0, err
+	}
+	want := 0
+	switch {
+	case schema >= IncrementalIngestSchemaVersion:
+		want = ServingStorageVersion
+	case schema >= servingSchemaVersion:
+		want = servingStorageV1
+	}
+	if version != want {
+		return 0, fmt.Errorf("%w: core schema %d with serving storage %d", ErrUnknownSchema, schema, version)
+	}
+	return version, nil
+}
+
+// upgradeServingStorage moves version 1 rows into the byte branch of version 2
+// inside the caller's transaction. Runs that an earlier process left pending
+// keep their state, so the next scan reclaims them as before. The caller
+// installs the revision triggers afterwards; the copy itself advances the
+// revision once.
+func upgradeServingStorage(ctx context.Context, tx *sql.Tx) error {
+	version, err := servingStorageVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if version != servingStorageV1 {
+		return fmt.Errorf("%w: serving storage version %d cannot be upgraded", ErrUnknownSchema, version)
+	}
+	const previous = "source_domain_checkpoints_v1"
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE source_domain_checkpoints RENAME TO `+previous); err != nil {
+		return err
+	}
+	if err := execStatements(ctx, tx, servingStorageV2Statements); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO source_domain_checkpoints(inventory_id,source_path,identity,captured_end,committed_end,state)
+	  SELECT inventory_id,source_path,identity,captured_end,committed_end,state FROM `+previous+` ORDER BY rowid`); err != nil {
+		return err
+	}
+	var intact bool
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM source_domain_checkpoints)=(SELECT count(*) FROM `+previous+`)
+	  AND NOT EXISTS(SELECT 1 FROM `+previous+` o LEFT JOIN source_domain_checkpoints n USING(inventory_id,source_path)
+	    WHERE n.bound_kind IS NOT 'bytes' OR n.identity IS NOT o.identity OR n.captured_end IS NOT o.captured_end
+	      OR n.committed_end IS NOT o.committed_end OR n.state IS NOT o.state)`).Scan(&intact); err != nil {
+		return err
+	}
+	if !intact {
+		return errors.New("coverage rows changed during the serving storage upgrade")
+	}
+	// The table's version 1 triggers go with it.
+	if _, err := tx.ExecContext(ctx, `DROP TABLE `+previous); err != nil {
+		return err
+	}
+	for _, table := range []string{"source_domain_checkpoints", "domain_coverage_heads"} {
+		var broken bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check(?))`, table).Scan(&broken); err != nil {
+			return err
+		}
+		if broken {
+			return fmt.Errorf("%w: %s refers to a missing inventory", ErrUnknownSchema, table)
+		}
+	}
+	return requireOneRow(tx.ExecContext(ctx, `UPDATE serving_generation SET schema_version=?,revision=revision+1 WHERE singleton=1 AND schema_version=?`, ServingStorageVersion, servingStorageV1))
+}
+
+// requireOneRow turns a conditional write that did not hit exactly one row
+// into an error, so the caller's transaction rolls back.
+func requireOneRow(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return ErrCoverageConflict
+	}
+	return nil
+}
+
+// migrateIncrementalIngest is migration 43. It upgrades the core coverage
+// storage and adds the registry of logical containers.
+func migrateIncrementalIngest(ctx context.Context, tx *sql.Tx) error {
+	if err := upgradeServingStorage(ctx, tx); err != nil {
+		return err
+	}
+	if err := execStatements(ctx, tx, containerRegistryStatements); err != nil {
+		return err
+	}
+	return installServingRevisionTriggers(ctx, tx, []string{"source_domain_checkpoints", "inventory_containers"})
+}
+
+// sessionUpgradeSetting is stored when a core is upgraded or created beside a
+// session index, and removed once both databases are known current. A command
+// that must not open the session database, such as "watch --domains usage",
+// learns from it that it has to look once; see CoreMigrationPending.
+const sessionUpgradeSetting = "state.session_storage_upgrade"
+
+func noteSessionUpgrade(ctx context.Context, tx *sql.Tx) error {
+	var path string
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce(file,'') FROM pragma_database_list WHERE name='main'`).Scan(&path); err != nil {
+		return err
+	}
+	if path == "" || !hasContent(filepath.Join(filepath.Dir(path), "sessions.sqlite3")) {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,'pending') ON CONFLICT(key) DO UPDATE SET value=excluded.value`, sessionUpgradeSetting)
+	return err
 }
 
 func installServingRevisionTriggers(ctx context.Context, tx *sql.Tx, tables []string) error {
@@ -201,7 +540,8 @@ func (r *ServingGenerationReader) Read() (ServingGeneration, error) {
 	}
 	result := ServingGeneration{StateIdentity: r.identity}
 	var err error
-	err = r.core.QueryRowContext(ctx, `SELECT d.epoch,s.version,g.revision FROM derived_snapshot_generation d JOIN schema_metadata s ON s.singleton=d.singleton JOIN serving_generation g ON g.singleton=d.singleton WHERE d.singleton=1`).Scan(&result.CoreEpoch, &result.CoreSchema, &result.UsageRevision)
+	var coreStorage int
+	err = r.core.QueryRowContext(ctx, `SELECT d.epoch,s.version,g.schema_version,g.revision FROM derived_snapshot_generation d JOIN schema_metadata s ON s.singleton=d.singleton JOIN serving_generation g ON g.singleton=d.singleton WHERE d.singleton=1`).Scan(&result.CoreEpoch, &result.CoreSchema, &coreStorage, &result.UsageRevision)
 	if err != nil {
 		return ServingGeneration{}, err
 	}
@@ -218,8 +558,20 @@ func (r *ServingGenerationReader) Read() (ServingGeneration, error) {
 	if err != nil {
 		return ServingGeneration{}, err
 	}
-	if result.CoreEpoch <= 0 || result.SessionEpoch <= 0 || result.SessionSchema != ServingStorageVersion {
+	if err := checkSchemaAhead(max(coreStorage, result.SessionSchema), ServingStorageVersion); err != nil {
+		return ServingGeneration{}, err
+	}
+	wantStorage := servingStorageV1
+	if result.CoreSchema >= IncrementalIngestSchemaVersion {
+		wantStorage = ServingStorageVersion
+	}
+	if result.CoreEpoch <= 0 || result.SessionEpoch <= 0 || coreStorage != wantStorage || result.SessionSchema < servingStorageV1 {
 		return ServingGeneration{}, errors.New("invalid serving generation")
+	}
+	// A matching version 1 pair stays readable for inspection. Its callers
+	// must compare SessionSchema before they publish or reuse a snapshot.
+	if result.SessionSchema != coreStorage {
+		return ServingGeneration{}, errServingStorageMixed
 	}
 	// A replacement during the read must not validate a file from the old DB.
 	for path, original := range r.paths {

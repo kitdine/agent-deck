@@ -35,6 +35,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/scanruntime"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/telemetry"
 	"github.com/kitdine/agent-deck/internal/watch"
@@ -43,13 +44,15 @@ import (
 var ownershipPackageCases = []string{
 	"platform.GuardStateRoot", "platform.RevalidateOwnership", "platform.EnsureStateRoot", "platform.EnsureStateRootWithFS",
 	"installation.StateRoot", "installation.StateRootWithHome",
-	"store.Open", "store.OpenExisting", "store.OpenExistingCurrent", "store.OpenReadOnly", "store.OpenWithLockHeld", "store.OpenSessions", "store.OpenSessionsReadOnly", "store.KnownSources",
+	"platform.AcquireStateMigration", "installation.EnsureStateMigrated", "installation.FinishStateMigration", "installation.FinishStateMigrationBefore", "installation.MigrateState",
+	"store.MigrateState", "store.MigrateStateBefore", "store.MigrateStateLocked", "store.StateMigrationPending", "store.CoreMigrationPending", "store.CheckStatePair", "store.CoreIsOlder", "store.ClearSessionUpgrade", "store.ReadContainerCoverage",
+	"store.Open", "store.OpenBefore", "store.OpenExisting", "store.OpenExistingCurrent", "store.OpenReadOnly", "store.OpenWithLockHeld", "store.OpenSessions", "store.OpenSessionsReadOnly", "store.KnownSources",
 	"store.AcquireLock", "store.AcquireScanLock", "store.AcquireQuotaRefreshLock", "store.AcquireQuotaRefreshLockBefore", "store.AcquireDerivedSnapshotCacheLock", "store.AcquireServingSnapshotLock", "store.InspectScanLockContention", "store.ReserveLocalAntigravityProofRound", "store.OpenServingGenerationReader", "store.ReadServingGeneration",
 	"store.VerifyServingGeneration",
 	"credentialvault.Vault.Seal", "credentialvault.Vault.SealExisting", "credentialvault.Vault.Open", "credentialvault.Vault.InspectKey", "credentialvault.Vault.InspectKeyIDs", "credentialvault.Vault.InitializeNew",
 	"hookrefusal.Read", "hookrefusal.Live", "hookrefusal.Write", "hookrefusal.Clear",
 	"telemetry.LoadConfig", "telemetry.SaveConfig", "telemetry.EnsureToken", "telemetry.ReadToken", "telemetry.ReadListenerState", "telemetry.ReadStatus", "telemetry.WriteManagedBlock", "telemetry.RemoveManagedBlock", "telemetry.Serve", "telemetry.Receiver.ServeHTTP",
-	"scanruntime.Client.Request", "scanruntime.Client.RequestWithProgress", "scanruntime.Serve", "scanruntime.WithMaintenance", "scanruntime.AcquireMaintenance", "scanruntime.BindScanPublications",
+	"scanruntime.Client.Request", "scanruntime.Client.RequestWithProgress", "scanruntime.Serve", "scanruntime.WithMaintenance", "scanruntime.AcquireMaintenance", "scanruntime.BindScanPublications", "scanruntime.AcquireCoreMaintenance",
 	"doctor.Service.Check", "doctor.Service.LockCheck", "session.CheckHealth", "extension.DoctorFromStateRoot", "extension.DoctorFromStateRootWithDiscoverer",
 	"backup.Service.Create", "backup.Restore",
 	"sessionorigin.LoadSourceConfig", "sessionorigin.ObserverDataDir", "sessionorigin.SaveSourceConfig",
@@ -61,6 +64,9 @@ var ownershipPackageCases = []string{
 func ownershipPackageProbe(name, root string) int {
 	if strings.HasPrefix(name, "hold-") || strings.HasPrefix(name, "rounds-") {
 		return ownershipSessionProbe(name, root)
+	}
+	if strings.HasPrefix(name, "migration-") {
+		return migrationProbe(name, root)
 	}
 	ctx := context.Background()
 	var err error
@@ -104,8 +110,38 @@ func ownershipPackageProbe(name, root string) int {
 		_, err = installation.StateRoot(root)
 	case "installation.StateRootWithHome":
 		_, err = installation.StateRootWithHome(root, home)
+	case "platform.AcquireStateMigration":
+		release, err = platform.AcquireStateMigration(ctx, root)
+	case "installation.EnsureStateMigrated":
+		err = installation.EnsureStateMigrated(ctx, root)
+	case "installation.FinishStateMigration":
+		err = installation.FinishStateMigration(ctx, root, false)
+	case "installation.FinishStateMigrationBefore":
+		err = installation.FinishStateMigrationBefore(ctx, root, false, time.Now())
+	case "installation.MigrateState":
+		err = installation.MigrateState(ctx, root)
+	case "store.MigrateState":
+		err = store.MigrateState(ctx, root)
+	case "store.MigrateStateBefore":
+		err = store.MigrateStateBefore(ctx, root, time.Now())
+	case "store.MigrateStateLocked":
+		err = store.MigrateStateLocked(ctx, root)
+	case "store.StateMigrationPending":
+		_, err = store.StateMigrationPending(ctx, root)
+	case "store.CoreMigrationPending":
+		_, err = store.CoreMigrationPending(ctx, root)
+	case "store.CheckStatePair":
+		err = store.CheckStatePair(ctx, root)
+	case "store.CoreIsOlder":
+		_, err = store.CoreIsOlder(ctx, root)
+	case "store.ClearSessionUpgrade":
+		err = store.ClearSessionUpgrade(ctx, root)
+	case "store.ReadContainerCoverage":
+		_, err = store.ReadContainerCoverage(ctx, root, ingest.Container{Client: sourceid.OpenCode, Slot: "opencode"})
 	case "store.Open":
 		database, err = store.Open(ctx, root)
+	case "store.OpenBefore":
+		database, err = store.OpenBefore(ctx, root, time.Now())
 	case "store.OpenExisting":
 		database, err = store.OpenExisting(ctx, root)
 	case "store.OpenExistingCurrent":
@@ -236,6 +272,8 @@ func ownershipPackageProbe(name, root string) int {
 		}
 		fmt.Println("absent")
 		return 0
+	case "scanruntime.AcquireCoreMaintenance":
+		release, err = scanruntime.AcquireCoreMaintenance(ctx, root, time.Second)
 	case "doctor.Service.Check":
 		var report doctor.Report
 		report, err = (doctor.Service{StateRoot: root, Home: home, Workdir: home}).Check(ctx, false)
@@ -359,6 +397,7 @@ func TestOwnershipPackageEntrypointsBehindBarrier(t *testing.T) {
 func TestOwnershipPackageEntrypointInventory(t *testing.T) {
 	pure := map[string]string{
 		"platform.StateRoot":                    "pure legacy path constructor; no filesystem access",
+		"platform.StateMigrationAdmitted":       "answers from this process's own session; no filesystem access",
 		"platform.AntigravityLogPath":           "pure client log path constructor; root is an Antigravity client root, no filesystem access",
 		"platform.AntigravityConversationDB":    "pure client conversation DB path constructor; root is an Antigravity client root, no filesystem access",
 		"credentialvault.New":                   "lazy constructor; all six I/O methods are exercised",
@@ -376,6 +415,7 @@ func TestOwnershipPackageEntrypointInventory(t *testing.T) {
 		"desktop.Service.RefreshQuota":          "AcquireQuotaRefreshLock guards before quota work; supplied Store owns its handle",
 		"desktop.Service.RefreshQuotaCycle":     "caller supplies a guarded RefreshCore and holds the quota refresh lock",
 		"desktop.Service.BuildSubscription":     "supplied guarded Store; quota APIs own their lock",
+		"desktop.Service.CheckQuotaSample":      "supplied Store is open for reading and guarded; it writes nothing",
 	}
 	covered := map[string]bool{}
 	for _, name := range ownershipPackageCases {
