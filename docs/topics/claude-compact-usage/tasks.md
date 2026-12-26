@@ -28,7 +28,7 @@ updated: 2026-12-19
 | 3. `claude-request-index` | [x] | [x] |
 | 4. `compact-admission` | [x] | [x] |
 | 5. `compact-history-upgrade` | [x] | [x] |
-| 6. `compact-acceptance` | [ ] | [ ] |
+| 6. `compact-acceptance` | [x] | [x] |
 | 7. `compact-spec-closure` | [ ] | [ ] |
 
 ## 依赖
