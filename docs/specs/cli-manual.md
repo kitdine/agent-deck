@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-17
+updated: 2026-12-25
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -526,7 +526,7 @@ Detail，并立即把高度归还给列表；
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
-| `usage scan` | 增量扫描本地 Codex/Claude/Antigravity usage sources | 无 | 无 | `agentdeck usage scan` |
+| `usage scan` | 增量扫描本地 Codex、Claude（含 compact 伴随记录）和 Antigravity 用量来源 | 无 | 无 | `agentdeck usage scan` |
 | `usage summary [daily\|weekly\|monthly]` | 默认扫描后汇总全部历史，或按本机时区快捷查看今天、本周（周一开始）、本月 | 可选周期位置参数、`--no-scan` | 否；`--no-scan` 直接使用已存聚合 | `agentdeck usage summary weekly --no-scan` |
 | `usage stats` | 默认扫描后输出 KPI、趋势、封顶模型列表、cache hit、client/provider 占比、均值、峰值、计价覆盖和 activity，并在非交互 text 中加入 Work Kind、Workflow、Tooling；`--interactive` 显式打开不含 work signals 的只读 TTY viewer；`--activity` 的 `MODEL ACTIVITY` range 在 text 中使用本机时区并在值后标出 | `--period`、`--from/--to`、`--group-by`、`--metric`、`--client`、`--model`、`--provider`、`--activity`、`--no-scan`、`--top`、`--interactive` | 默认 `7d/auto/tokens`；日期必须成对；`--provider` 接受精确 runtime provider 名称且不做枚举校验；`--activity` 必须与 `--model` 同用；`--no-scan` 直接使用已存聚合；`--top` 必须为非负整数，不传使用各区块默认封顶，`0` 还原未封顶完整文本列表，正整数 N 统一覆盖该次输出的封顶值；`--interactive` 仅允许 text、TTY stdin/stdout、非 dumb TERM 且至少 48x10 | `agentdeck usage stats --provider official --no-scan` |
 | `usage signals` | 默认同步扫描后读取持久化 Work Signals 派生，按同一 scope 展示 Activity、Workflow、Tooling；扫描失败时返回上次已提交数据并标记 `partial: true` / `scan_incomplete` | 复用 `--period`、`--client`、`--format`、`--no-color`；新增可重复 `--kind`，以及 `--sub`、`--activity`；没有 `--top` 或 `--no-scan` | 每次报告前都尝试扫描，没有 stored-only 模式；`--kind` 选择模块；`--activity` 接受 category 或 subcategory、隐含 `--sub`、让三组模块使用同一批 turns，并在过滤 scope 内重算 share 而不改变绝对 cost/event | `agentdeck usage signals --period 7d --client codex --kind activity --sub` |
@@ -618,18 +618,25 @@ JSON 的 `pricing.cost` 以十进制字符串返回金额，`status` 为 `comple
 `pricing.cost` 同值。显示成本为基准金额乘以已确认路由的倍率，路由不确定时采用
 1。 `provider_cost`、`known_provider_cost` 保留既有归因条件。
 
-`usage scan` 目标计数：
+Claude 用量扫描也读取会话目录下 `subagents/model-calls/*.jsonl.record` 中的
+compact 调用。普通助手日志和伴随记录若证明是同一请求，只计一次。证据不足时保留
+已计用量，待核实后再决定是否补计。所有客户端已计的用量在删除来源后仍保留。
+升级后第一次用量扫描会检查仍在磁盘上、可发现的伴随记录，仅按需要补读相关普通日志。
+无法从现存记录核实的历史调用不会补计。详见
+[用量采集与归因](cli-design.md#usage-collection-and-attribution)。
+
+`usage scan` 与 `usage rebuild` 的 JSON 计数：
 
 | 字段 | 含义 |
 | --- | --- |
 | `files` | 本次扫描的 source files |
-| `imported` | 首次插入的唯一 usage events |
+| `imported` | 首次插入的唯一 usage event 键。Claude 等量接管时新建的助手事件键也计入，该请求的实际用量不增加 |
 | `updated` | 已存在 event snapshot 被更新的数量 |
-| `ignored_non_usage` | 合法且正常、但本来就不是 usage 的消息、工具和元数据事件 |
-| `unsupported_usage` | 看似 usage 记录但缺少必要 ID、model、session 或 token 字段 |
+| `ignored_non_usage` | 合法非用量记录。Claude 伴随文件中的非模型调用记录，以及无用量或用量为零的返回也计入 |
+| `unsupported_usage` | 看似用量但缺少必要证据或格式不受支持的记录，也含新报告的 Claude compact 重叠待核计数 |
 | `malformed` | 本次用量扫描跳过的无效完整 JSON 行。Antigravity 从备用日志补回的行不计入 |
 | `source_resets` | 截断或内容替换引发的源重扫次数。同内容压缩、解压以及内容未变化的显式 rebuild 不计入 |
-| `replaced` | 本次改动过的已存在 event 数（即 `updated` 计入的那些），加上因内容重置、解析器版本变化或强制重建而从头重读的、已有检查点的 Codex 与 Claude 来源数；Antigravity 来源只经被更新的 event 计入 |
+| `replaced` | 本次改动过的已存在 event 数（即 `updated` 计入的那些），加上因内容重置、解析器版本变化或强制重建而从头重读的、已有检查点的 Codex 与 Claude 来源数；Antigravity 来源只经被更新的 event 计入。Claude 伴随文件正常追加时即使整读，来源本身也不因此计入 |
 | `unsupported` | 不是各分类的总和。Codex 与 Claude 的记录只在 `unsupported_usage` 增加时同步加一，两者对这两个客户端相等；`ignored_non_usage` 和 `malformed` 的记录不计入。Antigravity 每遇到一条缺少有效 `created_at` 或 `step_index` 的 `PLANNER_RESPONSE` 加一，这条记录被跳过、不计为调用；Antigravity 的记录不计入 `unsupported_usage` 和 `ignored_non_usage` |
 | `removed` | 恒为 0。来源消失时已入库的 usage 保留；离开会话索引的会话由会话扫描自己的 `removed` 计数 |
 | `native_conflicts` | 仅在非零时出现，统计无法调和的 Antigravity 步骤证据：选中日志与已准入的跨根副本对某一步的时间、模型或 Token 不一致，副本与补全所用的 generation 记录不一致，或选中日志超过 256 MiB 证据上限而无法核对副本时，每个来源计 1；某一步的时间、模型、Token 或计价选择器与同一键下已入库的调用不同时，每步计 1。先入库的调用保持原值，后到的步骤连同其工具调用和 work signal 被拒；不冲突的步骤照常发布。有冲突的来源不写 usage 检查点和覆盖，作为不可读的 `transcript` 来源以 `source_unreadable` 报告，每次扫描从头重读，`watch` 下一轮照常重试；`usage rebuild` 把它记为 `usage_source_rebuild_failed`，不计入它的任何计数 |
@@ -870,10 +877,10 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   metadata 被接受。该验证仍只读取 anchor 与本次 suffix，不回读完整历史前缀。
 - Truncate、replacement、identity change 或 anchor mismatch 只重建受影响 source，不能
   让一个文件的变化触发全部 usage sources 全量重扫。
-- Source reset/replacement 在单个 source transaction 内删除旧 events/run bindings、写入
-  新 events 并重建 session aggregation。源文件消失时，用量事件、工具记录、工作信号、
-  运行绑定和会话聚合继续保留。以后发现的副本按稳定键归位，不重复计费。会话搜索仍会移除
-  已无文件支持的正文。
+- 来源重置或替换时，逐源原子核对用量事件、运行绑定和会话聚合。源文件消失时，
+  用量事件、工具记录、工作信号、运行绑定和会话聚合继续保留。Claude compact 伴随文件因
+  截断、删行或改写而少了调用时，也保留已计用量。以后发现的副本按稳定键归位，不重复计费。
+  会话搜索仍会移除已无文件支持的正文。
 - Scanner 保留 partial-line、stable event key、source mutation 和 exact run byte-range
   契约。性能优化不能通过跳过必要 mutation detection 获得。
 - `usage rebuild` 是显式全量验证/重建入口；它不再全局先删后扫，而是逐 source 在单个
@@ -881,7 +888,8 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   events、cursor、event-to-run binding、run-source byte-range metadata 和 session
   aggregation。相同 stable event key 出现在多个 source 时，canonical path 的确定性
   优先级决定 event owner；rebuild 按同一优先级处理，低优先级 source 不得跨 transaction
-  改写尚未成功重建的 owner。命令以 `partial: true` 返回
+  改写尚未成功重建的 owner。Claude compact 伴随记录先核对相关普通日志，再按会话和请求去重。
+  命令以 `partial: true` 返回
   `usage_source_unstable` 或 `usage_source_rebuild_failed` warning，并且不推进 watch
   checkpoint。`--quiet` 仍必须显示该 partial warning，只能静默没有 warning 的完整
   text 成功。普通 `usage scan` 和 watch 使用增量路径。
