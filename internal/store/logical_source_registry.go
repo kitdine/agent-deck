@@ -451,15 +451,18 @@ func singleSlotLineage(client sourceid.Client) bool { return client == sourceid.
 // with or without members. A slot without one admits a first lineage that no
 // slot has yet; a true empty observation keeps its own branch in admitLineage.
 func admitSlotLineage(ctx context.Context, tx *sql.Tx, capture ingest.ContainerCapture) error {
-	if capture.State == ingest.ObservedEmpty {
-		return nil
-	}
+	var version int64
 	var registered, owner string
-	err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT lineage FROM logical_container_registrations WHERE client=?1 AND container_slot=?2),''),
+	err := tx.QueryRowContext(ctx, `SELECT coalesce((SELECT version FROM logical_container_registrations WHERE client=?1 AND container_slot=?2),0),
+	  coalesce((SELECT lineage FROM logical_container_registrations WHERE client=?1 AND container_slot=?2),''),
 	  coalesce((SELECT container_slot FROM logical_container_lineages WHERE client=?1 AND lineage=?3),'')`,
-		capture.Client, capture.ContainerKey, capture.Lineage).Scan(&registered, &owner)
+		capture.Client, capture.ContainerKey, capture.Lineage).Scan(&version, &registered, &owner)
 	if err != nil {
 		return err
+	}
+	// A concurrent admission invalidates the read, not the proposed lineage.
+	if version != int64(capture.RegistrationVersion) {
+		return ErrCoverageConflict
 	}
 	switch capture.State {
 	case ingest.FirstAdmission:

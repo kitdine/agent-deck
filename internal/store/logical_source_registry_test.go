@@ -890,7 +890,12 @@ func TestOpenCodeSlotKeepsOneLineage(t *testing.T) {
 			t.Fatal(err)
 		}
 		late := newContainerRound(t, core, "r3", "late", "g1", 0, "b")
-		refuse(t, core, late, ErrContainerEvidence, admit(t, core))
+		refuse(t, core, late, ErrCoverageConflict, admit(t, core))
+		staleEmpty := newContainerRound(t, core, "r4", "", "g4", 0)
+		refuse(t, core, staleEmpty, ErrCoverageConflict, complete(t, core))
+		staleKnown := newContainerRound(t, core, "r5", "loser", "g5", 1, "a")
+		newContainerRound(t, core, "winner2", "loser", "g6", 1, "a").commit(t, core)
+		refuse(t, core, staleKnown, ErrCoverageConflict, admit(t, core))
 		wantLineage(t, core, registryContainer, "loser", 1)
 	})
 	t.Run("object changes within the round", func(t *testing.T) {
