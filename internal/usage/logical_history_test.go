@@ -1599,3 +1599,54 @@ func TestLogicalRecordPages(t *testing.T) {
 }
 
 var errSynthetic = errors.New("synthetic crash")
+
+func TestLogicalRecordPagesUnknownRevision(t *testing.T) {
+	f := newPagesFixture(t)
+	step := func(id, prior string, value, second int, digest string) LogicalHistoryResult {
+		t.Helper()
+		a := historyRecord("a1", int64(value), second, digest)
+		b := undatedRecord("a2", int64(value), second, digest)
+		if second == 0 {
+			a.Source.UpdatedAt = time.Time{}
+			b.Source.UpdatedAt = time.Time{}
+		}
+		f.sessions["a"] = []LogicalHistoryRecord{a, b, historyRecord("a3", 2, 1, "ok")}
+		r := f.round(id, prior)
+		return f.commit(r, f.page(r, "a", 0, 3))
+	}
+	check := func(value int, when string) {
+		t.Helper()
+		f.total(value + 2)
+		if got := f.text(`SELECT json_extract(facts_json,'$.opencode.revision_at') FROM usage_request_facts WHERE event_key='opencode:a1'`); got != when {
+			t.Fatalf("dated comparison time %q want %q", got, when)
+		}
+		if got := f.text(`SELECT tokens_input||':'||coalesce(revision_at,'') FROM opencode_record_state WHERE record_kind='undated_history' AND record_key='opencode:a2'`); got != fmt.Sprintf("%d:%s", value, when) {
+			t.Fatalf("undated %s", got)
+		}
+	}
+	if r := step("s1", "", 3, 0, "x"); r.New != 2 || r.Undated != 1 {
+		t.Fatalf("first %+v", r)
+	}
+	check(3, "")
+	if r := step("s2", "s1", 7, 1, "y"); r.Pending != 2 || r.Reusable {
+		t.Fatalf("unproven %+v", r)
+	}
+	check(3, "")
+	if r := step("s3", "s2", 3, 2, "x"); r.Pending != 0 || r.Corrected != 0 || !r.Reusable {
+		t.Fatalf("confirmed %+v", r)
+	}
+	at := historyTime(adaptertest.Clock().Add(2 * time.Second))
+	check(3, at)
+	if r := step("s4", "s3", 7, 0, "y"); r.Pending != 2 {
+		t.Fatalf("missing %+v", r)
+	}
+	check(3, at)
+	step("s5", "s4", 3, 0, "x")
+	check(3, at)
+	step("s6", "s5", 7, 1, "y")
+	check(3, at)
+	if r := step("s7", "s6", 7, 3, "y"); r.Corrected != 1 || r.Pending != 0 {
+		t.Fatalf("newer %+v", r)
+	}
+	check(7, historyTime(adaptertest.Clock().Add(3*time.Second)))
+}
