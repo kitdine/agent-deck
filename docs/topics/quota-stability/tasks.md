@@ -29,7 +29,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | 3. `antigravity-quota-replay` | [x] | [x] |
 | 4. `quota-wire-compatibility` | [x] | [x] |
 | 5. `quota-publication-order` | [ ] | [ ] |
-| 6. `quota-widget-storage` | [ ] | [ ] |
+| 6. `quota-widget-storage` | [x] | [x] |
 | 7. `quota-menubar-presentation` | [ ] | [ ] |
 | 8. `quota-widget-presentation` | [ ] | [ ] |
 | 9. `quota-trigger-acceptance` | [ ] | [ ] |
