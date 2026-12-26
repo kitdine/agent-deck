@@ -19,9 +19,9 @@ import (
 )
 
 const (
-	sessionID  = "01968abc-1234-7000-8000-000000000001"
-	skipT2     = "等待 T2 写入口消费格式身份、重放计划与证明关系"
-	SearchTerm = "fixtureconformance*"
+	sessionID   = "01968abc-1234-7000-8000-000000000001"
+	skipSidecar = "等待 T8（claude-compact-usage）任务 2 model-call-discovery 与任务 4 compact-admission：本分支的 ingest.Discover 不发现 Sidecar 来源、用量不读其记录；接入后夹具改用真实布局 <project>/<session>/subagents/model-calls/<name>.jsonl.record"
+	SearchTerm  = "fixtureconformance*"
 )
 
 func Clock() time.Time {

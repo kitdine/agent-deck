@@ -365,6 +365,8 @@ var migrations = []migration{
 	{version: SourceRowIdentitySchemaVersion, statements: append(sourceRowIdentityStatements,
 		`DROP TRIGGER IF EXISTS telemetry_jsonl_retracts_otel`), apply: backfillSourceRowIdentity},
 	{version: IncrementalIngestSchemaVersion, apply: migrateIncrementalIngest},
+	{version: reservedCoreSchemaVersion},
+	{version: LogicalRecordPagesSchemaVersion, statements: logicalRecordPagesStatements, apply: migrateLogicalRecordPages},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (
@@ -659,9 +661,7 @@ INSERT INTO usage_derived_invalidations(kind,client,key) VALUES('global','','') 
 		if op == "DELETE" {
 			alias = "OLD"
 		}
-		body := `UPDATE usage_derived_partitions SET revision=revision+1,dirty=1 WHERE dirty=0
-AND (client,model,day) IN (SELECT client,model,substr(event_at,1,10) FROM usage_events WHERE event_key=` + alias + `.event_key);`
-		if err := installUsagePartitionTrigger(ctx, tx, "usage_request_facts", op, "", body); err != nil {
+		if err := installUsagePartitionTrigger(ctx, tx, "usage_request_facts", op, "", requestFactsPartitions(alias)); err != nil {
 			return err
 		}
 	}
@@ -671,6 +671,13 @@ AND (client,model,day) IN (SELECT client,model,substr(event_at,1,10) FROM usage_
 WHERE singleton=1 AND EXISTS (SELECT 1 FROM usage_derived_partitions);
 UPDATE usage_derived_partitions SET revision=revision+1,dirty=1 WHERE dirty=0;`)
 	return err
+}
+
+// requestFactsPartitions is the trigger body that invalidates the partition of
+// the event a fact row belongs to.
+func requestFactsPartitions(alias string) string {
+	return `UPDATE usage_derived_partitions SET revision=revision+1,dirty=1 WHERE dirty=0
+AND (client,model,day) IN (SELECT client,model,substr(event_at,1,10) FROM usage_events WHERE event_key=` + alias + `.event_key);`
 }
 
 func normalizeUsageEventTimes(ctx context.Context, tx *sql.Tx) error {

@@ -543,7 +543,11 @@ Do not point a non-owner at real state to bypass this distinction. After a
 takeover, `managed_command_owner_mismatch` can identify an old absolute-path
 Hook/statusline command; re-run the indicated setup through the current owner.
 An ownership-refused doctor report is partial and exits `0`; ordinary
-`state_ownership_refused` commands exit `1`. Quiet Hook/statusline refusal stays
+`state_ownership_refused` commands exit `1`. With reason `ownership_busy` the
+program is not the problem: another AgentDeck program is upgrading or using the
+data, so retry shortly. With reason `ownership_lock_unavailable` the lock file
+itself cannot be opened; check your account's access to
+`~/Library/Application Support/AgentDeck/ownership.lock`. Quiet Hook/statusline refusal stays
 silent and writes no ownership-refusal log.
 
 - Within AgentDeck state, custom provider credential values exist persistently

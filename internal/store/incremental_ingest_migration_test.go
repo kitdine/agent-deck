@@ -160,7 +160,7 @@ func TestIncrementalIngestMigrationKeepsCoverageAndUsage(t *testing.T) {
 			t.Fatalf("coverage writes no longer advance the revision: %d after %d", got, revision)
 		}
 	}
-	if ownershipCount(t, core, `SELECT version FROM schema_metadata`) != 43 || ownershipCount(t, core, `SELECT sum(input_tokens) FROM usage_events`) != 37 {
+	if ownershipCount(t, core, `SELECT version FROM schema_metadata`) != CurrentSchemaVersion || ownershipCount(t, core, `SELECT sum(input_tokens) FROM usage_events`) != 37 {
 		t.Fatal("the upgrade changed counted usage or the schema version")
 	}
 	// Another run is a no-op.
@@ -174,7 +174,7 @@ func TestIncrementalIngestMigrationKeepsCoverageAndUsage(t *testing.T) {
 	if pending, err := StateMigrationPending(ctx, root); err != nil || pending {
 		t.Fatalf("upgraded pair pending=%t: %v", pending, err)
 	}
-	if generation, err := readServingGeneration(ctx, root, time.Minute); err != nil || generation.CoreSchema != 43 || generation.SessionSchema != 2 {
+	if generation, err := readServingGeneration(ctx, root, time.Minute); err != nil || generation.CoreSchema != CurrentSchemaVersion || generation.SessionSchema != 2 {
 		t.Fatalf("upgraded generation: %+v, %v", generation, err)
 	}
 }
@@ -196,7 +196,7 @@ func TestIncrementalIngestMigrationMatchesFreshDatabase(t *testing.T) {
 			t.Errorf("%s has %d objects after an upgrade, want %d", name, len(upgraded), len(fresh))
 		}
 	}
-	if version := ownershipCount(t, freshCore.DB, `SELECT version FROM schema_metadata`); version != 43 {
+	if version := ownershipCount(t, freshCore.DB, `SELECT version FROM schema_metadata`); version != CurrentSchemaVersion {
 		t.Fatalf("fresh core schema %d", version)
 	}
 }
@@ -219,7 +219,7 @@ func TestIncrementalIngestMigrationRollsBackAndRetries(t *testing.T) {
 				t.Fatalf("a failed upgrade left changes behind:\n%s", after)
 			}
 			// Only the core commits before a session failure.
-			if version := ownershipCount(t, core, `SELECT version FROM schema_metadata`); version != map[string]int{"core": 42, "sessions": 43}[name] {
+			if version := ownershipCount(t, core, `SELECT version FROM schema_metadata`); version != map[string]int{"core": 42, "sessions": CurrentSchemaVersion}[name] {
 				t.Fatalf("core version after the failure: %d", version)
 			}
 			if pending, err := StateMigrationPending(ctx, root); err != nil || !pending {

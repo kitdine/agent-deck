@@ -4,10 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/perftrace"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -48,6 +51,89 @@ type usageWriter struct {
 	deferred []func()
 }
 
+// SourceAdmission is what the dependencies between sources allow for one of them.
+type SourceAdmission uint8
+
+const (
+	// AdmitSource lets the source publish as if it had no dependency.
+	AdmitSource SourceAdmission = iota
+	// AdmitWhole requires one transaction for the whole source, without
+	// prefix blocks. A takeover written by the callback commits with it.
+	AdmitWhole
+	// HoldSource writes nothing, and undoes what the callback wrote for this
+	// answer. The source keeps its checkpoint, its replay marks and an
+	// uncommitted coverage row, and is asked for again next time.
+	HoldSource
+)
+
+// SourceClaim is one source about to publish. Events are the ones not yet
+// written: all of them at first, fewer before each later prefix block.
+type SourceClaim struct {
+	Key     sourceid.Key
+	Session string
+	Events  []Event
+	// Unchanged means that nothing of the source would be written but its
+	// coverage and checkpoint metadata. Its facts are already counted, so
+	// there is nothing to take over: the callback only answers whether the
+	// source may be covered, and whatever it writes is undone.
+	Unchanged bool
+}
+
+// AdmissionFunc answers for a source inside the transaction that would write
+// it. It is asked before the bulk insert, before each prefix block, before a
+// regular publication, and before a source is reused unread. What it writes is
+// undone with the source. An answer must not become stricter between the
+// blocks of one source, because a committed block is counted. The source then
+// fails with ErrAdmissionTightened, and the next scan asks for all of it.
+type AdmissionFunc func(ctx context.Context, tx *sql.Tx, claim SourceClaim) (SourceAdmission, error)
+
+// ErrAdmissionTightened reports an answer that an already committed prefix
+// block of the same source contradicts.
+var ErrAdmissionTightened = fmt.Errorf("usage source admission changed between blocks: %w", ingest.ErrSourceChanged)
+
+func (s *Service) admitSource(ctx context.Context, tx *sql.Tx, p *preparedSource) (SourceAdmission, error) {
+	if s.Admission == nil {
+		return AdmitSource, nil
+	}
+	admission, err := s.askAdmission(ctx, tx, SourceClaim{Key: p.entry.sourceKey(), Session: p.state.session, Events: p.events})
+	if err == nil && p.split && admission != AdmitSource {
+		err = ingest.SourceFailure(p.entry.source(), ErrAdmissionTightened)
+	}
+	return admission, err
+}
+
+// admitUnchanged asks for a source whose facts are already counted.
+func (s *Service) admitUnchanged(ctx context.Context, tx *sql.Tx, entry InventoryEntry) (held bool, err error) {
+	if s.Admission == nil {
+		return false, nil
+	}
+	admission, err := s.askAdmission(ctx, tx, SourceClaim{Key: entry.sourceKey(), Session: entry.replaySession, Unchanged: true})
+	return admission == HoldSource, err
+}
+
+// askAdmission keeps the callback's writes only for an admitted source that
+// is about to be written.
+func (s *Service) askAdmission(ctx context.Context, tx *sql.Tx, claim SourceClaim) (SourceAdmission, error) {
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT usage_admission"); err != nil {
+		return HoldSource, err
+	}
+	admission, err := s.Admission(ctx, tx, claim)
+	if err != nil || admission == HoldSource || claim.Unchanged {
+		if _, undoErr := tx.ExecContext(ctx, "ROLLBACK TO usage_admission"); undoErr != nil {
+			return HoldSource, errors.Join(err, undoErr)
+		}
+	}
+	if _, releaseErr := tx.ExecContext(ctx, "RELEASE usage_admission"); releaseErr != nil {
+		return HoldSource, errors.Join(err, releaseErr)
+	}
+	return admission, err
+}
+
+// HeldSources lists the sources Admission held in the last scan or rebuild of
+// this service, or in all of its batches since FinalizeInventory. A round that
+// finalizes with another service must not do so while a batch held a source.
+func (s *Service) HeldSources() []string { return slices.Clone(s.held) }
+
 // Keep only the observations and counters until the real commit, not the
 // reducer's events or tools. Releasing a savepoint does not publish a source.
 type usagePublication struct {
@@ -56,6 +142,7 @@ type usagePublication struct {
 	validate        func() error
 	stats           map[string]int
 	unchanged       bool
+	held, unbound   bool
 }
 
 func (w *usageWriter) begin() error { return w.start(nil) }
@@ -171,6 +258,12 @@ func (w *usageWriter) end(rows int, cause error) {
 	pending, deferred := w.pending, w.deferred
 	w.tx, w.guard, w.release, w.finish, w.pending, w.deferred = nil, nil, nil, nil, nil, nil
 	for _, result := range pending {
+		if cause == nil && result.held {
+			w.s.held = append(w.s.held, result.entry.Path)
+		}
+		if cause == nil && result.unbound {
+			w.s.unbound = append(w.s.unbound, result.entry)
+		}
 		if cause != nil {
 			w.failedPublication(result.entry, cause)
 		} else if w.applied != nil {
@@ -344,7 +437,7 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 	if err != nil {
 		return false, err
 	}
-	result := usagePublication{entry: p.entry, stats: p.r, unchanged: p.unchanged}
+	result := usagePublication{entry: p.entry, stats: p.r, unchanged: p.unchanged, held: p.held, unbound: p.unbound}
 	if p.entry.native != nil {
 		result.captureConflict = p.captureConflict
 		result.validate = p.validateCaptured
@@ -371,6 +464,10 @@ func (w *usageWriter) unverified() bool { return unverifiedBatch(w.guard) }
 
 func (w *usageWriter) publish(p *preparedSource) error {
 	if p.unchanged {
+		var err error
+		if p.held, err = w.s.admitUnchanged(w.ctx, w.tx, p.entry); err != nil || p.held {
+			return err
+		}
 		return w.s.commitUnchangedCoverageTx(w.ctx, w.tx, p.entry)
 	}
 	if err := p.validate(); err != nil {
@@ -413,6 +510,26 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			w.abort()
 			return err
 		}
+		if w.s.Admission != nil {
+			// A takeover belongs to the source: it is undone with it.
+			if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
+				w.abort()
+				return err
+			}
+			admission, err := w.s.admitSource(w.ctx, w.tx, p)
+			if err != nil {
+				w.abort()
+				return err
+			}
+			if admission != AdmitSource {
+				p.admission, p.admissionAsked = admission, true
+				return nil
+			}
+			if err := w.savepoint("RELEASE usage_source"); err != nil {
+				w.abort()
+				return err
+			}
+		}
 		if p.entry.Client == "codex" && p.thread.Valid {
 			batch, err := store.BeginRolloutSettlement(w.ctx, w.tx, p.thread.String)
 			if err != nil {
@@ -453,6 +570,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 		if err := w.commit(); err != nil {
 			return err
 		}
+		p.split = true
 		p.recognizedUsagePrefix = p.recognizedUsagePrefix || len(events) > 0
 		p.events, p.tools = p.events[len(events):], p.tools[len(tools):]
 	}
@@ -523,6 +641,9 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 	var sourceErrors error
 	writer.applied = func(result usagePublication) {
 		stats(result.stats)
+		if result.held {
+			return
+		}
 		if result.captureConflict {
 			conflict := ingest.SourceFailure(result.entry.source(), errAntigravityEventConflict)
 			s.ProofRound.RememberFailure(failures, result.entry.source(), conflict, s.Home, true)

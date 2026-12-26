@@ -163,20 +163,29 @@ func tailAt(cursor int64, stored string) string {
 }
 
 func fileTailHash(path string, cursor int64) (string, error) {
+	return fileTailHashWithMetrics(path, cursor, nil)
+}
+
+// fileTailHashWithMetrics counts the tail anchor read as verification I/O.
+func fileTailHashWithMetrics(path string, cursor int64, metrics *ingest.Metrics) (string, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer file.Close()
-	return tailHash(readset.At(file, "session", path, "tail_anchor"), cursor)
+	return tailHashWithMetrics(readset.At(file, "session", path, "tail_anchor"), cursor, metrics)
 }
 
-func tailHash(file io.ReaderAt, cursor int64) (string, error) {
+func tailHashWithMetrics(file io.ReaderAt, cursor int64, metrics *ingest.Metrics) (string, error) {
 	length := min(cursor, 4096)
 	if length < 0 {
 		return "", ingest.ErrSourceChanged
 	}
-	return anchorHash(io.NewSectionReader(file, cursor-length, length), length)
+	return anchorHash(metrics.MeasureRead(io.NewSectionReader(file, cursor-length, length), ingest.ReadVerification), length)
+}
+
+func tailHash(file io.ReaderAt, cursor int64) (string, error) {
+	return tailHashWithMetrics(file, cursor, nil)
 }
 
 func anchorHash(input io.Reader, length int64) (string, error) {
@@ -189,11 +198,16 @@ func anchorHash(input io.Reader, length int64) (string, error) {
 }
 
 func tailMatches(path string, old sourceState) bool {
+	return tailMatchesWithMetrics(path, old, nil)
+}
+
+// tailMatchesWithMetrics counts the old tail read as verification I/O.
+func tailMatchesWithMetrics(path string, old sourceState, metrics *ingest.Metrics) bool {
 	expected := tailAt(old.cursor, old.tailHash)
 	if expected == "" {
 		return true
 	}
-	tail, err := fileTailHash(path, old.cursor)
+	tail, err := fileTailHashWithMetrics(path, old.cursor, metrics)
 	return err == nil && tail == expected
 }
 

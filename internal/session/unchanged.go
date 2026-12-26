@@ -31,49 +31,9 @@ func unchangedSourceSet(ctx context.Context, db *sql.DB, paths []source, fullSet
 	if tables != 3 {
 		return false, nil
 	}
-	expected := make(map[string]source, len(paths))
-	anchors := make(map[string]string, len(paths))
-	for _, src := range paths {
-		if !src.stable || src.changedAt == 0 {
-			return false, nil
-		}
-		expected[filepath.Clean(src.path)] = src
-	}
-	rows, err := db.QueryContext(ctx, `SELECT source_path,identity,size,cursor,modified_at,changed_at,prefix_hash,priority,parser_version,parser_context FROM session_sources`)
-	if err != nil {
+	anchors, err := matchingCheckpoints(ctx, db, paths, fullSet, nil)
+	if err != nil || anchors == nil || len(anchors) != len(paths) {
 		return false, err
-	}
-	defer rows.Close()
-	matched := 0
-	for rows.Next() {
-		var path, identity, anchor, parserContext string
-		var size, cursor, modified, changed, priority, parser int64
-		if err := rows.Scan(&path, &identity, &size, &cursor, &modified, &changed, &anchor, &priority, &parser, &parserContext); err != nil {
-			return false, err
-		}
-		src, found := expected[path]
-		// A projected telemetry session has no file to discover, so it is never
-		// part of the inventory this proof compares against.
-		if !found && (!fullSet || IsTelemetrySource(path)) {
-			continue
-		}
-		if !found || identity != src.identity || size != src.size || (!ingest.CompressedIdentity(identity) && cursor != size) ||
-			modified != src.modifiedAt || changed != src.changedAt || priority != int64(src.priority) || parser != sourceParserVersion(src.client) {
-			return false, nil
-		}
-		if src.native != nil {
-			if state, known := antigravityContext(parserContext); !known || state.CursorKey != src.native.SessionCursorKey(state.CursorKey) {
-				return false, nil
-			}
-		}
-		anchors[path] = anchor
-		matched++
-	}
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	if matched != len(expected) {
-		return false, nil
 	}
 	// Validate the same observation again after the registry read. Never bless
 	// a checkpoint using source metadata from before an intervening mutation.
@@ -90,6 +50,134 @@ func unchangedSourceSet(ctx context.Context, db *sql.DB, paths []source, fullSet
 		}
 	}
 	return true, nil
+}
+
+// SourcePlan partitions a complete session inventory by stored path.
+// Reusable is a provisional file proof only. Replay dependencies may override
+// it and coverage must revalidate it under the writer. NeedsScan includes
+// native and compressed work, not just shared streams. Unobserved is a diff,
+// never permission to remove a projection. Pass UnreadablePaths to every batch.
+// Deferred can be keyed by an unreadable directory as well as a source.
+// FactRepairs is independent of reindexing. Candidates include sources that
+// exhausted their retries, so a nonempty set need not imply work this round.
+type SourcePlan struct {
+	Reusable        map[string]bool
+	NeedsScan       map[string]bool
+	Deferred        map[string]error
+	Unobserved      map[string]bool
+	UnreadablePaths map[string]bool
+	FactRepairs     map[string]bool
+}
+
+// PlanSources uses only the supplied capture (nil means empty) and one view of
+// the session index. Release the view before checking file generations.
+func PlanSources(ctx context.Context, db *sql.DB, home string, captured []ingest.Source) (SourcePlan, error) {
+	if captured == nil {
+		captured = []ingest.Source{}
+	}
+	unreadable := UnreadableSourcePaths(captured)
+	paths, err := sessionSourcesWithUnreadablePaths(home, captured, unreadable)
+	if err != nil {
+		return SourcePlan{}, err
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return SourcePlan{}, err
+	}
+	defer tx.Rollback()
+	missing := make(map[string]bool)
+	anchors, err := matchingCheckpoints(ctx, tx, paths, true, missing)
+	if err != nil {
+		return SourcePlan{}, err
+	}
+	repairs, err := factRepairPaths(ctx, tx)
+	if err != nil {
+		return SourcePlan{}, err
+	}
+	if err = tx.Commit(); err != nil {
+		return SourcePlan{}, err
+	}
+	plan := SourcePlan{
+		Reusable: make(map[string]bool), NeedsScan: make(map[string]bool), Deferred: make(map[string]error),
+		Unobserved: missing, UnreadablePaths: unreadable, FactRepairs: repairs,
+	}
+	for _, src := range paths {
+		if err := ctx.Err(); err != nil {
+			return SourcePlan{}, err
+		}
+		path := src.path
+		if src.readError != nil {
+			plan.Deferred[path] = ingest.SourceFailure(src.observed(), src.readError)
+			continue
+		}
+		if anchor, ok := anchors[filepath.Clean(path)]; ok {
+			current, err := unchangedObservationCurrent(src, anchor)
+			if err != nil {
+				plan.Deferred[path] = ingest.SourceFailure(src.observed(), err)
+				continue
+			}
+			if current {
+				plan.Reusable[path] = true
+				continue
+			}
+		}
+		plan.NeedsScan[path] = true
+	}
+	return plan, nil
+}
+
+// A nil missing set asks only for an all-or-nothing proof. Keep the
+// fast path's early exit on the first mismatch, including an extra row.
+func matchingCheckpoints(ctx context.Context, db sessionExecutor, paths []source, fullSet bool, missing map[string]bool) (map[string]string, error) {
+	expected := make(map[string]source, len(paths))
+	for _, src := range paths {
+		expected[filepath.Clean(src.path)] = src
+	}
+	anchors := make(map[string]string, len(paths))
+
+	owned, err := logicalSessionOwnedColumn(ctx, db, "s")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT source_path,identity,size,cursor,modified_at,changed_at,prefix_hash,priority,parser_version,parser_context,`+owned+` FROM session_sources s`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state sourceState
+		var logical bool
+		if err := rows.Scan(&state.path, &state.identity, &state.size, &state.cursor, &state.modifiedAt, &state.changedAt, &state.prefixHash, &state.priority, &state.parserVersion, &state.parserContext, &logical); err != nil {
+			return nil, err
+		}
+		src, found := expected[state.path]
+		if !found {
+			// Projections of OTel and database sources name no file.
+			if fullSet && !IsTelemetrySource(state.path) && !logical {
+				if missing == nil {
+					return nil, nil
+				}
+				missing[state.path] = true
+			}
+			continue
+		}
+		matches := observedUnchanged(src, state, state.path)
+		if matches && src.native != nil {
+			// The all-or-nothing coverage shortcut still requires a complete
+			// native cursor. Only the per-source plan can reuse a torn tail.
+			if missing == nil && state.cursor != src.size {
+				return nil, nil
+			}
+			native, known := antigravityContext(state.parserContext)
+			matches = known && native.CursorKey == src.native.SessionCursorKey(native.CursorKey)
+		}
+		if matches {
+			anchors[state.path] = state.prefixHash
+		} else if missing == nil {
+			return nil, nil
+		}
+	}
+	return anchors, rows.Err()
 }
 
 // unchangedObservationCurrent reports whether src's captured observation is
@@ -137,7 +225,7 @@ func validateUnchangedObservation(src source, storedAnchor string) error {
 	if err = ingest.ValidateCapturedRange(observed, src.size); err != nil {
 		return err
 	}
-	anchor, err := prefixHash(src.path, src.size)
+	anchor, err := prefixHashWithMetrics(src.path, src.size, src.metrics)
 	if err != nil {
 		return err
 	}
@@ -152,7 +240,7 @@ func validateUnchangedObservation(src source, storedAnchor string) error {
 // and the stored partial record after them. A checkpoint without a whole
 // digest, such as a legacy or non-Codex source, cannot prove it, so the
 // caller must not reuse the observation.
-func validateAcceptedRange(ctx context.Context, path string, state sourceState) error {
+func validateAcceptedRange(ctx context.Context, path string, state sourceState, metrics *ingest.Metrics) error {
 	_, encoded, _ := ingest.UnpackPrefix(state.prefixHash)
 	stored, _, _ := strings.Cut(encoded, ".")
 	complete := state.cursor - int64(len(state.partial))
@@ -167,7 +255,7 @@ func validateAcceptedRange(ctx context.Context, path string, state sourceState) 
 		return err
 	}
 	defer file.Close()
-	digest, err := ingest.ExtendPrefix(ctx, readset.At(file, "session", path, "unchanged_digest"), 0, complete, "")
+	digest, err := ingest.ExtendPrefixWithMetrics(ctx, readset.At(file, "session", path, "unchanged_digest"), 0, complete, "", metrics)
 	if err != nil {
 		return err
 	}
@@ -178,7 +266,8 @@ func validateAcceptedRange(ctx context.Context, path string, state sourceState) 
 		return nil
 	}
 	partial := make([]byte, len(state.partial))
-	if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(file, complete, int64(len(partial))), "session", path, "prefix_verify", "partial_tail"), partial); err != nil {
+	tail := readset.Reader(io.NewSectionReader(file, complete, int64(len(partial))), "session", path, "prefix_verify", "partial_tail")
+	if _, err = io.ReadFull(metrics.MeasureRead(tail, ingest.ReadVerification), partial); err != nil {
 		return ingest.ErrSourceChanged
 	}
 	if !bytes.Equal(partial, state.partial) {
@@ -227,9 +316,10 @@ func observedFile(src source, path, identity string, info os.FileInfo, changedAt
 // parsed metadata of every session, and the partial record. Only then can the
 // coverage be confirmed without rewriting it. The proof binds the replayed
 // bytes to generation; any difference leaves the source to a bounded rebuild.
-func capturedProjectionMatches(ctx context.Context, executor sessionExecutor, client string, state sourceState, generation ingest.Source) (bool, ingest.RangeProof, error) {
+func capturedProjectionMatches(ctx context.Context, executor sessionExecutor, client string, state sourceState, generation ingest.Source, metrics *ingest.Metrics) (bool, ingest.RangeProof, error) {
 	var meta Metadata
-	results, partial, proof, err := parseCapturedRange(readset.With(ctx, "session", generation.Path, readset.Why(true, false, false, false, 0)), client, generation, 0, state.cursor, nil, &meta)
+	// The replay only proves the accepted range, so it is verification I/O.
+	results, partial, proof, err := parseCapturedRangeAs(readset.With(ctx, "session", generation.Path, readset.Why(true, false, false, false, 0)), client, generation, 0, state.cursor, nil, &meta, metrics, ingest.ReadVerification)
 	if err != nil {
 		return false, ingest.RangeProof{}, err
 	}

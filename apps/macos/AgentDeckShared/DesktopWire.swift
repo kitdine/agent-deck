@@ -1818,7 +1818,7 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         "extension_native_unavailable", "extension_stale_inventory", "extension_state_missing",
         "homebrew_cask", "homebrew_formula", "launchservices_conflict", "launchservices_consistent",
         "launchservices_not_applicable", "launchservices_stale", "launchservices_unknown", "local_app",
-        "lock_legacy", "lock_live", "lock_owner_unknown", "lock_reclaimable", "make", "ownership_busy",
+        "lock_legacy", "lock_live", "lock_owner_unknown", "lock_reclaimable", "make", "ownership_busy", "ownership_lock_unavailable",
         "path_resolved", "price_catalog_stale", "price_catalog_unconfirmed", "price_catalog_time_missing",
         "price_catalog_time_in_future", "price_update_failed", "real_root_unresolved", "receipt_invalid", "receipt_missing",
         "receipt_other_executable", "rollout_invalid", "rollout_limit_exceeded", "rollout_truncated_or_empty",
@@ -1978,7 +1978,7 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 43
+	public static let maximumSupportedCoreSchema = 45
 	/// Both state databases must use this coverage storage. Snapshots of an
 	/// older pair are rebuilt after the upgrade, never reused.
 	public static let supportedSessionSchema = 2
@@ -1995,6 +1995,8 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 41 only adds checkpoint proof, absent from the projection.
 	// Schema 42 changes usage ownership and needs a same-version publication.
 	// Schema 43 moves both databases to coverage storage 2; nothing older is retained.
+	// Schema 44 is a reserved step that never publishes.
+	// Schema 45 adds OpenCode history state and needs a same-version publication.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {
 		guard stored > 0, current <= maximumSupportedCoreSchema else { return false }

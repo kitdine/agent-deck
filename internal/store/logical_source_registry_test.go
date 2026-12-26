@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +43,12 @@ type containerRound struct {
 // as an adapter and T1's manifest would.
 func newContainerRound(t *testing.T, s *Store, id, lineage, generation string, version uint64, sessions ...string) containerRound {
 	t.Helper()
+	return newClientRound(t, s, registryContainer, id, lineage, generation, version, sessions...)
+}
+
+// newClientRound describes a captured container of any database client.
+func newClientRound(t *testing.T, s *Store, container ingest.Container, id, lineage, generation string, version uint64, sessions ...string) containerRound {
+	t.Helper()
 	state := ingest.KnownLineage
 	if version == 0 && len(sessions) > 0 {
 		state = ingest.FirstAdmission
@@ -50,15 +57,15 @@ func newContainerRound(t *testing.T, s *Store, id, lineage, generation string, v
 	}
 	round := containerRound{id: id}
 	for _, session := range sessions {
-		key, err := sourceid.LogicalKey(sourceid.OpenCode, sourceid.DBSession, lineage, session)
+		key, err := sourceid.LogicalKey(container.Client, sourceid.DBSession, lineage, session)
 		if err != nil {
 			t.Fatal(err)
 		}
 		token := generation + ":" + session
 		round.marks = append(round.marks, ingest.LogicalMark{Key: key, Domain: s.coverageDomain(), Lineage: lineage, Generation: generation, CapturedToken: token})
-		round.sources = append(round.sources, InventorySource{Path: key.Stored, Identity: lineage, Token: token, Client: sourceid.OpenCode, Container: registrySlot})
+		round.sources = append(round.sources, InventorySource{Path: key.Stored, Identity: lineage, Token: token, Client: container.Client, Container: container.Slot})
 	}
-	round.item = InventoryContainer{Capture: ingest.ContainerCapture{Client: sourceid.OpenCode, ContainerKey: registrySlot, FormatID: "opencode-v1", FormatRevision: 1,
+	round.item = InventoryContainer{Capture: ingest.ContainerCapture{Client: container.Client, ContainerKey: container.Slot, FormatID: string(container.Client) + "-v1", FormatRevision: 1,
 		Generation: generation, ProjectionDigest: "projection", State: state, Lineage: lineage, RegistrationVersion: version, ObjectProof: []byte("object"), AdapterProof: []byte("adapter")},
 		Manifest: ingest.NewDomainManifest(s.coverageDomain(), round.marks)}
 	return round
@@ -93,7 +100,7 @@ func (r containerRound) admit(t *testing.T, s *Store, count int) error {
 			return err
 		}
 		for _, mark := range r.marks[:count] {
-			if err := s.CommitLogicalCoverage(t.Context(), tx, r.id, registrySlot, mark, mark.CapturedToken); err != nil {
+			if err := s.CommitLogicalCoverage(t.Context(), tx, r.id, r.item.Capture.ContainerKey, mark, mark.CapturedToken); err != nil {
 				return err
 			}
 		}
@@ -451,11 +458,66 @@ func TestContainerCommitRejectsStaleClaims(t *testing.T) {
 	}
 }
 
+// A container is held only when its whole current round was read and at least
+// one member waits for accounting evidence.
+func TestContainerHeldNeedsACompleteRead(t *testing.T) {
+	_, core, _ := servingTestStores(t)
+	round := newContainerRound(t, core, "r1", "lineage", "g1", 0, "a", "b")
+	if err := round.accept(t, core); err != nil {
+		t.Fatal(err)
+	}
+	held := func(change func(*InventoryContainer), want bool) {
+		t.Helper()
+		item := round.item
+		change(&item)
+		if err := inTransaction(t, core, func(tx *sql.Tx) error {
+			got, err := core.ContainerHeld(t.Context(), tx, round.id, item)
+			if err == nil && got != want {
+				t.Errorf("held = %t, want %t", got, want)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	same := func(*InventoryContainer) {}
+	held(same, false)
+	ownershipExec(t, core.DB, `INSERT INTO usage_correction_evidence(client,kind,evidence_key,thread_id,range_start,range_end,source_path,candidate_key,record_family)
+	  VALUES('opencode','pending','wait','a',0,1,?,'new','record')`, round.marks[0].Key.Stored)
+	if err := round.admit(t, core, 1); err != nil {
+		t.Fatal(err)
+	}
+	held(same, false) // "b" was not read yet.
+	if err := inTransaction(t, core, func(tx *sql.Tx) error {
+		return core.CommitLogicalCoverage(t.Context(), tx, round.id, registrySlot, round.marks[1], round.marks[1].CapturedToken)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	held(same, true)
+	held(func(item *InventoryContainer) { item.Capture.RegistrationVersion++ }, false)
+	held(func(item *InventoryContainer) { item.Capture.Generation = "g0" }, false)
+	held(func(item *InventoryContainer) { item.Manifest.MemberCount++ }, false)
+	if err := round.complete(t, core); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("completed a held container: %v", err)
+	}
+	if err := core.FinishInventory(t.Context(), round.id, "partial"); err != nil {
+		t.Fatal(err)
+	}
+	held(same, false)
+}
+
+// A client whose replacement database gets a lineage of its own. OpenCode
+// keeps one lineage per slot; TestOpenCodeSlotKeepsOneLineage covers it.
+var multiLineageContainer = ingest.Container{Client: sourceid.Codex, Slot: "codex-fixture"}
+
 func TestContainerLineageHistoryIsNeverReused(t *testing.T) {
 	_, core, _ := servingTestStores(t)
-	newContainerRound(t, core, "r1", "lineage", "g1", 0, "a").commit(t, core)
+	round := func(id, lineage string, version uint64, sessions ...string) containerRound {
+		return newClientRound(t, core, multiLineageContainer, id, lineage, "g1", version, sessions...)
+	}
+	round("r1", "lineage", 0, "a").commit(t, core)
 	// The slot now holds another database. Its lineage was never admitted.
-	unknown := newContainerRound(t, core, "r2", "unknown", "g1", 1)
+	unknown := round("r2", "unknown", 1)
 	if err := unknown.accept(t, core); err != nil {
 		t.Fatal(err)
 	}
@@ -463,7 +525,7 @@ func TestContainerLineageHistoryIsNeverReused(t *testing.T) {
 		t.Fatalf("an unknown lineage passed as known: %v", err)
 	}
 	// Admitting a recorded lineage a second time would count it twice.
-	repeated := newContainerRound(t, core, "r3", "lineage", "g1", 1, "a")
+	repeated := round("r3", "lineage", 1, "a")
 	repeated.item.Capture.State = ingest.FirstAdmission
 	if err := repeated.accept(t, core); err != nil {
 		t.Fatal(err)
@@ -472,10 +534,10 @@ func TestContainerLineageHistoryIsNeverReused(t *testing.T) {
 		t.Fatalf("a recorded lineage was admitted again: %v", err)
 	}
 	// A replacement database gets its own lineage, and the old one stays.
-	replaced := newContainerRound(t, core, "r4", "second", "g1", 1, "a")
+	replaced := round("r4", "second", 1, "a")
 	replaced.item.Capture.State = ingest.FirstAdmission
 	replaced.commit(t, core)
-	registration, err := core.ReadContainerRegistration(t.Context(), registryContainer)
+	registration, err := core.ReadContainerRegistration(t.Context(), multiLineageContainer)
 	if err != nil || registration.Lineage != "second" || len(registration.History) != 2 {
 		t.Fatalf("lineage history: %+v, %v", registration, err)
 	}
@@ -688,4 +750,163 @@ func TestLargeLogicalInventoryIsStagedCompletely(t *testing.T) {
 		ownershipCount(t, core.DB, `SELECT count(*) FROM source_domain_checkpoints WHERE bound_kind='bytes' AND captured_end=7`) != 1 {
 		t.Fatal("the file member was not staged beside the logical ones")
 	}
+}
+
+// registryLedger is every row a refused OpenCode admission must leave alone:
+// the registration and lineages, the round's inventory, sources and facts.
+func registryLedger(t *testing.T, s *Store) string {
+	t.Helper()
+	var out []string
+	for _, table := range []string{"logical_container_registrations", "logical_container_lineages", "inventory_containers", "source_domain_checkpoints",
+		"usage_source_files", "usage_events", "opencode_session_state"} {
+		rows, err := s.DB.QueryContext(t.Context(), `SELECT * FROM `+table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		columns, err := rows.Columns()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var lines []string
+		for rows.Next() {
+			values := make([]any, len(columns))
+			pointers := make([]any, len(columns))
+			for i := range values {
+				pointers[i] = &values[i]
+			}
+			if err := rows.Scan(pointers...); err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, fmt.Sprintf("%q", values))
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(lines)
+		out = append(append(out, table), lines...)
+	}
+	return strings.Join(out, "\n")
+}
+
+// OpenCode's lineage names a slot's accounts. Each refusal leaves the
+// registration, the lineage history, the round's inventory and the counted
+// usage as they were.
+func TestOpenCodeSlotKeepsOneLineage(t *testing.T) {
+	registered := func(t *testing.T) (string, *Store) {
+		root, core, _ := servingTestStores(t)
+		newContainerRound(t, core, "r1", "lineage", "g1", 0, "a").commit(t, core)
+		return root, core
+	}
+	refuse := func(t *testing.T, core *Store, round containerRound, want error, run func(containerRound) error) {
+		t.Helper()
+		if err := round.accept(t, core); err != nil {
+			t.Fatal(err)
+		}
+		before := registryLedger(t, core)
+		if err := run(round); !errors.Is(err, want) {
+			t.Fatalf("admission: %v, want %v", err, want)
+		}
+		if after := registryLedger(t, core); after != before {
+			t.Fatalf("a refused admission changed state:\n%s\nwant\n%s", after, before)
+		}
+	}
+	admit := func(t *testing.T, core *Store) func(containerRound) error {
+		return func(r containerRound) error { return r.admit(t, core, len(r.marks)) }
+	}
+	complete := func(t *testing.T, core *Store) func(containerRound) error {
+		return func(r containerRound) error { return r.complete(t, core) }
+	}
+	wantLineage := func(t *testing.T, core *Store, container ingest.Container, lineage string, history int) {
+		t.Helper()
+		registration, err := core.ReadContainerRegistration(t.Context(), container)
+		if err != nil || registration.Lineage != lineage || len(registration.History) != history {
+			t.Fatalf("registration %+v, %v; want lineage %q and %d in history", registration, err, lineage, history)
+		}
+	}
+
+	t.Run("registered then first admission", func(t *testing.T) {
+		_, core := registered(t)
+		another := newContainerRound(t, core, "r2", "second", "g2", 1, "a")
+		another.item.Capture.State = ingest.FirstAdmission
+		refuse(t, core, another, ErrContainerEvidence, admit(t, core))
+		again := newContainerRound(t, core, "r3", "lineage", "g3", 1, "b")
+		again.item.Capture.State = ingest.FirstAdmission
+		refuse(t, core, again, ErrContainerEvidence, admit(t, core))
+		wantLineage(t, core, registryContainer, "lineage", 1)
+	})
+	t.Run("new file in the slot keeps its lineage", func(t *testing.T) {
+		root, core := registered(t)
+		moved := newContainerRound(t, core, "r2", "lineage", "g2", 1, "a", "b")
+		moved.item.Capture.ObjectProof = []byte("another file")
+		moved.commit(t, core)
+		wantLineage(t, core, registryContainer, "lineage", 1)
+		wantCoverage(t, root, ContainerCovered, "", 2)
+	})
+	t.Run("empty replacement", func(t *testing.T) {
+		root, core := registered(t)
+		// An empty database in a slot with a lineage is no first observation.
+		observed := newContainerRound(t, core, "r2", "", "g2", 1)
+		refuse(t, core, observed, ErrContainerEvidence, complete(t, core))
+		empty := newContainerRound(t, core, "r3", "lineage", "g3", 1)
+		empty.commit(t, core)
+		if got := wantCoverage(t, root, ContainerCovered, "", 0); got.Lineage != "lineage" {
+			t.Fatalf("the empty replacement lost the lineage: %+v", got)
+		}
+		wantLineage(t, core, registryContainer, "lineage", 1)
+	})
+	t.Run("another lineage", func(t *testing.T) {
+		_, core := registered(t)
+		other := ingest.Container{Client: sourceid.OpenCode, Slot: "other"}
+		newClientRound(t, core, other, "r2", "foreign", "g2", 0, "x").commit(t, core)
+		// A known lineage of another slot books nowhere else, with or without
+		// members, and the slot's own lineage stays its only one.
+		foreign := newContainerRound(t, core, "r3", "foreign", "g3", 1, "a")
+		refuse(t, core, foreign, ErrContainerEvidence, admit(t, core))
+		empty := newContainerRound(t, core, "r4", "foreign", "g4", 1)
+		refuse(t, core, empty, ErrContainerEvidence, complete(t, core))
+		third := newClientRound(t, core, ingest.Container{Client: sourceid.OpenCode, Slot: "third"}, "r5", "lineage", "g5", 0, "a")
+		third.item.Capture.State = ingest.KnownLineage
+		refuse(t, core, third, ErrContainerEvidence, admit(t, core))
+		wantLineage(t, core, registryContainer, "lineage", 2)
+		wantLineage(t, core, other, "foreign", 2)
+	})
+	t.Run("competing first admissions", func(t *testing.T) {
+		_, core, _ := servingTestStores(t)
+		winner := newContainerRound(t, core, "r1", "winner", "g1", 0, "a")
+		loser := newContainerRound(t, core, "r2", "loser", "g1", 0, "a")
+		// Both read version 0. The later round takes the coverage head, so the
+		// first can no longer commit, and a proposal from the same read fails
+		// once another one committed.
+		if err := winner.accept(t, core); err != nil {
+			t.Fatal(err)
+		}
+		if err := loser.accept(t, core); err != nil {
+			t.Fatal(err)
+		}
+		if err := winner.admit(t, core, 1); !errors.Is(err, ErrCoverageConflict) {
+			t.Fatalf("a superseded round admitted: %v", err)
+		}
+		if err := loser.admit(t, core, 1); err != nil {
+			t.Fatal(err)
+		}
+		late := newContainerRound(t, core, "r3", "late", "g1", 0, "b")
+		refuse(t, core, late, ErrContainerEvidence, admit(t, core))
+		wantLineage(t, core, registryContainer, "loser", 1)
+	})
+	t.Run("object changes within the round", func(t *testing.T) {
+		_, core := registered(t)
+		round := newContainerRound(t, core, "r2", "lineage", "g2", 1, "a")
+		changed := errors.New("object changed")
+		refuse(t, core, round, changed, func(r containerRound) error {
+			return inTransaction(t, core, func(tx *sql.Tx) error {
+				return core.AdmitContainer(t.Context(), tx, r.id, r.item, &revalidation{err: changed})
+			})
+		})
+		wantLineage(t, core, registryContainer, "lineage", 1)
+	})
+	t.Run("first admission without an empty observation", func(t *testing.T) {
+		root, core, _ := servingTestStores(t)
+		newContainerRound(t, core, "r1", "lineage", "g1", 0, "a", "b").commit(t, core)
+		wantCoverage(t, root, ContainerCovered, "", 2)
+	})
 }

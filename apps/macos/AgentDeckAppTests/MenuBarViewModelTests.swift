@@ -1113,6 +1113,27 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertTrue(model.scanProgressCounts?.contains { $0.value == t(DesktopCopy.failing) } == true)
 	}
 
+	// Only a state another program holds is described as in use.
+	func testBusyStateNamesItsCauseAndOtherFailuresDoNot() async {
+		for (error, busy) in [(HelperExecutionError.stateBusy, true), (.timedOut, false), (.nonZeroExit(1), false)] {
+			let first = await makeModel(host: StubDesktopHost(behavior: .failure(error)))
+			await first.coordinator.refresh()
+			XCTAssertEqual(first.surface, .errorSurface)
+			XCTAssertEqual(first.notices.map(\.text), [t(busy ? DesktopCopy.stateBusyNoData : DesktopCopy.firstRefreshFailed)], "\(error)")
+			XCTAssertEqual(first.errorBodyCopy, t(busy ? DesktopCopy.stateBusyDetail : DesktopCopy.firstRefreshEmpty), "\(error)")
+
+			let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+			let retained = await makeModel(host: host)
+			await retained.coordinator.refresh()
+			host.behavior = .failure(error)
+			await retained.coordinator.refresh()
+			XCTAssertEqual(retained.surface, .dataSurface)
+			XCTAssertEqual(retained.refreshActionText, t(DesktopCopy.retry))
+			XCTAssertEqual(retained.notices.first?.text, t(busy ? DesktopCopy.stateBusyShowingPrevious : DesktopCopy.refreshFailedShowingPrevious), "\(error)")
+			XCTAssertNil(retained.errorBodyCopy)
+		}
+	}
+
 	func testDegradedDataSurfaceShowsRetainedTerminalDomainOutcome() async {
 		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
 		let model = await makeModel(host: host)
@@ -1202,7 +1223,7 @@ final class MenuBarViewModelTests: XCTestCase {
 				"data_observed_through": generatedAt, "freshness": "current",
 				"usage_coverage": coverage, "session_coverage": coverage,
 				"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-					"core_schema": 43, "session_schema": sessionSchema, "usage_revision": 3, "session_revision": 4],
+					"core_schema": 45, "session_schema": sessionSchema, "usage_revision": 3, "session_revision": 4],
 			]
 			lines.append(try event("publication", ["payload": payload, "header": header]))
 		}

@@ -730,13 +730,19 @@ final class MenuBarViewModel {
 		return qualified ? t(DesktopCopy.emptySnapshot) : t(DesktopCopy.emptyToday)
 	}
 
+	/// The last refresh ended because another AgentDeck program kept the state.
+	private var stateWasBusy: Bool {
+		guard case .degraded(_, .helper(.stateBusy)) = coordinator.state else { return false }
+		return true
+	}
+
 	var errorCopy: String {
-		guard presentation.snapshot != nil else { return t(DesktopCopy.firstRefreshFailed) }
-		return t(DesktopCopy.refreshFailedShowingPrevious)
+		guard presentation.snapshot != nil else { return t(stateWasBusy ? DesktopCopy.stateBusyNoData : DesktopCopy.firstRefreshFailed) }
+		return t(stateWasBusy ? DesktopCopy.stateBusyShowingPrevious : DesktopCopy.refreshFailedShowingPrevious)
 	}
 
 	var errorBodyCopy: String? {
-		presentation.snapshot == nil ? t(DesktopCopy.firstRefreshEmpty) : nil
+		presentation.snapshot == nil ? t(stateWasBusy ? DesktopCopy.stateBusyDetail : DesktopCopy.firstRefreshEmpty) : nil
 	}
 
 	var hasSchemaSignal: Bool { snapshot?.health.checks.contains { $0.code == "schema_ahead" } ?? false }
