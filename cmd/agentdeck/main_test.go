@@ -5813,8 +5813,8 @@ func runsInterruptedHook(t *testing.T) bool {
 	return state != ""
 }
 
-// interruptHook sends a Hook from a process of its own that ends in the
-// middle of the upgrade.
+// interruptHook ends a Hook subprocess in the middle of the upgrade. It
+// leaves its locks for the next writer to reclaim where supported.
 func interruptHook(t *testing.T, state, home, event, client string) {
 	t.Helper()
 	name, _, _ := strings.Cut(t.Name(), "/")
@@ -5823,6 +5823,34 @@ func interruptHook(t *testing.T, state, home, event, client string) {
 		"AGENTDECK_TEST_HOOK_CLIENT="+client, "TMPDIR="+t.TempDir())
 	if out, err := command.CombinedOutput(); command.ProcessState == nil || command.ProcessState.ExitCode() != 7 {
 		t.Fatalf("the hook was not interrupted: %v\n%s", err, out)
+	}
+	left := leftLocks(t, state)
+	if len(left) == 0 {
+		t.Fatal("the hook held no lock when it was interrupted")
+	}
+	reclaims := runtime.GOOS == "darwin"
+	wantReason := store.LockReasonReclaimable
+	if !reclaims {
+		wantReason = store.LockReasonOwnerUnknown
+	}
+	for _, name := range left {
+		path := filepath.Join(state, name)
+		if reason, err := store.ClassifyLock(path, nil); err != nil || reason != wantReason {
+			t.Fatalf("%s is %q: %v, want %q", name, reason, err, wantReason)
+		}
+		if reclaims {
+			continue
+		}
+		// Without a process liveness probe, AgentDeck leaves the lock
+		// in place. Clear only fixture locks that name the child we reaped.
+		if reason, err := store.ClassifyLock(path, func(pid int) (bool, bool) {
+			return false, pid == command.ProcessState.Pid()
+		}); err != nil || reason != store.LockReasonReclaimable {
+			t.Fatalf("%s does not name the interrupted hook: %q, %v", name, reason, err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -5844,16 +5872,6 @@ func TestHookEventResumesAnUpgradeTheClientEnded(t *testing.T) {
 			state := copyState(t, template)
 			execState(t, state, database, stopHookProcess)
 			interruptHook(t, state, home, event, "codex")
-			// It had no chance to give up its locks. Each names its dead owner.
-			left := leftLocks(t, state)
-			if len(left) == 0 {
-				t.Fatal("the hook held no lock when it was interrupted")
-			}
-			for _, name := range left {
-				if reason, err := store.ClassifyLock(filepath.Join(state, name), nil); err != nil || reason != store.LockReasonReclaimable {
-					t.Fatalf("%s is %q: %v", name, reason, err)
-				}
-			}
 			if got := stateVersions(t, state); got != want {
 				t.Fatalf("state versions after the interruption %v, want %v", got, want)
 			}
