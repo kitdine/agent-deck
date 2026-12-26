@@ -827,7 +827,7 @@ func TestUnchangedCoverageAcceptsOnlyTheCurrentParserVersion(t *testing.T) {
 		version int
 		current bool
 	}{
-		"current codex": {"codex", ParserVersion, true}, "current claude": {"claude", ParserVersion, true},
+		"current codex": {"codex", ParserVersion, true}, "current claude": {"claude", currentUsageRevision("claude"), true},
 		"codex without facts": {"codex", 8, false}, "claude without facts": {"claude", 8, false}, "old codex": {"codex", 7, false}, "old claude": {"claude", 7, false},
 		"replayed codex": {"codex", replayParserVersion, false}, "replayed claude": {"claude", replayParserVersion, false},
 	} {

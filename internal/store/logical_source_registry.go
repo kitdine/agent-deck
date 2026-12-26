@@ -894,7 +894,7 @@ func readContainerView[T comparable](ctx context.Context, stateRoot string, cont
 	}
 	defer release()
 	view := func() (result T, err error) {
-		err = inReadSnapshot(ctx, db, func(tx *sql.Tx) (err error) {
+		err = inReadTransaction(ctx, db, func(tx *sql.Tx) (err error) {
 			result, err = query(ctx, tx, container)
 			return err
 		})
@@ -1105,7 +1105,7 @@ func ReadRegisteredCoverage(ctx context.Context, stateRoot string) (RegisteredCo
 }
 
 func readRegisteredCoverage(ctx context.Context, db *sql.DB) (result RegisteredCoverage, err error) {
-	err = inReadSnapshot(ctx, db, func(tx *sql.Tx) error {
+	err = inReadTransaction(ctx, db, func(tx *sql.Tx) error {
 		var registry bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='logical_container_registrations')`).Scan(&registry); err != nil || !registry {
 			return err

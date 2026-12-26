@@ -31,6 +31,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/ownershiptest"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/provider"
+	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/scanruntime"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin"
@@ -44,19 +45,20 @@ var ownershipPackageCases = []string{
 	"platform.GuardStateRoot", "platform.RevalidateOwnership", "platform.EnsureStateRoot", "platform.EnsureStateRootWithFS",
 	"installation.StateRoot", "installation.StateRootWithHome",
 	"platform.AcquireStateMigration", "installation.EnsureStateMigrated", "installation.FinishStateMigration", "installation.FinishStateMigrationBefore", "installation.MigrateState",
-	"store.MigrateState", "store.MigrateStateBefore", "store.MigrateStateLocked", "store.StateMigrationPending", "store.CoreMigrationPending", "store.CheckStatePair", "store.CoreIsOlder", "store.ClearSessionUpgrade", "store.ReadContainerCoverage",
-	"store.Open", "store.OpenBefore", "store.OpenExisting", "store.OpenReadOnly", "store.OpenWithLockHeld", "store.OpenSessions", "store.OpenSessionsReadOnly",
-	"store.AcquireLock", "store.AcquireScanLock", "store.AcquireQuotaRefreshLock", "store.AcquireQuotaRefreshLockBefore", "store.AcquireDerivedSnapshotCacheLock", "store.AcquireServingSnapshotLock", "store.InspectScanLockContention", "store.OpenServingGenerationReader", "store.ReadServingGeneration",
+	"store.MigrateState", "store.MigrateStateBefore", "store.MigrateStateLocked", "store.StateMigrationPending", "store.CoreMigrationPending", "store.CheckStatePair", "store.CoreIsOlder", "store.ClearSessionUpgrade",
+	"store.ReadContainerCoverage", "store.ReadOpenCodeHistory", "store.ReadRegisteredCoverage",
+	"store.Open", "store.OpenBefore", "store.OpenExisting", "store.OpenExistingCurrent", "store.OpenReadOnly", "store.OpenWithLockHeld", "store.OpenSessions", "store.OpenSessionsReadOnly", "store.KnownSources",
+	"store.AcquireLock", "store.AcquireScanLock", "store.AcquireQuotaRefreshLock", "store.AcquireQuotaRefreshLockBefore", "store.AcquireDerivedSnapshotCacheLock", "store.AcquireServingSnapshotLock", "store.InspectScanLockContention", "store.ReserveLocalAntigravityProofRound", "store.OpenServingGenerationReader", "store.ReadServingGeneration",
 	"store.VerifyServingGeneration",
 	"credentialvault.Vault.Seal", "credentialvault.Vault.SealExisting", "credentialvault.Vault.Open", "credentialvault.Vault.InspectKey", "credentialvault.Vault.InspectKeyIDs", "credentialvault.Vault.InitializeNew",
 	"hookrefusal.Read", "hookrefusal.Live", "hookrefusal.Write", "hookrefusal.Clear",
 	"telemetry.LoadConfig", "telemetry.SaveConfig", "telemetry.EnsureToken", "telemetry.ReadToken", "telemetry.ReadListenerState", "telemetry.ReadStatus", "telemetry.WriteManagedBlock", "telemetry.RemoveManagedBlock", "telemetry.Serve", "telemetry.Receiver.ServeHTTP",
-	"scanruntime.Client.Request", "scanruntime.Client.RequestWithProgress", "scanruntime.Serve", "scanruntime.WithMaintenance", "scanruntime.AcquireMaintenance", "scanruntime.AcquireCoreMaintenance",
+	"scanruntime.Client.Request", "scanruntime.Client.RequestWithProgress", "scanruntime.Serve", "scanruntime.WithMaintenance", "scanruntime.AcquireMaintenance", "scanruntime.BindScanPublications", "scanruntime.AcquireCoreMaintenance",
 	"doctor.Service.Check", "doctor.Service.LockCheck", "session.CheckHealth", "extension.DoctorFromStateRoot", "extension.DoctorFromStateRootWithDiscoverer",
 	"backup.Service.Create", "backup.Restore",
-	"sessionorigin.LoadSourceConfig", "sessionorigin.SaveSourceConfig",
+	"sessionorigin.LoadSourceConfig", "sessionorigin.ObserverDataDir", "sessionorigin.SaveSourceConfig",
 	"desktop.Service.SessionScopeView", "desktop.Service.SessionScopeBatch", "desktop.Service.SessionScopeDefaultBatch",
-	"desktop.Service.Build", "desktop.Service.BuildToday", "desktop.Service.PublishDerivedSnapshotCache", "desktop.Service.PublishServingSnapshot", "desktop.Service.ReadServingSnapshot", "desktop.Service.ReadOrBootstrapServingSnapshot",
+	"desktop.Service.Build", "desktop.Service.BuildToday", "desktop.Service.PublishDerivedSnapshotCache", "desktop.Service.PublishServingSnapshot", "desktop.Service.ReadServingSnapshot", "desktop.Service.ReadOrBootstrapServingSnapshot", "desktop.Service.SampleQuota",
 	"provider.Service.Use", "provider.Service.UseCredential", "provider.Service.ProjectAttributionGateStatus", "provider.Service.RefreshProjectAttributionGate", "watch.Service.Poll",
 }
 
@@ -79,6 +81,12 @@ func ownershipPackageProbe(name, root string) int {
 	switch name {
 	case "sessionorigin.LoadSourceConfig":
 		_, err = sessionorigin.LoadSourceConfig(root)
+	case "sessionorigin.ObserverDataDir":
+		if sessionorigin.ObserverDataDir(root) != "" {
+			return 9
+		}
+		fmt.Println("absent")
+		return 0
 	case "sessionorigin.SaveSourceConfig":
 		err = sessionorigin.SaveSourceConfig(root, sessionorigin.SourceConfig{})
 	case "desktop.Service.SessionScopeView":
@@ -131,12 +139,20 @@ func ownershipPackageProbe(name, root string) int {
 		err = store.ClearSessionUpgrade(ctx, root)
 	case "store.ReadContainerCoverage":
 		_, err = store.ReadContainerCoverage(ctx, root, ingest.Container{Client: sourceid.OpenCode, Slot: "opencode"})
+	case "store.ReadOpenCodeHistory":
+		_, err = store.ReadOpenCodeHistory(ctx, root, ingest.Container{Client: sourceid.OpenCode, Slot: "opencode"})
+	case "store.ReadRegisteredCoverage":
+		_, err = store.ReadRegisteredCoverage(ctx, root)
 	case "store.Open":
 		database, err = store.Open(ctx, root)
 	case "store.OpenBefore":
 		database, err = store.OpenBefore(ctx, root, time.Now())
 	case "store.OpenExisting":
 		database, err = store.OpenExisting(ctx, root)
+	case "store.OpenExistingCurrent":
+		dctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		database, err = store.OpenExistingCurrent(dctx, root)
 	case "store.OpenReadOnly":
 		database, err = store.OpenReadOnly(ctx, root)
 	case "store.OpenWithLockHeld":
@@ -145,6 +161,12 @@ func ownershipPackageProbe(name, root string) int {
 		database, err = store.OpenSessions(ctx, root)
 	case "store.OpenSessionsReadOnly":
 		database, err = store.OpenSessionsReadOnly(ctx, root)
+	case "store.KnownSources":
+		if len(store.KnownSources(ctx, root)) != 0 {
+			return 9
+		}
+		fmt.Println("absent")
+		return 0
 	case "store.AcquireLock":
 		lock, err = store.AcquireLock(ctx, root, time.Second)
 	case "store.AcquireScanLock":
@@ -159,6 +181,13 @@ func ownershipPackageProbe(name, root string) int {
 		lock, err = store.AcquireServingSnapshotLock(ctx, root, time.Second)
 	case "store.InspectScanLockContention":
 		if store.InspectScanLockContention(root) != nil {
+			return 9
+		}
+		fmt.Println("absent")
+		return 0
+	case "store.ReserveLocalAntigravityProofRound":
+		if r := store.ReserveLocalAntigravityProofRound(ctx, root, ingest.AntigravityProofUsage); r != nil {
+			r.Close()
 			return 9
 		}
 		fmt.Println("absent")
@@ -241,6 +270,13 @@ func ownershipPackageProbe(name, root string) int {
 		err = scanruntime.WithMaintenance(ctx, root, time.Second, func(context.Context) error { return nil })
 	case "scanruntime.AcquireMaintenance":
 		release, err = scanruntime.AcquireMaintenance(ctx, root, time.Second)
+	case "scanruntime.BindScanPublications":
+		if r := scanruntime.BindScanPublications(ctx, root, store.AntigravityProofAccess{Usage: &store.Store{}}); r != nil {
+			r.Close()
+			return 9
+		}
+		fmt.Println("absent")
+		return 0
 	case "scanruntime.AcquireCoreMaintenance":
 		release, err = scanruntime.AcquireCoreMaintenance(ctx, root, time.Second)
 	case "doctor.Service.Check":
@@ -283,6 +319,8 @@ func ownershipPackageProbe(name, root string) int {
 		_, err = service.ReadServingSnapshot(ctx)
 	case "desktop.Service.ReadOrBootstrapServingSnapshot":
 		_, err = service.ReadOrBootstrapServingSnapshot(ctx, request)
+	case "desktop.Service.SampleQuota":
+		_, err = service.SampleQuota(ctx, nil, time.Second, quota.SampleStart, quota.ClientAntigravity, "ownership-session")
 	case "provider.Service.Use":
 		err = (provider.Service{StateRoot: root}).Use(ctx, "p", provider.ClientCodex, filepath.Join(home, ".codex", "config.toml"), "")
 	case "provider.Service.UseCredential":
@@ -344,7 +382,7 @@ func TestOwnershipPackageEntrypointsBehindBarrier(t *testing.T) {
 			f.Sandbox(command)
 			out, err := command.CombinedOutput()
 			want := 1
-			if name == "hookrefusal.Read" || name == "hookrefusal.Live" || name == "store.InspectScanLockContention" || name == "doctor.Service.Check" || name == "doctor.Service.LockCheck" || name == "desktop.Service.SessionScopeDefaultBatch" {
+			if name == "hookrefusal.Read" || name == "hookrefusal.Live" || name == "store.InspectScanLockContention" || name == "store.KnownSources" || name == "store.ReserveLocalAntigravityProofRound" || name == "scanruntime.BindScanPublications" || name == "sessionorigin.ObserverDataDir" || name == "doctor.Service.Check" || name == "doctor.Service.LockCheck" || name == "desktop.Service.SessionScopeDefaultBatch" {
 				want = 0
 			}
 			if command.ProcessState == nil || command.ProcessState.ExitCode() != want {
@@ -363,19 +401,26 @@ func TestOwnershipPackageEntrypointsBehindBarrier(t *testing.T) {
 // are explained explicitly rather than silently omitted from the matrix.
 func TestOwnershipPackageEntrypointInventory(t *testing.T) {
 	pure := map[string]string{
-		"platform.StateRoot":                  "pure legacy path constructor; no filesystem access",
-		"platform.StateMigrationAdmitted":     "answers from this process's own session; no filesystem access",
-		"credentialvault.New":                 "lazy constructor; all six I/O methods are exercised",
-		"credentialvault.Vault.KeyPath":       "pure path constructor; key I/O is guarded",
-		"provider.ProjectAttributionGatePath": "pure path constructor",
-		"telemetry.Dir":                       "pure path constructor",
-		"telemetry.JournalDir":                "pure path constructor",
-		"sessionorigin.SourceConfigDir":       "pure path constructor; config I/O is guarded",
-		"sessionorigin.Reader.Select":         "supplied guarded Core/Sessions handles; fresh vector reads use guarded store.VerifyServingGeneration",
-		"desktop.Service.RefreshQuota":        "AcquireQuotaRefreshLock guards before quota work; supplied Store owns its handle",
-		"desktop.Service.RefreshQuotaCycle":   "caller supplies a guarded RefreshCore and holds the quota refresh lock",
-		"desktop.Service.BuildSubscription":   "supplied guarded Store; quota APIs own their lock",
-		"desktop.Service.CheckQuotaSample":    "supplied Store is open for reading and guarded; it writes nothing",
+		"platform.StateRoot":                    "pure legacy path constructor; no filesystem access",
+		"platform.StateMigrationAdmitted":       "answers from this process's own session; no filesystem access",
+		"platform.AntigravityLogPath":           "pure client log path constructor; root is an Antigravity client root, no filesystem access",
+		"platform.AntigravityConversationDB":    "pure client conversation DB path constructor; root is an Antigravity client root, no filesystem access",
+		"credentialvault.New":                   "lazy constructor; all six I/O methods are exercised",
+		"credentialvault.Vault.KeyPath":         "pure path constructor; key I/O is guarded",
+		"provider.ProjectAttributionGatePath":   "pure path constructor",
+		"telemetry.Dir":                         "pure path constructor",
+		"telemetry.JournalDir":                  "pure path constructor",
+		"doctor.Report.ScopeRecoveryCommands":   "pure in-memory recovery command string rewriter; no filesystem access",
+		"sessionorigin.SourceConfigDir":         "pure path constructor; config I/O is guarded",
+		"sessionorigin.Reader.Select":           "supplied guarded Core/Sessions handles; fresh vector reads use guarded store.VerifyServingGeneration",
+		"sessionorigin.Reader.SelectAbsentCore": "supplied guarded Sessions handle; observer data dir read delegates to guarded sessionorigin.ObserverDataDir",
+		"store.Store.BindAntigravityProof":      "method on an already guarded Store handle with an unexported proof lease; re-checks platform.GuardStateRoot before file inspection",
+		"store.TryAntigravityProofRound":        "requires two already guarded Store handles rooted at root (Store.path is unexported); delegates to guarded reserveProofRound and bindAntigravityProof",
+		"store.NewAntigravityProofRound":        "wrapper over store.TryAntigravityProofRound requiring two already guarded Store handles rooted at root",
+		"desktop.Service.RefreshQuota":          "AcquireQuotaRefreshLock guards before quota work; supplied Store owns its handle",
+		"desktop.Service.RefreshQuotaCycle":     "caller supplies a guarded RefreshCore and holds the quota refresh lock",
+		"desktop.Service.BuildSubscription":     "supplied guarded Store; quota APIs own their lock",
+		"desktop.Service.CheckQuotaSample":      "supplied Store is open for reading and guarded; it writes nothing",
 	}
 	covered := map[string]bool{}
 	for _, name := range ownershipPackageCases {

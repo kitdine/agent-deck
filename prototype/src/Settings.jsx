@@ -5,6 +5,15 @@ import { AuxiliarySettings } from "./AuxiliarySettings.jsx";
 import { TelemetrySettings } from "./TelemetrySettings.jsx";
 import { agyCopy, QUOTA_CLIENT_ORDER } from "./antigravity.js";
 import "./settingsTabs.css";
+import {
+  APP_UPDATE_VERSION,
+  appUpdateCopy,
+  effectiveAutoInstall,
+  initialAppUpdateSettings,
+  lastCheckedText,
+  setAutoCheck,
+  setAutoInstall,
+} from "./appUpdate.js";
 
 // 分页设置（用户 2026-11-07 提出，2026-11-08 定为默认；?settingsTabs=0 只用于对照旧的单页长列表）。
 // 一页长列表已经到 5 组 15 行、内容约 1325 px，
@@ -125,7 +134,46 @@ function Field({ id, label, hint, children, error, errorTone = "bad" }) {
   );
 }
 
-export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = false, telemetryScenario = "unconfigured", eventDriven = false, auxSettings = null, tabbed = false, initialPane = null, agy = null }) {
+function AppUpdateGroup({ lang, scenario, hidden }) {
+  const copy = appUpdateCopy[lang];
+  const [state, setState] = useState(() => initialAppUpdateSettings(scenario));
+  return (
+    <div className="settings-group" data-update-group hidden={hidden}>
+      <span className="settings-group-title">{copy.group}</span>
+      <Field id="appUpdateCheck" label={copy.autoCheck} hint={copy.autoCheckHint}>
+        <Switch
+          checked={state.autoCheck}
+          onChange={(value) => setState((prev) => setAutoCheck(prev, value))}
+          label={copy.autoCheck}
+          describedBy={hintId("appUpdateCheck")}
+        />
+      </Field>
+      <Field id="appUpdateInstall" label={copy.autoInstall} hint={copy.autoInstallHint}>
+        {/* Sparkle 有效值：自动检查关闭时显示为关且禁用，重开自动检查时恢复已保存的偏好。 */}
+        <Switch
+          checked={effectiveAutoInstall(state)}
+          onChange={(value) => setState((prev) => setAutoInstall(prev, value))}
+          label={copy.autoInstall}
+          describedBy={hintId("appUpdateInstall")}
+          disabled={!state.autoCheck}
+        />
+      </Field>
+      <div className="settings-field" data-field="appUpdateNow">
+        <div className="settings-label">
+          <span>{copy.version(APP_UPDATE_VERSION)}</span>
+          <small data-update-last-checked>{lastCheckedText(lang, scenario)}</small>
+        </div>
+        <div className="settings-control">
+          <button type="button" className="as-button" data-update-check disabled={!scenario.canCheck}>
+            {copy.checkNow}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = false, telemetryScenario = "unconfigured", eventDriven = false, auxSettings = null, tabbed = false, initialPane = null, agy = null, appUpdate = null }) {
   const dict = catalogs[lang];
   const windowRef = useRef(null);
   const loginRefusedOnce = useRef(false);
@@ -340,6 +388,10 @@ export function SettingsWindow({ lang, prefs, onChange, onClose, embedded = fals
             />
           </Field>
         </div>
+
+        {/* 应用更新（T6）：两个开关与按钮直接绑定 Sparkle 的 SPUUpdater，没有 AgentDeck 自己的状态。
+            只有带 Sparkle feed 的发布构建显示这一组。 */}
+        {appUpdate && <AppUpdateGroup lang={lang} scenario={appUpdate} hidden={!show("general")} />}
 
         {/* 会话默认范围决定菜单栏「会话」页下次打开看什么，紧跟菜单栏组。 */}
         {auxSettings && <AuxiliarySettings lang={lang} {...auxSettings} hidden={!show("sessions")} agy={agy} />}

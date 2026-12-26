@@ -231,10 +231,20 @@ func requireColumns(ctx context.Context, db sqliteRowQueryer, table, want string
 	return nil
 }
 
-// inReadSnapshot runs several reads on one state of the database. Reads outside
-// a transaction can take the version from before another program's upgrade and
-// the layout from after it.
-func inReadSnapshot(ctx context.Context, db *sql.DB, read func(*sql.Tx) error) error {
+type snapshotBeginner interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}
+
+// inReadSnapshot runs several reads on one state of the database, so an upgrade
+// that another process commits meanwhile is seen entirely or not at all. Reads
+// outside a transaction can take the version from before it and the layout from
+// after it. The snapshot is released before it returns.
+func inReadSnapshot(ctx context.Context, db snapshotBeginner, read func(sqliteRowQueryer) error) error {
+	return inReadTransaction(ctx, db, func(tx *sql.Tx) error { return read(tx) })
+}
+
+// inReadTransaction also supports readers that iterate multiple rows.
+func inReadTransaction(ctx context.Context, db snapshotBeginner, read func(*sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
@@ -295,25 +305,25 @@ func validateSessionLogicalStorage(ctx context.Context, db sqliteRowQueryer) err
 // for one that predates coverage. It fails for a damaged layout, for a core
 // whose coverage storage contradicts its schema version, and with SchemaAhead
 // for a newer layout.
-func (s *Store) StorageVersion(ctx context.Context) (version int, err error) {
-	var schema int
-	err = inReadSnapshot(ctx, s.DB, func(tx *sql.Tx) (err error) {
-		if version, err = servingStorageVersion(ctx, tx); err != nil {
+func (s *Store) StorageVersion(ctx context.Context) (int, error) {
+	var version, schema int
+	err := inReadSnapshot(ctx, s.DB, func(db sqliteRowQueryer) (err error) {
+		if version, err = servingStorageVersion(ctx, db); err != nil {
 			return err
 		}
 		if !s.isSessionIndex() {
-			return tx.QueryRowContext(ctx, `SELECT version FROM schema_metadata`).Scan(&schema)
+			return db.QueryRowContext(ctx, "SELECT version FROM schema_metadata").Scan(&schema)
 		}
 		if version == ServingStorageVersion {
-			err = validateSessionLogicalStorage(ctx, tx)
+			err = validateSessionLogicalStorage(ctx, db)
 		}
 		return err
 	})
+	if s.isSessionIndex() {
+		return version, err
+	}
 	if err != nil {
 		return 0, err
-	}
-	if s.isSessionIndex() {
-		return version, nil
 	}
 	want := 0
 	switch {
@@ -447,6 +457,22 @@ func installServingRevisionTriggers(ctx context.Context, tx *sql.Tx, tables []st
 // unknown.
 const servingIdentityBudget = 200 * time.Millisecond
 
+type servingIdentityBudgetKey struct{}
+
+// WithServingIdentityBudget overrides the startup identity budget for reads
+// within ctx. Tests use it to exercise real reads independently of host load.
+// A caller's earlier deadline still takes precedence.
+func WithServingIdentityBudget(ctx context.Context, budget time.Duration) context.Context {
+	return context.WithValue(ctx, servingIdentityBudgetKey{}, budget)
+}
+
+func servingIdentityReadBudget(ctx context.Context) time.Duration {
+	if budget, ok := ctx.Value(servingIdentityBudgetKey{}).(time.Duration); ok {
+		return budget
+	}
+	return servingIdentityBudget
+}
+
 // ServingGenerationReader borrows process-owned read-only pools for the two
 // identity observations. Generation values are never cached. The reader itself
 // is request-local, not shared concurrently, and owns one deadline fixed when
@@ -460,9 +486,9 @@ type ServingGenerationReader struct {
 	releaseCore, releaseSessions func() error
 }
 
-// OpenServingGenerationReader opens a reader under servingIdentityBudget.
+// OpenServingGenerationReader opens a reader under the startup identity budget.
 func OpenServingGenerationReader(ctx context.Context, stateRoot string) (*ServingGenerationReader, error) {
-	return openServingGenerationReader(ctx, stateRoot, servingIdentityBudget)
+	return openServingGenerationReader(ctx, stateRoot, servingIdentityReadBudget(ctx))
 }
 
 // budget never extends the caller's deadline or outlives its cancellation.
@@ -565,9 +591,9 @@ func (r *ServingGenerationReader) Read() (ServingGeneration, error) {
 }
 
 // ReadServingGeneration never creates, migrates, scans, or takes a writer lock.
-// It is the identity check, bounded by servingIdentityBudget.
+// It is the identity check, bounded by the startup identity budget.
 func ReadServingGeneration(ctx context.Context, stateRoot string) (ServingGeneration, error) {
-	return readServingGeneration(ctx, stateRoot, servingIdentityBudget)
+	return readServingGeneration(ctx, stateRoot, servingIdentityReadBudget(ctx))
 }
 
 // VerifyServingGenerationBudget bounds one VerifyServingGeneration call: the

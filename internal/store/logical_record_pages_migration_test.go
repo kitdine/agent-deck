@@ -29,12 +29,13 @@ func TestLogicalRecordPagesMigration(t *testing.T) {
 	covered := wantCoverage(t, root, ContainerCovered, "", 1)
 	registration := ownershipRows(t, core, `SELECT client,container_slot,version,lineage,availability,coverage_members,observed_at FROM logical_container_registrations`)
 
-	// An interrupted upgrade commits the reserved step and nothing of 45.
+	// An interrupted upgrade commits the Claude request index and nothing of 45.
 	ownershipExec(t, core.DB, `CREATE TRIGGER interrupt_upgrade BEFORE UPDATE OF version ON schema_metadata WHEN NEW.version=45 BEGIN SELECT RAISE(ABORT,'interrupted'); END`)
 	if err := MigrateState(ctx, root); err == nil || !strings.Contains(err.Error(), "interrupted") {
 		t.Fatalf("migration error = %v", err)
 	}
 	if version := ownershipCount(t, core.DB, `SELECT version FROM schema_metadata`); version != 44 ||
+		ownershipCount(t, core.DB, claudeRequestTables) != 2 ||
 		ownershipCount(t, core.DB, `SELECT count(*) FROM sqlite_master WHERE name IN ('opencode_session_state','opencode_record_state')`) != 0 {
 		t.Fatalf("an interrupted upgrade left schema %d with a part of 45", version)
 	}

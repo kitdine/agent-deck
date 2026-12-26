@@ -101,7 +101,15 @@ func finishAcceptedInventory(ctx context.Context, db *store.Store, id string, na
 // inventory finishes partial: coverage is not reported complete, and OTel
 // settlement, which the store defers for the same reason, cannot take this
 // inventory as proof that a conversation has no JSONL. The next round retries.
-func finishUsageInventory(ctx context.Context, core *store.Store, service *usage.Service, id string, nativePartial bool) error {
+func finishUsageInventory(ctx context.Context, core *store.Store, service *usage.Service, id string, nativePartial bool, inventories ...usage.Inventory) error {
+	for _, inv := range inventories {
+		ready, err := service.CheckClaudeHistory(ctx, inv)
+		if err != nil {
+			return err
+		}
+		nativePartial = nativePartial || !ready
+	}
+	nativePartial = nativePartial || len(service.HeldSources()) > 0
 	if _, err := service.PrepareSourceIdentities(ctx); err != nil {
 		_ = core.FinishInventory(ctx, id, "partial")
 		return err
@@ -420,6 +428,9 @@ func (q *servingQueue) next() (servingStep, bool) {
 	}
 	batches := slices.Collect(slices.Chunk(first, servingBatchSize))
 	batches = append(batches, servingSourceBatches(rest, q.now)...)
+	if q.plan.usage != nil && len(batches) > 1 {
+		batches = orderClaudePrerequisites(q.plan.usage, batches)
+	}
 	priority := len(first) > 0 || len(batches) > 0 && recent(batches[0][0])
 	if !priority && !q.recentConfirmed {
 		q.recentConfirmed = true
@@ -839,6 +850,10 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	if len(cleanup.retry) != 0 {
 		return
 	}
+	if err := scan.service.RegisterClaudeHistory(ctx, plan.usage.Inventory); err != nil {
+		fail(withStage("register_claude_history", err))
+		return
+	}
 	scan.scan = session.ScanResult{Documents: cleanup.documents, Removed: cleanup.removed}
 	scan.startServingProgress(sources, databases)
 	finishIngest := perftrace.Span(perftrace.IngestRead)
@@ -875,9 +890,18 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 				break
 			}
 		}
-		metadataOnly = metadataOnly && scan.usageIssues == nil && scan.sessionIssues == nil
+		metadataOnly = metadataOnly && scan.usageIssues == nil && scan.sessionIssues == nil && len(scan.service.HeldSources()) == 0
+		ready, checkErr := scan.service.CheckClaudeHistory(ctx, plan.usage.Inventory)
+		if checkErr != nil {
+			err = withStage(stage("claude_history"), checkErr)
+			break
+		}
+		if !ready {
+			metadataOnly = false
+			continue
+		}
 		if metadataOnly {
-			if err = withStage(stage("finish_usage_inventory"), finishUsageInventory(ctx, core, scan.service, r.inventoryID, false)); err == nil {
+			if err = withStage(stage("finish_usage_inventory"), finishUsageInventory(ctx, core, scan.service, r.inventoryID, false, plan.usage.Inventory)); err == nil {
 				err = withStage(stage("finish_session_inventory"), finishAcceptedInventory(ctx, sessions, r.inventoryID, false))
 			}
 			if err != nil {
@@ -926,8 +950,9 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	// commit from other connections and needs no reservation from the plan.
 	scan.rereads.Close()
 	if r.metrics != nil {
-		finishIngest(r.metrics.Counts()...)
+		finishIngest(append(r.metrics.Counts(), perftrace.Count{Key: "claude_dependency_body_bytes", Value: plan.usage.Inventory.ClaudeDependencyBodyBytes()})...)
 	}
+	usageHeld := len(scan.service.HeldSources()) > 0
 	usageIssues, sessionIssues := scan.usageIssues, scan.sessionIssues
 	if err == nil {
 		finishFinalize := perftrace.Span(perftrace.ScanUsage)
@@ -975,7 +1000,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 				sessions.FinishInventory(ctx, r.inventoryID, "partial"),
 			))
 		} else {
-			err = withStage("finish_usage_inventory", finishUsageInventory(ctx, core, scan.service, r.inventoryID, !plan.companions.complete() || databases.partial(ingest.DomainUsage)))
+			err = withStage("finish_usage_inventory", finishUsageInventory(ctx, core, scan.service, r.inventoryID, usageHeld || !plan.companions.complete() || databases.partial(ingest.DomainUsage), plan.usage.Inventory))
 			if err == nil {
 				err = withStage("finish_session_inventory", finishAcceptedInventory(ctx, sessions, r.inventoryID, databases.partial(ingest.DomainSession)))
 			}

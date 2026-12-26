@@ -546,3 +546,101 @@ func TestTelemetryImportAutomaticallyRefreshesBuiltinClassification(t *testing.T
 		core.Close()
 	}
 }
+
+// TestI3EntryImport runs the CLI import entry while source identities are
+// pending: the records are stored, the single settlement keeps every counted
+// column of an earlier OTel contribution, the stored session is projected,
+// and nothing new is counted. The next import, with identities ready, stores
+// nothing twice.
+func TestI3EntryImport(t *testing.T) {
+	state, home := telemetryState(t)
+	ctx := context.Background()
+	core, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const counted = "019a1234-abcd-7000-8000-0000000000e1"
+	path := filepath.Join(home, ".codex", "sessions", "unreadable-copy.jsonl")
+	writeCohortFile(t, path, "{}\n")
+	for _, q := range []string{
+		`INSERT INTO inventory_runs(inventory_id,epoch,captured_at,source_count,state) VALUES('inv0',1,'2026-10-02T00:00:00Z',0,'complete')`,
+		`INSERT INTO telemetry_observations(observation_key,source,producer,producer_version,originator,event_name,event_kind,transport,record_at,observed_at,received_at,model,response_id,request_id,attempt_id,thread_id,source_class,input_tokens,cached_tokens,output_tokens,cache_write_tokens,metered,support_entry,state,reason)
+ VALUES('K1','import','codex_exec','0.169.0','codex_exec','codex.sse_event','response.completed','sse','2026-10-01T01:02:03Z','','2026-10-01T01:02:03Z','gpt-5','r1','','','` + counted + `','',13,3,7,2,1,'s','pending','ownership_not_settled')`,
+	} {
+		if _, err = core.DB.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := core.SettleTelemetry(ctx, time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC), time.Minute); err != nil || got.Owned != 1 {
+		t.Fatalf("fixture settlement %+v %v", got, err)
+	}
+	for _, q := range []string{
+		`INSERT INTO usage_source_files(client,source_kind,path,identity,size,cursor,prefix_hash) VALUES('codex','transcript','` + path + `','missing',0,0,'')`,
+		`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset) VALUES('e','codex','parent','e','2026-10-01T00:00:00Z','gpt-5',10,1,'` + path + `',0)`,
+	} {
+		if _, err = core.DB.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	core.Close()
+	file := filepath.Join(t.TempDir(), "import.json")
+	if err = os.WriteFile(file, []byte(importFixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(step string, observations int) {
+		t.Helper()
+		core, err := store.Open(ctx, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer core.Close()
+		var n, kept, links int
+		if err := core.DB.QueryRow(`SELECT (SELECT count(*) FROM telemetry_observations),
+		  (SELECT count(*) FROM usage_events WHERE event_key='otel:K1' AND client='codex' AND session_id=? AND input_tokens=13 AND cached_input_tokens=3 AND output_tokens=7
+		    AND cache_read_tokens=0 AND cache_creation_tokens=0 AND cache_write_tokens=2 AND cache_write_5m_tokens=0 AND cache_write_1h_tokens=0),
+		  (SELECT count(*) FROM telemetry_contributions)`, counted).Scan(&n, &kept, &links); err != nil {
+			t.Fatal(err)
+		}
+		if n != observations || kept != 1 || links != 1 {
+			t.Fatalf("%s: observations=%d kept=%d links=%d", step, n, kept, links)
+		}
+		if got := countRows(t, core, `SELECT count(*) FROM telemetry_observations WHERE thread_id='bg-cli-1' AND state='pending'`); got != 1 {
+			t.Fatalf("%s: imported observation pending=%d", step, got)
+		}
+		index, err := store.OpenSessions(ctx, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer index.Close()
+		if got := countRows(t, index, `SELECT count(*) FROM session_metadata WHERE client='codex' AND session_id=? AND substr(source_path,1,5)='otel:'`, counted); got != 1 {
+			t.Fatalf("%s: counted session projected %d times", step, got)
+		}
+	}
+	_, stderr, code := runTelemetry(t, state, "telemetry", "import", file)
+	if code == 0 || !strings.Contains(stderr, "source identity preparation is incomplete") {
+		t.Fatalf("pending import %d %q", code, stderr)
+	}
+	check("pending", 2)
+	core, err = store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = core.DB.Exec(`DELETE FROM usage_events WHERE event_key='e'; DELETE FROM usage_source_files WHERE path=?`, path); err != nil {
+		t.Fatal(err)
+	}
+	core.Close()
+	stdout, stderr, code := runTelemetry(t, state, "telemetry", "import", file)
+	if code != 0 || !strings.Contains(stdout, "No new observations (1 already imported)") {
+		t.Fatalf("recovered import %d %q %q", code, stdout, stderr)
+	}
+	check("recovered", 2)
+}
+
+func countRows(t *testing.T, db *store.Store, q string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := db.DB.QueryRow(q, args...).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}

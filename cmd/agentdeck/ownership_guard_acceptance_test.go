@@ -63,11 +63,14 @@ func ownershipCommandProcess() (bool, int) {
 	}
 	usage.PriceHTTPClient = func() *http.Client {
 		return &http.Client{Transport: contractRoundTrip(func(r *http.Request) (*http.Response, error) {
-			body := `{"gpt":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0.0000002}}`
-			if strings.Contains(r.URL.Path, "/commits/") {
-				body = `{"sha":"abcdefabcdefabcdefabcdefabcdefabcdefabcd"}`
+			if r.URL.String() != usage.ModelsDevURL {
+				return nil, fmt.Errorf("unexpected URL %s", r.URL)
 			}
-			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			body, err := buildModelsDevFixture(`{"openai":{"models":{"gpt":{"cost":{"input":2,"output":10,"cache_read":0.2}}}}}`)
+			if err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
 		})}
 	}
 	if os.Getenv("AGENTDECK_OWNERSHIP_RUNTIME") != "1" {
@@ -148,6 +151,10 @@ func ownershipCommandCases() []ownershipCommandCase {
 		{name: "provider.use", arguments: "provider use p --client codex --no-shell-setup"},
 		{name: "quota", arguments: "quota"},
 		{name: "quota.capture", arguments: "quota capture", format: "text", stdin: `{"session_id":"ownership-session","model":{"id":"claude-sonnet-4"}}`},
+		// Quota reading stays off, so start stops at its gate and nothing probes.
+		{name: "quota.sample.start", arguments: "quota sample start --client codex --session ownership-session", expectedError: "probe_disabled"},
+		{name: "quota.sample.finish", arguments: "quota sample finish --client codex --session ownership-session", expectedError: "measurement_missing"},
+		{name: "quota.sample.cancel", arguments: "quota sample cancel --client codex --session ownership-session"},
 		{name: "run", arguments: "run codex -- fixture"},
 		{name: "scan", arguments: "scan"},
 		{name: "session.exclude", arguments: "session exclude --kind session --value ownership-session"},
@@ -354,6 +361,9 @@ func seedOwnershipCommand(t *testing.T, f ownershiptest.Fixture, state string, r
 	if row.name == "desktop.quota-statusline.enable" {
 		invoke("", "desktop", "quota-settings", "--reading", "on")
 	}
+	if strings.HasPrefix(row.name, "quota.sample.") {
+		seedOwnershipQuotaSample(t, state, row.name == "quota.sample.cancel")
+	}
 	alertID := ""
 	if row.name == "desktop.quota-alerts.ack" {
 		seedQuotaState(t, state, func(s *quota.Settings) {
@@ -487,6 +497,12 @@ func TestOwnershipAllCommandSurfacesBehindBarrier(t *testing.T) {
 				if code != wantCode {
 					t.Fatalf("exit=%d want=%d err=%v stdout=%s stderr=%s", code, wantCode, err, stdout.String(), stderr.String())
 				}
+				if row.name == "quota.sample.cancel" {
+					// The seed is in the isolated state, which a refused child never reaches.
+					if active := ownershipActiveQuotaSamples(t, state); active != map[bool]int{true: 1}[branch == "explicit-real"] {
+						t.Fatalf("%s: %d active samples remain in the seeded state", branch, active)
+					}
+				}
 				if silent {
 					if stdout.Len() != 0 || stderr.Len() != 0 {
 						t.Fatalf("silent surface emitted stdout=%q stderr=%q", stdout.String(), stderr.String())
@@ -527,6 +543,46 @@ func TestOwnershipAllCommandSurfacesBehindBarrier(t *testing.T) {
 			})
 		}
 	}
+}
+
+// seedOwnershipQuotaSample gives the quota sample commands a usage session and,
+// for cancel, the active measurement it clears. Nothing in it probes a client.
+func seedOwnershipQuotaSample(t *testing.T, state string, active bool) {
+	t.Helper()
+	ctx := context.Background()
+	core, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	at := time.Date(2026, 7, 14, 0, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	if _, err := core.DB.ExecContext(ctx, `INSERT INTO usage_sessions(client,session_id,first_at,last_at) VALUES('codex','ownership-session',?,?)`, at, at); err != nil {
+		t.Fatal(err)
+	}
+	if !active {
+		return
+	}
+	start := fmt.Sprintf(`{"version":1,"probe_started_at":%q,"probe_completed_at":%q,"source":"codex","windows":[
+		{"window_key":"primary","pool":"codex","slot":"primary","window_minutes":300,"used_percent":30,"resets_at":%q}]}`, at, at, at)
+	if _, err := core.DB.ExecContext(ctx, `INSERT INTO quota_session_samples(client,slot,generation,session_id,started_at,start_json)
+		VALUES('codex','active','ownership','ownership-session',?,?)`, at, start); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ownershipActiveQuotaSamples(t *testing.T, state string) int {
+	t.Helper()
+	ctx := context.Background()
+	core, err := store.OpenReadOnly(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	var count int
+	if err := core.DB.QueryRowContext(ctx, `SELECT count(*) FROM quota_session_samples WHERE client='codex' AND slot='active'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
 }
 
 // These commands must reach their real isolated read/write behavior. A generic

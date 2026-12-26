@@ -58,14 +58,6 @@
   font-weight: 600;
 }
 
-.popover.narrow .bd-line {
-  gap: 5px;
-}
-
-.popover.narrow .bd-name {
-  gap: 4px;
-}
-
 .bd-bar {
   display: flex;
   height: 4px;

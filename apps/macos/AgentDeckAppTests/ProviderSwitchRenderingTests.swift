@@ -6,7 +6,7 @@ import AgentDeckShared
 
 @MainActor
 final class ProviderSwitchRenderingTests: XCTestCase {
-	func testConfirmationRendersFullRouteAndTargetAtBothWidths() throws {
+	func testConfirmationRendersFullRouteAndTargetAt420InBothLanguages() throws {
 		let provider = String(repeating: "alpha-target-", count: 7) + "provider-detail"
 		let credential = String(repeating: "TeamCredential", count: 7) + "Suffix"
 		let target = ProviderSwitchTarget(client: "codex", provider: provider, credential: credential, viaWrapper: true)
@@ -14,7 +14,7 @@ final class ProviderSwitchRenderingTests: XCTestCase {
 			ProviderPickerFixture.option(provider, credential: credential, via: true),
 		])])
 		let model = ProviderSwitchPickerModel(client: .codex, provider: snapshot, pendingConfirmation: target)
-		for (width, language, scheme) in [(420.0, "en", ColorScheme.dark), (280.0, "zh-Hans", .light)] {
+		for (width, language, scheme) in [(420.0, "en", ColorScheme.dark), (420.0, "zh-Hans", .light)] {
 			let text = try render(model, width: width, language: language, scheme: scheme).text
 			XCTAssertTrue(text.contains { $0.contains("trusted-before") && $0.contains(language == "en" ? "Current provider" : "当前使用") })
 			XCTAssertTrue(text.contains { $0.contains(provider) && $0.contains(language == "en" ? "Switch to" : "切换到") })
@@ -23,7 +23,7 @@ final class ProviderSwitchRenderingTests: XCTestCase {
 		}
 	}
 
-	func testConfirmationWrapsProviderAndCredentialIndependentlyAtBothWidths() throws {
+	func testConfirmationWrapsProviderAndCredentialIndependentlyAt420InBothLanguages() throws {
 		let shortProvider = "relay-hk"
 		let shortCredential = "staff"
 		let longProvider = String(repeating: "DestinationProvider", count: 9)
@@ -35,7 +35,7 @@ final class ProviderSwitchRenderingTests: XCTestCase {
 			ProviderPickerFixture.option(shortProvider, credential: shortCredential, via: true),
 		])], routes: [ProviderPickerFixture.route(current)])
 
-		for (width, language, scheme) in [(280.0, "zh-Hans", ColorScheme.light), (420.0, "en", .dark)] {
+		for (width, language, scheme) in [(420.0, "zh-Hans", ColorScheme.light), (420.0, "en", .dark)] {
 			func height(provider: String, credential: String, name: String) throws -> CGFloat {
 				let target = ProviderSwitchTarget(client: "codex", provider: provider, credential: credential, viaWrapper: true)
 				let model = ProviderSwitchPickerModel(client: .codex, provider: snapshot, pendingConfirmation: target)
@@ -55,7 +55,7 @@ final class ProviderSwitchRenderingTests: XCTestCase {
 		for current in ["trusted-before", target.provider] {
 			let snapshot = ProviderPickerFixture.snapshot(candidates: [], routes: [ProviderPickerFixture.route(current, via: current == target.provider)])
 			let model = ProviderSwitchPickerModel(client: .codex, provider: snapshot, operation: .indeterminate(target), refreshFailure: "Replacement refresh failed")
-			let text = try render(model, width: 280, language: "en", scheme: .dark).text
+			let text = try render(model, width: 420, language: "en", scheme: .dark).text
 			let route = try XCTUnwrap(text.first { $0.contains("Last read") })
 			XCTAssertTrue(route.contains(current))
 			XCTAssertFalse(route.contains("spare-team"))

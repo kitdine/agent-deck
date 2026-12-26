@@ -1,7 +1,7 @@
 ---
 status: active
-version: 53
-updated: 2026-12-17
+version: 56
+updated: 2026-12-25
 created: 2026-07-14
 ---
 
@@ -91,7 +91,9 @@ The first release will not:
   Releases and a personal Homebrew tap as defined in Release and Distribution.
   The v0.5.0 desktop application is the one signed and notarized artifact,
   because macOS refuses to run an unnotarized bundle a user downloaded; it is
-  still installed per-user and never requests privilege;
+  not a system-wide privileged installer, though in-app Sparkle updates may
+  request macOS administrator authorization when replacing an installation the
+  current user cannot write to;
 - maintain compatibility aliases for the legacy Python and Bash commands.
 
 ### Withdrawn directions and standing principles
@@ -142,10 +144,12 @@ Superseded:
   user superseded that withdrawal: automatic updating is to be implemented, with
   the update check folded into it, under Beads `ad-auto-update`. The earlier
   decision reflected the absence of an update capability rather than a rejection
-  of one. Until a topic changes this contract, the Desktop Snapshot Contract's
-  "There is no update discovery" rule describes current behavior, and
-  reintroduction still needs its own requirement, surface contract, and privacy
-  analysis.
+  of one. On 2026-12-20 the product owner decided to adopt Sparkle 2's standard
+  behavior for checking, downloading, verifying, replacing, relaunching, and
+  presenting update windows in official release builds of the desktop app,
+  superseding the "There is no update discovery" rule; see
+  [Desktop Snapshot Contract](#desktop-snapshot-contract) and
+  [Desktop Channel](#desktop-channel).
 
 Standing principles:
 
@@ -613,21 +617,37 @@ dist/AgentDeck_<tag>_universal.zip
 dist/AgentDeck_<tag>_checksums.txt
 ```
 
-`make package-macos-app` signs the built bundle inside-out — nested code sealed
-before the enclosing signature — submits a scratch ZIP carrier, and staples and
-validates the bundle before copying it into the DMG. The finished DMG is then
-submitted, stapled, and validated independently; its ticket is keyed to the disk
-image rather than to the bundle inside it. The published ZIP is assembled last
-from that same stapled bundle, so neither direct-download artifact needs the
-network to clear Gatekeeper on first launch. Missing credentials fail the run
-rather than leaving an unnotarized artifact that looks released, and
-notarization is refused outright under the ad-hoc identity.
+Every stable release (`vX.Y.Z`) also publishes its own `appcast.xml` release
+asset. `CFBundleVersion` (and Sparkle's `sparkle:version`) is derived
+deterministically from the release tag's semantic version so higher versions
+always exceed lower ones and release candidates sort below their corresponding
+stable release. Release packaging injects the Sparkle feed URL and EdDSA public
+key into `AgentDeck.app/Contents/Info.plist` before signing; Debug builds, local
+builds, and ordinary automated tests carry neither key and include no updater.
+
+`make package-macos-app` signs the built bundle inside-out — nested code
+(the embedded helper, Sparkle's internal components before `Sparkle.framework`,
+and the Widget extension) sealed before the enclosing App signature — submits a
+scratch ZIP carrier, and staples and validates the bundle before
+copying it into the DMG. The finished DMG is then submitted, stapled, and
+validated independently; its ticket is keyed to the disk image rather than to
+the bundle inside it. The published ZIP is assembled last from that same stapled
+bundle, so neither direct-download artifact needs the network to clear
+Gatekeeper on first launch. For every stable release, the release workflow signs
+that final ZIP with Sparkle EdDSA and generates `appcast.xml` with embedded
+Markdown release notes (without signing the XML feed itself); only the highest
+published stable release is marked `latest` on GitHub Releases so
+`releases/latest/download/appcast.xml` serves as the active feed. Release
+candidates are published as prereleases and do not publish an `appcast.xml`.
+Missing credentials fail the run rather than leaving an unnotarized artifact
+that looks released, and notarization is refused outright under the ad-hoc
+identity.
 
 `kitdine/tap/agentdeck-app` is the desktop Cask and `agentdeck-app-rc` its
-opt-in RC channel, mirroring the two CLI formulae. The Cask installs
-`AgentDeck.app` and exposes the embedded helper and the three shell completions
-packaged inside the bundle, so a Cask install provides the `agentdeck` command
-too.
+opt-in RC channel, mirroring the two CLI formulae. The Cask declares
+`auto_updates true`, installs `AgentDeck.app`, and exposes the embedded helper
+and the three shell completions packaged inside the bundle, so a Cask install
+provides the `agentdeck` command too.
 
 Exactly one installation may own that command, and the exclusion is declared in
 two places because Homebrew supports only one of them as a stanza:
@@ -638,16 +658,28 @@ the two-command migration. That migration — `brew uninstall agentdeck` then
 `brew install --cask agentdeck-app` — leaves `~/.agentdeck` untouched in either
 direction, and a Cask uninstall removes App-owned artifacts only.
 
-The Cask's postflight registers the installed helper as `homebrew_cask`; it does
-not use takeover or publish files through the helper. Homebrew owns App
-publication, replacement, rollback and deletion outside AgentDeck's ownership
-lock. Same-path, same-channel upgrades are not ownership handoffs: a matching
-path remains installed without comparing binary generations or hashes.
-Postflight still requests the exclusive lock first. Only when it is refused as
-`owner_running`, the channel is `homebrew_cask`, no staged source is supplied,
-and a valid existing receipt already matches that exact executable and channel,
-registration exits `0` without changing the receipt or its ID/time. Otherwise
-normal refusal applies. Successful locked registration writes a fresh ID/time.
+Homebrew operations and in-app Sparkle updates follow distinct replacement and
+registration paths:
+
+- **Homebrew operations (`install`/`upgrade`/`reinstall`).** Homebrew owns App
+  publication, replacement, rollback, and deletion outside AgentDeck's ownership
+  lock, and the Cask's `postflight` registers the installed helper as
+  `homebrew_cask`; it does not use takeover or publish files through the helper.
+  Same-path, same-channel upgrades are not ownership handoffs: a matching path
+  remains installed without comparing binary generations or hashes. `postflight`
+  still requests the exclusive lock first. Only when it is refused as
+  `owner_running`, the channel is `homebrew_cask`, no staged source is supplied,
+  and a valid existing receipt already matches that exact executable and
+  channel, registration exits `0` without changing the receipt or its ID/time.
+  Otherwise normal refusal applies. Successful locked registration writes a
+  fresh ID/time.
+- **In-app Sparkle updates.** Sparkle replaces the bundle at the same path
+  without running `postflight`, preserving the existing installation receipt
+  (installation ID, timestamp, and channel) and helper/completion links. Because
+  Homebrew does not run during an in-app update, `brew info` and the Caskroom
+  recorded version may lag behind the actually installed bundle version. How a
+  subsequent `brew upgrade` behaves with `auto_updates true` is governed by
+  Homebrew and is not separately verified by AgentDeck.
 
 The Cask uninstaller quits the App, conditionally unregisters the exact Widget
 path and lets Homebrew remove the App and linked artifacts. Homebrew upgrades
@@ -857,7 +889,7 @@ exit `2` and the existing per-entry message, refused before any configuration,
 credential, or process side effect. AgentDeck creates no provider selection or
 run binding for Antigravity and stores no provider row for it; its usage is
 attributed to the built-in `official` provider (see Antigravity pricing). The
-menu-bar provider footer and switcher stay two-client.
+Provider switcher in the menu-bar header is for Codex and Claude only.
 
 Authentication is decided by which provider is selected, not by a separate
 setting. A custom provider always writes its selected credential into client
@@ -1386,16 +1418,21 @@ check.
 
 ## Usage Collection and Attribution
 
-Usage scanning reads existing JSONL files read-only:
+Usage scanning reads existing local log files read-only:
 
 ```text
 ~/.codex/sessions/**/*.{jsonl,jsonl.zst}
 ~/.codex/archived_sessions/**/*.{jsonl,jsonl.zst}
 ~/.claude/projects/**/*.jsonl
+~/.claude/projects/<project>/<session>/subagents/model-calls/*.jsonl.record
 ```
 
-Each of these roots may itself be a symbolic link. Every reader follows it and
-stores source paths in the root's own spelling. Linked directories below a root
+Claude's model-call record files are usage sources only. Session indexing
+and search do not read them.
+
+A source root such as `~/.claude/projects` may itself be a symbolic link.
+Readers of that root follow it and
+store source paths in the root's own spelling. Linked directories below a root
 are not followed. A root link that loops or leads nowhere is a directory that
 cannot be listed, and so is a root below such a link. A source that is itself
 such a link is unreadable, and so is a known source below a directory link of
@@ -1651,8 +1688,9 @@ indexed data, and the next scan reads it in full even when its metadata still
 matches the checkpoint. Damaged failure records are discarded and rebuilt.
 
 A Codex source counts as removed only when neither its `.jsonl` nor its
-`.jsonl.zst` file exists at the time of removal. A Claude source has only its
-`.jsonl` file. A path whose parent is not a directory does not exist, and a
+`.jsonl.zst` file exists at the time of removal. A Claude source has one
+physical file, either a project `.jsonl` or a model-call `.jsonl.record`.
+A path whose parent is not a directory does not exist, and a
 directory in place of the file is no source. A source is not removed while its
 name or the nearest existing directory above it is a link that loops or leads
 nowhere. A directory that cannot be listed is reported as an unreadable source,
@@ -1748,13 +1786,42 @@ Pricing applies the documented five-minute cache-write rate to tokens with
 unknown TTL, including the positive remainder after subtracting any reported
 five-minute and one-hour buckets from the total. This default adds no warning.
 
-Claude Code's own internal auxiliary model calls — for example automatic
-session-title generation, recorded in the project JSONL only as a bare
-`"type":"ai-title"` entry — carry no `usage` object at all. These calls are
-invisible to this scanner and never appear in `agentdeck usage` output; their
-cost is visible only in Claude Code's own in-process `/status` display. This
-is a completeness gap in the upstream transcript file, not an importer
-defect, and no local parsing change can recover it.
+**Claude compact usage.** A model-call record can supply usage for a Claude
+context compaction. The scanner pairs a recorded compact send with its
+answered compact return in the same file and session. The return needs a
+request ID, a valid timestamp and valid nonzero usage, and the send supplies
+the model. The return time is the usage event's timestamp. The scanner reads the
+top-level usage totals and any reported cache-write split once. It does not
+add the `iterations` breakdown to those totals.
+
+A Claude request counts once within its session, across ordinary assistant
+messages, compact records and archived copies. A later assistant message
+can take over a verified matching request with the same usage without
+increasing totals. A disagreement leaves the already counted values in place
+unless evidence from the original record proves a correction. If the
+available evidence cannot establish that a candidate is a distinct execution,
+the scanner keeps any previously counted usage and defers the candidate.
+Unresolved overlap makes coverage partial. Independently verified calls
+still count. The scanner does not allocate group or mixed totals among
+requests, models, dates or costs, or use research sample counts to backfill
+usage or infer charges. A bare event such as `"type":"ai-title"` without
+usage still cannot supply usage.
+
+Changed compact record files are read from the start so a newly completed
+return can be paired with an earlier send. Truncation, deleted lines and
+rewrites that omit a previously counted call preserve that call. Subsequent
+scans, rebuilds and restored copies reconcile it by request without counting
+it again.
+
+The Claude request index migration starts with empty request and source
+indexes and keeps existing usage. The first usage scan after upgrade
+considers all discoverable compact record files still on disk. It rereads
+ordinary Claude logs where their history is needed to establish request
+ownership. Unrelated unchanged compatible logs keep their checkpoints.
+During scanning and rebuild, ordinary logs needed for a compact record are
+processed before it. If a required source is unavailable, the scanner keeps
+the prior usage and defers claims that need that evidence. Older compactions
+without surviving per-call evidence cannot supply new usage.
 
 Scanning is incremental per source. A stable per-file cursor and append
 verification let normal scans reuse unchanged inputs. A mutation, forced
@@ -1955,8 +2022,10 @@ consent to append an AgentDeck-managed `[otel]` block; an existing exporter is
 never overwritten. Disable removes only an unchanged managed block and retains
 usage and journal data. Preview redacts the local token unless explicitly
 revealed. No prompts, responses, or tool output enter the telemetry journal.
-JSONL and OTel use exclusive session ownership so reconciliation cannot count
-the same session twice; unsupported producer capabilities remain capture-only.
+JSONL and OTel are reconciled per observation, as described under
+[per-observation telemetry replacement](#source-identity-formats-and-retention),
+so the same execution is never counted twice; unsupported producer capabilities
+remain capture-only.
 
 Attribution has three explicit qualities:
 
@@ -2141,10 +2210,11 @@ version commit together per source, so an interrupted or failed scan resumes
 with the remaining sources. Requests whose source is gone keep no facts. The
 session index parser version is unchanged.
 
-When an event-owning source disappears, the usage store retains events, tool
-metadata, work signals, run bindings, and session aggregates. Existing
-duplicate sources for the affected client and session are eligible to re-home
-matching stable keys, and copies discovered later use the same stable keys. A
+Once counted, usage is retained for every client when its source disappears.
+The usage store keeps the events, tool metadata, work signals, run bindings,
+and session aggregates. Existing duplicate sources for the affected client and
+session can take ownership of matching stable keys, and copies discovered later
+use the same stable keys. A
 `usage rebuild` that could not read a source leaves pending transfers to the
 next scan. A scan ends them, and a stored source of an affected session that it
 could not see, such as one below a directory it could not list, is read in full
@@ -2159,8 +2229,8 @@ the second path can count previously skipped malformed lines again. Routine
 scans do not consolidate these registrations.
 
 Each inventory classifies paths as added, appended, mutated, or removed. Normal
-scan and watch pass only classified paths to the content scanner; an unchanged
-historical file is not opened. Processing and checkpointing use the same stable
+scan and watch skip unchanged historical files unless a parser replay or a
+known dependency requires a read. Processing and checkpointing use the same stable
 inventory. If the same source identity grows while it is being scanned, the
 scanner revalidates the bounded snapshot bytes and cursor anchor, commits that
 stable prefix, and leaves the later suffix visible to the next poll. Truncate,
@@ -2169,9 +2239,14 @@ hard mutations rather than being accepted as append-only growth. Byte
 revalidation applies even when the final size and modification time match the
 inventory entry, while remaining bounded to the cursor anchor and the snapshot
 suffix instead of rereading the complete historical prefix.
-A content reset replaces the affected source's events, exact-run source
-metadata and session aggregation in one transaction. A missing source keeps
-its committed usage facts through routine scan and explicit rebuild.
+A content reset reads the affected source again and commits its events,
+exact-run source metadata and session aggregation in one transaction. Counted
+records it no longer contains are detached rather than deleted, as described
+under [no withdrawal](#source-identity-formats-and-retention). A missing source
+keeps its committed usage facts through routine scan and explicit rebuild.
+
+The Claude compact retention rules above also apply when a surviving source no
+longer contains a previously counted call.
 No round of `watch --domains usage` opens or creates the session database or
 its sidecars, including when a session proof might help. It uses only local
 protection. A clean rewrite missed during usage-only watch may be impossible
@@ -2192,6 +2267,8 @@ session aggregation; successful sources may still complete. Duplicate stable
 event keys use deterministic canonical-path ownership. Rebuild processes the
 same priority from highest to lowest, and a lower-priority source cannot update
 an event still owned by a higher-priority source whose transaction failed.
+Claude compact records follow the ordinary-log dependencies and request
+deduplication rules above.
 The command returns success with
 `partial: true` and a stable `usage_source_unstable` or
 `usage_source_rebuild_failed` warning, and does not advance the usage watch
@@ -2219,6 +2296,19 @@ these clients the two are equal; `ignored_non_usage` and `malformed` records
 never add to it. For Antigravity it counts each `PLANNER_RESPONSE` without a
 valid `created_at` or `step_index`, which is skipped and not counted as a call;
 Antigravity records never add to `unsupported_usage` or `ignored_non_usage`.
+
+Claude compact records use the existing JSON fields. `imported` counts a newly
+stored event key, including a new assistant key used in a takeover, so it can
+increase without a net increase in measured usage. `updated` counts changes
+to existing event keys. A checkpointed compact source adds one to `replaced`
+on a reset, parser-version change or explicit rebuild. Reading an unchanged
+prefix again to pair a new return on append does not itself add to `replaced`.
+`removed` stays zero through deduplication and source removal.
+Unsupported model-call records and newly reported unresolved overlaps add to
+`unsupported` and `unsupported_usage` together. Non-model-call records and
+returns with no usage or zero usage count toward `ignored_non_usage`, while
+unparseable complete records count toward `malformed`.
+
 `native_conflicts` counts Antigravity step evidence that
 cannot be reconciled: one for each source whose selected log disagrees with an
 admitted cross-root replica on a step's time, model, or token counts, whose
@@ -2404,6 +2494,162 @@ be priced. Related totals and buckets show `≈` when only part of their
 usage is priced. Cost is unavailable when no usage can be priced. Known
 zero-cost calls are included in coverage. The structured report exposes
 `pricing.cost` and `pricing.unpriced_models`.
+
+### Source Identity, Formats, and Retention
+
+**Source identity.** Core schema 42 (`SourceRowIdentitySchemaVersion`, the
+current version) records the identity of each usage source. It adds
+`client`, `source_kind`, `format_id` and `adapter_cursor` to
+`usage_source_files`, together with private tables for usage correction
+evidence and pending usage replays. The migration derives one known client
+for each row from the database evidence it already holds: the client encoded
+in the stored key (a typed `otel:` key or a logical key), an `agy:` value in
+the row's legacy identity field, and the clients of the events stored under
+that exact key. Any one of these is enough, and every piece that is present
+must agree; it then fills `client` and `source_kind`. Conflicting or
+insufficient rows stay empty, `format_id` and `adapter_cursor` stay empty, and
+an empty client is never evidence for any client. The migration reads no
+source file and no `HOME`.
+A later routine scan completes the identity of an unchanged source from its
+verified discovery root through the existing checkpoint path, without
+opening its content or changing its parser revision. `format_id` is written
+only when a read recognizes the format. Stored source keys keep their
+spelling, so existing paths, `agy:` and `otel:` identities and the published
+`source_path` values do not change.
+
+**Format registration.** Each client registers the formats it can read, and
+each format carries its own revision per domain. Recognition uses structure
+only: client version strings never decide admission, and the failure of one
+format does not veto another.
+
+| Format | Client | Kind | Usage revision | Session revision |
+| --- | --- | --- | --- | --- |
+| `codex-rollout/v1` | codex | transcript | 16, compatible since 16 | 7 |
+| `claude-project-jsonl/v1` | claude | transcript | 16, compatible since 9 | 6 |
+| `antigravity-transcript/v1` | antigravity | conversation | 16, compatible since 9; reader version 6 stays in the cursor key | 6 |
+| `codex-otel/v1` | codex | telemetry | — | 6 |
+
+A stored revision below the compatible floor or above the current revision
+replays that source; the facts-only upgrades of Claude versions 7 and 8 and
+Antigravity version 8 are registered steps of the same rule. Rows without a
+known client keep the revision rule that applied to every non-Codex source
+before the registry. Raising one format's
+revision in one domain replays only the sources that format selects in that
+domain, together with their declared dependencies. The registered values
+equal the versions that were effective before schema 42, so the upgrade
+itself replays no source.
+
+**Unrecognized sources.** A source whose read reaches a stable end with
+complete decodable records but no valid structure of any registered format
+is unrecognized. It publishes no facts in that domain, keeps its previous
+facts and cursor, marks coverage partial, and is reported as a source issue
+with reason `source_format_unrecognized` under the category of its discovery
+root (`codex_active`, `codex_archive`, `claude_project`, otherwise
+`transcript`). Usage and session domains judge and report independently.
+A compressed stream that cannot be read keeps its existing read-error
+reason. The judgment is remembered for the physical generation together
+with a digest of the registered formats, recognizer versions and domain
+revisions. The same generation is not read again, including by `usage
+rebuild`, which returns both the general `usage_source_rebuild_failed` warning
+and the source warning, for example
+`codex_active ".codex/sessions/x.jsonl": source_format_unrecognized`. The
+path appears only in CLI source issues; the desktop shows the aggregated
+reason. It behaves as
+a remembered unreadable source in `watch` and does not by itself cause
+`scan_pending`. A changed file or a changed registration judges the source
+again, and once recognized its records count once. A zero-byte or
+whitespace-only plain JSONL source completes coverage in both domains without
+an issue. A trailing non-blank partial line waits for more input instead of
+being judged. `doctor` groups the issue under the existing source check, and
+the desktop health detail shows it in the existing unreadable-source row with
+its own wording, without paths or format details.
+
+**No withdrawal.** Usage that has been counted stays counted for every
+client, even when its session, record or whole source is later deleted,
+moved, truncated or rewritten. A content reset reads the source again in one
+transaction and merges record by record instead of replacing the source's
+events:
+
+- A record that is present again under the same key, or a copy that takes
+  over the same key, adds nothing. A confirmed in-place revision under the
+  same key updates the value; an older copy, a lower-priority copy or an empty
+  field never overwrites a verified newer value.
+- A counted record that a complete rewrite or truncation no longer contains
+  is detached instead of deleted. Its event moves to the source key
+  `detached:<client>:<SHA-256 of the original stored key>` and keeps its event
+  key, time, tokens, model, project, pricing and attribution evidence. When the
+  record reappears, it resumes under its key and is not counted again. Tool
+  calls and work signals are still rebuilt from the source.
+- Records with a native identity prove the same execution by that identity.
+  Legacy Codex `token_count` records without an ID are never re-keyed from a
+  changed cumulative hash, a time or a matching turn.
+- When a changed range cannot be resolved, the counted value stays and the
+  new candidate waits. The independent new records and the read cursor still
+  commit, usage coverage stays partial, and the report warns
+  `source_coverage_partial`. `usage diagnose --format json` reports the
+  number of waiting candidates as `usage_evidence_conflict`, without keys,
+  paths or content; this is not a source issue reason. An unchanged scan does
+  not read the source again for it.
+
+The Codex native response ledger follows the same rules: a response that
+loses its representation keeps its measured usage and attribution unless an
+equivalent representation or an independent correction is proved.
+
+**Client-scoped attribution.** Ownership, takeover and session start times
+are scoped by client and session ID. Sources and sessions of different clients
+are never deduplicated against, taken over by or withdrawn by each other, even
+when their session IDs are equal. Only Codex transcript evidence, as listed
+below, can replace or suppress Codex telemetry.
+
+**Per-observation telemetry replacement.** JSONL and OTel are reconciled per
+OTel observation within the Codex execution thread. Schema 42 removes the
+trigger that withdrew every OTel contribution of a thread when a JSONL fact
+arrived; settlement compares individual observations instead.
+
+- JSONL evidence for a thread is a counted execution with positive usage
+  from one of the thread's Codex transcript sources, or a counted execution
+  without a source checkpoint row that still carries the thread: a measured
+  native execution whose stored representation names the thread, or a fact
+  detached from the thread. A missing checkpoint row covers both a deleted
+  file and a file whose first checkpoint has not been published yet.
+- When OTel was counted first, a JSONL execution is compared only with the
+  thread's counted observations it may overlap. An observation is proved not
+  to overlap when both carry native response IDs and they differ, or when the
+  observation has no ID, was received by the local receiver before the
+  execution's verified local start, and its record time, if present, is valid
+  and no later than its receipt. With no possible overlap the JSONL execution counts
+  independently and every counted observation keeps its contribution. When
+  exactly one observation may overlap, both carry the same native response
+  ID, and model, UTC accounting day and every token column are equal, the
+  JSONL execution replaces that observation; the replacement and its mapping
+  commit in the publication transaction (`jsonl_equivalent_execution`). In
+  any other case the counted OTel keeps its contribution and the JSONL
+  execution waits as a candidate, as described under no withdrawal.
+- When JSONL was counted first, a pending observation is compared with the
+  thread's JSONL evidence; it is proved not to overlap an execution only when
+  both carry native response IDs and they differ. A pending observation
+  without an ID that may overlap any of that evidence ends as
+  `jsonl_overlap_suppressed`. A pending observation whose response ID matches
+  exactly one execution with equal model, UTC accounting day and token
+  columns ends as `jsonl_equivalent_execution`. Both end without a
+  contribution, and neither terminal state is reopened by a later scan,
+  replay, restart or source removal. Any other possible overlap, including a
+  matching ID that is not unique or not equal and an execution without an
+  ID, keeps the observation waiting as an uncounted candidate. A pending
+  observation with no possible overlap follows ordinary settlement and is
+  counted once it settles, subject to the legacy guard below.
+- Counted positive legacy facts without a native response key, from a
+  canonically named rollout that has no source checkpoint row, reserve its
+  thread. The guard applies only to a pending observation that the
+  comparison above leaves without a possible overlap: one without an ID ends
+  as `jsonl_retained_legacy_suppressed`, and one with an ID stays pending
+  instead of settling. It guards only new admission and never changes counted
+  OTel usage.
+- The thread's OTel marker is removed only when its last OTel contribution has
+  been replaced; while other contributions remain counted, the marker stays.
+- Metadata alone, a page gap, zero usage, a file name or an unknown-client
+  row never suppresses or replaces OTel usage. Removing a source never
+  withdraws usage counted on either side.
 
 ## Price Catalog
 
@@ -2897,9 +3143,11 @@ Work default.
 
 Completed SSE usage from `codex-app-server/T3_Code` is admitted for
 rollout-less threads under the same OTel ownership rules. A canonical
-`rollout-….jsonl.zst` provides JSONL evidence, and restoring JSONL facts
-retracts any OTel usage contribution for that thread in the publication
-transaction. A canonically named rollout in the current accepted inventory
+`rollout-….jsonl.zst` provides JSONL evidence. Restoring JSONL facts replaces
+an OTel contribution only for an observation that the
+[per-observation rules](#source-identity-formats-and-retention) prove to be the
+same execution, in the publication transaction; the thread's OTel usage is
+never withdrawn as a whole. A canonically named rollout in the current accepted inventory
 blocks new OTel usage for its thread until its facts are published. This covers
 a running or cancelled round and a read failure, and keeps usage that is
 already counted. Retained usage without a checkpoint whose source no longer
@@ -2909,9 +3157,11 @@ that cannot be read and whose thread was never assessed does.
 These Codex rules apply across admitted producer versions, including 0.165.0.
 The old `codex-otel-background-v1` automatic evidence is retired on normal
 reconciliation. User overrides retain their binding and priority. Late JSONL
-removes the OTel marker and automatically refreshes the session's classification.
-Numerical eligibility remains independent of purpose and preserves JSONL/OTel
-exclusive ownership. Family and completed SSE shape determine admission, with
+that replaces the thread's last OTel contribution removes the OTel marker and
+automatically refreshes the session's classification; while other OTel
+contributions remain counted, the marker stays.
+Numerical eligibility remains independent of purpose and preserves the
+per-observation JSONL/OTel reconciliation. Family and completed SSE shape determine admission, with
 a nonempty producer version of at most 256 bytes and no `/` separator.
 
 `reason_code` remains a closed enum separate from `rule_version`.
@@ -3208,8 +3458,11 @@ must reuse those same files for Swift `Codable` decoding rather than copying
 fixture values.
 
 The host's private two-domain serving publication has a directional cache
-compatibility rule. Current core schema 41 can recover a stored publication
-from schema 40 or 41. Current 40 accepts only 40. A stored schema of 39 or
+compatibility rule. Current core schema 44 accepts only a stored schema 44
+publication. Schema 43 also requires a same-schema publication because it
+introduces coverage storage 2 in both databases. Core schema 42 accepts only a stored schema 42
+publication, because schema 42 changes usage ownership. Core schema 41 can
+recover a stored publication from schema 40 or 41. Current 40 accepts only 40. A stored schema of 39 or
 earlier cannot be reused by 41. Compatibility still requires the same state
 identity, database epochs and session schema, a matching local date and time
 zone, and the supported format, wire, projection and compiled-pricing
@@ -3229,16 +3482,29 @@ projection of today's committed state when available, and normal publishing
 can regenerate the cache. A future core schema is rejected. Valid v1 exports
 and App Group snapshots continue to decode under their own protocols.
 
-**There is no update discovery.** An opt-in check against the GitHub latest
-stable release API was specified here and then withdrawn from v0.5.0 before it
-was built. Nothing replaced it: the desktop application issues no network
-request of any kind, which is a boundary property rather than only a dropped
-feature — the whole desktop surface reads local state through the CLI and
-nothing else. The app offers no menu item or preference to check for a new release.
-Compatibility messages can advise upgrading AgentDeck. The app never downloads, installs, replaces,
-relaunches, or requests privilege.
-Reintroducing a check needs its own requirement, surface contract, and privacy
-analysis.
+**In-app desktop updates (Sparkle 2).** Official release builds of the desktop
+application use Sparkle 2's standard behavior to check for, download, verify,
+and install newer stable releases and relaunch the app. Update network requests
+require user consent from one of three sources: Sparkle's standard prompt on the
+second launch, the automatic-check toggle in Settings, or the user explicitly
+clicking "Check for Updates…". The first two consent to scheduled automatic
+checks; the third consents only to that single check (and downloading the
+referenced ZIP if the user chooses to install in Sparkle's standard window),
+does not change the automatic-check setting, does not authorize future automatic
+checks, and leaves an unanswered second-launch prompt to appear as usual.
+Without such consent, no update request is issued. Production builds request
+only `appcast.xml` from this repository's GitHub Releases and the final ZIP
+referenced for that tag (release notes are embedded, with no external
+release-notes request); system profiling is disabled, no AgentDeck state is
+sent, and automatic download-and-install is off by default. Debug builds, local
+builds, and ordinary automated tests include no updater. Sparkle's installer
+replaces the running `.app` bundle in place, relaunches the app after an
+interactive install, and may request macOS administrator authorization when
+replacing an installation the current user cannot write to. The CLI provides no
+`update` command, cross-core-schema upgrades do not perform automatic local
+backups, and a successful app replacement does not imply that migrated data can
+be downgraded. All other desktop data paths remain unchanged and read local
+state exclusively through the embedded CLI.
 
 ### Desktop Application
 
@@ -3266,7 +3532,8 @@ write action; it holds no state of its own that matters.
   the retry state. Closing the popover detaches only its presentation while the helper and
   worker continue; reopening observes current coordinator state without replaying
   every event. The app parses no text output, reads no
-  database directly, opens no port, and makes no network request. The Go helper
+  database directly, opens no port, and makes no network request outside the
+  Sparkle update requests defined under Desktop Snapshot Contract. The Go helper
   and the existing AgentDeck state stay authoritative; everything the app holds
   is a disposable projection of them.
 - **Historical import.** During an active scan with a displayable publication,
@@ -3292,9 +3559,8 @@ write action; it holds no state of its own that matters.
   Today retains its date, and the status is announced as preparation. This
   state requires the serving coverage header and no explicit usage-read
   failure. It ends when the scan stops or usable data is published.
-  Quota follows its own availability rules. The count
-  stays on one line within the status, including at 280 points. The English
-  status ends with “You can keep using AgentDeck.”
+  Quota follows its own availability rules. The file count stays together if
+  the status wraps. The English status ends with “You can keep using AgentDeck.”
   The status disappears when those historical windows are available or the
   scan completes or fails. Existing refresh failure and retry controls still
   apply. A refresh over an available set of historical windows uses the
@@ -3350,8 +3616,8 @@ write action; it holds no state of its own that matters.
   identity rules across the menu bar and Widget. See [Subscription Quota](#subscription-quota)
   and [macOS Widgets](#macos-widgets) for the size-specific Widget layouts.
   An unknown percentage keeps an empty track and `—`, and the raw
-  `remaining_amount` is never shown. Client filters list All,
-  Codex, Claude, Antigravity with full names at 280 and 420 points.
+  `remaining_amount` is never shown. The menu-bar client filter shows the full
+  names All, Codex, Claude, and Antigravity.
 - **Quota refresh triggers.** The helper's `desktop quota-refresh` has four
   priorities, lowest first: `--local-only`; no flag (periodic); hidden
   `--legacy-manual`; `--manual`, and the explicit flags are mutually exclusive.
@@ -3374,16 +3640,17 @@ write action; it holds no state of its own that matters.
   and any queued source-change full refresh follows the shared periodic quota
   gate.
 - **Menu-bar surface.** Quota, usage, breakdown, attribution, and sessions share
-  one header, a notice strip, and a footer with the published Codex and Claude
-  Provider summary and Health. The header's Provider button opens a search-first
-  page in the same popover. The page pins the selected client's current Provider and
+  one header, a notice strip, and a footer with only the Health control at the
+  right. The header's Provider button opens a search-first page in the same
+  popover. The page pins the selected client's current Provider and
   connection method, searches Provider and credential names, and separates
   available groups from unavailable options and their reasons. Returning
   restores the prior panel, client, period, Health state, and scroll position.
-  Widths are 280 and 420 points. Client and period filters govern the applicable
-  panels. Successful-data age, full-refresh attempt, and Widget publication state
-  remain independent: prior data stays visible while running or failed, and a
-  Widget publication failure never marks current menu-bar data stale or badged.
+  The popover is fixed at 420 points wide. Client and period filters govern
+  the applicable panels. Successful-data age, full-refresh attempt, and Widget
+  publication state remain independent: prior data stays visible while running
+  or failed, and a Widget publication failure never marks current menu-bar data
+  stale or badged.
   The header carries the age of the snapshot alone; past six hours it says it is
   the last one. A refresh over data already shown is a thin line under the title
   bar, drawn only once the helper has reported progress.
@@ -3446,8 +3713,8 @@ write action; it holds no state of its own that matters.
   one error notice opening Health, after offline/failing notices. It suppresses
   only `provider_unavailable` / `usage_unavailable`;
   independent warnings, including `sessions_unavailable`, remain. The
-  health-count notice remains when another check did not pass. Unavailable panel bodies,
-  Provider summary and read-only switching page name the cause. Selection,
+  health-count notice remains when another check did not pass. The bodies of
+  unavailable panels and the read-only Provider page name the cause. Selection,
   confirmation, and retry cannot write while the signal is present. Health discloses localized
   upgrade prose and, when both numbers are present, the version pair, without a
   copy button;
@@ -3481,12 +3748,16 @@ write action; it holds no state of its own that matters.
   provider-switch, and Settings-commit requests remain available either way and
   are never delayed by these limits. Quota refresh keeps its own single-flight
   lane and schedule and never requests a data update.
-- **Settings.** General Settings has exactly four preferences: automatic local-data updates (stored
+- **Settings.** General Settings provides four core preferences: automatic local-data updates (stored
   under the former periodic-refresh preference: a stored value, including an
   explicit off, is kept; an absent value is on, matching the file watching
   earlier builds always ran), the menu-bar value
   (cost, tokens, or icon), the menu-bar scope (all clients, or follow the
-  panel filter), and start at login. The login-item control renders what
+  panel filter), and start at login; official release builds with the Sparkle
+  updater also show an App Updates group in General Settings (automatic update
+  checks, automatic download-and-install defaulting off, and manual "Check for
+  Updates…", bound directly to Sparkle) and a matching menu-bar right-click
+  entry. The login-item control renders what
   `SMAppService` reports, never what the toggle intended, so a refusal is
   visible rather than silently assumed. Quota Settings separately exposes
   reading, the base background probe interval, StatusLine consent, alerts, the
@@ -4218,15 +4489,20 @@ at the literal path under the selected state directory. A name containing
 An absent session database is left absent.
 
 A build limited to core schema 40 cannot open a schema 41 core database
-or restore an archive containing one. `backup inspect` can still succeed.
+or restore an archive containing one. A build limited to schema 41 likewise
+cannot open or restore schema 42. `backup inspect` can still succeed.
 Check `data.database_schemas` before restoring.
-The separate session database retains its own schema version 1,
-which cannot protect a schema 41 state root from an older session writer.
+A build limited to schema 43 cannot open or restore schema 44. The separate
+session database retains its own schema version. Migration 43 requires
+coverage storage 2 in both databases for a serving publication. An older
+session schema number alone cannot protect a newer core state root from an
+older session writer.
 Before any new-version App, CLI, or background process first opens the state
 database, run `agentdeck backup create ./pre-upgrade.adb` with the current
 older CLI. Check the archive with
 `agentdeck --format json backup inspect ./pre-upgrade.adb`. For a 40-to-41
-upgrade, confirm that `data.database_schemas["agentdeck.sqlite3"]` is 40.
+upgrade, confirm that `data.database_schemas["agentdeck.sqlite3"]` is 40;
+for a 41-to-42 upgrade, confirm that it is 41.
 Follow the [manual's backup steps](cli-manual.md#升级前备份与退回) with the
 older CLI that normally opens the data and the same `--state-dir` if you
 specify one. If the state path contains `%`, omit `--include-sessions` when
@@ -4239,7 +4515,7 @@ run `agentdeck session rebuild` to index the original logs. Old session
 checkpoints and content no longer available in the logs cannot be recovered.
 
 Use compatible writers for the same state root. Prefer a build that still
-supports core schema 41. If an older build is required, restore the selected
+supports the current core schema. If an older build is required, restore the selected
 pre-upgrade backup into a separate empty state directory with the matching
 older build. Compare what it restored with the current state before switching.
 Check additions, changes, and deletions made while the backup was running and
@@ -4346,7 +4622,7 @@ a newer core through a read-only probe before opening that database for writes
 or creating its sidecars, while a released schema 39 binary opening schema 40 may first set WAL mode
 before returning `schema_ahead`.
 
-Core schema 41 (`AntigravityProofSchemaVersion`, the current version) adds a
+Core schema 41 (`AntigravityProofSchemaVersion`) adds a
 nullable `antigravity_proof` BLOB to `usage_source_files` in the same
 state-locked transaction as the version update. Existing rows stay NULL and
 retain their local prefix protection. The migration does not backfill proof,
@@ -4354,9 +4630,22 @@ scan old logs, rewrite indexed facts, or rotate the core epoch. The session
 index adds the same nullable column to `session_sources` through its own
 column migration and remains session schema 1. On read-only legacy access,
 absent proof columns are projected as NULL. Core 41 requires the valid column;
-a proof column in a core schema below 41 is not accepted. Go and Swift support
-core 41 with the directional [serving compatibility](#desktop-snapshot-contract)
-described above.
+a proof column in a core schema below 41 is not accepted.
+
+Core schema 42 (`SourceRowIdentitySchemaVersion`, the current version) adds the
+source identity columns, usage correction evidence and pending usage replays
+described under [Source Identity, Formats, and
+Retention](#source-identity-formats-and-retention), and removes the
+whole-thread telemetry retraction trigger, whose role per-observation
+settlement takes over, in one state-locked transaction with the version
+update. It reads no source file or `HOME` and replays no source.
+Go and Swift support core 42 with the directional
+[serving compatibility](#desktop-snapshot-contract) described above. A
+portable backup keeps counted facts, confirmed mappings, detached history and
+waiting candidates. Creating and restoring an archive verify their references
+and client consistency and clear each waiting candidate's local read proof.
+Restore neither reads sources nor schedules a re-read, so a restored candidate
+stays waiting until the restoring machine obtains valid local evidence.
 
 Keep the state root, its parent directories and its database files stable
 from the first path lookup until all physical connections, including idle
@@ -5006,9 +5295,14 @@ commands such as `provider recover`, `usage rebuild`, `session rebuild`, or
 - Keep indexed visible conversation text isolated in `sessions.sqlite3`.
 - Redact credentials from rollback backups and diagnostics.
 - Do not expose network ports or change host networking.
-- Permit network access only for an explicit price update or an opt-in desktop
-  stable-release update check. Both are user-initiated or explicitly enabled,
-  send no local state, and are off by default in the desktop app.
+- Permit network access only for an explicit price update or the Sparkle 2
+  desktop updates defined for official release builds (requiring user consent
+  via Sparkle's second-launch prompt, the automatic-check toggle in Settings, or
+  an explicit manual "Check for Updates…" action; requesting only the
+  repository's release `appcast.xml` and referenced final ZIP, with system
+  profiling disabled, no AgentDeck state sent, and automatic
+  download-and-install off by default; or, in isolated acceptance-only builds,
+  the acceptance script's loopback feed and test archive).
 - Use synthetic logs, temporary homes, and fake credentials in tests.
 
 ## Performance and Platform Constraints
@@ -5223,6 +5517,9 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 56 | 2026-12-25 | Counts independently verified Claude compact calls once per session and request, preserves previously counted usage through source removal and compact record rewrites, and defines the first-scan history replay and existing JSON counts. The Claude request index migration preserves prior usage and requires a binary that supports the upgraded database. |
+| 55 | 2026-12-24 | Reconciles versioned-client-adapters (core schema 42): usage sources record client, kind and recognized format; formats carry their own revisions per domain; structurally unrecognized sources report `source_format_unrecognized` without losing counted facts; counted usage is never withdrawn and rewritten-away records are detached; attribution is scoped by client; per-observation JSONL/OTel replacement supersedes whole-thread retraction: per-observation settlement distinguishes independent admission, equivalent replacement, terminal suppression, and unresolved overlap, and a thread keeps its OTel marker while other OTel contributions remain; `usage rebuild` reports unrecognized sources with both the rebuild failure and the source warning; the schema 42 upgrade backfills source client from database evidence without rereading sources. |
+| 54 | 2026-12-20 | Adopts Sparkle 2 standard behavior for in-app stable updates in official release builds of the desktop app: replaces the no-update-discovery rule with consent-gated appcast/ZIP update requests, no system profiling or AgentDeck state transmission, default-off automatic download-and-install, no updater in Debug/local/test builds, no CLI `update` command, no automatic cross-schema backup or data-downgrade guarantee, tag-derived `CFBundleVersion`, per-stable-release `appcast.xml` with EdDSA ZIP signing and highest-stable-only `latest`, Cask `auto_updates true`, and distinct Homebrew `postflight` versus in-app Sparkle replacement/receipt semantics. |
 | 53 | 2026-12-17 | Records the observed WidgetKit behavior and the limits of the in-place upgrade check. |
 | 52 | 2026-12-16 | Clarifies Codex replay, interval deduplication and downgrade limits, repeated home paths, atomic lock publication, Claude quota progress, literal session backup paths and Linux build scope. |
 | 51 | 2026-12-15 | Documents model identity evidence and how it appears in invocation details, usage reports, the menu bar and Trust Widgets. Defines catalog-age confirmation, update attempts, health and publication behavior. |

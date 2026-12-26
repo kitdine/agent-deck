@@ -18,9 +18,10 @@ import "github.com/kitdine/agent-deck/internal/store"
 // Migration 41 only adds checkpoint proof, absent from the projection.
 // Migration 42 changes usage ownership and needs a same-version publication.
 // Migration 43 moves both databases to coverage storage 2, so nothing older
-// can be retained. Migration 44 is a reserved step that changes nothing and
-// never publishes. Migration 45 adds OpenCode history state that an older
-// complete publication cannot describe, so it retains no predecessor either.
+// can be retained.
+// Migration 44 adds the Claude request index, which decides what is counted.
+// It requires a same-version publication.
+// Migration 45 adds OpenCode history state and also requires a same-version publication.
 func compatibleServingCoreSchema(stored, current int) bool {
 	if stored <= 0 || current > store.CurrentSchemaVersion {
 		return false
@@ -50,7 +51,7 @@ func compatibleServingCoreSchema(stored, current int) bool {
 }
 
 // retainedCoreSchema decides which stored core schema may still be served.
-// Tests replace it: schemas 43 and 45 retain no predecessor, and the rules for
+// Tests replace it: schemas 43 through 45 retain no predecessor, and the rules for
 // a retained one must keep working for the next additive migration.
 var retainedCoreSchema = compatibleServingCoreSchema
 

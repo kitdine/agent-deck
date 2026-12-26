@@ -15,11 +15,13 @@ import (
 type LogicalMark struct {
 	Key    sourceid.Key
 	Domain Domain
-	// Lineage is the persistent database identity; Generation is the
-	// consistent snapshot generation of this capture.
+	// Lineage normally identifies a persistent database. For OpenCode it is
+	// the stable accounting ID L of the slot, even after replacement or
+	// restore. Generation identifies this capture's consistent snapshot.
 	Lineage, Generation, Revision string
 	// CapturedToken is the item's upper bound in this snapshot. Tokens are
-	// compared only for equality.
+	// compared only for equality. For OpenCode a token proves work eligibility
+	// in this round and contains no content digest.
 	CapturedToken string
 }
 
@@ -48,6 +50,9 @@ type ContainerCapture struct {
 	Lineage                      string
 	RegistrationVersion          uint64
 	// ObjectProof and AdapterProof are bounded and hold no path or content.
+	// OpenCode checks the file object within a capture and for cursor or
+	// receipt reuse. A different readable, supported object in a later
+	// capture does not invalidate L or previously counted facts.
 	ObjectProof, AdapterProof []byte
 }
 
@@ -79,7 +84,10 @@ type Cursor struct {
 	State []byte
 }
 
-// Prepared is what a snapshot read derived up to the captured bound.
+// Prepared is a whole-member read up to the captured bound. OpenCode
+// history pages (facts and position), token-bound history confirmations
+// and single-view current publications are separate results. None proves
+// completion of either other operation or substitutes for Prepared.
 type Prepared struct {
 	Mark          LogicalMark
 	Records       []Record
@@ -88,7 +96,9 @@ type Prepared struct {
 }
 
 // LogicalSnapshot is one read-only consistent view of a database container.
-// Every method honors context cancellation.
+// Every method honors context cancellation. OpenCode publishes usage only:
+// no session manifest, member, cursor or placeholder. For OpenCode only a complete
+// current inventory with container revalidation can establish absence.
 type LogicalSnapshot interface {
 	Enumerate(context.Context, Domain, func(LogicalMark) error) (DomainManifest, error)
 	Read(context.Context, LogicalMark, Cursor) (Prepared, error)

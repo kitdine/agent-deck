@@ -344,3 +344,7 @@ func TestPublicationLockHonorsTimeoutAndRestoresConnection(t *testing.T) {
 		})
 	}
 }
+
+// The A6 report of what 500 changed sources cost through the production scan.
+// Skipped unless I3_MEASURE=1; see i3_measure_test.go.
+func TestI3MeasurePublication(t *testing.T) { i3pMeasure(t) }

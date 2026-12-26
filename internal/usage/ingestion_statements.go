@@ -10,7 +10,7 @@ type ingestionExecutor interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-const lookupUsageEventSQL = `SELECT e.source_path,CASE WHEN f.path IS NULL OR f.changed_at<0 THEN 0 ELSE 1 END,e.event_at,e.model,COALESCE(e.turn_index,0),e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_read_tokens,e.cache_creation_tokens,e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens,p.facts_json FROM usage_events e LEFT JOIN usage_source_files f ON f.path=e.source_path LEFT JOIN usage_request_facts p ON p.event_key=e.event_key WHERE e.event_key=?`
+const lookupUsageEventSQL = `SELECT e.source_path,CASE WHEN f.path IS NULL OR f.changed_at<0 THEN 0 ELSE 1 END,e.event_at,e.model,COALESCE(e.turn_index,0),e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_read_tokens,e.cache_creation_tokens,e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens,p.facts_json,e.source_offset FROM usage_events e LEFT JOIN usage_source_files f ON f.path=e.source_path LEFT JOIN usage_request_facts p ON p.event_key=e.event_key WHERE e.event_key=?`
 const lookupUnresolvedReplaySQL = `SELECT EXISTS(SELECT 1 FROM usage_correction_evidence
   WHERE client=? AND kind='pending' AND source_path=? AND candidate_key=?
   AND EXISTS(SELECT 1 FROM json_each(old_keys) WHERE value=?))`
@@ -76,7 +76,7 @@ type ingestionStatements struct{ statements map[string]*sql.Stmt }
 
 func prepareIngestion(ctx context.Context, tx *sql.Tx) (*ingestionStatements, error) {
 	p := &ingestionStatements{statements: make(map[string]*sql.Stmt)}
-	for _, q := range []string{lookupUsageEventSQL, lookupUnresolvedReplaySQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL, nameAntigravityToolReplaySQL, nameAntigravityRequestToolsSQL, lookupAntigravityToolRequestModelSQL} {
+	for _, q := range []string{lookupUsageEventSQL, lookupUnresolvedReplaySQL, lookupClaudeRequestSQL, registerClaudeRequestSQL, aliasClaudeRequestSQL, appendClaudeCallCorrectionSQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL, nameAntigravityToolReplaySQL, nameAntigravityRequestToolsSQL, lookupAntigravityToolRequestModelSQL} {
 		s, e := tx.PrepareContext(ctx, q)
 		if e != nil {
 			p.Close()

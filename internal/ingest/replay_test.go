@@ -14,7 +14,7 @@ func claudeRow(path, session string, revision int) SourceRow {
 }
 
 func TestReplayForReasonsTakePrecedenceOverUnchangedSkip(t *testing.T) {
-	current := claudeRow("/h/.claude/projects/a.jsonl", "A", 16)
+	current := claudeRow("/h/.claude/projects/a.jsonl", "A", 17)
 	unchanged := ReplayInputs{Content: ContentUnchanged}
 	if plan := ReplayFor(current, DomainUsage, unchanged); !plan.SkipBody || plan.Class != ReplayNone || len(plan.Reasons) != 0 || plan.MigrateRevision {
 		t.Fatalf("unchanged current source plan = %+v, want a body skip", plan)
@@ -31,7 +31,7 @@ func TestReplayForReasonsTakePrecedenceOverUnchangedSkip(t *testing.T) {
 		"pending":        {current, ReplayInputs{Content: ContentUnchanged, Pending: &PendingReplay{Reasons: []ReplayReason{ReasonEvidence}, Epoch: 4}}, ReplayFull, []ReplayReason{ReasonRecovery}, 4},
 		"failure":        {current, ReplayInputs{Content: ContentUnchanged, FailureReread: true}, ReplayFull, []ReplayReason{ReasonRecovery}, 0},
 		"revision":       {claudeRow("/a", "A", 3), unchanged, ReplayFull, []ReplayReason{ReasonRevision}, 0},
-		"ahead":          {claudeRow("/a", "A", 17), unchanged, ReplayFull, []ReplayReason{ReasonRevision}, 0},
+		"ahead":          {claudeRow("/a", "A", 18), unchanged, ReplayFull, []ReplayReason{ReasonRevision}, 0},
 		"facts only":     {claudeRow("/a", "A", 8), unchanged, ReplayFactsOnly, []ReplayReason{ReasonRevision}, 0},
 		"mutation":       {current, ReplayInputs{Content: ContentMutated}, ReplayFull, []ReplayReason{ReasonMutation}, 0},
 		"late evidence":  {current, ReplayInputs{Content: ContentUnchanged, Evidence: true}, ReplayFull, []ReplayReason{ReasonEvidence}, 0},
@@ -72,8 +72,8 @@ func TestReplayForFullOnChangeTreatsAppendAsMutation(t *testing.T) {
 func TestReplayStepSelectMigratesOnlyUnselectedSourcesWithoutDependencies(t *testing.T) {
 	selected := "/h/.claude/projects/selected.jsonl"
 	var calls []string
-	registry := raised(t, FormatClaudeProjectJSONL, DomainUsage, Revision{Current: 17, CompatibleSince: 17, Steps: []ReplayStep{{
-		FromMin: 9, FromMax: 16, Class: ReplayFull,
+	registry := raised(t, FormatClaudeProjectJSONL, DomainUsage, Revision{Current: 18, CompatibleSince: 18, Steps: []ReplayStep{{
+		FromMin: 9, FromMax: 17, Class: ReplayFull,
 		Select: func(row SourceRow, deps DependencySet) bool {
 			calls = append(calls, row.Key.Stored)
 			return row.Key.Stored == selected
@@ -105,7 +105,7 @@ func TestReplayStepSelectMigratesOnlyUnselectedSourcesWithoutDependencies(t *tes
 	}
 	calls = nil
 	// Sources already at the current revision, and other formats, never reach Select.
-	registry.ReplayFor(claudeRow("/c", "S", 17), DomainUsage, ReplayInputs{Content: ContentUnchanged})
+	registry.ReplayFor(claudeRow("/c", "S", 18), DomainUsage, ReplayInputs{Content: ContentUnchanged})
 	registry.ReplayFor(SourceRow{Key: sourceid.PathKey(sourceid.Codex, sourceid.Transcript, "/x"), Revision: 16}, DomainUsage, ReplayInputs{Content: ContentUnchanged})
 	registry.ReplayFor(claudeRow("/c", "S", 6), DomainSession, ReplayInputs{Content: ContentUnchanged})
 	if len(calls) != 0 {
@@ -322,5 +322,23 @@ func TestDomainManifestDigest(t *testing.T) {
 	shifted := []LogicalMark{{Key: sourceid.Key{Stored: "ab"}, CapturedToken: "c"}}
 	if NewDomainManifest(DomainUsage, shifted).MembersDigest == NewDomainManifest(DomainUsage, []LogicalMark{{Key: sourceid.Key{Stored: "a"}, CapturedToken: "bc"}}).MembersDigest {
 		t.Fatal("manifest digest merges field boundaries")
+	}
+}
+
+func TestClaudeCompatibleReplayNeedsAnExplicitDependencyRequest(t *testing.T) {
+	row := claudeRow("/archive.jsonl", "actual-session", 16)
+	inputs := ReplayInputs{Content: ContentUnchanged, Dependencies: DependencySet{
+		Client: sourceid.Claude, Domain: DomainUsage, Members: []sourceid.Key{row.Key}, Complete: true,
+	}}
+	if plan := ReplayFor(row, DomainUsage, inputs); !plan.SkipBody || plan.Class != ReplayNone {
+		t.Fatalf("an ordinary closure replayed a compatible source: %+v", plan)
+	}
+	inputs.SelectCompatible = true
+	if plan := ReplayFor(row, DomainUsage, inputs); plan.SkipBody || plan.Class != ReplayFull {
+		t.Fatalf("an explicit dependency left the legacy source unindexed: %+v", plan)
+	}
+	inputs.Dependencies.Members = nil
+	if plan := ReplayFor(row, DomainUsage, inputs); !plan.SkipBody || plan.Class != ReplayNone {
+		t.Fatalf("an unrelated source was selected: %+v", plan)
 	}
 }

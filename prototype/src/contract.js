@@ -455,13 +455,6 @@ export function runContract() {
           }),
         );
 
-        if (variant === "quotaEdgeCases" && params.get("width") === "280") {
-          check(
-            "同跨度的长名称截断时带序号",
-            [...document.querySelectorAll('.quota-client[data-client="claude"] .quota-window-span')].filter((node) => / #[0-9]+$/.test(node.textContent)).length >= 2,
-          );
-        }
-
         check(
           "额度百分比整数不带小数",
           cards.every((card) => {

@@ -760,3 +760,39 @@ func (p companionPlan) complete() bool {
 	}
 	return true
 }
+
+// Move only historical prerequisites across priority boundaries. Inside
+// each batch, the usage writer commits ordinary sources before sidecars;
+// the shared reader can keep its original source order.
+func orderClaudePrerequisites(plan *usage.SourcePlan, batches [][]ingest.Source) [][]ingest.Source {
+	ordered := make([][]ingest.Source, 0, len(batches))
+	moved := make(map[string]bool)
+	for i, batch := range batches {
+		paths := make([]string, 0, len(batch))
+		for _, source := range batch {
+			paths = append(paths, source.Path)
+		}
+		needed := plan.ClaudePrerequisites(paths)
+		var prior []ingest.Source
+		if len(needed) > 0 {
+			for _, later := range batches[i+1:] {
+				for _, source := range later {
+					if needed[source.Path] && !moved[source.Path] {
+						prior = append(prior, source)
+						moved[source.Path] = true
+					}
+				}
+			}
+		}
+		for part := range slices.Chunk(prior, 64) {
+			ordered = append(ordered, part)
+		}
+		if len(moved) > 0 {
+			batch = slices.DeleteFunc(slices.Clone(batch), func(s ingest.Source) bool { return moved[s.Path] })
+		}
+		if len(batch) > 0 {
+			ordered = append(ordered, batch)
+		}
+	}
+	return ordered
+}

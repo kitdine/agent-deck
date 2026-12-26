@@ -121,8 +121,7 @@ func TestServingIncrementalIngestSchemaRequiresSameVersionPublication(t *testing
 		!read.Payload.Data.Usage.Available || !read.Payload.Data.Sessions.Available {
 		t.Fatalf("schema 45 publication did not serve both domains: %+v, %v", read.Header, err)
 	}
-	// Schema 45 adds history state that no older publication describes, and 44
-	// is a reserved step that never publishes.
+	// Schema 45 adds history state that no older publication describes.
 	for _, stored := range []struct{ core, session int }{{46, 2}, {44, 2}, {43, 2}, {42, 2}, {41, 2}, {40, 1}, {45, 1}, {45, 3}, {43, 1}, {42, 1}} {
 		full.Header.Generation.CoreSchema, full.Header.Generation.SessionSchema = stored.core, stored.session
 		data, err := encodeServingSnapshot(full)

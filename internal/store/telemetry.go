@@ -168,6 +168,7 @@ func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []Telemetr
 			return result, ErrTelemetryCursorMoved
 		}
 	}
+	var evidence rolloutSources // this transaction writes observations only
 	for _, observation := range batch {
 		if (observation.Metered || observation.State == "pending" || observation.State == "otel_owned") && (observation.InputTokens == nil || observation.OutputTokens == nil) {
 			observation.Metered, observation.SupportEntry = false, ""
@@ -219,7 +220,7 @@ func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []Telemetr
 		result.Inserted++
 		switch observation.State {
 		case "pending":
-			if err := suppressCoveredTelemetry(ctx, tx, observation.Key); err != nil {
+			if err := suppressCoveredTelemetry(ctx, tx, &evidence, observation.Key); err != nil {
 				return result, err
 			}
 			result.Pending++
@@ -276,10 +277,16 @@ func (s *Store) TelemetryNeedsInventory(ctx context.Context) (bool, error) {
 	return needed, err
 }
 
-func telemetryConflicts(ctx context.Context, tx *sql.Tx, observation TelemetryObservation) (bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens, total_tokens
+// telemetryConflictsSQL names the compared states instead of excluding
+// invalid, unmetered and jsonl_owned. Together they are every state the table
+// admits, and only equality on state can use an index: the thread comparison
+// ignores case, and unmetered rows are almost the whole table.
+const telemetryConflictsSQL = `SELECT input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens, total_tokens
  FROM telemetry_observations WHERE lower(thread_id) = lower(?) AND record_at = ? AND response_id=? AND request_id=? AND attempt_id=?
-   AND metered = 1 AND state NOT IN ('invalid','unmetered','jsonl_owned')`,
+   AND metered = 1 AND state IN ('capture_only','pending','otel_owned','conflict')`
+
+func telemetryConflicts(ctx context.Context, tx *sql.Tx, observation TelemetryObservation) (bool, error) {
+	rows, err := tx.QueryContext(ctx, telemetryConflictsSQL,
 		observation.ThreadID, observation.RecordAt, observation.ResponseID, observation.RequestID, observation.AttemptID)
 	if err != nil {
 		return false, err
@@ -453,6 +460,7 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 		return result, err
 	}
 	cutoff := formatTelemetryTime(now.Add(-settleAfter))
+	var evidence rolloutSources // settlement writes OTel contributions only
 	for _, thread := range threads {
 		if !ready {
 			continue
@@ -463,7 +471,7 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 		}
 		var facts []RolloutExecution
 		if len(pending) > 0 {
-			facts, err = rolloutExecutions(ctx, tx, thread)
+			facts, err = rolloutExecutions(ctx, tx, &evidence, thread)
 			if err != nil {
 				return result, err
 			}

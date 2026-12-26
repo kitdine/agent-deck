@@ -249,6 +249,28 @@ func discoveryRoots(home string) []discoveryRoot {
 	}
 }
 
+// fileFormat reports whether the root lists a file of this name, and the
+// format of its source. Claude keeps a session's model call records at
+// <project>/<session>/subagents/model-calls/<name>.jsonl.record; a record
+// anywhere else is not a source.
+func (r discoveryRoot) fileFormat(path string) (format string, ok bool) {
+	if strings.HasSuffix(path, ".jsonl") || r.client == "codex" && strings.HasSuffix(path, ".jsonl.zst") {
+		return "", true
+	}
+	if r.client != "claude" || !strings.HasSuffix(path, ".jsonl.record") {
+		return "", false
+	}
+	relative, err := filepath.Rel(r.path, path)
+	if err != nil {
+		return "", false
+	}
+	parts := strings.Split(relative, string(filepath.Separator))
+	if len(parts) != 5 || parts[2] != "subagents" || parts[3] != "model-calls" {
+		return "", false
+	}
+	return FormatClaudeModelCalls, true
+}
+
 func sourceRoot(home, path string) discoveryRoot {
 	for _, root := range discoveryRoots(home) {
 		if strings.HasPrefix(filepath.Clean(path), root.path+string(filepath.Separator)) {
@@ -325,7 +347,8 @@ func PlanHidden(home string, sources []Source, known []string) ([]Source, []stri
 			continue
 		}
 		if link := linkGeneration(root.client, path); link != "" {
-			sources = append(sources, Source{Client: root.client, Path: path, Priority: root.priority, Identity: "unreadable", ReadError: errLeadsNowhere, Link: link})
+			format, _ := root.fileFormat(filepath.Clean(path))
+			sources = append(sources, Source{Client: root.client, Path: path, Priority: root.priority, Identity: "unreadable", ReadError: errLeadsNowhere, Link: link, Format: format})
 			observed[path] = true
 		}
 	}
@@ -374,8 +397,8 @@ func DiscoverWithMetrics(ctx context.Context, home string, metrics *Metrics) ([]
 						results <- Source{Client: root.client, Path: unlistedPath(root.client, path), Priority: root.priority, Identity: "unreadable", ReadError: walkErr}
 						return nil
 					}
-					if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".jsonl") &&
-						(root.client != "codex" || !strings.HasSuffix(entry.Name(), ".jsonl.zst"))) {
+					format, listed := root.fileFormat(path)
+					if entry.IsDir() || !listed {
 						return nil
 					}
 					path, info, err := statSource(sourceNames(root.client, path), os.Stat)
@@ -395,6 +418,7 @@ func DiscoverWithMetrics(ctx context.Context, home string, metrics *Metrics) ([]
 						}
 						source.ReadError = err
 					}
+					source.Format = format
 					results <- source
 					return nil
 				})
@@ -572,7 +596,7 @@ func NewCoordinator(sources []Source, options Options) *Coordinator {
 	if antigravityMetrics == nil {
 		antigravityMetrics = options.Metrics
 	}
-	return &Coordinator{
+	c := &Coordinator{
 		metrics: options.Metrics, antigravityMetrics: antigravityMetrics,
 		sources: ordered, entries: entries,
 		active: map[string]bool{ConsumerUsage: true, ConsumerSession: true},
@@ -580,6 +604,16 @@ func NewCoordinator(sources []Source, options Options) *Coordinator {
 		budget: budget, workers: workers, open: open, wake: make(chan struct{}, 1), done: make(chan struct{}),
 		planning: options.RequirePlans, sealed: map[string]bool{}, planReady: make(chan struct{}), released: make(chan struct{}),
 	}
+	// A domain plans only the sources it is served, so the others must not
+	// hold its seal or their own reads.
+	for _, source := range ordered {
+		for _, domain := range []Domain{DomainUsage, DomainSession} {
+			if !source.Serves(domain) {
+				c.Skip(source.Path, string(domain))
+			}
+		}
+	}
+	return c
 }
 
 func (c *Coordinator) Start(parent context.Context) {

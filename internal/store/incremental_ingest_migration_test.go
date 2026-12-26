@@ -535,10 +535,10 @@ func TestNewerSessionStorageIsRefusedWithItsVersion(t *testing.T) {
 	}
 }
 
-// A core that states schema 43 must have all of it.
+// A core that states schema 43 or a later one must have all of schema 43.
 func TestIncrementalIngestSchemaRequiresItsTables(t *testing.T) {
 	for name, statement := range map[string]string{
-		"old coverage storage": `UPDATE schema_metadata SET version=43`,
+		"old coverage storage": `UPDATE schema_metadata SET version=44`,
 		"no registrations":     `DROP TABLE logical_container_registrations`,
 		"no lineage history":   `DROP TABLE logical_container_lineages`,
 		"old storage version":  `UPDATE serving_generation SET schema_version=1`,
@@ -556,7 +556,7 @@ func TestIncrementalIngestSchemaRequiresItsTables(t *testing.T) {
 					if db != nil {
 						db.Close()
 					}
-					t.Fatalf("damaged schema 43: %v", err)
+					t.Fatalf("damaged coverage schema: %v", err)
 				}
 			}
 		})

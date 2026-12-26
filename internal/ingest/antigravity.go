@@ -1123,8 +1123,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	// Bound individual native records before decoding; the unresolved suffix
 	// is read again on the next observation without storing raw fragments.
 	reader := bufio.NewReaderSize(readset.Body(ctx, measuredAntigravity(io.NewSectionReader(f, cursor, src.Size-cursor), metrics), src.Path, cursor, false, metrics != nil, ""), 64<<10)
-	recognized := appendOnly
-	var unknownRecord, pendingRecord bool
+	var recognized, unknownRecord, pendingRecord bool
 	torn := 0
 	// Steps are numbered in order. When the lines torn between two numbered
 	// records are exactly the steps missing between them, each torn line held
@@ -1251,6 +1250,16 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			break
 		}
 	}
+	if appendOnly && !recognized {
+		// The digest verifies the bytes. Keep any complete unknown records
+		// from the prefix as format evidence, even if the suffix is blank.
+		var prefixUnknown bool
+		recognized, prefixUnknown, err = antigravityPrefixRecognition(ctx, readset.At(f, readset.Domain(ctx), src.Path, "recognized_prefix"), start, metrics)
+		if err != nil {
+			return AntigravityCapture{}, err
+		}
+		unknownRecord = unknownRecord || prefixUnknown
+	}
 	// A full read with torn lines and no recognized record is not a transcript.
 	if (fallback || torn > 0) && !recognized {
 		return AntigravityCapture{}, errAntigravityTranscript
@@ -1331,6 +1340,33 @@ func antigravityPrefixTail(ctx context.Context, f io.ReaderAt, offset int64, met
 		at += int64(len(line))
 		if err != nil {
 			return last, torn
+		}
+	}
+}
+
+// antigravityPrefixRecognition collects complete-record evidence before offset.
+// The first native record is enough to recognize the format.
+func antigravityPrefixRecognition(ctx context.Context, f io.ReaderAt, offset int64, metrics *Metrics) (bool, bool, error) {
+	prefix := metrics.MeasureRead(io.NewSectionReader(f, 0, offset), ReadVerification)
+	reader := bufio.NewReaderSize(contextReader{ctx, prefix}, 64<<10)
+	var unknown bool
+	for {
+		line, err := readAntigravityLine(reader)
+		// Buffered lines need not call contextReader again.
+		if canceled := ctx.Err(); canceled != nil {
+			return false, false, canceled
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, false, err
+		}
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			if antigravityRecord(line, 0).Kind != "" {
+				return true, unknown, nil
+			}
+			unknown = unknown || json.Valid(line)
+		}
+		if err != nil {
+			return false, unknown, nil
 		}
 	}
 }

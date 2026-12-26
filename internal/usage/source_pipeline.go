@@ -31,9 +31,9 @@ const (
 )
 
 // usageWriter publishes reduced sources in inventory order. Consecutive small
-// sources share a transaction while their results are already reduced; each
-// source runs under its own savepoint so a failing source rolls back alone and
-// everything before it stays committed, as in the serial loop.
+// sources share a transaction while their results are already reduced; a
+// failing source rolls back alone and everything before it stays committed, as
+// in the serial loop. See protect for how.
 type usageWriter struct {
 	s        *Service
 	ctx      context.Context
@@ -42,6 +42,7 @@ type usageWriter struct {
 	guard    *store.AntigravityPublication
 	rows     int
 	started  time.Time
+	scoped   bool // the savepoint usage_source is open
 	finish   func(...perftrace.Count)
 	pending  []usagePublication
 	applied  func(usagePublication)
@@ -49,6 +50,9 @@ type usageWriter struct {
 	// A failed savepoint may leave earlier successful writes open. Failure
 	// registration can wait for a loan, so drain it only after releasing SQL.
 	deferred []func()
+	// unread holds the failures of transcripts that were read only to check
+	// the requests of other sources.
+	unread error
 }
 
 // SourceAdmission is what the dependencies between sources allow for one of them.
@@ -104,6 +108,9 @@ func (s *Service) admitSource(ctx context.Context, tx *sql.Tx, p *preparedSource
 
 // admitUnchanged asks for a source whose facts are already counted.
 func (s *Service) admitUnchanged(ctx context.Context, tx *sql.Tx, entry InventoryEntry) (held bool, err error) {
+	if held, err := s.holdClaudeCompanion(ctx, tx, entry); err != nil || held {
+		return held, err
+	}
 	if s.Admission == nil {
 		return false, nil
 	}
@@ -143,6 +150,8 @@ type usagePublication struct {
 	stats           map[string]int
 	unchanged       bool
 	held, unbound   bool
+	claudeSessions  map[string]bool
+	claudeFromStart bool
 }
 
 func (w *usageWriter) begin() error { return w.start(nil) }
@@ -257,6 +266,7 @@ func (w *usageWriter) end(rows int, cause error) {
 	w.finish(perftrace.Count{Key: "rows", Value: int64(rows)})
 	pending, deferred := w.pending, w.deferred
 	w.tx, w.guard, w.release, w.finish, w.pending, w.deferred = nil, nil, nil, nil, nil, nil
+	w.scoped = false
 	for _, result := range pending {
 		if cause == nil && result.held {
 			w.s.held = append(w.s.held, result.entry.Path)
@@ -266,7 +276,10 @@ func (w *usageWriter) end(rows int, cause error) {
 		}
 		if cause != nil {
 			w.failedPublication(result.entry, cause)
-		} else if w.applied != nil {
+			continue
+		}
+		result.entry.claudeHistory.observe(result.entry, result.claudeSessions, result.claudeFromStart)
+		if w.applied != nil {
 			w.applied(result)
 		}
 	}
@@ -325,6 +338,22 @@ func (w *usageWriter) savepoint(statement string) error {
 	return err
 }
 
+// protect makes the writes of p that follow revocable on their own. A savepoint
+// is needed only when the transaction holds something else to keep. SQLite
+// keeps the original of every page changed under it in memory, and walks that
+// whole list as each later statement ends, so a large source would pay for its
+// size once per row. The first source of a transaction rolls all of it back.
+func (w *usageWriter) protect(p *preparedSource) error {
+	if len(w.pending) == 0 && !p.touchesAntigravity() {
+		return nil
+	}
+	if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
+		return err
+	}
+	w.scoped = true
+	return nil
+}
+
 // write publishes p and closes it. A candidate must be checked outside all
 // local transactions. Reprepare at most once, as for a stale local checkpoint.
 func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
@@ -341,10 +370,13 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 		// Native sources revalidate at commit. Keep that rollback scoped
 		// to a single source, including when no peer proof is involved.
 		isolate := exclusive || p.entry.native != nil
-		if isolate {
+		if isolate || p.rows() >= writeTxRows {
 			if err := w.commit(); err != nil {
 				return false, err
 			}
+		}
+		if err := w.checkClaudeRequests(p); err != nil {
+			return false, err
 		}
 		err := w.beginSource(p)
 		if err == nil && p.touchesAntigravity() {
@@ -410,6 +442,32 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 	}
 }
 
+// checkClaudeRequests runs before p's transaction. Earlier sources are
+// committed first when a transcript must be read, and what they recorded
+// counts, so that each transcript is read once however many sources need it.
+func (w *usageWriter) checkClaudeRequests(p *preparedSource) error {
+	if len(p.claudeCaptured) == 0 {
+		return nil
+	}
+	var paths []string
+	var err error
+	if w.tx != nil {
+		paths, err = uncheckedClaudeSources(w.ctx, w.tx, p)
+	} else {
+		paths, err = uncheckedClaudeSources(w.ctx, w.s.Store.DB, p)
+	}
+	if err != nil || len(paths) == 0 {
+		return err
+	}
+	if err := w.commit(); err != nil {
+		return err
+	}
+	return w.s.checkClaudeRequests(w.ctx, p, paths, func(entry InventoryEntry, failure error) {
+		w.rememberFailure(entry, failure, false)
+		w.unread = errors.Join(w.unread, failure)
+	})
+}
+
 func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed bool, err error) {
 	// A failure settling a prior batch must not affect a source whose
 	// publication has not started. Account for this write only here.
@@ -418,29 +476,45 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 			w.failedPublication(p.entry, err)
 		}
 	}()
-	if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
+	if err := w.protect(p); err != nil {
 		return false, err
 	}
 	err = w.publish(p)
-	if err != nil && w.tx != nil {
+	if err != nil && !w.scoped {
+		w.abort()
+		return false, err
+	}
+	if err != nil {
 		if rollbackErr := w.savepoint("ROLLBACK TO usage_source"); rollbackErr != nil {
 			w.abort()
 			return false, rollbackErr
 		}
 	}
-	if w.tx != nil {
+	if w.scoped {
 		if releaseErr := w.savepoint("RELEASE usage_source"); releaseErr != nil {
 			w.abort()
 			return false, releaseErr
 		}
+		w.scoped = false
 	}
 	if err != nil {
 		return false, err
 	}
 	result := usagePublication{entry: p.entry, stats: p.r, unchanged: p.unchanged, held: p.held, unbound: p.unbound}
+	if !p.unchanged && !p.held && !p.unbound && p.cursor == p.entry.Size {
+		result.claudeSessions, result.claudeFromStart = p.claudeSessions, p.claudeFromStart
+	}
 	if p.entry.native != nil {
 		result.captureConflict = p.captureConflict
 		result.validate = p.validateCaptured
+	} else if p.entry.isClaudeCompanion() && !p.held {
+		entry := p.entry
+		result.validate = func() error {
+			if err := entry.claudeHistory.validate(entry.Path); err != nil {
+				return ingest.SourceFailure(entry.source(), err)
+			}
+			return nil
+		}
 	} else if len(p.codexPeers) > 0 {
 		source, peers := p.entry.source(), p.codexPeers
 		result.validate = func() error {
@@ -462,7 +536,7 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 // database it writes. It may carry only what has no part in proofs.
 func (w *usageWriter) unverified() bool { return unverifiedBatch(w.guard) }
 
-func (w *usageWriter) publish(p *preparedSource) error {
+func (w *usageWriter) publish(p *preparedSource) (err error) {
 	if p.unchanged {
 		var err error
 		if p.held, err = w.s.admitUnchanged(w.ctx, w.tx, p.entry); err != nil || p.held {
@@ -471,6 +545,12 @@ func (w *usageWriter) publish(p *preparedSource) error {
 		return w.s.commitUnchangedCoverageTx(w.ctx, w.tx, p.entry)
 	}
 	if err := p.validate(); err != nil {
+		return err
+	}
+	if p.held, err = w.s.holdClaudeCompanion(w.ctx, w.tx, p.entry); err != nil || p.held {
+		if p.held {
+			p.r = newSourceStats()
+		}
 		return err
 	}
 	if err := w.publishPrefix(p); err != nil {
@@ -486,13 +566,15 @@ func (w *usageWriter) publish(p *preparedSource) error {
 // with the last block, so a crash leaves no checkpoint and the next scan
 // imports the source again over the committed prefix. A rewritten or reset
 // source is never split: its replacement must not become visible in parts.
+// Nor is a file of model calls, which may hold the calls of many messages.
 func (w *usageWriter) publishPrefix(p *preparedSource) error {
-	if p.found || p.reset || p.entry.native != nil || ingest.CompressedIdentity(p.entry.Identity) || len(p.events)+len(p.tools) <= writeTxRows {
+	if p.found || p.reset || p.entry.native != nil || p.entry.format == ingest.FormatClaudeModelCalls || ingest.CompressedIdentity(p.entry.Identity) || len(p.events)+len(p.tools) <= writeTxRows {
 		return nil
 	}
 	if err := w.commit(); err != nil {
 		return err
 	}
+	checked := false
 	for len(p.events)+len(p.tools) > writeTxRows {
 		events := p.events[:min(len(p.events), writeTxRows)]
 		tools := p.tools[:min(len(p.tools), writeTxRows-len(events))]
@@ -510,6 +592,29 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			w.abort()
 			return err
 		}
+		if !checked {
+			// What this finds about older events is undone here. It commits
+			// with p's checkpoint only, never with a prefix.
+			if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
+				return err
+			}
+			whole, err := p.mayRepeatClaudeRequest(w.ctx, w.tx)
+			if err == nil {
+				err = w.savepoint("ROLLBACK TO usage_source")
+			}
+			if err != nil {
+				w.abort()
+				return err
+			}
+			if err := w.savepoint("RELEASE usage_source"); err != nil {
+				w.abort()
+				return err
+			}
+			if whole {
+				return w.protect(p)
+			}
+			checked = true
+		}
 		if w.s.Admission != nil {
 			// A takeover belongs to the source: it is undone with it.
 			if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
@@ -523,6 +628,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			}
 			if admission != AdmitSource {
 				p.admission, p.admissionAsked = admission, true
+				w.scoped = true
 				return nil
 			}
 			if err := w.savepoint("RELEASE usage_source"); err != nil {
@@ -539,7 +645,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			if batch.HasObservations() {
 				// A takeover publishes its verified source row and new owner
 				// together. Unrelated imports can still commit prefix blocks.
-				return w.savepoint("SAVEPOINT usage_source")
+				return w.protect(p)
 			}
 		}
 		if p.entry.Client == "codex" {
@@ -555,11 +661,16 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			}
 			for _, state := range booked {
 				if state == replayAlias {
-					return w.savepoint("SAVEPOINT usage_source")
+					return w.protect(p)
 				}
 			}
-			if len(missing) != 0 {
-				return w.savepoint("SAVEPOINT usage_source")
+			held, err := p.holdRelocatedLegacy(w.ctx, w.tx)
+			if err != nil {
+				w.abort()
+				return err
+			}
+			if held || len(missing) != 0 {
+				return w.protect(p)
 			}
 		}
 		if _, err := publishFacts(w.ctx, w.tx, p.entry.Path, true, events, tools, p.r, p); err != nil {
@@ -588,7 +699,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 		w.abort()
 		return err
 	}
-	return w.savepoint("SAVEPOINT usage_source")
+	return w.protect(p)
 }
 
 // validatePrefix avoids rereading the entire captured source for every block
@@ -689,7 +800,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 	if err != nil {
 		return err
 	}
-	return sourceErrors
+	return errors.Join(sourceErrors, writer.unread)
 }
 
 // commitUnchangedCoverageTx is commitUnchangedSourcesCoverage for one entry
@@ -707,7 +818,7 @@ func (s *Service) commitUnchangedCoverageTx(ctx context.Context, tx *sql.Tx, ent
 	var cursor int64
 	var parserVersion int
 	err := tx.QueryRowContext(ctx, `SELECT cursor,parser_version FROM usage_source_files WHERE path=? AND identity=? AND size=? AND modified_at=? AND changed_at=?`, entry.Path, entry.Identity, entry.Size, entry.ModifiedAt, entry.ChangedAt).Scan(&cursor, &parserVersion)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && usageParserOutdated(entry.Client, parserVersion) {
+	if errors.Is(err, sql.ErrNoRows) || err == nil && entry.usageRevision().Outdated(parserVersion) {
 		return errUsageSourceChanged
 	}
 	if err != nil {

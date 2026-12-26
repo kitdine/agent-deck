@@ -589,6 +589,9 @@ func sessionSourcesWithUnreadablePaths(home string, prepared []ingest.Source, un
 	if unreadable == nil {
 		unreadable = UnreadableSourcePaths(prepared)
 	}
+	// The protection above keeps every observation; only formats that serve
+	// the session domain are read.
+	prepared = ingest.SourcesFor(ingest.DomainSession, prepared)
 	paths := make([]source, 0, len(prepared))
 	for _, item := range prepared {
 		paths = append(paths, source{client: item.Client, path: item.Path, home: home, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native, unreadablePaths: unreadable, format: item.Format})
@@ -800,7 +803,32 @@ type sourceUpdate struct {
 	state           sourceState
 	results         []Result
 	precondition    sourcePrecondition
+	// undecided is a whole read without structural evidence whose unfinished
+	// tail may still supply it.
+	undecided bool
 }
+
+// errUndecidedGeneration keeps a rebuild from replacing a source whose current
+// generation cannot be recognized yet. It is not a read failure.
+var errUndecidedGeneration = errors.New("session source generation is undecided")
+
+func undecidedGeneration(appendOnly bool, formatID string, partial []byte) bool {
+	return !appendOnly && formatID == "" && len(bytes.Trim(partial, " \t\r\n")) != 0
+}
+
+// withhold publishes nothing of an undecided generation. An index published
+// from an earlier generation stays with its own checkpoint, so the source is
+// read again. Without one, only the unfinished read is recorded.
+func (update *sourceUpdate) withhold() {
+	update.undecided, update.results = true, nil
+	prior := update.precondition.state.parserContext
+	if sessionFormat(prior) != "" || decodeParserContext(prior).SessionID != "" {
+		update.writeState = false
+	}
+}
+
+// retained reports an update that leaves the published index untouched.
+func (update sourceUpdate) retained() bool { return update.undecided && !update.writeState }
 
 type sourcePrecondition struct {
 	found                       bool
@@ -908,6 +936,9 @@ func scanSourceExecWithCoordinator(ctx context.Context, executor sessionExecutor
 	if !changed && update.movedFrom == "" {
 		return false, 0, nil
 	}
+	if rebuild != nil && update.undecided {
+		return false, 0, errUndecidedGeneration
+	}
 	if src.native != nil {
 		if err := validateSourceUpdate(ctx, executor, update); err != nil {
 			return false, 0, err
@@ -928,7 +959,7 @@ func scanSourceExecWithCoordinator(ctx context.Context, executor sessionExecutor
 	if err != nil {
 		return false, 0, err
 	}
-	return changed, docs, nil
+	return changed && !update.retained(), docs, nil
 }
 
 func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src source, coordinator *ingest.Coordinator) (update sourceUpdate, changed bool, err error) {
@@ -1172,6 +1203,11 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
+	undecided := undecidedGeneration(update.appendOnly, formatID, partial)
+	if undecided {
+		// The next read must not resume from a record nothing recognized.
+		previousMeta = Metadata{}
+	}
 	seedID := decodeParserContext(state.parserContext).SessionID
 	multi := len(update.results) > 1
 	if update.appendOnly {
@@ -1261,6 +1297,9 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		return sourceUpdate{}, false, err
 	}
 	update.state.parserContext = string(encoded)
+	if undecided {
+		update.withhold()
+	}
 	return update, true, nil
 }
 
@@ -2728,6 +2767,10 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 			err := options.Failures.KnownFormatFailure(src.observed(), ingest.DomainSession)
 			if err == nil {
 				changed, documents, err = scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator, &w)
+			}
+			if errors.Is(err, errUndecidedGeneration) {
+				// Not rebuilt: the previous index of this source is kept.
+				return false, 0, nil
 			}
 			if err != nil {
 				w.rememberAfterWrite(src.observed(), err)

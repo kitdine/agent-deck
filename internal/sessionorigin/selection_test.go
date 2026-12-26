@@ -864,19 +864,38 @@ func TestSchema34ReadOnlyKeepsLegacyOriginUntilNormalUpgrade(t *testing.T) {
         UPDATE schema_metadata SET version=34`); err != nil {
 		t.Fatal(err)
 	}
-	s.core.Close()
+	if err := errors.Join(s.core.Close(), s.sessions.Close()); err != nil {
+		t.Fatal(err)
+	}
 	legacy, err := store.OpenReadOnly(ctx, s.root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err := (Reader{Core: legacy, Sessions: s.sessions, StateRoot: s.root}).Select(ctx, Selection{Scope: ScopeAuxiliary}, nil)
+	defer legacy.Close()
+	legacySessions, err := store.OpenSessionsReadOnly(ctx, s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacySessions.Close()
+	selected, err := (Reader{Core: legacy, Sessions: legacySessions, StateRoot: s.root}).Select(ctx, Selection{Scope: ScopeAuxiliary}, nil)
 	if err != nil || len(selected.Sessions) != 1 || selected.Sessions[0].Origin.RuleVersion != RuleCodexOTelBackgroundV1 {
 		t.Fatalf("legacy read %+v %v", selected, err)
 	}
 	if version, err := legacy.SchemaVersion(ctx); err != nil || version != 34 {
 		t.Fatalf("readonly migrated %d %v", version, err)
 	}
-	legacy.Close()
+	if version, err := legacySessions.StorageVersion(ctx); err != nil || version != 1 {
+		t.Fatalf("readonly migrated session storage to %d: %v", version, err)
+	}
+	if err := errors.Join(legacy.Close(), legacySessions.Close(), store.CloseReadPools()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateState(ctx, s.root); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := store.StateMigrationPending(ctx, s.root); err != nil || pending {
+		t.Fatalf("paired migration left pending work: %t, %v", pending, err)
+	}
 	upgraded, err := store.Open(ctx, s.root)
 	if err != nil {
 		t.Fatal(err)
@@ -890,7 +909,12 @@ func TestSchema34ReadOnlyKeepsLegacyOriginUntilNormalUpgrade(t *testing.T) {
 		SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_session_samples')`).Scan(&quotaSamples); err != nil || !quotaSamples {
 		t.Fatalf("upgraded quota samples table=%t: %v", quotaSamples, err)
 	}
-	s.core = upgraded
+	upgradedSessions, err := store.OpenSessions(ctx, s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgradedSessions.Close()
+	s.core, s.sessions = upgraded, upgradedSessions
 	s.reconcile(t, ReconcileOptions{})
 	s.wantOrigin(t, "codex", "legacy-exec", ClassWork, ReasonDefaultWork, RuleCodexOTelExecWorkV1)
 }

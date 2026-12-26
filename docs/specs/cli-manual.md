@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-17
+updated: 2026-12-25
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -147,7 +147,7 @@ Claude。`provider add|update`、`credential add|update` 的 `--clients` 任一�
 `shell env antigravity` 以及 `usage hook` 的 `antigravity` 都返回各入口现有的
 `invalid_argument` 文案并退出 `2`，拒绝发生在配置、凭据或进程副作用之前。
 `provider status [name]` 保持两端矩阵。AgentDeck 不为 Antigravity 创建 provider
-选择、运行绑定或推断的 provider 行，菜单栏 Provider 页脚与切换也只覆盖两端。
+选择、运行绑定或推断的 provider 行。菜单栏顶栏的 Provider 切换只覆盖 Codex 和 Claude。
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
@@ -526,7 +526,7 @@ Detail，并立即把高度归还给列表；
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
-| `usage scan` | 增量扫描本地 Codex/Claude/Antigravity usage sources | 无 | 无 | `agentdeck usage scan` |
+| `usage scan` | 增量扫描本地 Codex、Claude（含 compact 伴随记录）和 Antigravity 用量来源 | 无 | 无 | `agentdeck usage scan` |
 | `usage summary [daily\|weekly\|monthly]` | 默认扫描后汇总全部历史，或按本机时区快捷查看今天、本周（周一开始）、本月 | 可选周期位置参数、`--no-scan` | 否；`--no-scan` 直接使用已存聚合 | `agentdeck usage summary weekly --no-scan` |
 | `usage stats` | 默认扫描后输出 KPI、趋势、封顶模型列表、cache hit、client/provider 占比、均值、峰值、计价覆盖和 activity，并在非交互 text 中加入 Work Kind、Workflow、Tooling；`--interactive` 显式打开不含 work signals 的只读 TTY viewer；`--activity` 的 `MODEL ACTIVITY` range 在 text 中使用本机时区并在值后标出 | `--period`、`--from/--to`、`--group-by`、`--metric`、`--client`、`--model`、`--provider`、`--activity`、`--no-scan`、`--top`、`--interactive` | 默认 `7d/auto/tokens`；日期必须成对；`--provider` 接受精确 runtime provider 名称且不做枚举校验；`--activity` 必须与 `--model` 同用；`--no-scan` 直接使用已存聚合；`--top` 必须为非负整数，不传使用各区块默认封顶，`0` 还原未封顶完整文本列表，正整数 N 统一覆盖该次输出的封顶值；`--interactive` 仅允许 text、TTY stdin/stdout、非 dumb TERM 且至少 48x10 | `agentdeck usage stats --provider official --no-scan` |
 | `usage signals` | 默认同步扫描后读取持久化 Work Signals 派生，按同一 scope 展示 Activity、Workflow、Tooling；扫描失败时返回上次已提交数据并标记 `partial: true` / `scan_incomplete` | 复用 `--period`、`--client`、`--format`、`--no-color`；新增可重复 `--kind`，以及 `--sub`、`--activity`；没有 `--top` 或 `--no-scan` | 每次报告前都尝试扫描，没有 stored-only 模式；`--kind` 选择模块；`--activity` 接受 category 或 subcategory、隐含 `--sub`、让三组模块使用同一批 turns，并在过滤 scope 内重算 share 而不改变绝对 cost/event | `agentdeck usage signals --period 7d --client codex --kind activity --sub` |
@@ -618,18 +618,25 @@ JSON 的 `pricing.cost` 以十进制字符串返回金额，`status` 为 `comple
 `pricing.cost` 同值。显示成本为基准金额乘以已确认路由的倍率，路由不确定时采用
 1。 `provider_cost`、`known_provider_cost` 保留既有归因条件。
 
-`usage scan` 目标计数：
+Claude 用量扫描也读取会话目录下 `subagents/model-calls/*.jsonl.record` 中的
+compact 调用。普通助手日志和伴随记录若证明是同一请求，只计一次。证据不足时保留
+已计用量，待核实后再决定是否补计。所有客户端已计的用量在删除来源后仍保留。
+升级后第一次用量扫描会检查仍在磁盘上、可发现的伴随记录，仅按需要补读相关普通日志。
+无法从现存记录核实的历史调用不会补计。详见
+[用量采集与归因](cli-design.md#usage-collection-and-attribution)。
+
+`usage scan` 与 `usage rebuild` 的 JSON 计数：
 
 | 字段 | 含义 |
 | --- | --- |
 | `files` | 本次扫描的 source files |
-| `imported` | 首次插入的唯一 usage events |
+| `imported` | 首次插入的唯一 usage event 键。Claude 等量接管时新建的助手事件键也计入，该请求的实际用量不增加 |
 | `updated` | 已存在 event snapshot 被更新的数量 |
-| `ignored_non_usage` | 合法且正常、但本来就不是 usage 的消息、工具和元数据事件 |
-| `unsupported_usage` | 看似 usage 记录但缺少必要 ID、model、session 或 token 字段 |
+| `ignored_non_usage` | 合法非用量记录。Claude 伴随文件中的非模型调用记录，以及无用量或用量为零的返回也计入 |
+| `unsupported_usage` | 看似用量但缺少必要证据或格式不受支持的记录，也含新报告的 Claude compact 重叠待核计数 |
 | `malformed` | 本次用量扫描跳过的无效完整 JSON 行。Antigravity 从备用日志补回的行不计入 |
 | `source_resets` | 截断或内容替换引发的源重扫次数。同内容压缩、解压以及内容未变化的显式 rebuild 不计入 |
-| `replaced` | 本次改动过的已存在 event 数（即 `updated` 计入的那些），加上因内容重置、解析器版本变化或强制重建而从头重读的、已有检查点的 Codex 与 Claude 来源数；Antigravity 来源只经被更新的 event 计入 |
+| `replaced` | 本次改动过的已存在 event 数（即 `updated` 计入的那些），加上因内容重置、解析器版本变化或强制重建而从头重读的、已有检查点的 Codex 与 Claude 来源数；Antigravity 来源只经被更新的 event 计入。Claude 伴随文件正常追加时即使整读，来源本身也不因此计入 |
 | `unsupported` | 不是各分类的总和。Codex 与 Claude 的记录只在 `unsupported_usage` 增加时同步加一，两者对这两个客户端相等；`ignored_non_usage` 和 `malformed` 的记录不计入。Antigravity 每遇到一条缺少有效 `created_at` 或 `step_index` 的 `PLANNER_RESPONSE` 加一，这条记录被跳过、不计为调用；Antigravity 的记录不计入 `unsupported_usage` 和 `ignored_non_usage` |
 | `removed` | 恒为 0。来源消失时已入库的 usage 保留；离开会话索引的会话由会话扫描自己的 `removed` 计数 |
 | `native_conflicts` | 仅在非零时出现，统计无法调和的 Antigravity 步骤证据：选中日志与已准入的跨根副本对某一步的时间、模型或 Token 不一致，副本与补全所用的 generation 记录不一致，或选中日志超过 256 MiB 证据上限而无法核对副本时，每个来源计 1；某一步的时间、模型、Token 或计价选择器与同一键下已入库的调用不同时，每步计 1。先入库的调用保持原值，后到的步骤连同其工具调用和 work signal 被拒；不冲突的步骤照常发布。有冲突的来源不写 usage 检查点和覆盖，作为不可读的 `transcript` 来源以 `source_unreadable` 报告，每次扫描从头重读，`watch` 下一轮照常重试；`usage rebuild` 把它记为 `usage_source_rebuild_failed`，不计入它的任何计数 |
@@ -648,6 +655,21 @@ Antigravity 优先读取主日志。主日志不可用时才以可识别的备�
 普通批次用尽核验尝试后若连接身份仍未知，受影响的 Antigravity 来源会呈现
 `source_proof_unverifiable`，与日志本身不可读的 `source_unreadable` 区分。
 原有结果保留，后续扫描会自动重试这些来源。
+
+AgentDeck 按文件结构识别各客户端的日志格式，不看客户端版本号。文件能正常解码，却没有
+任何一种已支持格式的结构时，按 `source_format_unrecognized` 报告：该来源本轮不计入新的
+用量或会话，已计入的用量和读取进度保持不变，扫描标记为部分完成。用量和会话各自报告，
+类别沿用来源所在目录（`codex_active`、`codex_archive`、`claude_project`，其余为
+`transcript`）。同一文件没有变化时不会反复读取正文，`usage rebuild` 也不重读它，
+同时返回通用的 `usage_source_rebuild_failed` 和带类别与相对路径的来源警告（例如
+`codex_active ".codex/sessions/x.jsonl": source_format_unrecognized`）；`watch` 不会因此
+反复重扫。文件变化或 AgentDeck 升级后支持的格式变化时重新判断，识别成功后已有记录
+只计一次。空文件或只含空白的明文日志正常完成，不报告问题；末尾还没写完的半行会等待后续内容。`doctor` 在来源检查里按类别和原因
+计数，菜单栏健康页在「无法读取的会话文件」下显示「AgentDeck 还不认识这个文件的格式。
+已计入的用量保留不变。」。两者都不显示文件内容或客户端版本。
+
+升级到核心 Schema 42 不会为补记来源身份而重读来源日志。只支持更早 Schema 的旧版无法打开
+升级后的核心库，桌面快照在升级后的首次发布中重新生成。
 
 只监视用量的 `watch --domains usage` 在各轮扫描中不会打开或创建会话库及其侧文件，也不会借用
 会话侧证明。启动时遇到旧版状态会先升级，规则见
@@ -848,7 +870,7 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
 - 压缩文件内容无效、截断、为空或超出解码上限时，扫描会记住这一文件代际，等文件、解码器或
   上限变化后再解码。打开、读取和权限错误会记录供诊断，后续扫描会重试，不能据此跳过同一代际。
   `usage rebuild` 与 `session rebuild` 会重新读取全部源。失败记录损坏时忽略并重建。
-- Codex 源的 `.jsonl` 与 `.jsonl.zst` 都不存在时才判定源已移除，Claude 源只看 `.jsonl`。
+- Codex 源的 `.jsonl` 与 `.jsonl.zst` 都不存在时才判定源已移除，Claude 普通转录源只看 `.jsonl`，compact 伴随源按 `.jsonl.record` 判定。
   父级不是目录的路径视为不存在，文件名处是目录时也没有源。根目录本身可以是符号链接，路径沿用原拼写；
   根或其上级链接悬空或成环时按无法列出的目录处理。源文件自身是这种链接，或已入库的源位于根以下的
   这种目录链接之下时，按不可读源报告；已入库的源取自用量与会话两个索引，其中一个打不开时使用另一个。名称或其上最近的现存目录是这种链接时，源不判定为移除。
@@ -870,10 +892,20 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   metadata 被接受。该验证仍只读取 anchor 与本次 suffix，不回读完整历史前缀。
 - Truncate、replacement、identity change 或 anchor mismatch 只重建受影响 source，不能
   让一个文件的变化触发全部 usage sources 全量重扫。
-- Source reset/replacement 在单个 source transaction 内删除旧 events/run bindings、写入
-  新 events 并重建 session aggregation。源文件消失时，用量事件、工具记录、工作信号、
+- 已计入的用量不撤回，对所有客户端都成立。来源被截断、替换或改写时，在单个来源事务内
+  重新读取并逐条合并：重读后不再出现的已计记录不会被删除，而是脱离原来源继续计入，
+  保留原有的时间、Token、模型、项目、计价和归因；同一记录以后重新出现时按原键找回，
+  不重复计费；同一记录的原位修订按新值更新，旧副本或空字段不会覆盖已确认的新值。
+  工具记录和工作信号仍按来源重建。源文件消失时，用量事件、工具记录、工作信号、
   运行绑定和会话聚合继续保留。以后发现的副本按稳定键归位，不重复计费。会话搜索仍会移除
   已无文件支持的正文。
+- 改动无法判定是哪一笔时，保留已计入的量，新出现的候选暂不计入；能确认独立的新记录照常
+  计入，读取进度照常推进。此时用量覆盖为部分，报表警告 `source_coverage_partial`，
+  `usage diagnose --format json` 以 `usage_evidence_conflict` 给出暂缓的候选数，不列出键、
+  路径或内容。来源没有再变化时不会为此重读。
+- 归属按客户端区分。不同客户端的会话号相同时互不去重、互不接管，也不会互相撤销用量。
+- Claude compact 伴随文件因
+  截断、删行或改写而少了调用时，也保留已计用量。
 - Scanner 保留 partial-line、stable event key、source mutation 和 exact run byte-range
   契约。性能优化不能通过跳过必要 mutation detection 获得。
 - `usage rebuild` 是显式全量验证/重建入口；它不再全局先删后扫，而是逐 source 在单个
@@ -881,7 +913,8 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   events、cursor、event-to-run binding、run-source byte-range metadata 和 session
   aggregation。相同 stable event key 出现在多个 source 时，canonical path 的确定性
   优先级决定 event owner；rebuild 按同一优先级处理，低优先级 source 不得跨 transaction
-  改写尚未成功重建的 owner。命令以 `partial: true` 返回
+  改写尚未成功重建的 owner。Claude compact 伴随记录先核对相关普通日志，再按会话和请求去重。
+  命令以 `partial: true` 返回
   `usage_source_unstable` 或 `usage_source_rebuild_failed` warning，并且不推进 watch
   checkpoint。`--quiet` 仍必须显示该 partial warning，只能静默没有 warning 的完整
   text 成功。普通 `usage scan` 和 watch 使用增量路径。
@@ -1519,12 +1552,24 @@ prompt/response、tool argument/result 或 machine identity。
 contract tests 与后续 `AgentDeckShared` Swift `Codable` decoder tests 必须读取
 同一文件，不能维护两份样例。
 
-**没有更新检查。** 早期版本曾在此规定一个 opt-in 的 GitHub latest stable
-release 检查，v0.5.0 在实现之前将其撤回，且没有任何替代物。桌面应用不发起
-更新请求。Swift 应用不直接发起 HTTP 或读取客户端凭据；开启订阅配额读取后，
-内嵌 CLI 的探测会启动已认证的 Codex/Claude 客户端，人员显式手动或到期的计划读取还可
-按 Antigravity 额度规则启动官方 `agy`，客户端可能与厂商服务通信。没有任何菜单项、偏好或文案提到应用更新，应用也从不下载、安装、
-替换、重启或请求提权。
+**应用更新（Sparkle 2）。** 官方发布构建的 `AgentDeck.app` 使用 Sparkle 2 的
+标准行为检查、下载、校验并原位替换新的正式版，交互安装后重启应用（「退出时安装」不主动
+重启）。退出时安装后到再次打开 App 之前，小组件可能暂时没有新版扩展登记。这一段没有验证旧组件是否照常显示。
+当前用户无法写入安装位置时，Sparkle 安装器可请求 macOS 管理员授权。入口位于菜单栏图标右键菜单的「检查更新…」
+（后台发现更新且未在前台显示时为「有可用更新…」）以及设置「通用」页的「应用更新」组。
+未经用户同意不发出任何更新请求，同意来源只有三种：第二次启动时的 Sparkle 标准询问、
+设置中的「自动检查更新」开关、以及用户主动点击「检查更新…」。前两种同意定时自动检查；
+第三种只同意这一次检查（以及用户在随后的标准窗口中选择安装时下载对应更新包），不改变
+自动检查开关，也不算同意后续自动检查（若尚未答复首次询问，下次启动仍会照常询问）。
+系统信息上报保持关闭，请求仅访问本仓库 GitHub Release 的 `appcast.xml` 与对应正式版
+ZIP（发布说明内嵌），不发送 AgentDeck 用量、账号或状态数据；「自动下载并安装」开关
+默认关闭。仅官方发布构建包含更新器；开发构建、本地构建与普通自动化测试不含更新器，也
+不显示菜单项与设置组。CLI 不提供 `update` 命令；跨核心 schema 升级不做自动本机备份，
+安装成功不等于数据可降级（见[升级前备份与退回](#升级前备份与退回)）。Homebrew Cask
+用户可同时使用应用内更新与 Homebrew 两种升级方式（Cask 声明 `auto_updates true`）。
+除上述 Sparkle 更新请求外，Swift 应用不直接发起 HTTP，也从不直接读取客户端凭据；
+开启订阅配额读取后，内嵌 CLI 的探测会启动已认证的 Codex/Claude 客户端，人员显式手动
+或到期的计划读取还可按 Antigravity 额度规则启动官方 `agy`，客户端可能与厂商服务通信。
 
 ### OTel 用量采集
 
@@ -1546,7 +1591,19 @@ release 检查，v0.5.0 在实现之前将其撤回，且没有任何替代物�
 支持 text 与 JSON；成功输出到 stdout，错误到 stderr。成功诊断不表示历史完整。
 Codex Memories 明确 off 时无需采集；unknown 不阻止开启。Memories on 且未采集时
 提示 `codex_memories_usage_not_counted`。只保存用量、模型与必要身份，不保存提示、回答或工具输出。
-JSONL 与 OTel 按会话所有权互斥计量，不能因重复导入或双来源而重复累加。
+JSONL 与 OTel 按每条观测对账，同一次执行只计一次，不会因重复导入或双来源而重复累加。
+OTel 先计入时，JSONL 只与同一线程里可能是同一次执行的 OTel 用量比较；两边都有响应 ID
+且不同，或这条 OTel 没有响应 ID、由本机接收器收到的时间早于这次执行经核实的本机开始时间
+（它带记录时间时，记录时间还须有效且不晚于接收时间），都算不同执行。没有可能重叠的
+OTel 时，这条 JSONL 单独计入；只有唯一一条可能重叠、响应 ID 相同，且模型、UTC 记账日和
+各项 Token 都一致时，才由 JSONL 接替这条 OTel；其余情况保留已计入的 OTel，这条 JSONL
+暂不计入，等待进一步证据。JSONL 先计入时，只有两边都有响应 ID 且不同才算不同执行：
+没有响应 ID 且可能与之重叠的 OTel，以及响应 ID 唯一对上、模型、UTC 记账日和各项 Token
+都一致的 OTel，都不再计入，以后也不会重新计入；有可能重叠但对不上的 OTel 暂不计入；
+没有可能重叠的 OTel 按常规结算后计入，但同一线程仍有未发布来源检查点的旧式 Codex 日志用量时，它仍可能不计入。
+一条 JSONL 到达不会撤出整个会话的 OTel 用量；会话里的 OTel 用量全部被接替后，该会话才
+不再标记为 OTel 计量。仅有元数据不会抑制或替换 OTel 用量，删除来源也不会撤回任一方已
+计入的用量。
 
 ### 桌面应用
 
@@ -1562,11 +1619,15 @@ provider 切换和配额/提醒设置。
   导入计数和统计阶段。通过校验的发布可在刷新进行中交付；失败时保留最新可展示的
   快照和重试入口。关闭 popover 只分离显示，
   worker 继续，重开后读取当前 coordinator state。它不解析 text 输出、不直接读
-  数据库，也不直接发起 HTTP 或读取凭据。显式启用的 OTel 接收由受管 helper
+  数据库、不直接读取凭据，除官方发布构建经用户同意发出的 Sparkle 更新请求外，也不直接发起
+  HTTP。显式启用的 OTel 接收由受管 helper
   监听本机端口。可选的配额刷新会让
   Go helper 启动已认证客户端探测，可能产生客户端的厂商网络流量。Go helper
   与既有 AgentDeck 状态始终是权威，应用持有的一切都是它们的可丢弃投影。
-- **升级后恢复旧快照**：核心 Schema 41 可在首次刷新前恢复符合条件的 Schema 40
+- **升级后恢复旧快照**：当前核心 Schema 44 只复用同为 Schema 44 的桌面发布，且用量库
+  和会话库均须支持覆盖存储 2。核心 Schema 43 也只复用同代发布。
+  核心 Schema 42 改变了用量归属，只复用同为 Schema 42 的桌面
+  发布，升级后由首次发布重新生成。核心 Schema 41 可在首次刷新前恢复符合条件的 Schema 40
   桌面发布，仍显示为旧数据并保留该快照自己的日期和覆盖范围。同一状态根、两库身份、
   会话 schema、本地日期、时区、内容格式及编译计价指纹都须符合要求。新结果未准备好
   会话区时，只有两种构建保留同日有效且已有会话区的磁盘缓存，一种是只构建当天数据，
@@ -1591,12 +1652,14 @@ provider 切换和配额/提醒设置。
   扫描、只刷新额度和重开面板不会改变本轮提示。退出后不会补显旧数。会话单独失败且进程退出与终态一致时，
   有效用量提示仍可显示，保留失败说明和重试。有可展示的快照时沿用它自己的日期，
   没有数据的首次失败不生成日期。参见[菜单栏中英文标本](../../prototype/README.md#菜单栏本轮用量汇总)。
-- **菜单栏表面**：quota、usage、breakdown、attribution、sessions 五个面板，加上
-  不受筛选的 rhythm 区块、承载刷新、Widget 发布、schema 与 health 详情的通知条，
-  以及 provider 页脚。成功数据时间、完整刷新尝试与 Widget 发布状态相互独立：
+- **菜单栏表面**：弹窗宽度固定为 420 点。quota、usage、breakdown、attribution、
+  sessions 五个面板，加上不受筛选的 rhythm 区块。通知条显示刷新、Widget 发布和 schema
+  等提示，部分提示可打开「运行状况」详情。页脚仅有右下角的「运行状况」入口。
+  成功数据时间、完整刷新尝试与 Widget 发布状态相互独立：
   running/失败保留已有数据，Widget 发布失败不会把当前菜单栏数据标为 stale 或 badge。
-  client（All、Codex、Claude、Antigravity）与 period 两个筛选器统辖适用的数据面板，
-  provider 页脚仍只有两端。三个 work-signal 模块读取所选
+  client（All、Codex、Claude、Antigravity）与 period 两个筛选器统辖适用的数据面板。
+  顶栏的 Provider 按钮在同一弹窗内打开切换页，可查看 Codex 和 Claude 当前使用的
+  provider 与连接方式。三个 work-signal 模块读取所选
   Client x Period item，渲染 captured summary cards 与 Activity、Workflow、Tooling
   details；每族只有在自身 unavailable 时保留 `Not captured yet`，可读但无该族数据的
   scope 使用 empty 或 `—`，不隐藏同 scope 已捕获的 sibling families。
@@ -1620,7 +1683,10 @@ provider 切换和配额/提醒设置。
 - **设置**：常规偏好包括自动更新本地数据（沿用原周期刷新偏好的存储：已存的值，包括
   明确的关闭，继续保留；没有存值时为开启，与此前版本一直进行的文件监听一致）、菜单栏显示值（cost / tokens / icon）、菜单栏范围（全部 client 或
   跟随面板筛选）与开机启动。开机启动控件渲染的是 `SMAppService` 报告的状态，
-  而非开关的意图，因此系统拒绝是可见的而不是被默认成功。配额设置另有
+  而非开关的意图，因此系统拒绝是可见的而不是被默认成功。官方发布构建在「通用」页
+  菜单栏组之后另提供「应用更新」组，包含「自动检查更新」开关、「自动下载并安装」开关
+  （默认关闭；自动检查关闭时显示为关且禁用）、当前版本、上次检查时间与「检查更新…」按钮，
+  直接绑定 Sparkle 设置；开发构建、本地构建与普通自动化测试不显示该组。配额设置另有
   读取开关、读取间隔（后台探测的基础间隔）、状态行授权、提醒开关、阈值和重置通知六项控件；依赖
   读取或系统通知权限的控件会显示不可用状态，不将关闭或失败解释为零配额。
   额度客户端为三个独立复选框（Codex、Claude 默认选中，至少保留一项）；状态行授权、
@@ -1731,6 +1797,12 @@ doctor 使用既有 `receipt_missing`，下一安装不需接管即可登记。
 且有效回执已登记完全相同的 helper 路径和 channel 时，才不改回执而成功退出。
 因此会话占用期间的这一升级仍可成功，ID/时间保持原值；正常取锁后重登则生成新值。
 该放行不适用于其他路径、方式、formula 或 make/本地 App。
+
+Cask 声明 `auto_updates true`，Homebrew Cask 用户可同时使用应用内 Sparkle 更新与
+Homebrew 两种升级方式：Homebrew 升级由 Homebrew 替换并执行 `postflight` 登记；
+应用内 Sparkle 更新在同路径原位替换 bundle，不执行 `postflight`，保留原有回执与
+helper/补全链接，因此 `brew info` 与 Caskroom 记录的版本可能落后于实际版本。Sparkle
+更新后再执行 `brew upgrade` 的行为由 Homebrew 处理。
 
 ### Cask 故障排查与已知限制
 
@@ -1848,10 +1920,10 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
    ```
 
    从核心 Schema 40 升到 41 时，确认 `data.database_schemas["agentdeck.sqlite3"]`
-   为 `40`。该字段只确认数据库格式。备份源由创建命令的状态目录决定。若创建时指定了 `--include-sessions`，
+   为 `40`；从 41 升到 42 时确认为 `41`。该字段只确认数据库格式。备份源由创建命令的状态目录决定。若创建时指定了 `--include-sessions`，
    确认 `data.database_schemas` 中也有 `sessions.sqlite3`。
 
-3. **确需退回时，先恢复到空目录。** 优先使用仍支持核心 Schema 41 的构建。需要旧版时，
+3. **确需退回时，先恢复到空目录。** 优先使用仍支持当前核心 Schema 的构建。需要旧版时，
    用匹配的旧版将所选升级前备份恢复到另一个空状态目录。
 
    ```bash
@@ -1867,7 +1939,10 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 本版使用 `--include-sessions` 时，只读打开所选状态目录下的会话库，目录名中的 `%41`
 按原文处理，不会改读名字中对应位置为 `A` 的目录。会话库不存在时不会创建它。
 
-只支持核心 Schema 40 的旧版无法打开 Schema 41 核心库，也无法恢复含该库的归档。
+只支持核心 Schema 40 的旧版无法打开 Schema 41 核心库，也无法恢复含该库的归档；只支持
+Schema 41 的旧版同样无法打开或恢复 Schema 42。只支持 Schema 43 的旧版无法打开或恢复
+Schema 44。备份保留已计入的用量、已确认的对应关系、
+脱离来源的记录和暂缓的候选；恢复后，暂缓的候选在新机器取得有效的本机证据之前仍保持暂缓。
 `backup inspect` 仍可能成功，恢复前请核对 `data.database_schemas`。独立会话库仍显示 Schema 1，
 因此这个版本号无法防止旧写者破坏新证明。避免在同一个状态根混用新旧 App 或 CLI。
 手工改低 schema 数字不能完成降级。
@@ -1916,13 +1991,14 @@ SQLite 正常轮转侧文件与客户端替换外部日志仍受支持。
 release/support identity，不是运行时领域 instant，因此保持固定 UTC 格式，并在字段名中
 明确标出 UTC。
 
-Doctor quick/full 使用同一 Core Schema 契约。当前最大支持版本为 41。只读路径读取
+Doctor quick/full 使用同一 Core Schema 契约。当前最大支持版本为 42。只读路径读取
 Schema 39 时为原生 Antigravity 字段补默认值或空值，读取缺少证明列的旧库时按无证明
 处理。39→40 和 40→41 各自在状态根锁内以单个事务迁移，失败回滚，已达到的版本跳过。
 40→41 为用量检查点增列并更新版本。旧检查点
-继续保护既有前缀，不回填证明，也不重扫历史。会话库按自己的列迁移处理，版本仍为 1。
+继续保护既有前缀，不回填证明，也不重扫历史。41→42 同样在状态根锁内以单个事务完成，
+不会为补记来源身份重读来源日志。会话库按自己的列迁移处理，版本仍为 1。
 超前版本在原库可写打开或创建原库侧车文件之前被拒绝。例如 Schema 99 报告
-`database` check、`schema_ahead`、`count=99` 和 `supported_count=41`，缺省
+`database` check、`schema_ahead`、`count=99` 和 `supported_count=42`，缺省
 `recovery_command`，文本提示升级 AgentDeck。
 
 v0.7.0 的历史支持版本是 35。当时旧 Schema 12 报告 `schema_outdated`、`count=12`、

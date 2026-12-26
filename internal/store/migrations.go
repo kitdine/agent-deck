@@ -365,7 +365,21 @@ var migrations = []migration{
 	{version: SourceRowIdentitySchemaVersion, statements: append(sourceRowIdentityStatements,
 		`DROP TRIGGER IF EXISTS telemetry_jsonl_retracts_otel`), apply: backfillSourceRowIdentity},
 	{version: IncrementalIngestSchemaVersion, apply: migrateIncrementalIngest},
-	{version: reservedCoreSchemaVersion},
+	// The Claude request index starts empty: a stored event carries no request
+	// ID, so only a new read of its source can supply one. A request is kept as
+	// a SHA-256 digest beside the event that counts it. A listed source was read
+	// from its start by a build that records requests.
+	{version: ClaudeRequestIndexSchemaVersion, statements: []string{
+		`CREATE TABLE usage_claude_requests (
+			session_id TEXT NOT NULL CHECK(session_id<>''),
+			request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
+			owner TEXT NOT NULL CHECK(owner IN ('assistant','compact')),
+			event_key TEXT NOT NULL CHECK(event_key<>''),
+			corrections_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(corrections_json) AND json_type(corrections_json)='array'),
+			PRIMARY KEY(session_id,request_digest)
+		) WITHOUT ROWID`,
+		`CREATE TABLE usage_claude_request_sources (path TEXT NOT NULL PRIMARY KEY CHECK(path<>'')) WITHOUT ROWID`,
+	}},
 	{version: LogicalRecordPagesSchemaVersion, statements: logicalRecordPagesStatements, apply: migrateLogicalRecordPages},
 }
 

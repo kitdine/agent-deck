@@ -69,6 +69,8 @@ func TestBackupStatesActualStorageAndRestoresUpgradedPair(t *testing.T) {
 		schema, claim        int
 	}{
 		{"current", "", "", store.CurrentSchemaVersion, 2},
+		{"before logical pages", storetest.CoreSchema44, "", 44, 2},
+		{"before the Claude request index", storetest.CoreSchema43, "", 43, 2},
 		{"previous", storetest.CoreSchema42, storetest.SessionStorage1, 42, 1},
 		{"index before coverage", storetest.CoreSchema42, storetest.SessionStorage1, 42, 1},
 	} {

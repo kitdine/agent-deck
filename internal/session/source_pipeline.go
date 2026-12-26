@@ -412,7 +412,7 @@ func (w *sessionWriter) finishTransaction(rows int, committed bool) {
 	if committed && w.report != nil {
 		for _, pending := range w.pending {
 			p := pending.prepared
-			w.report(p.changed, p.documents, nil)
+			w.report(p.changed && !p.update.retained(), p.documents, nil)
 		}
 	}
 	w.pending = nil

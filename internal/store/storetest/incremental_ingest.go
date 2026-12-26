@@ -11,8 +11,7 @@ DROP TABLE inventory_containers;
 UPDATE serving_generation SET schema_version=1;
 `
 
-// logicalRecordPages undoes core migration 45; its reserved predecessor 44
-// changed nothing.
+// logicalRecordPages undoes core migration 45.
 const logicalRecordPages = `
 DROP TABLE opencode_record_state;
 DROP TABLE opencode_session_state;
@@ -28,13 +27,20 @@ CREATE TRIGGER derived_snapshot_generation_usage_request_facts_update AFTER UPDA
 AND (client,model,day) IN (SELECT client,model,substr(event_at,1,10) FROM usage_events WHERE event_key=NEW.event_key); END;
 `
 
+// CoreSchema44 undoes core migration 45.
+const CoreSchema44 = logicalRecordPages + `
+UPDATE schema_metadata SET version=44;
+`
+
 // CoreSchema43 undoes core migrations 44 and 45.
-const CoreSchema43 = logicalRecordPages + `
+const CoreSchema43 = CoreSchema44 + `
+DROP TABLE usage_claude_requests;
+DROP TABLE usage_claude_request_sources;
 UPDATE schema_metadata SET version=43;
 `
 
 // CoreSchema42 undoes core migrations 43 to 45.
-const CoreSchema42 = logicalRecordPages + coverageStorageV1 + `
+const CoreSchema42 = CoreSchema43 + coverageStorageV1 + `
 DROP TABLE logical_container_registrations;
 DROP TABLE logical_container_lineages;
 UPDATE schema_metadata SET version=42;

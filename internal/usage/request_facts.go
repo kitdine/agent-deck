@@ -181,6 +181,23 @@ func claudeRequestFacts(usage, creation map[string]any, at, version string) *Req
 	return facts
 }
 
+// fillsClaudeCacheSplit accepts more detail from a stable continuation of the
+// same message. The newly known durations must account for the same total
+// and agree with every duration already reported.
+func fillsClaudeCacheSplit(stored sql.NullString, next *RequestFacts) bool {
+	if !stored.Valid || claudeCacheSplit(next) != claudeCacheSplitBoth || next.CacheWriteTokens == nil {
+		return false
+	}
+	var prior RequestFacts
+	if err := prior.Scan(stored.String); err != nil || claudeCacheSplit(&prior) == claudeCacheSplitBoth ||
+		prior.CacheWriteTokens == nil || *prior.CacheWriteTokens != *next.CacheWriteTokens {
+		return false
+	}
+	return *next.CacheWrite5m+*next.CacheWrite1h == *next.CacheWriteTokens &&
+		(prior.CacheWrite5m == nil || *prior.CacheWrite5m == *next.CacheWrite5m) &&
+		(prior.CacheWrite1h == nil || *prior.CacheWrite1h == *next.CacheWrite1h)
+}
+
 func encodeRequestFacts(event Event) (sql.NullString, error) {
 	if event.Facts == nil {
 		return sql.NullString{}, nil

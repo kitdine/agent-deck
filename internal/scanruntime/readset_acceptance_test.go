@@ -20,7 +20,8 @@ import (
 )
 
 func TestAcceptanceReadset(t *testing.T) {
-	home, state := t.TempDir(), acpStateRoot(t)
+	// Antigravity resolves its sources against the physical home.
+	home, state := physicalTempDir(t), acpStateRoot(t)
 	t.Setenv("AGENTDECK_ACCEPTANCE_READSET_ROOT", home)
 	t.Setenv("AGENTDECK_ACCEPTANCE_READSET_NORMALIZE", "1")
 	cli := fixture.Roots(t, home)[0]
@@ -99,7 +100,7 @@ func TestAcceptanceReadset(t *testing.T) {
 }
 
 func TestAcceptanceReadsetRepresentations(t *testing.T) {
-	home, state := t.TempDir(), acpStateRoot(t)
+	home, state := physicalTempDir(t), acpStateRoot(t)
 	t.Setenv("AGENTDECK_ACCEPTANCE_READSET_ROOT", home)
 	t.Setenv("AGENTDECK_ACCEPTANCE_READSET_NORMALIZE", "1")
 	out := filepath.Join(t.TempDir(), "events")

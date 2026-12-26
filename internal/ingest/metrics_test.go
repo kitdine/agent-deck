@@ -430,3 +430,108 @@ func TestNativeReadClassifiesItsStreams(t *testing.T) {
 	}
 	assertIngestCounts(t, stopped, map[string]int64{"verification_read_bytes": 0, "log_read_bytes": 0})
 }
+
+func TestAntigravityAppendVerificationBytes(t *testing.T) {
+	cases := []struct {
+		name string
+		tail string
+	}{
+		{name: "recognized_step", tail: fixture.Planner(2, 4, "")},
+		{name: "torn_line_only", tail: "tion\":\"\\\"Read file\\\"\"}}]}\n"},
+		{name: "blank_line_only", tail: "\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			root := fixture.Roots(t, home)[0]
+			fixture.Row(t, fixture.Summary(t, root, false), "native-append", "", "")
+			first := fixture.Planner(1, 12, "")
+			path := fixture.Log(t, root, "native-append", platform.AntigravityPrimaryLog, first)
+			source := nativeSources(t, home)[0]
+			consume := func(AntigravityRecord) {}
+			initial, err := ReadAntigravity(t.Context(), source, AntigravityCheckpoint{}, consume)
+			if err != nil || initial.Cursor != int64(len(first)) || !initial.ProofChange.Recognized {
+				t.Fatalf("initial read: cursor=%d recognized=%t err=%v", initial.Cursor, initial.ProofChange.Recognized, err)
+			}
+
+			fixture.Append(t, path, tc.tail)
+			source = nativeSources(t, home)[0]
+			metrics := &Metrics{}
+			coordinator := NewCoordinator([]Source{source}, Options{Metrics: metrics})
+			t.Cleanup(coordinator.Close)
+			checkpoint := AntigravityCheckpoint{Identity: source.Identity, Cursor: initial.Cursor, Prefix: initial.Prefix}
+			next, err := coordinator.ResumeAntigravity(t.Context(), source, checkpoint, nil, consume)
+			if err != nil || !next.Append || !next.ProofChange.Recognized || next.Cursor != int64(len(first)+len(tc.tail)) {
+				t.Fatalf("append read: cursor=%d append=%t recognized=%t err=%v", next.Cursor, next.Append, next.ProofChange.Recognized, err)
+			}
+
+			// The digest reads the prefix once. A numbered step needs a lookback,
+			// while a blank or torn suffix needs format recognition instead.
+			wantVerification := int64(2 * len(first))
+			assertIngestCounts(t, metrics, map[string]int64{
+				"verification_read_bytes": wantVerification,
+				"log_read_bytes":          int64(len(tc.tail)),
+			})
+		})
+	}
+}
+
+type prefixReadProbe struct {
+	io.ReaderAt
+	cancel context.CancelFunc
+	bytes  int64
+	calls  int
+}
+
+func (p *prefixReadProbe) ReadAt(b []byte, off int64) (int, error) {
+	n, err := p.ReaderAt.ReadAt(b, off)
+	p.bytes += int64(n)
+	p.calls++
+	if p.cancel != nil {
+		p.cancel()
+	}
+	return n, err
+}
+
+func TestAntigravityPrefixRecognitionReads(t *testing.T) {
+	step := fixture.Planner(1, 12, "")
+	for _, tc := range []struct {
+		name, prefix string
+		cancel       bool
+	}{
+		{"recognize early", "{}\n" + step + strings.Repeat("\n", 128<<10), false},
+		{"cancel buffered lines", "\n" + step, true},
+		{"cancel long line", strings.Repeat(" ", 128<<10) + "\n" + step, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "log")
+			if err := os.WriteFile(path, []byte(tc.prefix), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			probe := &prefixReadProbe{ReaderAt: f}
+			if tc.cancel {
+				probe.cancel = cancel
+			}
+			metrics := &Metrics{}
+			recognized, unknown, err := antigravityPrefixRecognition(ctx, probe, int64(len(tc.prefix)), metrics)
+			if tc.cancel {
+				if !errors.Is(err, context.Canceled) || recognized || unknown {
+					t.Fatalf("canceled read returned recognized=%t unknown=%t err=%v", recognized, unknown, err)
+				}
+			} else if err != nil || !recognized || !unknown {
+				t.Fatalf("prefix evidence recognized=%t unknown=%t err=%v", recognized, unknown, err)
+			}
+			if probe.calls != 1 || probe.bytes != min(int64(len(tc.prefix)), 64<<10) {
+				t.Fatalf("prefix read %d calls, %d bytes", probe.calls, probe.bytes)
+			}
+			assertIngestCounts(t, metrics, map[string]int64{"verification_read_bytes": probe.bytes, "log_read_bytes": 0})
+		})
+	}
+}

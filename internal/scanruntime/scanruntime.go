@@ -1606,6 +1606,9 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		members := r.usagePaths(queue.take(servingStep{sources: sources}).usage)
 		skipUsageExcept(coordinator, sources, members)
 		usageInventory, usagePlanErr = plan.usage.PlanForCoordinator(ctx, coordinator, members, true)
+		if usagePlanErr == nil {
+			usagePlanErr = withStage("register_claude_history", usageService.RegisterClaudeHistory(ctx, plan.usage.Inventory))
+		}
 	}
 	if coreErr == nil {
 		usagePlanErr = withStage("plan_usage", usagePlanErr)
@@ -1718,6 +1721,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				r.failUsage(withStage("scan_usage", scanErr), duration)
 				return
 			}
+			nativePartial = nativePartial || len(usageService.HeldSources()) > 0
 			if err := usageService.FinalizeInventory(ctx, plan.usage.Inventory, errors.Join(scanErr, queue.withheldFailure())); err != nil {
 				finishDomainInventory(core, r.inventoryID, err)
 				r.failUsage(withStage("finalize_usage", err), duration)
@@ -1744,7 +1748,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				}
 				finishDatabases()
 			}
-			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial || !plan.companions.complete() || databases.partial(ingest.DomainUsage)); err != nil {
+			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial || !plan.companions.complete() || databases.partial(ingest.DomainUsage), plan.usage.Inventory); err != nil {
 				r.failUsage(withStage("finish_usage_inventory", err), duration)
 				return
 			}
@@ -1848,7 +1852,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	wait.Wait()
 	if r.metrics != nil {
 		coordinator.Close()
-		finishIngest(r.metrics.Counts()...)
+		finishIngest(append(r.metrics.Counts(), perftrace.Count{Key: "claude_dependency_body_bytes", Value: usageInventory.ClaudeDependencyBodyBytes()})...)
 	}
 }
 

@@ -1995,7 +1995,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 41 only adds checkpoint proof, absent from the projection.
 	// Schema 42 changes usage ownership and needs a same-version publication.
 	// Schema 43 moves both databases to coverage storage 2; nothing older is retained.
-	// Schema 44 is a reserved step that never publishes.
+	// Schema 44 adds the Claude request index and needs a same-version publication.
 	// Schema 45 adds OpenCode history state and needs a same-version publication.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {

@@ -1635,13 +1635,16 @@ function StandalonePopover(props) {
   return <PopoverSurface {...props} providerSwitch={providerSwitch} />;
 }
 
+export const POPOVER_WIDTH = "420";
+
 function PopoverSurface({
   lang, state = "normal", quotaState = "normal", money = "normal", initialTab = null,
-  refreshScenario = "idle", healthRecovery = "baseline", embedded = false, width = "420",
+  refreshScenario = "idle", healthRecovery = "baseline", embedded = false,
   scan = null, serving = null, onClientChange, auxScenario = null, auxDefaultPreference = null,
   agy = null, providerSwitch,
 }) {
   const dict = useDict(lang);
+  const width = POPOVER_WIDTH;
   const schema = SCHEMA_STATES.includes(state);
   const clients = agy ? ["all", ...QUOTA_CLIENT_ORDER] : ["all", "codex", "claude"];
   const [client, setClientState] = useState(() => initialParam("client", clients, "all"));
@@ -1887,9 +1890,6 @@ function PopoverSurface({
     : healthChecks.some((check) => check.status !== "ok")
       ? "warn"
       : null;
-  const providerText = schema
-    ? dict.status.schemaSignalFooter
-    : providerRoutes.map((route) => `${dict.clients[route.client]} ${route.provider}`).join(" · ") || dict.picker.noRoute;
   const pickerDisabled = (unavailable && !schema) || ["inFlight", "failed", "indeterminate"].includes(providerOperation.kind);
   const entry = (loading = false) => (
     <button type="button" ref={pickerEntry} className="provider-switch-entry" data-provider-switch-entry
@@ -1924,7 +1924,7 @@ function PopoverSurface({
       data-scan-enabled={scan ? "true" : undefined}
       data-scan-snapshot={scan ? (scan.published ? "new" : "previous") : undefined}
       data-serving-snapshot={serving ? (serving.phase === "memory" ? "current" : "retained") : undefined}
-      className={`popover${embedded ? " embedded" : ""}${String(width) === "280" ? " narrow" : ""}${
+      className={`popover${embedded ? " embedded" : ""}${
         creditsFlyout ? " flyout-open" : ""
       }`}
       style={{ "--popover-w": `${width}px` }}
@@ -2206,23 +2206,17 @@ function PopoverSurface({
         )}
       </div>
 
-      <footer>
-        <div className="footer-main">
-          <div className="provider-summary" data-provider-summary title={providerText}>
-            <span>{dict.footer.providers}</span>
-            <strong>{providerText}</strong>
-          </div>
-          <button
-            type="button"
-            className={`health-entry${healthTone ? ` has-${healthTone}` : ""}`}
-            aria-label={healthTone ? `${dict.status.healthTitle} · ${dict.status.healthAttention}` : dict.status.healthTitle}
-            aria-expanded={healthOpen}
-            onClick={() => setHealthOpen((value) => !value)}
-          >
-            <Heartbeat size={15} />
-            {healthTone && <i aria-hidden="true" />}
-          </button>
-        </div>
+      <footer className="health-footer">
+        <button
+          type="button"
+          className={`health-entry${healthTone ? ` has-${healthTone}` : ""}`}
+          aria-label={healthTone ? `${dict.status.healthTitle} · ${dict.status.healthAttention}` : dict.status.healthTitle}
+          aria-expanded={healthOpen}
+          onClick={() => setHealthOpen((value) => !value)}
+        >
+          <Heartbeat size={15} />
+          {healthTone && <i aria-hidden="true" />}
+        </button>
       </footer>
       </div>
       {hintLayer.layer}
