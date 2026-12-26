@@ -32,7 +32,7 @@ updated: 2026-12-24
 | 6a. `logical-record-pages` | [x] | [x] |
 | 6b. `logical-current-projection` | [ ] | [ ] |
 | 7. `session-coverage` | [x] | [x] |
-| 8. `serving-batches` | [ ] | [ ] |
+| 8. `serving-batches` | [x] | [x] |
 | 9. `serving-publication` | [ ] | [ ] |
 | 10. `round-recovery` | [ ] | [ ] |
 | 11. `settlement-integration` | [ ] | [ ] |
