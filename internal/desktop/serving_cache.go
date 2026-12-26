@@ -167,7 +167,30 @@ func coverageWarning(state string) string {
 }
 
 func (s Service) PublishServingSnapshot(ctx context.Context, request Request, todayOnly bool) (ServingSnapshot, error) {
-	return s.prepareServingSnapshot(ctx, request, todayOnly, true)
+	return s.PublishObservedSnapshot(ctx, request, todayOnly, nil)
+}
+
+// WithdrawnObservation reports a container that is not the one the round read.
+// The round's observation of it was taken back, and ObservedAt is the last one
+// that still stands: empty if there is none.
+type WithdrawnObservation struct{ ObservedAt string }
+
+func (*WithdrawnObservation) Error() string { return "the observation of a container was withdrawn" }
+
+// PublishObservedSnapshot publishes for a round that read logical containers.
+// evidence proves them once more, after everything that is published was read.
+// If it fails, complete coverage no longer describes the sources, so the
+// publication is partial and shows no zero as measured. Evidence that changed
+// what is committed starts the publication over, like any other commit. With a
+// WithdrawnObservation the publication is not current either, and claims no
+// later observation than that one. Nil has none to prove.
+func (s Service) PublishObservedSnapshot(ctx context.Context, request Request, todayOnly bool, evidence func(context.Context) error) (ServingSnapshot, error) {
+	today := int64(0)
+	if todayOnly {
+		today = 1
+	}
+	perftrace.Mark(perftrace.PublicationAttempt, perftrace.Count{Key: "today_only", Value: today})
+	return s.prepareObservedSnapshot(ctx, request, todayOnly, true, evidence)
 }
 
 // ReadOrBootstrapServingSnapshot never starts ingestion or creates state. A
@@ -209,6 +232,10 @@ func (s Service) ReadOrBootstrapServingSnapshot(ctx context.Context, request Req
 }
 
 func (s Service) prepareServingSnapshot(ctx context.Context, request Request, todayOnly, persist bool) (ServingSnapshot, error) {
+	return s.prepareObservedSnapshot(ctx, request, todayOnly, persist, nil)
+}
+
+func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, todayOnly, persist bool, evidence func(context.Context) error) (ServingSnapshot, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
 		return ServingSnapshot{}, err
@@ -248,6 +275,10 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 		return ServingSnapshot{}, err
 	}
 	usageCoverage, err := core.ReadSourceCoverage(ctx)
+	containers := containerEvidence{state: "complete"}
+	if err == nil && !persist {
+		containers = readContainerEvidence(ctx, s.StateRoot, before)
+	}
 	core.Close()
 	if err != nil {
 		return ServingSnapshot{}, err
@@ -260,6 +291,24 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 	sessions.Close()
 	if err != nil {
 		return ServingSnapshot{}, err
+	}
+	freshness, observedThrough := "current", usageCoverage.ObservedAt
+	if evidence != nil {
+		var withdrawn *WithdrawnObservation
+		// A cancelled caller fails at the generation that is read next.
+		err := evidence(ctx)
+		if err != nil && usageCoverage.State == "complete" {
+			usageCoverage.State = "partial"
+		}
+		if errors.As(err, &withdrawn) {
+			freshness, observedThrough = "stale", earlierObservation(observedThrough, withdrawn.ObservedAt)
+		}
+	}
+	if !persist && containers.state != "complete" {
+		// The inventory of an unfinished round only says that it waits. The
+		// slots say what it already found, and when they were last observed.
+		freshness = "stale"
+		usageCoverage.State, observedThrough = containers.withdraw(&result, usageCoverage.State, sessionCoverage.State, observedThrough)
 	}
 	for _, coverage := range []store.SourceCoverage{usageCoverage, sessionCoverage} {
 		if coverage.State != "complete" {
@@ -303,7 +352,7 @@ func (s Service) prepareServingSnapshot(ctx context.Context, request Request, to
 		Header: ServingHeader{FormatVersion: servingFormatVersion, WireVersion: ServingWireVersion, Generation: after,
 			PublicationID: hex.EncodeToString(id[:]), ProjectionVersion: servingProjectionVersion, UsageParserVersion: usage.ParserVersion,
 			ActiveGeneration: fmt.Sprintf("%d:%d/%d:%d", after.CoreEpoch, after.UsageRevision, after.SessionEpoch, after.SessionRevision), PricingRevision: after.UsageRevision,
-			DataObservedThrough: usageCoverage.ObservedAt, Freshness: "current",
+			DataObservedThrough: observedThrough, Freshness: freshness,
 			SessionPrepared: !todayOnly && result.Snapshot.Sessions.Available, Timezone: s.location().String(), WindowStart: start.UTC().Format(time.RFC3339Nano), WindowEnd: end.UTC().Format(time.RFC3339Nano),
 			GeneratedAt: result.Snapshot.GeneratedAt, UsageCoverage: usageCoverage, SessionCoverage: sessionCoverage},
 		Payload: ServingEnvelope{SchemaVersion: 1, Command: "desktop.snapshot", GeneratedAt: result.Snapshot.GeneratedAt, Partial: result.Partial, Warnings: result.Warnings, Data: result.Snapshot},
@@ -494,6 +543,12 @@ func (s Service) readServingSnapshot(ctx context.Context, expected *store.Servin
 	if valid, err := snapshot.Payload.Data.Pricing.ValidAt(now); err != nil || !valid {
 		snapshot.Header.Freshness = "stale"
 	}
+	if old.UsageRevision != final.UsageRevision {
+		coverage, readErr := reader.ReadRegisteredCoverage()
+		if containers := summarizeContainers(final, coverage, readErr); containers.state != "complete" {
+			snapshot.withdrawCoverage(containers)
+		}
+	}
 	// The cached subscription can predate an identity invalidation even at
 	// the same schema. A failed subscription reprojection drops that section.
 	snapshot.Payload.Data.Subscription = unavailableSubscription()
@@ -509,6 +564,89 @@ func (s Service) readServingSnapshot(ctx context.Context, expected *store.Servin
 	// Revision differences retain readable, honestly dated data. Native consumers
 	// use the committed generation and coverage rather than treating it as fresh.
 	return snapshot, servingVerified, nil
+}
+
+// containerEvidence sums up what is committed about the registered container
+// slots. observedAt is the earliest last observation of those that are not
+// proven, and empty if one of them never was or nothing can be said.
+type containerEvidence struct{ state, observedAt string }
+
+// readContainerEvidence reads the committed state of every registered
+// container slot in one view of the core database, without a scan and
+// without the file it is read for. A slot that a later round could not observe
+// is partial until the slot itself is proven again. A slot whose evidence is
+// missing, contradicts itself or cannot be read allows no conclusion, nor does
+// one of another generation than the caller's. A root without slots has nothing to
+// withdraw.
+func readContainerEvidence(ctx context.Context, stateRoot string, generation store.ServingGeneration) containerEvidence {
+	coverage, err := store.ReadRegisteredCoverage(ctx, stateRoot)
+	return summarizeContainers(generation, coverage, err)
+}
+
+func summarizeContainers(generation store.ServingGeneration, coverage store.RegisteredCoverage, err error) containerEvidence {
+	if err != nil || coverage.Epoch != generation.CoreEpoch || coverage.Revision != generation.UsageRevision {
+		return containerEvidence{state: "unknown"}
+	}
+	result := containerEvidence{state: "complete"}
+	for _, slot := range coverage.Slots {
+		switch {
+		case slot.State == store.ContainerCovered:
+			continue
+		case slot.State != store.ContainerUnavailable && slot.History != store.OpenCodeHistoryPartial:
+			return containerEvidence{state: "unknown"}
+		}
+		if result.state == "complete" {
+			if _, err := time.Parse(time.RFC3339Nano, slot.ObservedAt); err == nil {
+				result.observedAt = slot.ObservedAt
+			}
+		} else {
+			result.observedAt = earlierObservation(result.observedAt, slot.ObservedAt)
+		}
+		result.state = "partial"
+	}
+	return result
+}
+
+// RFC3339Nano omits trailing zeros. A missing or invalid bound cannot
+// establish an observation, even if the other timestamp is valid.
+func earlierObservation(a, b string) string {
+	first, err := time.Parse(time.RFC3339Nano, a)
+	if err != nil {
+		return ""
+	}
+	second, err := time.Parse(time.RFC3339Nano, b)
+	if err != nil {
+		return ""
+	}
+	if second.Before(first) {
+		return b
+	}
+	return a
+}
+
+// Slot evidence can weaken a publication or bootstrap, never establish what
+// the original inventory did not prove. Warnings are shared by both domains.
+func (c containerEvidence) withdraw(result *Result, old, session, through string) (string, string) {
+	if old == "unknown" {
+		return "unknown", ""
+	}
+	if old != "complete" && old != session && old != c.state {
+		result.Warnings = slices.DeleteFunc(result.Warnings, func(w string) bool { return w == coverageWarning(old) })
+	}
+	return c.state, earlierObservation(through, c.observedAt)
+}
+
+// withdrawCoverage ends what a publication proved about its sources. The file,
+// its counted history and any earlier observation bound stay.
+func (s *ServingSnapshot) withdrawCoverage(containers containerEvidence) {
+	result := Result{Snapshot: s.Payload.Data, Partial: s.Payload.Partial, Warnings: slices.Clone(s.Payload.Warnings)}
+	h := &s.Header
+	h.UsageCoverage.State, h.DataObservedThrough = containers.withdraw(&result, h.UsageCoverage.State, h.SessionCoverage.State, h.DataObservedThrough)
+	h.Freshness = "stale"
+	result.warn(coverageWarning(h.UsageCoverage.State))
+	withholdUnprovenZero(&result)
+	sort.Strings(result.Warnings)
+	s.Payload.Data, s.Payload.Partial, s.Payload.Warnings = result.Snapshot, result.Partial, result.Warnings
 }
 
 func (s Service) reprojectPriceFreshness(ctx context.Context, db *sql.DB, health *HealthSnapshot, now time.Time) {

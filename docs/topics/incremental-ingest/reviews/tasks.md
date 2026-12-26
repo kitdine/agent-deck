@@ -440,3 +440,58 @@ Completion gate: VERIFIED
   - **ORDER-R1-F1（P2）：CLOSED**。任务 6a 仍写「I3 原暂列 45」，任务 11 未写明 `quota-stability` 最后装配。两处现与裁定一致。
 - 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
 - 范围限制。排号以最终装配时主控核定为准。
+
+## Round 9 — 2026-12-26
+
+### 📋 任务 9 范围与验证入口评审
+
+📊 综合评分 7.5/10
+
+✅ Verdict: FAIL
+Completion gate: NOT_VERIFIED
+
+Antigravity Gemini Neon 独立核对任务 9 的范围、交接及验证命令。HEAD `89c1f2c3a5747effc1b4f2ecd749ad10d2ae6f77`，任务表 blob `989b9b8ced8da073e1747cfb44478877881df568`。
+
+#### 🔴 必须修复的问题
+
+- **II-T9D-F1（P2，OPEN）** 第 302 行仅选旧 store 测试，漏掉新增容器撤回用例与整个 usage 包。须保留四包验证入口，记录实际运行的重点用例。
+
+#### 🟡 建议改进
+
+- **II-T9D-F2（P3，OPEN）** 第 266 行漏写容器完成撤回和观察时间恢复职责，须补齐写入边界。
+
+#### 🟢 优点
+
+已区分任务 9 的维护接缝和后续真实维护验收，列出回执、早期发布、读预算及装配所有权复核。
+
+#### 📝 总结
+
+文档结构检查不覆盖测试命令的实际范围，以上两项待修订后复评。
+
+## Round 10 — 2026-12-26
+
+### 📋 任务 9 范围与验证入口复评
+
+📊 综合评分 9.5/10
+
+✅ Verdict: PASS
+Completion gate: VERIFIED
+
+Antigravity Gemini Neon xhigh 独立复评，HEAD `89c1f2c3a5747effc1b4f2ecd749ad10d2ae6f77`，任务表送审 blob `26f0f0453d61a4dc34b40fe9993d770bef334cb9`。恢复两项文档 Review 后为 `397f238eb60b2d7cf8c6ca6c84baaf12f08781b0`。仅撤去这两个勾选即可复现送审 blob。
+
+#### 🔴 必须修复的问题
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 优点
+
+- II-T9D-F1 CLOSED。验证入口覆盖 scanruntime、desktop、store 和 usage 四包，明确核对撤回、证据读取、历史页和读取计量用例的实际执行。
+- II-T9D-F2 CLOSED。任务 9 范围已列出容器撤回、原观察时刻恢复、槽查询和历史进度对象标识。
+
+#### 📝 总结
+
+送审时文档结构、专题及差异检查均退出 0。任务 9 的 Dev 和 Review 在第三轮代码修复期间均留空。本轮仅判断任务表内容，未运行产品测试。

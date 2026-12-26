@@ -195,7 +195,13 @@ type ContainerRegistration struct {
 	ingest.CommittedRegistration
 	ObjectProof []byte
 	History     []ContainerLineage
+	// observed is the slot's last complete observation at this version, for a
+	// round that has to withdraw its own.
+	observed containerObservation
 }
+
+// ObservedAt is when the slot was last observed completely, empty if never.
+func (r ContainerRegistration) ObservedAt() string { return r.observed.at }
 
 func lineageStateName(state ingest.LineageState) string {
 	switch state {
@@ -305,8 +311,13 @@ func (s *Store) ReadContainerRegistration(ctx context.Context, container ingest.
 		return result, err
 	}
 	defer tx.Rollback()
-	err = tx.QueryRowContext(ctx, `SELECT version,lineage,object_proof,adapter_proof FROM logical_container_registrations WHERE client=? AND container_slot=?`,
-		container.Client, container.Slot).Scan(&result.Version, &result.Lineage, &result.ObjectProof, &result.Proof)
+	observed := &result.observed
+	observed.availability = string(ContainerUnproven)
+	err = tx.QueryRowContext(ctx, `SELECT version,lineage,object_proof,adapter_proof,availability,availability_revision,coverage_version,coverage_inventory_id,
+	  coverage_epoch,coverage_lineage,coverage_generation,coverage_members,coverage_digest,observed_at,history_observed_at
+	  FROM logical_container_registrations WHERE client=? AND container_slot=?`,
+		container.Client, container.Slot).Scan(&result.Version, &result.Lineage, &result.ObjectProof, &result.Proof, &observed.availability, &observed.revision, &observed.version, &observed.inventoryID,
+		&observed.epoch, &observed.lineage, &observed.generation, &observed.members, &observed.digest, &observed.at, &observed.historyAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return ContainerRegistration{}, err
 	}
@@ -749,6 +760,58 @@ func (s *Store) InvalidateContainer(ctx context.Context, inventoryID string, fai
 	return tx.Commit()
 }
 
+// containerObservation is what CompleteContainer and CompleteHistorySweep
+// record about a slot. Its zero value is that of a slot nothing completed yet.
+type containerObservation struct {
+	availability                                 string
+	revision, version, epoch, members            int64
+	inventoryID, lineage, generation, digest, at string
+	historyAt                                    sql.NullString
+}
+
+// WithdrawContainer takes back that the current round completed a container,
+// for a round that finds afterwards, but before anything was published from
+// it, that the container is not the one it read. The slot's earlier
+// observation is its last again, as if the round had stopped before the
+// completion: the registration, lineage, counted usage and committed pages
+// stay. The inventory is pending again, and the caller ends it.
+//
+// before is the registration the round read before its capture. A slot that
+// another round has registered since is refused with ErrCoverageConflict.
+func (s *Store) WithdrawContainer(ctx context.Context, inventoryID string, container ingest.Container, before ContainerRegistration) error {
+	if s.readOnly {
+		return errors.New("invalid container withdrawal")
+	}
+	tx, release, err := beginReservedWrite(ctx, s.DB, "UPDATE inventory_runs SET state=state WHERE 0")
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := requireOneRow(tx.ExecContext(ctx, `UPDATE inventory_runs SET state='pending' WHERE inventory_id=? AND state IN ('pending','partial','update_pending','complete')
+	  AND inventory_id=(SELECT inventory_id FROM domain_coverage_heads WHERE singleton=1) AND epoch=(SELECT epoch FROM `+s.epochTable()+` WHERE singleton=1)`, inventoryID)); err != nil {
+		return err
+	}
+	if err := requireOneRow(tx.ExecContext(ctx, `UPDATE inventory_containers SET state='admitted' WHERE inventory_id=? AND client=? AND container_slot=? AND state='complete' AND registration_version=?`,
+		inventoryID, container.Client, container.Slot, int64(before.Version))); err != nil {
+		return err
+	}
+	if s.isSessionIndex() {
+		if err := requireOneRow(tx.ExecContext(ctx, `UPDATE serving_generation SET revision=revision+1 WHERE singleton=1`)); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	observed := before.observed
+	if err := s.recordAvailability(ctx, tx, `UPDATE logical_container_registrations SET availability=?,availability_revision=?,coverage_version=?,coverage_inventory_id=?,
+	  coverage_epoch=?,coverage_lineage=?,coverage_generation=?,coverage_members=?,coverage_digest=?,observed_at=?,history_observed_at=?
+	  WHERE client=? AND container_slot=? AND version=? AND coverage_version=version AND coverage_inventory_id=?`,
+		observed.availability, observed.revision, observed.version, observed.inventoryID, observed.epoch, observed.lineage, observed.generation, observed.members, observed.digest, observed.at, observed.historyAt,
+		container.Client, container.Slot, int64(before.Version)+1, inventoryID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ContainerCoverageState answers whether the last committed observation of a
 // container still proves its usage. The zero value never proves anything.
 type ContainerCoverageState int
@@ -860,6 +923,13 @@ func readContainerView[T comparable](ctx context.Context, stateRoot string, cont
 	return second, nil
 }
 
+// coverageContradicted compares a registration r with the inventory that
+// proved its slot, which is reclaimed after later rounds.
+const coverageContradicted = `EXISTS(SELECT 1 FROM inventory_runs i WHERE i.inventory_id=r.coverage_inventory_id) AND NOT EXISTS(
+	    SELECT 1 FROM inventory_containers c JOIN inventory_runs i USING(inventory_id) WHERE c.inventory_id=r.coverage_inventory_id AND c.client=r.client
+	      AND c.container_slot=r.container_slot AND c.state='complete' AND c.committed_version=r.coverage_version AND c.lineage=r.coverage_lineage
+	      AND c.generation=r.coverage_generation AND c.member_count=r.coverage_members AND c.members_digest=r.coverage_digest AND i.epoch=r.coverage_epoch)`
+
 func queryContainerCoverage(ctx context.Context, tx *sql.Tx, container ingest.Container) (ContainerCoverage, error) {
 	var schema, storage int
 	var epoch, revision int64
@@ -882,11 +952,7 @@ func queryContainerCoverage(ctx context.Context, tx *sql.Tx, container ingest.Co
 	// The inventory that proved the slot is reclaimed after later rounds. While
 	// it is still there it must agree with the copy kept in the registration.
 	err := tx.QueryRowContext(ctx, `SELECT version,availability,availability_revision,epoch,lineage,observed_at,
-	  coverage_version,coverage_inventory_id,coverage_epoch,coverage_lineage,coverage_generation,coverage_members,coverage_digest,
-	  EXISTS(SELECT 1 FROM inventory_runs i WHERE i.inventory_id=r.coverage_inventory_id) AND NOT EXISTS(
-	    SELECT 1 FROM inventory_containers c JOIN inventory_runs i USING(inventory_id) WHERE c.inventory_id=r.coverage_inventory_id AND c.client=r.client
-	      AND c.container_slot=r.container_slot AND c.state='complete' AND c.committed_version=r.coverage_version AND c.lineage=r.coverage_lineage
-	      AND c.generation=r.coverage_generation AND c.member_count=r.coverage_members AND c.members_digest=r.coverage_digest AND i.epoch=r.coverage_epoch)
+	  coverage_version,coverage_inventory_id,coverage_epoch,coverage_lineage,coverage_generation,coverage_members,coverage_digest,`+coverageContradicted+`
 	  FROM logical_container_registrations r WHERE client=? AND container_slot=?`, container.Client, container.Slot).Scan(
 		&result.Version, &availability, &result.Revision, &evidence.epoch, &result.Lineage, &result.ObservedAt,
 		&evidence.version, &evidence.inventoryID, &evidence.coverageEpoch, &evidence.lineage, &evidence.generation, &result.Members, &evidence.digest, &evidence.contradicted)
@@ -980,11 +1046,15 @@ func queryOpenCodeHistory(ctx context.Context, tx *sql.Tx, container ingest.Cont
 	// receipt must be one that a page or confirmation of that sweep committed
 	// under this lineage and object. A slot whose last round completed is not
 	// being read for the first time: if its coverage is no proof, the evidence
-	// is in conflict. As for coverage, the round's inventory may be reclaimed,
-	// and must agree while it is there.
+	// is in conflict. Only a proven empty slot without a lineage can gain its
+	// first history and still be available: that proof stays valid for its own
+	// time and says nothing about the pages since. As for coverage, the round's
+	// inventory may be reclaimed, and must agree while it is there.
 	var reading bool
 	err = tx.QueryRowContext(ctx, `SELECT coalesce(r.history_observed_at,''),
-	  r.availability<>'available' AND r.epoch=d.epoch AND r.availability_revision<=g.revision AND r.lineage<>''
+	  (r.availability<>'available' OR r.coverage_members=0 AND r.coverage_lineage='' AND r.coverage_digest=?3 AND r.coverage_epoch=d.epoch
+	    AND r.coverage_version>0 AND r.coverage_version<r.version AND r.coverage_inventory_id<>'' AND r.coverage_generation<>'' AND r.observed_at<>'' AND NOT (`+coverageContradicted+`))
+	  AND r.epoch=d.epoch AND r.availability_revision<=g.revision AND r.lineage<>''
 	  AND r.history_sweep_id IS NOT NULL AND r.history_sweep_id<>'' AND r.history_source_object IS NOT NULL
 	  AND EXISTS(SELECT 1 FROM opencode_session_state s WHERE s.container_slot=r.container_slot AND s.history_sweep_id=r.history_sweep_id
 	    AND substr(s.source_key,1,length(r.lineage)+21)='opencode:db-session:'||r.lineage||':'
@@ -995,7 +1065,7 @@ func queryOpenCodeHistory(ctx context.Context, tx *sql.Tx, container ingest.Cont
 	      AND c.container_slot=r.container_slot AND c.state='admitted' AND c.committed_version=r.version AND c.lineage=r.lineage
 	      AND c.generation=r.generation AND i.epoch=r.epoch))
 	  FROM logical_container_registrations r JOIN derived_snapshot_generation d ON d.singleton=1 JOIN serving_generation g ON g.singleton=1
-	  WHERE r.client=? AND r.container_slot=?`, container.Client, container.Slot).Scan(&result.HistoryObservedAt, &reading)
+	  WHERE r.client=?1 AND r.container_slot=?2`, container.Client, container.Slot, ingest.NewDomainManifest(ingest.DomainUsage, nil).MembersDigest).Scan(&result.HistoryObservedAt, &reading)
 	if err != nil {
 		return OpenCodeHistory{}, err
 	}
@@ -1004,6 +1074,80 @@ func queryOpenCodeHistory(ctx context.Context, tx *sql.Tx, container ingest.Cont
 		result.History = OpenCodeHistoryComplete
 	case coverage.State != ContainerCovered && reading:
 		result.History = OpenCodeHistoryPartial
+	}
+	return result, nil
+}
+
+// RegisteredCoverage is the cold answer for every registered slot of an open
+// core database, each as ReadContainerCoverage or, for OpenCode, as
+// ReadOpenCodeHistory gives it. All of them come from one read view, whose
+// epoch and revision are returned with them.
+type RegisteredCoverage struct {
+	Epoch, Revision int64
+	Slots           []OpenCodeHistory
+}
+
+// ReadRegisteredCoverage shares the reader's original deadline and identity
+// connection profile with the two generation checks.
+func (r *ServingGenerationReader) ReadRegisteredCoverage() (RegisteredCoverage, error) {
+	return readRegisteredCoverage(r.ctx, r.core)
+}
+
+// ReadRegisteredCoverage uses the same short SQLite busy timeout as file
+// verification. One deadline covers pool acquisition and the entire snapshot.
+func ReadRegisteredCoverage(ctx context.Context, stateRoot string) (RegisteredCoverage, error) {
+	reader, err := OpenServingGenerationReader(ctx, stateRoot)
+	if err != nil {
+		return RegisteredCoverage{}, err
+	}
+	defer reader.Close()
+	return reader.ReadRegisteredCoverage()
+}
+
+func readRegisteredCoverage(ctx context.Context, db *sql.DB) (result RegisteredCoverage, err error) {
+	err = inReadSnapshot(ctx, db, func(tx *sql.Tx) error {
+		var registry bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='logical_container_registrations')`).Scan(&registry); err != nil || !registry {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT d.epoch,g.revision FROM derived_snapshot_generation d JOIN serving_generation g ON g.singleton=1 WHERE d.singleton=1`).Scan(&result.Epoch, &result.Revision); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT client,container_slot FROM logical_container_registrations ORDER BY client,container_slot`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var slots []ingest.Container
+		for rows.Next() {
+			var slot ingest.Container
+			if err := rows.Scan(&slot.Client, &slot.Slot); err != nil {
+				return err
+			}
+			slots = append(slots, slot)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		for _, slot := range slots {
+			var item OpenCodeHistory
+			if singleSlotLineage(slot.Client) {
+				item, err = queryOpenCodeHistory(ctx, tx, slot)
+			} else {
+				item.ContainerCoverage, err = queryContainerCoverage(ctx, tx, slot)
+			}
+			if err != nil {
+				return err
+			}
+			result.Slots = append(result.Slots, item)
+		}
+		return nil
+	})
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return RegisteredCoverage{}, err
 	}
 	return result, nil
 }

@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-19
-updated: 2026-12-24
+updated: 2026-12-26
 ---
 
 # 增量入库任务分解
@@ -33,7 +33,7 @@ updated: 2026-12-24
 | 6b. `logical-current-projection` | [x] | [x] |
 | 7. `session-coverage` | [x] | [x] |
 | 8. `serving-batches` | [x] | [x] |
-| 9. `serving-publication` | [ ] | [ ] |
+| 9. `serving-publication` | [x] | [x] |
 | 10. `round-recovery` | [ ] | [ ] |
 | 11. `settlement-integration` | [ ] | [ ] |
 | 12. `upgrade-parity` | [ ] | [ ] |
@@ -263,6 +263,8 @@ scripts/run-go-test.sh ./internal/usage ./internal/store
 
 ### 9. `serving-publication` · L3
 
+本任务还涉及 `internal/store/logical_source_registry.go` 中的容器完成撤回、原观察时刻恢复与槽证据查询，以及 `internal/usage/logical_history.go` 中用于识别同内容换库的历史进度对象标识和对应回归测试。装配时将 `PublishObservedSnapshot` 纳入手工所有权清单复核。
+
 依赖 8 以及任务 6a 的冷读接口和 6b 的状态接口，不等待 T3 任务 3a。范围 scanruntime/serving.go、desktop/serving_cache.go、scanruntime/profile_test.go。分别记录尝试和 PublicationCommit，覆盖 T3 仅用量的同代发布和 T8 冷写、逐批 compact。发布前复验容器，按该轮已接受登记版本及捕获代收尾，错代、半完成、轮内换对象、无当前证据或有效零成员证明失效时不能发布完整空覆盖，不提高该槽时效。用替身验证首次发现今日伴随、历史前置失败时今日及最终均不发布伪完整结果，生产对口在 T8 装配复验。首个有效今日结果及时发布，合并无新增结果的中间派生，验证失败重试、完整历史保护、最终发布和订阅合并。原单必须同时核对 8、9 和 13。
 
 为 T3 冷读接上任务 2 的只读查询。用子进程发布一次有效真零，另一进程提交缺库或不可读终态后在写新 serving 文件之前退出。新进程在来源仍缺席、无后继轮的条件下查询四态，核对失效、覆盖与修订同代，并保留最后成功观测、旧发布文件和已计历史。证据读失败单列欠证夹具。替换库拆成三组夹具：
@@ -270,6 +272,8 @@ scripts/run-go-test.sh ./internal/usage ./internal/store
 1. 轮内换对象，或没有当前证据，拒绝发布。
 2. 跨轮换成另一份可读库，正常完成，不报欠证。
 3. 首页已提交而四态未变，新进程按 6a 的专用冷读得到历史部分和当前待处理。其后提交缺库或读取失败，该解释失效。
+
+另保留一份可读的早期 `update_pending` 文件，再由另一进程提交槽失效。冷读须从原文件返回，核对用量覆盖、最后成功观测上界、用量警告及会话域仍需的警告，保留原文件和已计历史。核对核心 `epoch` 和用量 `revision`，错代或超时时槽证据为未知，不展示未证零。既有文件的前后身份读取和全部槽证据共用同一个 200 ms 截止时间。今日自举的取连接、枚举和全槽查询合计最多 200 ms。两者均服从调用方更早的截止时间。分别覆盖多槽、连接等待、错代及期限内读取成功。
 
 真实缺库、覆盖矛盾和查询失败继续分别判定。推进全局修订或刷新其他客户端，断言本槽仍失效。该槽成功复证后才可解除失效并推进观测。
 
@@ -280,6 +284,8 @@ scripts/run-go-test.sh ./internal/usage ./internal/store
 
 - **有限返回。** G 已冻结且后续继续写入时接受用量请求；请求固定等待 G+1，既不提前用 G 满足，也不被
   G+2 及后续持续追加延长。没有新的源写入也安排目标代。覆盖目标代实际失败与同 ID 恢复后的归属。
+- **同轮不同目标。** 让两个用量请求同轮结束，只有一份回执的目标代未满足。核对按 `RequestID` 返回、持久化与终态重放，仅给未满足且没有真实失败说明的请求补记相应分页槽的问题。另验真实域失败仍由适用请求共享。
+- **维护与自动后继。** 前轮发布期间已排入后继，执行前才出现维护意向。核对执行屏障处取消未认领的自动后继，排空有已接受 CLI 义务的轮次，保留同 ID 重连和重放。此处使用维护接缝，真实意向锁、连续刷新下取锁及跨进程验收归任务 10 与 T4。
 - **同轮用量与会话请求交接。** 在同一普通轮安排 `ScopeUsage` 和 `ScopeSession`，让出导致用量请求
   改挂后继。先持久化只转移该用量请求的第一次写入，再发原轮 `usageDone`；会话请求按原轮分类并返回，
   原轮正常发布收尾后才持久写整轮终态。断言无互等、会话不转轮、用量未先收到旧轮 partial terminal。
@@ -293,7 +299,7 @@ scripts/run-go-test.sh ./internal/usage ./internal/store
   维护前后分别验证不新增队列、仅排空已接受轮和不造完整。历史与当前成功时间分别推进，健康来源照常发布。
   普通非 OpenCode 的回执时序继续用原夹具；记录首次导入的实际等待，核对时片与安全单位的估算。
 
-`scripts/run-go-test.sh ./internal/scanruntime ./internal/desktop`
+评审期间定向复现受影响路径。通过后按本页执行约束核对四包覆盖，入口为 `scripts/run-go-test.sh ./internal/scanruntime ./internal/desktop ./internal/store ./internal/usage`。确认日志中实际执行了 `TestWithdrawContainerRestoresTheObservation`、`TestContainerCoverageReadFailuresProveNothing`、`TestLogicalRecordPages`、`TestUsageScanMeasuresItsReads` 及新增发布、回执和冷读回归。
 
 ### 10. `round-recovery` · L3
 

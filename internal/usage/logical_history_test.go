@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -581,8 +582,8 @@ func TestLogicalRecordPages(t *testing.T) {
 		// A new process learns from the state alone where to go on.
 		progress, err := f.usage.HistoryProgress(t.Context(), f.container)
 		if err != nil || progress.Sweep != "sweep-1" || string(progress.Object) != "object-1" || len(progress.Members) != 2 ||
-			progress.Members[r1.marks["a"].Key.Stored] != (LogicalHistoryMember{Sweep: "sweep-1", ResumeDigest: "resume-1", After: "2", Upper: "2", Head: f.head("a"), Done: true, Reusable: true}) ||
-			progress.Members[r1.marks["b"].Key.Stored] != (LogicalHistoryMember{Sweep: "sweep-1", ResumeDigest: "resume-1", After: "1", Upper: "3", Head: f.head("b")}) {
+			progress.Members[r1.marks["a"].Key.Stored] != (LogicalHistoryMember{Sweep: "sweep-1", ResumeDigest: "resume-1", After: "2", Upper: "2", Head: f.head("a"), Object: hex.EncodeToString(progress.Object), Done: true, Reusable: true}) ||
+			progress.Members[r1.marks["b"].Key.Stored] != (LogicalHistoryMember{Sweep: "sweep-1", ResumeDigest: "resume-1", After: "1", Upper: "3", Head: f.head("b"), Object: hex.EncodeToString(progress.Object)}) {
 			t.Fatalf("progress %+v, %v", progress, err)
 		}
 		// R2 has the same frozen manifest. A is confirmed from its receipt, B

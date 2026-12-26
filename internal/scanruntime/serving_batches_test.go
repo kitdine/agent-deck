@@ -1,6 +1,7 @@
 package scanruntime
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -38,7 +39,12 @@ type batchRounds struct {
 
 func newBatchRounds(t *testing.T) *batchRounds {
 	t.Helper()
-	f := &batchRounds{t: t, home: t.TempDir(), now: time.Date(2026, time.October, 20, 12, 0, 0, 0, time.Local)}
+	return openBatchRounds(t, t.TempDir())
+}
+
+func openBatchRounds(t *testing.T, home string) *batchRounds {
+	t.Helper()
+	f := &batchRounds{t: t, home: home, now: time.Date(2026, time.October, 20, 12, 0, 0, 0, time.Local)}
 	root, _, err := prepareStateRoot(filepath.Join(f.home, ".agentdeck"))
 	if err != nil {
 		t.Fatal(err)
@@ -46,6 +52,17 @@ func newBatchRounds(t *testing.T) *batchRounds {
 	f.root = root
 	f.core, f.sessions = changeStores(t, root)
 	return f
+}
+
+// budgeted repeats a read that ran out of its fixed 200 ms, which only says
+// that the machine is loaded. Every other answer is the caller's to judge.
+func budgeted[T any](read func() (T, error)) (value T, err error) {
+	for range 50 {
+		if value, err = read(); !errors.Is(err, context.DeadlineExceeded) {
+			break
+		}
+	}
+	return value, err
 }
 
 // run executes one round to its end. It is served in batches with serving.
@@ -117,7 +134,9 @@ func (f *batchRounds) coverage(db *store.Store) string {
 
 func (f *batchRounds) published() desktop.ServingSnapshot {
 	f.t.Helper()
-	snapshot, err := (desktop.Service{StateRoot: f.root, Home: f.home, Now: func() time.Time { return f.now }}).ReadServingSnapshot(f.t.Context())
+	snapshot, err := budgeted(func() (desktop.ServingSnapshot, error) {
+		return (desktop.Service{StateRoot: f.root, Home: f.home, Now: func() time.Time { return f.now }}).ReadServingSnapshot(f.t.Context())
+	})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -168,10 +187,12 @@ type batchDatabase struct {
 	err                  error // the next capture fails
 	generation, sweeps   int
 	open                 int
-	captured             map[string][]int64
+	captured, listed     map[string][]int64 // the last capture, and that of the list
 	reads, heads, pages  []string
-	lists                int
+	lists, renewals      int
 	deferList, listReady bool
+	keepList             bool     // the staged list survives a renewal
+	pageRows             int      // most rows of a page, 2 if zero
 	restored             bool     // heads report a database restored from a backup
 	staged               []string // the paged list, kept until it is dropped
 	// at is called at the named point with the call's context.
@@ -192,6 +213,9 @@ func (d *batchDatabase) paged() bool { return d.client == sourceid.OpenCode }
 func newBatchDatabase(t *testing.T, client sourceid.Client) (*batchDatabase, *databaseSource) {
 	d := &batchDatabase{t: t, client: client, object: "object-1", sessions: map[string][]int64{}}
 	source := &databaseSource{container: ingest.Container{Client: client, Slot: batchSlot}, adapter: d, grown: func(context.Context, ingest.ContainerCapture) (bool, error) {
+		if d.paged() {
+			return !maps.EqualFunc(d.listed, d.sessions, slices.Equal), nil
+		}
 		return !maps.EqualFunc(d.captured, d.sessions, slices.Equal), nil
 	}}
 	if d.paged() {
@@ -228,6 +252,7 @@ func (d *batchDatabase) Capture(ctx context.Context, container ingest.Container,
 		format = pagedFormat
 		if d.staged == nil {
 			d.sweeps++
+			d.listed = d.captured
 			d.staged = append([]string{}, snapshot.names...)
 		}
 		snapshot.names = d.staged
@@ -336,6 +361,13 @@ func (d *batchDatabase) List(ctx context.Context) error {
 	return nil
 }
 
+func (d *batchDatabase) Renew() {
+	d.renewals++
+	if !d.keepList {
+		d.staged, d.listReady = nil, false
+	}
+}
+
 func (d *batchDatabase) Sweep(ingest.ContainerCapture) string {
 	return fmt.Sprintf("sweep-%d", d.sweeps)
 }
@@ -360,7 +392,7 @@ func (d *batchDatabase) Page(ctx context.Context, mark ingest.LogicalMark, after
 		upper = strconv.Itoa(len(d.sessions[name]))
 	}
 	end, _ := strconv.Atoi(upper)
-	to := min(from+min(rows, 2), end)
+	to := min(from+min(rows, cmp.Or(d.pageRows, 2)), end)
 	page := usage.LogicalHistoryPage{FormatID: pagedFormat, FormatRevision: 1, Session: name, ResumeDigest: "resume", After: after, Upper: upper,
 		Through: strconv.Itoa(to), Done: to == end}
 	if page.Done {
@@ -851,7 +883,11 @@ func (c *batchCurrent) Read(ctx context.Context, _ usage.LogicalRound, member st
 
 // slicedRounds is a paged database whose every read takes four seconds.
 func slicedRounds(t *testing.T) (*batchRounds, *batchDatabase, *batchCurrent, *batchClock) {
-	f := newBatchRounds(t)
+	return slicedRoundsAt(t, t.TempDir())
+}
+
+func slicedRoundsAt(t *testing.T, home string) (*batchRounds, *batchDatabase, *batchCurrent, *batchClock) {
+	f := openBatchRounds(t, home)
 	d, source := newBatchDatabase(t, sourceid.OpenCode)
 	clock := &batchClock{now: time.Date(2026, time.October, 20, 0, 0, 0, 0, time.UTC)}
 	current := &batchCurrent{}
@@ -1270,9 +1306,13 @@ func TestDatabaseReplacedDuringASweep(t *testing.T) {
 			t.Fatalf("input %d coverage %s outcome %+v", f.input(), f.coverage(f.core), r.databaseOutcome)
 		}
 		// The adapter still offers the old list, which cannot be continued on
-		// another database.
-		for range 2 {
+		// another database. Its round says so, and the one that only reads the
+		// new list has nothing to report.
+		for _, issues := range [][]ingest.SourceIssue{{{Path: batchSlot, Category: "transcript", Reason: "source_changed"}}, nil} {
 			r = f.complete(serving)
+			if !slices.Equal(r.result.Usage.Issues, issues) {
+				t.Fatalf("issues %+v, want %+v", r.result.Usage.Issues, issues)
+			}
 			if !r.databaseOutcome.More || !r.databaseOutcome.RetryAt.IsZero() || f.coverage(f.core) != "partial" {
 				t.Fatalf("a readable replacement waits: outcome %+v coverage %s", r.databaseOutcome, f.coverage(f.core))
 			}
@@ -1280,6 +1320,40 @@ func TestDatabaseReplacedDuringASweep(t *testing.T) {
 		r = f.complete(serving)
 		if f.input() != 18 || f.coverage(f.core) != "complete" || r.databaseOutcome.More {
 			t.Fatalf("input %d coverage %s outcome %+v", f.input(), f.coverage(f.core), r.databaseOutcome)
+		}
+	})
+}
+
+// The database is replaced between two rounds by one with the same sessions,
+// also while a round could not find it. A receipt belongs to the file it was
+// read from: the replacement is read again, once, and counts nothing twice.
+func TestDatabaseReplacedByTheSameSessions(t *testing.T) {
+	bothPaths(t, func(t *testing.T, serving bool) {
+		for _, missed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("missed=%t", missed), func(t *testing.T) {
+				f, d, _, _ := slicedRounds(t)
+				d.sessions["a"] = values(3, 1)
+				f.complete(serving)
+				if missed {
+					d.err = fmt.Errorf("fixture: %w", fs.ErrNotExist)
+					f.complete(serving)
+					d.err = nil
+				}
+				d.object, d.staged = "object-2", nil
+				pages := len(d.pages)
+				r := f.complete(serving)
+				for rounds := 0; r.databaseOutcome.More && rounds < 3; rounds++ {
+					r = f.complete(serving)
+				}
+				if read := len(d.pages) - pages; f.input() != 3 || read != 2 || f.coverage(f.core) != "complete" || r.databaseOutcome.More {
+					t.Fatalf("input %d after %d pages, coverage %s, outcome %+v", f.input(), read, f.coverage(f.core), r.databaseOutcome)
+				}
+				// Its own receipt is reused.
+				pages, d.staged = len(d.pages), nil
+				if f.complete(serving); len(d.pages) != pages || f.coverage(f.core) != "complete" {
+					t.Fatalf("pages %v, coverage %s", d.pages[pages:], f.coverage(f.core))
+				}
+			})
 		}
 	})
 }
@@ -2003,4 +2077,28 @@ func TestDatabasePostponesAListThatConflictsAgain(t *testing.T) {
 	if !delayed {
 		t.Fatal("a list that never holds is read again without a delay")
 	}
+}
+
+// What is committed meanwhile does not shorten the delay of a list that could
+// not be read after the database was replaced.
+func TestDatabaseGrowthDoesNotHurryAList(t *testing.T) {
+	bothPaths(t, func(t *testing.T, serving bool) {
+		f, d, _, clock := slicedRounds(t)
+		d.sessions["a"] = values(20, 1)
+		f.complete(serving, waitingRound)
+		f.databases[0].grown = func(context.Context, ingest.ContainerCapture) (bool, error) { return true, nil }
+		d.object, d.sessions, d.lists = "object-2", map[string][]int64{"a": values(8, 1)}, 0
+		if r := f.complete(serving); !r.databaseOutcome.More || !r.databaseOutcome.RetryAt.IsZero() || !f.databases[0].schedule.restart {
+			t.Fatalf("no conflict: outcome %+v", r.databaseOutcome)
+		}
+		d.at = func(_ context.Context, point, _ string) error {
+			if point == "list" {
+				return context.DeadlineExceeded
+			}
+			return nil
+		}
+		if r := f.complete(serving); d.lists != 1 || !r.databaseOutcome.More || !r.databaseOutcome.RetryAt.After(clock.read()) {
+			t.Fatalf("lists %d outcome %+v", d.lists, r.databaseOutcome)
+		}
+	})
 }

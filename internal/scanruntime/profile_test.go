@@ -289,10 +289,11 @@ func TestServingRoundRecordsEveryBatch(t *testing.T) {
 	if got := len(stageRecords(records, string(perftrace.UsageOrphanCleanup))); got != 0 {
 		t.Fatalf("usage.orphan_cleanup markers = %d without a removal", got)
 	}
-	// Two batches, each with its own usage, session and publication, then the
-	// final reconciliation, session pass and full publication.
-	for stage, want := range map[perftrace.Stage]int{perftrace.ScanUsage: 3, perftrace.ScanSession: 3, perftrace.ScanDerive: 3,
-		perftrace.PublicationCommit: 3, perftrace.IngestRead: 1, perftrace.ProjectionDone: 1} {
+	// Two batches, each with its own usage and session, then the final
+	// reconciliation and session pass. Today is published after its batch and
+	// everything at the end; the history batch adds nothing to today.
+	for stage, want := range map[perftrace.Stage]int{perftrace.ScanUsage: 3, perftrace.ScanSession: 3, perftrace.ScanDerive: 2,
+		perftrace.PublicationAttempt: 2, perftrace.PublicationCommit: 2, perftrace.IngestRead: 1, perftrace.ProjectionDone: 1} {
 		if got := len(stageRecords(records, string(stage))); got != want {
 			t.Fatalf("%s markers = %d, want %d", stage, got, want)
 		}
