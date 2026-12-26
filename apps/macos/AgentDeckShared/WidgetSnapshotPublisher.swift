@@ -81,6 +81,10 @@ public actor WidgetSnapshotPublisher {
 	/// Counts withdrawals per client. A publication prepared before one of
 	/// them no longer speaks for that client.
 	private var withdrawalCounts = [String: Int]()
+	/// What was learnt about clients whose old figures stand and is not in the
+	/// shared file yet. A later section may say nothing of it.
+	/// It holds for the record it was learnt about and for no later one.
+	private var revisions = [String: (record: AppGroupQuotaClient, revision: AppGroupQuotaRevision)]()
 	/// The first quota this process publishes, and the first after it resumes
 	/// or recovers a failed withdrawal, reload once even when nothing changed.
 	private var owesQuotaReload = true
@@ -106,7 +110,10 @@ public actor WidgetSnapshotPublisher {
 		guard generation > highestAcceptedGeneration else { return .superseded }
 		do { try beginWriting() }
 		catch AppGroupSnapshotByteReadError.unreadable {
-			if let facts = snapshot.subscription.origin.facts { withdrawQuota(requiredBy: facts) }
+			if let facts = snapshot.subscription.origin.facts {
+				withdrawQuota(requiredBy: facts)
+				learnWithoutWriting(from: facts)
+			}
 			return .superseded
 		}
 		catch { return .failedBeforeCommit(retainedVerifiedGeneration: lastVerifiedGeneration, issue: issue(for: error)) }
@@ -118,15 +125,18 @@ public actor WidgetSnapshotPublisher {
 
 		// Refuse what may no longer be shown before preparing anything else.
 		let facts = snapshot.subscription.origin.facts
-		let quotaBefore = store.authorizedQuota()?.subscription ?? Self.subscription(of: existing)
+		let oldQuotaBefore = oldQuota()
+		let quotaBefore = shownQuota(with: oldQuotaBefore) ?? Self.subscription(of: existing)
 		if let facts { withdrawQuota(requiredBy: facts) }
 		let withdrawalsSeen = withdrawalCounts
 		let accepted = facts == nil ? nil : (try? store.quotaState().receipts) ?? AppGroupQuotaReceipts()
+		// After an upgrade each client's old figures stand until it is decided.
+		let oldQuotaSeen = facts.flatMap(revisedOldQuota)
 		let preparationTime = now()
 		let staged = snapshot.forPublication(at: preparationTime)
 		var prepared: AppGroupSnapshotPreparedWrite
 		do {
-			prepared = try store.prepareWrite(staged, publicationTime: preparationTime)
+			prepared = try store.prepareWrite(staged, publicationTime: preparationTime, oldQuota: oldQuotaSeen)
 		} catch {
 			return .failedBeforeCommit(
 				retainedVerifiedGeneration: lastVerifiedGeneration,
@@ -158,7 +168,7 @@ public actor WidgetSnapshotPublisher {
 		do {
 			if published != staged {
 				store.discard(prepared)
-				prepared = try store.prepareWrite(published, publicationTime: publicationTime)
+				prepared = try store.prepareWrite(published, publicationTime: publicationTime, oldQuota: oldQuotaSeen)
 			}
 			// Delivered quota is compared below, as it is actually authorized.
 			let quotaShown = facts == nil ? nil : Self.subscription(of: existing)
@@ -197,9 +207,20 @@ public actor WidgetSnapshotPublisher {
 
 		var stored = published
 		if let facts {
+			// Written: from here on the file says it, and another writer may
+			// know better since.
+			revisions = [:]
 			let complete = publishQuota(published.subscription, facts, withdrawalsSeen: withdrawalsSeen, accepted: accepted)
-			stored = published.replacingSubscription(store.authorizedQuota()?.subscription ?? .unavailable)
+			// A client's first decision, by this section or while it was
+			// prepared, ends its old figures for good. The receipts already hide
+			// them; should this write fail, the next one does it.
+			let oldQuotaLeft = oldQuota()
+			if oldQuotaLeft != oldQuotaSeen { try? store.write(published, publicationTime: publicationTime, oldQuota: oldQuotaLeft) }
+			stored = published.replacingSubscription(shownQuota(with: oldQuotaLeft) ?? .unavailable)
 			if (try? WidgetSemanticProjection.quotaChanged(from: quotaBefore, to: stored.subscription)) != false { affectedKinds.insert(.quota) }
+			// Equal figures are announced too when they stop being the old ones.
+			let replaced = (oldQuotaBefore?.recordsWithFigures ?? [:]).keys.contains { oldQuotaLeft?.recordsWithFigures[$0] == nil }
+			if replaced { affectedKinds.insert(.quota) }
 			if complete, owesQuotaReload, facts.settings != nil {
 				affectedKinds.insert(.quota)
 				owesQuotaReload = false
@@ -278,6 +299,44 @@ public actor WidgetSnapshotPublisher {
 		retryQuotaWithdrawals()
 	}
 
+	/// What an earlier App left for the clients nothing was decided about here.
+	/// A refusal that could not be written is a decision too.
+	private func oldQuota() -> AppGroupSubscriptionV1? { store.oldQuota(except: Set(undelivered.keys)) }
+
+	/// The same with what this section adds about their accounts, plans and
+	/// last updates.
+	private func revisedOldQuota(by facts: AppGroupQuotaFacts) -> AppGroupSubscriptionV1? {
+		guard let old = oldQuota() else { return nil }
+		learn(from: facts, about: old)
+		return old.revised(revisions.mapValues(\.revision))
+	}
+
+	/// Another writer holds the lease. The next write keeps what this section
+	/// says, unless something newer was published before it arrived.
+	private func learnWithoutWriting(from facts: AppGroupQuotaFacts) {
+		let position = Self.position(of: facts)
+		guard let old = oldQuota(), let receipts = try? store.quotaState().receipts,
+			receipts.clients.values.allSatisfy({ $0.accepts(position) }) else { return }
+		learn(from: facts, about: old)
+	}
+
+	private func learn(from facts: AppGroupQuotaFacts, about old: AppGroupSubscriptionV1) {
+		let time = now()
+		for record in old.clients {
+			var known = revisions[record.client].flatMap { $0.record.holdsSameFigures(as: record) ? $0.revision : nil } ?? .init()
+			if let report = facts.reports[record.client] { known.follow(report.revision(of: record, at: time)) }
+			revisions[record.client] = (record, known)
+		}
+	}
+
+	/// The clients whose old figures still stand.
+	private var oldFigures: [String: AppGroupQuotaClient] { oldQuota()?.recordsWithFigures ?? [:] }
+
+	/// The quota the Widget reads: the authorized one and what is left of the old.
+	private func shownQuota(with old: AppGroupSubscriptionV1?) -> AppGroupSubscriptionV1? {
+		store.authorizedQuota()?.carrying(old).subscription ?? old
+	}
+
 	private func withdrawQuota(requiredBy facts: AppGroupQuotaFacts) {
 		if activeWriter != nil {
 			adoptSignalledWithdrawals()
@@ -285,6 +344,7 @@ public actor WidgetSnapshotPublisher {
 		}
 		let receipts = (try? store.quotaState().receipts) ?? AppGroupQuotaReceipts()
 		let position = Self.position(of: facts)
+		let oldFigures = oldFigures
 		var orders = [String: AppGroupQuotaWithdrawalOrder]()
 		for (client, state) in facts.returns {
 			guard undelivered[client] == nil else { continue }
@@ -308,6 +368,14 @@ public actor WidgetSnapshotPublisher {
 				order = .init(reason: value.reason, position: position, generation: value.generation,
 					sequence: value.sequence, rejectedThrough: value.rejectedThrough, permanent: value.permanent, expected: entry)
 			case let .snapshot(generation, _, rejectedThrough):
+				if let old = oldFigures[client]?.identity.value?.emailMasked.value, let new = facts.reports[client]?.current, old != new {
+					// Another account is signed in than the one beside the old
+					// figures. They go before anything can name the new one. The
+					// sequence makes this a refusal of its own, also without
+					// figures to follow.
+					(order.generation, order.sequence, order.rejectedThrough) = (generation, 0, rejectedThrough)
+					break
+				}
 				guard changed || generation >= entry.generation else { continue }
 				let rejected = rejectedThrough.map { $0 > (entry.rejectedThrough ?? -1) && entry.sequence <= $0 } ?? false
 				guard changed || (entry.allowed && generation > entry.generation) || rejected else { continue }
@@ -337,14 +405,14 @@ public actor WidgetSnapshotPublisher {
 			for client in orders.keys { rebase(&orders[client]!, for: client, on: receipts.clients[client] ?? .init()) }
 		}
 		for client in orders.keys { withdrawalCounts[client, default: 0] += 1 }
-		let shown = store.authorizedQuota()
+		let shown = Set((store.authorizedQuota()?.publications ?? [:]).keys).union(oldFigures.keys)
 		var failed = orders
 		var outcomes = [String: AppGroupSnapshotStore.QuotaWithdrawalOutcome]()
 		for _ in 0 ..< 2 where !failed.isEmpty {
 			outcomes.merge(store.withdrawQuota(failed, settings: settings)) { _, next in next }
 			failed = failed.filter { outcomes[$0.key] != .refused && outcomes[$0.key] != .superseded }
 		}
-		var reload = orders.contains { client, _ in (outcomes[client] == .refused || outcomes[client] == .unmatched) && shown?.publications[client] != nil }
+		var reload = orders.contains { client, _ in (outcomes[client] == .refused || outcomes[client] == .unmatched) && shown.contains(client) }
 		for (client, order) in orders {
 			guard failed[client] != nil else {
 				if undelivered.removeValue(forKey: client) != nil { owesQuotaReload = true }
@@ -413,11 +481,14 @@ public actor WidgetSnapshotPublisher {
 		guard let receipts = try? store.quotaState().receipts else { return false }
 		let shown = store.authorizedQuota()
 		let position = Self.position(of: facts)
+		let oldFigures = oldFigures
 		var drafts = [(client: AppGroupQuotaClient, entry: AppGroupQuotaReceipts.Entry)]()
 		for client in DesktopSubscriptionClientV1.supportedClients {
 			guard case let .snapshot(generation, sequence, rejectedThrough) = facts.returns[client],
 				let record = subscription.clients.first(where: { $0.client == client })?.published,
 				undelivered[client] == nil, withdrawalCounts[client] == withdrawalsSeen[client] else { continue }
+			// Not read yet, or not successfully: no reason to end the old ones.
+			if oldFigures[client] != nil, record.readableWindows.isEmpty { continue }
 			var entry = receipts.clients[client] ?? .init()
 			guard accepted?.clients[client] == receipts.clients[client],
 				position.root != nil, position.epoch != nil, entry.accepts(position),

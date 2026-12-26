@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-19
-updated: 2026-12-23
+updated: 2026-12-26
 ---
 
 # T7 额度稳定性与账号关联任务
@@ -31,7 +31,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | 5. `quota-publication-order` | [ ] | [ ] |
 | 6. `quota-widget-storage` | [x] | [x] |
 | 7. `quota-menubar-presentation` | [ ] | [ ] |
-| 8. `quota-widget-presentation` | [ ] | [ ] |
+| 8. `quota-widget-presentation` | [x] | [x] |
 | 9. `quota-trigger-acceptance` | [ ] | [ ] |
 | 10. `quota-dual-surface-acceptance` | [ ] | [ ] |
 | 11. `quota-key-reset-withdrawal` | [ ] | [ ] |
@@ -51,8 +51,8 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | `internal/store/{migrations,store}.go`、`internal/quota/{store,settings,claude_schedule,antigravity_schedule}.go` | 1 与迁移所有者串行登记逐窗计划与拒绝字段，交付同事务写接口和设置更新。2、3 各接入本端写者，12 验生产调度接线。本分支的 `QuotaRetentionSchemaVersion` 暂用 43，与 T2 基础步撞号。现行排号中 T7 最后装配，I3 有 DDL 时取 47，否则取 46；装配时以主控核定为准，统一改号。 |
 | `cmd/agentdeck/quota.go` 和 `internal/quota/refresh_schedule.go` | 1 保留已有失败观测接点。12 先在现有权限和共享锁上交付三端传输、计划变更和受保护的明确异号处理，再由 T4 任务 6 调整权限与锁粒度。 |
 | `internal/quota/sample.go` | 12 先核验采样普通回写无法绕过账号及旧观察边界，再交 T4 任务 6。 |
-| `WidgetSnapshotPublisher.swift`、`EmbeddedHelperRunner.swift` 和 `DesktopRefreshCoordinatorTests.swift` | 任务 4 → 6 → 5 → 11 → 9。6 独占发布器，交故障槽与撤回接口。T4 稳定动作 ID、按端标记和准入后，5 独占协调器接线，11 才接密钥更换，9 只续写测试和计数。 |
-| `MenuBarPanelViews.swift` 及 App 本地化 | T5 先交已通过的 420 pt 和按钮动作接口，由任务 7 独占整合。任务 8 只写 Widget 目标与其资源，可与 7 并行。 |
+| `WidgetSnapshotPublisher.swift`、`EmbeddedHelperRunner.swift` 和 `DesktopRefreshCoordinatorTests.swift` | 任务 4 → 6 → 8 → 5 → 11 → 9。6 交付故障槽与撤回接口后，8 独占发布器、共享快照读写及其存储测试，完成升级沿用后交还。8 不改运行器或协调器测试。T4 稳定动作 ID、按端标记和准入后，5 独占协调器接线，11 才接密钥更换，9 只续写测试和计数。 |
+| `MenuBarPanelViews.swift` 及 App 本地化 | T5 先交已通过的 420 pt 和按钮动作接口，由任务 7 独占整合。任务 8 写 Widget 目标、资源及上一行列明的共享路径，与 7 的写入范围分离，可并行。 |
 
 共享文件交接后，定向重核受影响的上游用例和早期证据。T4 拥有探测标记，T7 拥有 Widget 授权锁。
 
@@ -81,8 +81,8 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 
 ### 4. `quota-wire-compatibility`
 
-- 与 12 同批执行，先冻结其只读 helper 和三端可选展示载荷，再对接 `apps/macos/AgentDeckShared/DesktopWire.swift`、`AgentDeckTests/DesktopWireTests.swift` 与 Desktop 契约夹具。分别解码 `snapshot`、`withdrawal`、`transportFailure`；核对原读时、可空计划、重置、失败、归属、零与未报值。缺计划不报过期，缺归属不署名，混装时新版生产者的旧格式槽不写 T7 旧值，其余域保持原规则。独立与完整路径对照。
-- L2，`t7_swift 'DesktopWireTests'`。与 12 共用同一套生产者输出，用旧 reader 解码新稿，验证三端受保护数字均不从旧格式槽出现，其他域仍可读。分别记录 Go 与 Swift 的结论。
+- 与 12 同批执行，先冻结其只读 helper 和三端可选展示载荷，再对接 `apps/macos/AgentDeckShared/DesktopWire.swift`、`AgentDeckTests/DesktopWireTests.swift` 与 Desktop 契约夹具。分别解码 `snapshot`、`withdrawal`、`transportFailure`；核对原读时、可空计划、重置、失败、归属、零与未报值。缺计划不报过期，缺归属不署名，混装时新版生产者不向旧格式槽写入新协议数字，各端升级前已存数字按任务 8 的规则沿用，其余域保持原规则。独立与完整路径对照。
+- L2，`t7_swift 'DesktopWireTests'`。与 12 共用同一套生产者输出，用旧 reader 解码新稿，验证三端新协议的受保护数字均不写入旧格式槽，区分升级前已存数字，其他域仍可读。分别记录 Go 与 Swift 的结论。
 
 ### 5. `quota-publication-order`
 
@@ -92,8 +92,8 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 
 ### 6. `quota-widget-storage`
 
-- 依赖 4 与 12，先于 5。范围 `apps/macos/AgentDeckShared/{AppGroupSnapshotBytes,AppGroupSnapshotStore,WidgetSnapshotPublisher,WidgetSemanticProjection}.swift` 与 `AgentDeckTests/AppGroupSnapshotStoreTests.swift`。持久化三端 `quota-visibility-v1.json` 和独立 `quota-delivery-fault-v1`，实现[授权规则](architecture.md#合并与独立撤回收据f1f5)。按发布号与撤回序号拒绝旧版本，原授权无心跳超时。旧格式槽不写 T7 旧值，其他域不变。普通同号更新分开写候选快照和原子切换的允许记录，切换前保留原组合；暂停或撤回先拒旧稿。仅内存累计本进程故障时长。
-- L2，`t7_swift 'AppGroupSnapshotStoreTests'`。验证旧扩展读不到旧格式额度、同描述符读、同号换稿两写间中断保留 A、提交后只读 B、暂停及撤回不回用 A、拒绝优先、旧发布重放、另端不受影响。区分停运无故障与运行中明确撤回写入或回读失败。核对失败累计十分钟前、到点、之后，暂停时不计入；独立槽可写、三路全断、设备恢复、回读确认及进程重启清零计时。
+- 依赖 4 与 12，先于 5。范围 `apps/macos/AgentDeckShared/{AppGroupSnapshotBytes,AppGroupSnapshotStore,WidgetSnapshotPublisher,WidgetSemanticProjection}.swift` 与 `AgentDeckTests/AppGroupSnapshotStoreTests.swift`。持久化三端 `quota-visibility-v1.json` 和独立 `quota-delivery-fault-v1`，实现[授权规则](architecture.md#合并与独立撤回收据f1f5)。按发布号与撤回序号拒绝旧版本，原授权无心跳超时。旧格式槽不写新协议数字，升级前记录逐端保留到首次决定，其他域不变。App 冷读与 Widget 遇待写拒绝或损坏收据时用同一判据过滤。普通同号更新分开写候选快照和原子切换的允许记录，切换前保留原组合；暂停或撤回先拒旧稿。仅内存累计本进程故障时长。
+- L2，`t7_swift 'AppGroupSnapshotStoreTests'`。验证旧扩展读不到新协议的受保护数字，尚未决定的端仍能读到升级前原槽中的数字。另验证同描述符读、同号换稿两写间中断保留 A、提交后只读 B、暂停及撤回不回用 A、拒绝优先、旧发布重放、另端不受影响。区分停运无故障与运行中明确撤回写入或回读失败。核对失败累计十分钟前、到点、之后，暂停时不计入；独立槽可写、三路全断、设备恢复、回读确认及进程重启清零计时。
 
 ### 7. `quota-menubar-presentation`
 
@@ -102,8 +102,9 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 
 ### 8. `quota-widget-presentation`
 
+- 升级沿用同时涉及 `AgentDeckShared/{AppGroupSnapshotBytes,AppGroupSnapshotStore,WidgetSnapshotPublisher}.swift`、`AgentDeckTests/AppGroupSnapshotStoreTests.swift` 和 Widget 测试夹具。每端沿用旧数字，直至自身首次发布带可读窗口的真实读数或被明确拒绝。停读结束旧卡。四尺寸双语核对更新失败提示与首发后一致，可与账号未确认并存，成功后按端清除。真实核验失败保留数字和原读时，去掉账号与套餐并标未确认；随后仅同号重验、无新窗时不恢复署名。旧额度套餐优先，历史身份套餐不构成当前变化。核对逐端首发、拒绝错序和争用后重试。争用或写入失败时只在进程内暂存，修订须匹配旧窗与账号，不影响后继授权。九张批准标本不变。时间回拨可能重开已过期窗口或恢复旧署名，按用户决定保留这两项限制。
 - 依赖 6 和已批准的 Widget 最终标本，可与 7 并行。文件为 `apps/macos/AgentDeckWidget/{WidgetTimeline,WidgetViews,WidgetDomain,WidgetSnapshot,WidgetCopy}.swift`、`Localizable.xcstrings` 与 `AgentDeckWidgetTests` 的 presentation、timeline、copy 用例。三端按原读时显示，预制超过十分钟的过期与上期条目；不得按身份截止自行去名。运行中收到实际未确认发布才去名。核对四尺寸逐窗混合周期、Small 仅剩上期保留脱敏登录与套餐、Medium 最早读时、Large 与 XL 逐窗读时、跨度不截断、过期轨道弱化、历史行无轨道和倒计时。用注入存储和时钟测试 App Group 文件失效、短文案、授权时钟及休眠唤醒。
-- L2 定向，`t7_xctest -only-testing:AgentDeckWidgetTests/WidgetTimelineTests -only-testing:AgentDeckWidgetTests/WidgetPresentationTests -only-testing:AgentDeckWidgetTests/WidgetCopyTests`。系统实际时间线交付并入 10。
+- L2 定向，`t7_xctest -only-testing:AgentDeckWidgetTests/WidgetTimelineTests -only-testing:AgentDeckWidgetTests/WidgetPresentationTests -only-testing:AgentDeckWidgetTests/WidgetCopyTests`。同时以 SwiftPM 定向运行 `t7_swift 'AppGroupSnapshotStoreTests'`，核对待写拒绝、发表位置、争用后的补写和后继授权隔离。系统实际时间线交付并入 10。
 - `snapshot`、`timeline` 均验证退出与合盖超过十分钟仍有原账号、套餐、数字和标注；预制条目仅按原计划改变时间事实。末读后、最终锁前撤回必须零旧窗，预制稿同样失效；解锁后已封装结果迟返与系统重绘分别记录。普通同号换稿中断仍取旧组合，暂停或拒绝后禁止回退；测试明确故障到限拒绝、唤醒先后两种顺序与恢复首发重取。
 
 ### 9. `quota-trigger-acceptance`
@@ -139,11 +140,13 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 
 A8 分别记录应用授权、系统交付和实际重绘。确认失效立即撤回，目的组拒绝回读成功或收到明确到限标记后，两个 provider 均不得再封装旧版或复用预制稿。只在同一进程内撤回写入或回读失败时累计十分钟，重启后从零计。停运不导致任何授权、账号或套餐变化。
 
+升级后、各端首发前分别核对旧数字、原读时和署名。持有写租约时送入真实核验失败，释放后由同一发布器重试，确认仅匹配旧记录去名，正常同号无窗不误撤，后继授权稿不受影响。对照旧身份套餐与当前有效变更，核对换号先拒绝、待写拒绝在 App 冷读和 Widget 同样生效、更新失败提示按端清除。任务 8 的进程内夹具不能代替此处系统交付观察。
+
 1. 从精确候选调用下列 `start` 命令。执行者先核签名、HEAD、App/extension/Widget kind、进程路径和测试 App Group ID，在系统临时目录创建权限为 0700 的 `agentdeck-menubar-acceptance.<run>`，检查 `realpath` 与预期物理路径一致，传给 GUI 启动器时保留原临时目录拼写。Helper 使用确认后的物理 HOME、独立 SQLite、合成回复及 restricted PATH。检测到生产身份或不能证明当前系统 Widget 属于该唯一测试 identity 时立即停止。
 2. `start` 在隔离 HOME 启动并播种。App 只写隔离 `home/app-group`，桥将字节、收据和独立故障槽原样顺序同步到**专用签名测试 App Group**。桥在授权变化时与 extension 使用目的组的同一个授权锁，故障槽按真实运行状态推进。记录目的组撤回回读，区分 App 读到失效与桥实际送达。可独立阻断快照、拒绝收据、恢复允许收据或故障标记，记录源与目的指纹和错误。不能确认独立组时停止，不操作已安装 Widget；隔离 SwiftUI 预览只计进程内呈现。
 3. 人员在真实 Widget 编辑器选唯一测试 kind，按四个尺寸放置。编辑器人工操作。菜单栏打开合成 App 的额度页。每次用 `step --name` 推进，记触发、desktop revision、桥后的 `publication_id` 和撤回序号。截图分别标最近已交付画面和新 entry 请求结果。WidgetKit 未给出确定交付时刻时保留观测区间或未验原因。
 4. I1 执行 `cold → warm → fail → partial → same-generation-recovered → identity-expiry → switch → late → signout`，另验 40／60 分钟空闲、错过整轮、断网与重置。I2 执行 `cold → warm → expiry → partial → fail → same-generation-recovered → switch → late → signout`，对照无邮箱与有邮箱四窗。Codex 执行 `matched → identity-only → usage-only → failed → matched → conflict → switch → late → signout`。四尺寸核对原读时、未确认去名、上期单列、真实零与缺值。另验暖态 `key-reset` 及 `claude-file-veto` 的 `warm → file-b → file-unreadable → restart → writer-confirms → late`，交替完整／独立读取，B 提交前 Widget 无数、A 无回流。
-5. `healthy-cadence` 覆盖 5／15／30 分钟及空闲倍增、D 与 D + E、10:40 重置后周窗最早 10:45 过期、回拨。对照健康局部更新与失败后部分恢复。`read-failure` 验普通失败长期有数、实际身份失败去名、比较超时不升代。`section-unavailable` 区分普通 WAL、已提交非法设置、暖态同根保数去名、根掉线暂停与原根重新核实、冷启无来源。各端执行未知路线、第三方与切回。
+5. `healthy-cadence` 覆盖 5／15／30 分钟及空闲倍增、D 与 D + E、10:40 重置后周窗最早 10:45 过期。另记录回拨后窗口重开与旧署名再现，按既定限制处理，不阻塞验收。对照健康局部更新与失败后部分恢复。`read-failure` 验普通失败长期有数、实际身份失败去名、比较超时不升代。`section-unavailable` 区分普通 WAL、已提交非法设置、暖态同根保数去名、根掉线暂停与原根重新核实、冷启无来源。各端执行未知路线、第三方与切回。
    - `stopped` 分别在退出、合盖、挂起超过十分钟后，先于 App 请求 Widget，核对原账号名、套餐、数字和原读时。推进到预定过期、已知重置与身份截止，只允许时间事实变化。核对 Large 同端上期 82% 与本期 57% 并存、Small 仅剩上期保留账号和套餐。再于停运中切号，确认仍显示上一个账号的完整内容。分别让 App 先恢复和 Widget 先请求，核对同号继续、异号撤回、未确认去名，恢复首次成功发布即使同值也恰好请求一次重取。
    - `same-account-interrupt` 在同号、同根、无待撤回且 A 已获允许时写 B，在快照回读后、允许提交前终止本轮隔离发布进程。App 未重启时两个 provider 都应读到完整 A。重启并提交后只取 B。对照已收到暂停或撤回拒绝时零旧窗，不得回用 A。
    - `withdrawal-failure` 确认切号后按下表注入写入和回读故障。核对同一进程十分钟前、到点、之后与睡眠暂停。另在 9 分 50 秒终止隔离发布进程，停 20 分钟重启，重试仍失败时重新计满十分钟；反复重启可能使旧稿停留更久。对照已到限或拒绝送达不被重启解除。分别记录旧画面、两个 provider 的新封装及系统交付。
@@ -173,6 +176,7 @@ bash scripts/run-quota-stability-acceptance.sh start --case withdrawal-failure -
 
 版本收口的发布说明须说明：
 
+- 升级后按端沿用旧数字。无法核验时保数去名，可能到首次发布新窗口才恢复署名。更新失败另行提示，确认换号则先撤旧数。重试前退出可能丢失进程内暂存的核验结果。系统时间回拨可能重开已过期窗口或恢复旧署名。真实升级和系统交付以任务 10 的实测为准。
 - App 退出、睡眠或挂起期间，Widget 保留最后发布的账号名、套餐、数字与原读时。此时在客户端换号也仍显示上一个账号的完整内容，直到 App 恢复核验。相对时间、既定过期提示和已知重置转上期仍可变化。恢复首发请求重取，系统交付与重绘可能延迟。
 - 只有同一进程运行中的撤回写入或回读失败才计十分钟。故障未到限时重启从零计，反复重启可能让旧内容留得更久。拒绝或到限信号送达后禁止新封装旧稿。若连独立信号都无法送达，Widget 无法区分故障与停运，可能继续展示最后有效发布。
 - Antigravity 官方 usage 不带账号，桌面不沿用上次登录名与套餐。与带账号的 StatusLine 交替时，署名可能随证据出现或消失，合格数字保留。

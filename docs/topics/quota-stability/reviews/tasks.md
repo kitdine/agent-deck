@@ -515,3 +515,58 @@ Completion gate: VERIFIED
 
 Verdict: PASS
 Completion gate: VERIFIED
+
+## Round 11 — 2026-12-26
+
+### 📋 任务 8 配套文档评审
+
+📊 综合评分 7.5/10
+
+✅ Verdict: FAIL
+Completion gate: NOT_VERIFIED
+
+OpenCode Sol 独立核对任务 8 的文档变更、用户决定、代码复评和共享协议。HEAD `3e00fe059458a6cf192a50010ad8df559b082a75`，文档 blob `962eed65388a34d6fa72365c7f8ff94aae9e3c9e`。标本清单 SHA-256 为 `1ea053ecaa1ebfe611f6cafec3f2387e27c2ca64acc40600f45d7c4245b4d4a4`。
+
+#### 🔴 必须修复的问题
+
+- **QS-WP-D1-F1（P2，OPEN）** 第 54–55、105–107 行未交接共享发布器和存储测试，按原表会错分写入权并漏测待写拒绝与后继隔离。应标明 6 到 8 再到 5 的顺序及 SwiftPM 选择器。
+
+#### 🟡 建议改进
+
+- **QS-WP-D1-F2（P3，OPEN）** 第 96 行要求旧扩展完全读不到旧额度，与第 95 行逐端沿用矛盾。应限定为新协议受保护数字不写旧槽，并保留未决定端的旧槽对照。
+- **QS-WP-D1-F6（P3，OPEN）** 配套记录 quota-widget-presentation.md 第 62、113、148 行两处回拨处置缺少可追溯的用户裁定来源。补 CLOSED 标记与原裁定定位，不重开代码评审。
+
+#### 🟢 优点
+
+任务 8 的 Dev 与 Review 对应第五轮代码结论。交付时序与重绘验收留在任务 10。
+
+#### 📝 总结
+
+文档结构、专题检查、任务 8 评审记录校验、差异和空白检查均退出 0。上述语义或记录问题须修订后复核。代码第五轮 PASS 和两处用户关闭的回拨限制保持有效。
+
+## Round 12 — 2026-12-26
+
+### 📋 任务 8 配套文档复评
+
+📊 综合评分 9.5/10
+
+✅ Verdict: PASS
+Completion gate: VERIFIED
+
+Antigravity Gemini Neon xhigh 独立只读复评。HEAD `3e00fe059458a6cf192a50010ad8df559b082a75`，文档 blob `4570b2e0fd6e91b53788fdc828cbc19959be4e2f`。复评输入为 `02860b33bd98d72d8c2b64be106e2501e2a90751`，结论后仅恢复四份文档的 Review 勾选。标本依赖清单 SHA-256 为 `1ea053ecaa1ebfe611f6cafec3f2387e27c2ca64acc40600f45d7c4245b4d4a4`。
+
+#### 🔴 必须修复的问题
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 🟢 优点
+
+QS-WP-D1-F1 CLOSED。任务 6 交付协议后由 8 接管共享发布路径并增加 SwiftPM 存储验证，再交任务 5。QS-WP-D1-F2 CLOSED。旧槽不写新协议数字，尚未决定端仍可沿用本端旧数。QS-WP-D1-F6 CLOSED。任务 8 记录已为两处回拨限制补齐用户裁定及持久评论来源。
+
+#### 📝 总结
+
+本次修订范围内无未决发现。文档结构与专题检查通过。此处不判定系统交付或重绘。

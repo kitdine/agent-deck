@@ -6,6 +6,10 @@ enum WidgetTimelinePolicy {
 	static let minimumRefresh: TimeInterval = 3 * 60
 	static let defaultRefresh: TimeInterval = 4 * 60
 	static let maximumRefresh: TimeInterval = 5 * 60
+	/// Steps for the age of a quota reading while no reload arrives, which may
+	/// be hours after the App was quit. The gaps grow with the shown unit.
+	static let readingAgeMinutes: [TimeInterval] = [1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 45, 60, 75, 90, 105, 120]
+		+ (3 ... 12).map { TimeInterval($0 * 60) }
 
 	static func refreshDate(suggestedAt: String?, now: Date) -> Date {
 		let minimum = now.addingTimeInterval(minimumRefresh)
@@ -65,16 +69,63 @@ private struct WidgetAcceptanceClock: Decodable {
 }
 #endif
 
+/// The authorized quota, checked once more under the shared lock.
+struct WidgetQuotaLoader: Sendable {
+	static let attempts = 3
+
+	let reader: AppGroupQuotaReader
+	/// The figures an App from before the authorized publication last wrote.
+	var oldQuota: @Sendable () -> AppGroupSubscriptionV1? = { nil }
+	/// Called between the last read of the figures and that check. An isolated
+	/// run stops here to let the App withdraw or replace what was read.
+	var beforeFinalCheck: @Sendable () -> Void = {}
+
+	/// Calls `build` with the current publication and returns what it built
+	/// before the lock is released, so `build` must not wait. A candidate that
+	/// was overtaken is dropped and read again; nil means nothing may be shown.
+	///
+	/// After an upgrade the old figures of each client stand until the new App
+	/// has published or refused that client; `build` is told whose they are.
+	func sealed<T>(_ build: (AppGroupSubscriptionV1?, _ carriedOver: Set<String>) -> T) -> T {
+		var overtaken: T?
+		for _ in 0 ..< Self.attempts {
+			overtaken = nil
+			let candidate = reader.candidate()
+			let old = candidate?.decidesAll == true ? nil : oldQuota()
+			beforeFinalCheck()
+			guard let candidate else {
+				let (decided, hasReceipts) = reader.decided()
+				guard !hasReceipts else { continue }
+				let left = old?.leftOver(by: decided)
+				return build(left, Set(left?.clients.map(\.client) ?? []))
+			}
+			guard let (built, isCurrent) = reader.seal(candidate, { authorized in
+				let (subscription, carriedOver) = authorized.carrying(old)
+				return (build(subscription, carriedOver), authorized.isCurrent)
+			}) else { continue }
+			if isCurrent { return built }
+			overtaken = built
+		}
+		return overtaken ?? build(nil, [])
+	}
+}
+
 struct WidgetSnapshotLoader: Sendable {
 	private let loadOutcome: @Sendable () -> WidgetLoadOutcome
+	/// Nil only for an injected snapshot, whose own quota section is then shown.
+	private let quota: WidgetQuotaLoader?
 	#if DEBUG
 	private var clockDirectory: URL?
 	#endif
 
-	init(reader: WidgetSnapshotReader? = WidgetSnapshotReader()) {
+	init(reader: WidgetSnapshotReader? = WidgetSnapshotReader(), beforeFinalQuotaCheck: @escaping @Sendable () -> Void = {}) {
 		#if DEBUG
 		clockDirectory = reader?.directoryURL
 		#endif
+		quota = reader.map { reader in
+			WidgetQuotaLoader(reader: .init(directoryURL: reader.directoryURL), oldQuota: { try? reader.readWithOldQuota().subscription },
+				beforeFinalCheck: beforeFinalQuotaCheck)
+		}
 		loadOutcome = {
 			guard let reader else { return .failed(.containerUnavailable) }
 			do {
@@ -88,6 +139,7 @@ struct WidgetSnapshotLoader: Sendable {
 	}
 
 	init(readSnapshot: @escaping @Sendable () throws -> WidgetDesktopSnapshotV1) {
+		quota = nil
 		loadOutcome = {
 			do {
 				return .loaded(try readSnapshot())
@@ -100,7 +152,19 @@ struct WidgetSnapshotLoader: Sendable {
 	}
 
 	init(loadOutcome: @escaping @Sendable () -> WidgetLoadOutcome) {
+		quota = nil
 		self.loadOutcome = loadOutcome
+	}
+
+	/// Builds a quota result from one entry. The other domains are read first;
+	/// their failure does not hide quota that is still authorized.
+	func quota<T>(_ selection: QuotaWidgetSelection, now: Date, placeholder: Bool, _ build: (AgentDeckWidgetEntry) -> T) -> T {
+		let entry = entry(
+			kind: .quota, client: selection.primaryClient ?? .all, period: .today, now: now,
+			placeholder: placeholder, quotaSelection: selection
+		)
+		guard !placeholder, let quota else { return build(entry) }
+		return quota.sealed { build(entry.withQuota($0, carriedOver: $1)) }
 	}
 
 	func entry(
@@ -277,6 +341,13 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 		secondaryState: IntentParameter<QuotaWidgetSecondaryClient?>.ValueState,
 		placeholder: Bool = false
 	) -> AgentDeckWidgetEntry {
+		loader.quota(selection(primaryState, secondaryState), now: now(), placeholder: placeholder) { $0 }
+	}
+
+	private func selection(
+		_ primaryState: IntentParameter<QuotaWidgetClient?>.ValueState,
+		_ secondaryState: IntentParameter<QuotaWidgetSecondaryClient?>.ValueState
+	) -> QuotaWidgetSelection {
 		let primary: QuotaWidgetClient? = switch primaryState {
 		case .unset: nil
 		case let .set(value): value
@@ -287,11 +358,7 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 		case let .set(value): value
 		@unknown default: .unrecognized
 		}
-		let selection = QuotaWidgetSelection(primary: primary, secondary: secondary)
-		return loader.entry(
-			kind: .quota, client: selection.primaryClient ?? .all, period: .today, now: now(),
-			placeholder: placeholder, quotaSelection: selection
-		)
+		return QuotaWidgetSelection(primary: primary, secondary: secondary)
 	}
 
 	func placeholder(in context: Context) -> AgentDeckWidgetEntry {
@@ -306,13 +373,14 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 		timeline(configuration: configuration, family: context.family)
 	}
 
+	/// All entries come from one publication and are built under its final check.
+	/// Later ones change what time alone changes: how long ago a reading was
+	/// taken, a planned update that was missed and a period that ended.
 	func timeline(configuration: QuotaWidgetIntent = QuotaWidgetIntent(), family: WidgetFamily) -> Timeline<AgentDeckWidgetEntry> {
-		let entry = entry(configuration: configuration)
-		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
-		let model = entry.surfaceModel
-		let expiries = Set(model.presentedQuotaClients(family: family).flatMap { slot in
-			[model.quotaLogin(slot, family: family)?.expires, model.quotaPlan(slot, family: family)?.expires].compactMap { $0 }
-		})
-		return Timeline(entries: [entry] + expiries.sorted().map(entry.at), policy: .after(refresh))
+		let selection = selection(configuration.$client.valueState, configuration.$secondClient.valueState)
+		return loader.quota(selection, now: now(), placeholder: false) { entry in
+			let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
+			return Timeline(entries: [entry] + entry.surfaceModel.quotaChanges(family: family).map(entry.at), policy: .after(refresh))
+		}
 	}
 }

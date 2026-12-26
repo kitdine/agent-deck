@@ -256,6 +256,7 @@ func identityWidgetFixture(_ edit: (inout [[String: Any]]) -> Void = { _ in }) t
 	for i in clients.indices {
 		// The raw plan an older helper sends without `plan_display`.
 		if clients[i]["client"] as? String == "codex" { clients[i]["plan"] = "prolite" }
+		clients[i]["attribution_confirmed"] = true
 		clients[i]["identity"] = [
 			"state": "identified", "freshness": "current", "current_until": "2026-08-13T10:00:30Z",
 			"email_masked": "a***e@\(String(repeating: "long.", count: 20))example.test",
@@ -347,4 +348,218 @@ func antigravityWidgetFixture(
 	subscription["clients"] = clients
 	object["subscription"] = subscription
 	return try JSONDecoder().decode(WidgetDesktopSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+}
+
+// MARK: quota-stability — an isolated App Group for the quota Widget
+
+/// The instant of the producer's `quota-presentation.json`: 2026-10-12T12:00:00Z.
+let quotaPresentationTime = Date(timeIntervalSince1970: 1_791_806_400)
+
+func quotaStamp(_ minutes: Double) -> String {
+	ISO8601DateFormatter().string(from: quotaPresentationTime.addingTimeInterval(minutes * 60))
+}
+
+/// One window as the producer delivers it. Times are minutes from
+/// `quotaPresentationTime`.
+struct QuotaWindowSpecimen {
+	var key: String
+	var label: String?
+	var minutes: Int? = 300
+	var used: Double?
+	var readAt: Double? = 0
+	var resets: Double? = 83
+	var attributed = true
+	var last = false
+	var expired = false
+	var previous = false
+	/// The planned update and the interval it follows.
+	var expectedAt: Double?
+	var interval: Double?
+
+	fileprivate var object: [String: Any] {
+		[
+			"key": key, "label": label as Any, "window_minutes": minutes as Any,
+			"window_minutes_reason": minutes == nil ? "not_reported" : NSNull(),
+			"used_percent": used as Any, "resets_at": resets.map(quotaStamp) as Any,
+			"resets_at_reason": resets == nil ? "not_reported" : NSNull(),
+			"observed_at": readAt.map(quotaStamp) as Any, "shared": true, "source": NSNull(),
+			"display": [
+				"attributed": attributed, "last_reading": last, "expired": expired, "previous_period": previous,
+				"expected_update_at": expectedAt.map(quotaStamp) as Any,
+				"effective_interval_seconds": interval.map { $0 * 60 } as Any,
+			] as [String: Any],
+		]
+	}
+}
+
+struct QuotaClientSpecimen {
+	var windows: [QuotaWindowSpecimen] = []
+	var email: String?
+	var plan: String?
+	var failure: String?
+	var tightest: String?
+	/// Set for a withdrawal, which carries no windows.
+	var withdrawn: String?
+	var generation = 1
+	var sequence = 5
+}
+
+/// The producer's section with these clients. The others are withdrawn as not
+/// selected, so a test shows exactly what it names.
+func quotaSection(_ clients: [String: QuotaClientSpecimen], signedUntil: Double = 10, reading: Bool = true,
+	identity edit: (inout [String: Any]) -> Void = { _ in },
+	client editClient: (String, inout [String: Any]) -> Void = { _, _ in }) throws -> DesktopSubscriptionSnapshotV1 {
+	let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+		.appendingPathComponent("../../../desktop/fixtures/v1/quota-presentation.json").standardizedFileURL
+	let sections = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: [String: Any]])
+	var object = try XCTUnwrap(sections["readings"])
+	var presentation = try XCTUnwrap(object["presentation"] as? [String: Any])
+	presentation["reading"] = reading
+	presentation["selected_clients"] = QuotaWidgetClient.allCases.map(\.rawValue).filter { clients[$0] != nil }
+	presentation["clients"] = try XCTUnwrap(presentation["clients"] as? [[String: Any]]).map { source in
+		var client = source
+		let name = try XCTUnwrap(client["client"] as? String)
+		let specimen = clients[name] ?? QuotaClientSpecimen(withdrawn: "not_selected")
+		var delivery = try XCTUnwrap(client["delivery"] as? [String: Any])
+		delivery["kind"] = specimen.withdrawn == nil ? "snapshot" : "withdrawal"
+		delivery["reason"] = specimen.withdrawn as Any
+		delivery["permanent"] = specimen.withdrawn != nil
+		delivery["generation"] = specimen.generation
+		delivery["sequence"] = specimen.sequence
+		client["delivery"] = delivery
+		client["applicable_reason"] = NSNull()
+		client["failure"] = specimen.failure as Any
+		client["tightest_window_key"] = specimen.tightest as Any
+		client["windows"] = specimen.windows.map(\.object)
+		client["observed_at"] = specimen.windows.compactMap(\.readAt).max().map(quotaStamp) as Any
+		client["stale"] = false
+		if let email = specimen.email {
+			client["attribution_confirmed"] = true
+			var identity: [String: Any] = [
+				"state": "identified", "freshness": "current", "current_until": quotaStamp(signedUntil), "email_masked": email,
+				"quota_association": "confirmed", "organization_name": NSNull(), "source": "codex_rate_limits",
+			]
+			edit(&identity)
+			client["identity"] = identity
+			client["plan_display"] = specimen.plan.map {
+				["state": "known", "name": $0, "short_name": $0, "basis": "mapping", "source": "codex_rate_limits", "raw": [String](), "reason": NSNull()] as [String: Any]
+			} as Any
+			if name == "claude" { delivery["comparison"] = "same" }
+		} else if specimen.withdrawn == nil, specimen.windows.isEmpty, name != "antigravity" {
+			// The producer always says that it has not asked yet.
+			client["identity"] = ["state": "unknown", "unknown_reason": "never_probed", "freshness": "last_read", "source": "codex_account_read"]
+			delivery["comparison"] = NSNull()
+		}
+		client["delivery"] = delivery
+		editClient(name, &client)
+		return client
+	}
+	object["presentation"] = presentation
+	let section = try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+	XCTAssertNotNil(section.delivery, "the decoder withheld this section")
+	return section
+}
+
+/// One isolated App Group, written by the App's own publisher and read by the
+/// Widget's own provider. Both clocks are manual and any file operation can fail.
+final class QuotaWidgetGroup: @unchecked Sendable {
+	private struct Failure: Error {}
+	let directory: URL
+	private let lock = NSLock()
+	private var state = (now: quotaPresentationTime, uptime: 1000.0, reloads: 0, hook: { @Sendable (_: AppGroupQuotaOperation) throws -> Void in })
+
+	init(_ test: XCTestCase) throws {
+		let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+		test.addTeardownBlock { try? FileManager.default.removeItem(at: parent) }
+		directory = parent.appendingPathComponent("group")
+	}
+
+	var now: Date { lock.withLock { state.now } }
+	/// The wall clock moves alone while the App is stopped or the Mac sleeps.
+	func pass(minutes: Double) { lock.withLock { state.now += minutes * 60 } }
+	func run(seconds: Double) { lock.withLock { state.uptime += seconds; state.now += seconds } }
+	var quotaReloads: Int { lock.withLock { state.reloads } }
+	func fail(_ failing: @escaping @Sendable (AppGroupQuotaOperation) -> Bool) {
+		lock.withLock { state.hook = { if failing($0) { throw Failure() } } }
+	}
+
+	var store: AppGroupSnapshotStore {
+		AppGroupSnapshotStore(directoryURL: directory, atomicReplace: { source, destination in
+			guard rename(source.path, destination.path) == 0 else { throw Failure() }
+		}, beforeQuotaOperation: { [self] operation in try lock.withLock { state.hook }(operation) })
+	}
+
+	/// A newly started App: only the files are carried over.
+	func app(beforeCommit: @escaping @Sendable () async throws -> Void = {}) -> WidgetSnapshotPublisher {
+		WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { [self] kinds in
+			if kinds.contains(.quota) { lock.withLock { state.reloads += 1 } }
+		}, now: { [self] in now }, uptime: { [self] in lock.withLock { state.uptime } }, beforeCommit: beforeCommit)
+	}
+
+	func snapshot(_ clients: [String: QuotaClientSpecimen], signedUntil: Double = 10) throws -> AppGroupDesktopSnapshotV1 {
+		try AppGroupDesktopSnapshotV1(
+			envelope: widgetEnvelopeFixture("snapshot-complete").replacingSubscription(quotaSection(clients, signedUntil: signedUntil)),
+			publicationTime: now
+		)
+	}
+
+	/// The one file an App from before the authorized publication leaves: these
+	/// figures in the quota section of the file with the other domains.
+	func writeOldSnapshot(_ clients: [String: QuotaClientSpecimen], signedUntil: Double = 10,
+		edit: (inout [[String: Any]]) -> Void = { _ in }) throws {
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot(clients, signedUntil: signedUntil))) as? [String: Any])
+		var section = try XCTUnwrap(object["subscription"] as? [String: Any])
+		var old = try XCTUnwrap(section["clients"] as? [[String: Any]]).filter { clients[$0["client"] as? String ?? ""] != nil }
+		for index in old.indices {
+			old[index]["windows"] = (old[index]["windows"] as? [[String: Any]])?.map { $0.filter { $0.key != "display" } }
+		}
+		edit(&old)
+		section["clients"] = old
+		object["subscription"] = section
+		object["generated_at"] = ISO8601DateFormatter().string(from: now)
+		try writeOldFile(JSONSerialization.data(withJSONObject: object))
+	}
+
+	func writeOldFile(_ bytes: Data) throws {
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+		try write(bytes, to: WidgetSnapshotReader.fileName)
+	}
+
+	func write(_ bytes: Data, to name: String) throws {
+		let url = directory.appendingPathComponent(name)
+		try bytes.write(to: url)
+		try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+	}
+
+	func provider(beforeFinalCheck: @escaping @Sendable () -> Void = {}) -> QuotaTimelineProvider {
+		QuotaTimelineProvider(
+			loader: WidgetSnapshotLoader(reader: WidgetSnapshotReader(directoryURL: directory), beforeFinalQuotaCheck: beforeFinalCheck),
+			now: { [self] in now }
+		)
+	}
+
+	func files() throws -> [String: Data] {
+		try Dictionary(uniqueKeysWithValues: FileManager.default.contentsOfDirectory(atPath: directory.path).map {
+			try ($0, Data(contentsOf: directory.appendingPathComponent($0)))
+		})
+	}
+}
+
+extension AppGroupDesktopSnapshotV1 {
+	/// The same snapshot made at `time`.
+	func dated(_ time: Date) throws -> Self {
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any])
+		object["generated_at"] = ISO8601DateFormatter().string(from: time)
+		return try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: object)).replacingSubscription(subscription)
+	}
+}
+
+extension QuotaClientSpecimen {
+	/// Two windows read under one sign-in, as the App left them: the first
+	/// period ends in 11 minutes, and hourly updates are planned.
+	static let signed = Self(windows: [
+		.init(key: "codex", used: 82, readAt: -5, resets: 11, expectedAt: 55, interval: 60),
+		.init(key: "codex_secondary", minutes: 10080, used: 57, readAt: -9, resets: 2880, expectedAt: 51, interval: 60),
+	], email: "a***e@example.test", plan: "Plus")
 }

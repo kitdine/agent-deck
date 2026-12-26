@@ -575,7 +575,11 @@ public struct AppGroupSnapshotStore: Sendable {
 	}
 
 	public func write(_ snapshot: AppGroupDesktopSnapshotV1, publicationTime: Date = Date()) throws {
-		let prepared = try prepareWrite(snapshot, publicationTime: publicationTime)
+		try write(snapshot, publicationTime: publicationTime, oldQuota: nil)
+	}
+
+	func write(_ snapshot: AppGroupDesktopSnapshotV1, publicationTime: Date, oldQuota: AppGroupSubscriptionV1?) throws {
+		let prepared = try prepareWrite(snapshot, publicationTime: publicationTime, oldQuota: oldQuota)
 		do {
 			try commit(prepared)
 		} catch {
@@ -585,7 +589,7 @@ public struct AppGroupSnapshotStore: Sendable {
 	}
 
 	/// The snapshot with the quota authorized beside it, as the Widget reads
-	/// both. The v1 quota slot counts only while nothing was ever authorized.
+	/// both. The v1 quota slot counts only for clients never decided about.
 	public func readExisting() -> AppGroupSnapshotExisting {
 		do {
 			let snapshot = try JSONDecoder().decode(
@@ -595,7 +599,10 @@ public struct AppGroupSnapshotStore: Sendable {
 			guard snapshot.schemaVersion == AppGroupDesktopSnapshotV1.schemaVersion else {
 				return .unknown(.unsupportedVersion)
 			}
-			return .known(authorizedQuota().map { snapshot.replacingSubscription($0.subscription) } ?? snapshot)
+			// Without a usable publication a refusal may still be pending.
+			let quota = authorizedQuota()?.carrying(oldQuota()).subscription
+				?? snapshot.subscription.leftOver(by: AppGroupQuotaReader(directoryURL: directoryURL).decided().clients)
+			return .known(snapshot.replacingSubscription(quota ?? .unavailable))
 		} catch let error as AppGroupSnapshotByteReadError {
 			switch error {
 			case .missing: return .unknown(.missing)
@@ -625,7 +632,27 @@ public struct AppGroupSnapshotStore: Sendable {
 		}
 	}
 
+	/// The quota section an App from before the authorized publication left in
+	/// the shared file, for the clients neither published nor refused since and
+	/// not in `refused`. The file is written back with no more than this, so a
+	/// client that was decided cannot return even if the publication is lost.
+	func oldQuota(except refused: Set<String> = []) -> AppGroupSubscriptionV1? {
+		let decided = AppGroupQuotaReader(directoryURL: directoryURL).decided().clients.union(refused)
+		guard !decided.isSuperset(of: DesktopSubscriptionClientV1.supportedClients), let bytes = try? AppGroupSnapshotBytes.readBounded(at: snapshotURL),
+			let snapshot = try? JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: bytes),
+			snapshot.schemaVersion == AppGroupDesktopSnapshotV1.schemaVersion, snapshot.subscription.available else { return nil }
+		return snapshot.subscription.writtenBack(from: AppGroupQuotaClient.timestamp(snapshot.generatedAt))
+			.leftOver(by: decided)
+	}
+
 	public func prepareWrite(_ snapshot: AppGroupDesktopSnapshotV1, publicationTime: Date = Date()) throws -> AppGroupSnapshotPreparedWrite {
+		try prepareWrite(snapshot, publicationTime: publicationTime, oldQuota: nil)
+	}
+
+	/// `oldQuota` is written back into the v1 slot as it is.
+	func prepareWrite(
+		_ snapshot: AppGroupDesktopSnapshotV1, publicationTime: Date, oldQuota: AppGroupSubscriptionV1?
+	) throws -> AppGroupSnapshotPreparedWrite {
 		let fileManager = FileManager.default
 		try Self.ensurePrivateDirectory(directoryURL, fileManager: fileManager)
 		Self.cleanupAbandonedTemporaryFiles(in: directoryURL, fileManager: fileManager)
@@ -633,7 +660,7 @@ public struct AppGroupSnapshotStore: Sendable {
 		let encoder = JSONEncoder()
 		encoder.outputFormatting = [.sortedKeys]
 		let published = snapshot.forPublication(at: publicationTime)
-		let data = try encoder.encode(published.replacingSubscription(published.subscription.v1Slot))
+		let data = try encoder.encode(published.replacingSubscription(oldQuota ?? published.subscription.v1Slot))
 		guard data.count <= AppGroupSnapshotBytes.maximumBytes else {
 			throw AppGroupSnapshotStoreError.oversizedSnapshot
 		}
@@ -940,7 +967,7 @@ extension AppGroupSnapshotStore {
 
 	/// A deletion stops today's display but must not erase the evidence needed
 	/// to reject a replay tomorrow. Only the writer consumes this journal.
-	private func pendingName(_ client: String) -> String { "quota-pending-v1." + client }
+	private func pendingName(_ client: String) -> String { AppGroupQuotaFile.pendingPrefix + client }
 
 	private func pendingOrder(_ client: String, in directory: AppGroupQuotaDirectory) throws -> AppGroupQuotaWithdrawalOrder? {
 		do { return try JSONDecoder().decode(AppGroupQuotaWithdrawalOrder.self, from: directory.read(pendingName(client))) }

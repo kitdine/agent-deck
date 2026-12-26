@@ -79,6 +79,40 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 		return Self(available: !reading, reading: reading, selectedClients: selectedClients, clients: unread, origin: origin)
 	}
 
+	/// The quota section of an earlier App as the new App writes it back. The
+	/// file around it gets a new time, so what that App left to a comparison
+	/// with the old one is settled here.
+	func writtenBack(from written: Date?) -> Self {
+		var copy = self
+		for index in copy.clients.indices { copy.clients[index].settleSignIn(writtenAt: written) }
+		return copy
+	}
+
+	/// What an earlier App left for the clients nothing was decided about yet.
+	/// Each client's part ends with its own first figures or refusal and with
+	/// nobody else's. Nil when no client is left.
+	func leftOver(by decided: Set<String>) -> Self? {
+		if decided.isEmpty { return self }
+		let left = clients.filter { !decided.contains($0.client) && DesktopSubscriptionClientV1.supportedClients.contains($0.client) }
+		return left.isEmpty ? nil : Self(available: available, reading: reading, selectedClients: selectedClients, clients: left, origin: origin)
+	}
+
+	/// The same section after what the new App has learnt about these clients.
+	func revised(_ revisions: [String: AppGroupQuotaRevision]) -> Self {
+		var copy = self
+		for index in copy.clients.indices {
+			if let revision = revisions[copy.clients[index].client] { copy.clients[index].revise(revision) }
+		}
+		return copy
+	}
+
+	/// The clients whose figures this section shows.
+	var recordsWithFigures: [String: AppGroupQuotaClient] {
+		Dictionary(clients.compactMap { client in
+			if case let .record(record) = quotaAccess(for: client.client), !record.readableWindows.isEmpty { (client.client, record) } else { nil }
+		}, uniquingKeysWith: { first, _ in first })
+	}
+
 	private init(available: Bool, reading: Bool, selectedClients: [String]?, clients: [AppGroupQuotaClient], origin: AppGroupQuotaOrigin) {
 		(self.available, self.reading, self.selectedClients, self.clients, self.origin) = (available, reading, selectedClients, clients, origin)
 	}
@@ -128,6 +162,8 @@ struct AppGroupQuotaFacts: Sendable {
 	let root: String?
 	let transaction: DesktopQuotaTransactionV1?
 	let returns: [String: Return]
+	/// What the clients' own snapshots say apart from their figures.
+	let reports: [String: AppGroupQuotaReport]
 
 	init(_ source: DesktopSubscriptionSnapshotV1) {
 		settings = source.available ? .init(reading: source.reading,
@@ -136,6 +172,10 @@ struct AppGroupQuotaFacts: Sendable {
 		transaction = source.delivery?.transaction ?? source.projection.value.map {
 			.init(coreEpoch: $0.coreEpoch, revision: $0.revision, boot: $0.boot, mono: $0.mono)
 		}
+		reports = Dictionary(source.clients.compactMap { client in
+			guard case let .snapshot(record) = source.quotaReturn(for: client.client) else { return nil }
+			return (client.client, AppGroupQuotaReport(record))
+		}, uniquingKeysWith: { first, _ in first })
 		returns = Dictionary(uniqueKeysWithValues: DesktopSubscriptionClientV1.supportedClients.map { client in
 			switch source.quotaReturn(for: client) {
 			case let .snapshot(record):
@@ -146,6 +186,103 @@ struct AppGroupQuotaFacts: Sendable {
 			case .transportFailure: (client, .failure)
 			}
 		})
+	}
+}
+
+/// What becomes of a client's old record when the new App learns something about
+/// it without a reading that could replace the figures. Those stay.
+struct AppGroupQuotaRevision: Sendable {
+	enum Loss: Int, Sendable {
+		/// The account has another plan now.
+		case plan
+		/// Whose figures they are can no longer be confirmed.
+		case account
+	}
+	/// What was lost stays lost.
+	var loss: Loss?
+	/// How the last update went: null when it worked, absent when none ran.
+	var failure = WireField<DesktopQuotaReasonV1>.absent
+
+	mutating func follow(_ next: Self) {
+		if let lost = next.loss, lost.rawValue > loss?.rawValue ?? -1 { loss = lost }
+		if next.failure != .absent { failure = next.failure }
+	}
+}
+
+/// What one snapshot says about the account, the plan and the last update. Held
+/// by the App only.
+struct AppGroupQuotaReport: Sendable {
+	/// The current sign-in, as masked by the producer.
+	let current: String?
+	/// The last one read, where it is no longer current.
+	private let last: String?
+	/// The account was asked for and could not be confirmed. Not having asked
+	/// yet says nothing.
+	private let unconfirmed: Bool
+	/// The quota side's own plan. Empty when its sources disagree, nil when
+	/// none is reported.
+	private let plan, rawPlan: String?
+	/// The plan of a current sign-in, when it was read and until when it counts.
+	private let signInPlan: (name: String, readAt: Date, until: Date)?
+	private let failure: WireField<DesktopQuotaReasonV1>
+
+	init(_ source: DesktopSubscriptionClientV1) {
+		// Projected for storage first, which keeps nothing but a masked address
+		// of a current sign-in.
+		current = AppGroupQuotaClient(source, publicationTime: .distantPast).identity.value?.emailMasked.value
+		let identity = source.identity.value, identified = identity?.state == .identified
+		last = identified && identity?.freshness != .current ? identity?.emailMasked.value : nil
+		let neverAsked = identity?.state == .unknown && [nil, .neverProbed].contains(identity?.unknownReason.value) && identity?.failure.value == nil
+		unconfirmed = if source.applicableReason == .routeUnknown || !source.windows.isEmpty && !source.attributionConfirmed {
+			true
+		} else if neverAsked {
+			false
+		} else if let identity {
+			!identified || identity.freshness == .current && current == nil || ![nil, .same].contains(source.delivery?.comparison)
+		} else {
+			// Codex and Claude always say how their sign-in stands, unless the
+			// producer withheld it. Antigravity may never have named one.
+			source.client != "antigravity"
+		}
+		func name(_ plan: DesktopPlanDisplayV1?) -> String? {
+			switch plan?.state {
+			case nil, .missing: nil
+			case .known, .rawOnly: plan?.shortName.value
+			case .conflict, .unrecognized: ""
+			}
+		}
+		plan = name(source.planDisplay.value)
+		signInPlan = if identified, let identity, identity.freshness == .current, let name = name(identity.planDisplay.value),
+			let readAt = identity.observedAt.value.flatMap(AppGroupQuotaClient.timestamp),
+			let until = identity.currentUntil.value.flatMap(AppGroupQuotaClient.timestamp) { (name, readAt, until) } else { nil }
+		rawPlan = source.plan
+		// While the route cannot be read, saying nothing is not a success.
+		failure = switch source.failure {
+		case .neverProbed, .probeDisabled: .absent
+		case nil: source.applicableReason == .routeUnknown ? .absent : .null
+		case let reason?: .value(reason)
+		}
+	}
+
+	func revision(of old: AppGroupQuotaClient, at time: Date) -> AppGroupQuotaRevision {
+		.init(loss: loss(of: old, at: time), failure: failure)
+	}
+
+	private func loss(of old: AppGroupQuotaClient, at time: Date) -> AppGroupQuotaRevision.Loss? {
+		let account = old.identity.value?.emailMasked.value
+		if unconfirmed || current != nil && current != account || last != nil && account != nil && last != account { return .account }
+		// An old file without the displayed plan holds the vendor's raw one.
+		let (shown, now) = old.planDisplay == .absent && old.plan != nil ? (old.plan, rawPlan) : (old.planName, plan ?? currentSignInPlan(after: old, at: time))
+		return shown != nil && now != nil && shown != now ? .plan : nil
+	}
+
+	/// The quota side's plan comes first, as the Widget shows it. A sign-in's
+	/// tells of a change only while it is current, and not when the quota side
+	/// named its own later than the sign-in was read.
+	private func currentSignInPlan(after old: AppGroupQuotaClient, at time: Date) -> String? {
+		guard let signInPlan, time < signInPlan.until else { return nil }
+		if old.eligibleIdentityPlan == nil, let read = old.observedAt.flatMap(AppGroupQuotaClient.timestamp), signInPlan.readAt <= read { return nil }
+		return signInPlan.name
 	}
 }
 
@@ -238,7 +375,7 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 	let windows: [AppGroupQuotaWindow]
 	let tightestWindowKey: String?
 	let observedResetAt: String?
-	let failure: DesktopQuotaReasonV1?
+	private(set) var failure: DesktopQuotaReasonV1?
 	private(set) var planDisplay: WireField<Plan>
 	let quotaContext: WireField<Context>
 	private(set) var identity: WireField<Identity>
@@ -353,23 +490,37 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		return windows
 	}
 
+	/// Whether this is still the record something was learnt about. What was
+	/// learnt changes neither the windows nor the address beside them.
+	func holdsSameFigures(as other: Self) -> Bool {
+		windows == other.windows && identity.value?.emailMasked.value == other.identity.value?.emailMasked.value
+	}
+
 	var shownLoginDeadline: Date? {
+		showsDatedLogin ? identity.value?.currentUntil.value.flatMap(Self.timestamp) : nil
+	}
+
+	/// Whether an earlier App's sign-in is shown while it is current.
+	var showsDatedLogin: Bool {
 		guard applicable, failure != .probeDisabled,
 			let identity = identity.value, identity.state == .identified, identity.freshness == .current,
-			identity.emailMasked.value != nil else { return nil }
-		if let context = quotaContext.value {
-			// The producer projects only the current generation's identity,
-			// even when a prior generation's invalidation is still reported.
-			guard windows.isEmpty, context.reason != .unrecognized else { return nil }
-		} else if readableWindows.isEmpty {
-			return nil
-		}
-		return identity.currentUntil.value.flatMap(Self.timestamp)
+			identity.emailMasked.value != nil else { return false }
+		// The producer projects only the current generation's identity,
+		// even when a prior generation's invalidation is still reported.
+		if let context = quotaContext.value { return windows.isEmpty && context.reason != .unrecognized }
+		return !readableWindows.isEmpty
 	}
 
 	/// The deadline a Widget withdraws the shown sign-in or its plan at.
 	var shownSignInDeadline: Date? {
 		shownLoginDeadline ?? (eligibleIdentityPlan == nil ? nil : identity.value?.currentUntil.value.flatMap(Self.timestamp))
+	}
+
+	/// The plan beside the windows: the quota side's, else the sign-in's.
+	var planName: String? {
+		if planDisplay == .absent, let plan { return plan }
+		if let plan = planDisplay.value, plan.state == .known || plan.state == .rawOnly, let name = plan.shortName.value { return name }
+		return eligibleIdentityPlan?.shortName.value
 	}
 
 	private mutating func removeIneligibleIdentityPlan() {
@@ -389,11 +540,36 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		if let value = identity.value, value.state == .identified, value.freshness == .current,
 			let until = value.currentUntil.value.flatMap(Self.timestamp), publicationTime < until,
 			windows.allSatisfy({ $0.display?.attributed == true }) { return }
-		(plan, attributionConfirmed) = (nil, false)
-		if planDisplay.value != nil { planDisplay = .null }
+		removeAttribution()
 		guard var value = identity.value else { return }
-		(value.emailMasked, value.plan) = (.null, .absent)
-		if value.quotaAssociation.value == .confirmed { value.quotaAssociation = .value(.unconfirmed) }
+		value.emailMasked = .null
+		identity = .value(value)
+	}
+
+	private mutating func removePlan() {
+		plan = nil
+		if planDisplay.value != nil { planDisplay = .null }
+		removeIdentityPlan()
+	}
+
+	private mutating func removeAttribution() {
+		removePlan()
+		attributionConfirmed = false
+		guard var value = identity.value, value.quotaAssociation.value == .confirmed else { return }
+		value.quotaAssociation = .value(.unconfirmed)
+		identity = .value(value)
+	}
+
+	/// Changes the record of an earlier App. Unconfirmed figures are shown
+	/// without the masked address; it stays in the file only to recognize that
+	/// another account signed in later, which ends them.
+	fileprivate mutating func revise(_ revision: AppGroupQuotaRevision) {
+		if revision.failure != .absent { failure = revision.failure.value }
+		guard let loss = revision.loss else { return }
+		guard loss == .account else { return removePlan() }
+		removeAttribution()
+		guard windows.isEmpty, var value = identity.value else { return }
+		value.emailMasked = .null
 		identity = .value(value)
 	}
 
@@ -405,6 +581,15 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		var copy = self
 		copy.identity = .value(value)
 		return copy
+	}
+
+	/// An earlier App always wrote `current_until`, if only as null. Without
+	/// it, the sign-in is known to have been current when that App wrote it.
+	mutating func settleSignIn(writtenAt written: Date?) {
+		guard var value = identity.value, let written,
+			let until = value.currentUntil.value.flatMap(Self.timestamp), written < until else { return }
+		value.currentUntil = .absent
+		identity = .value(value)
 	}
 
 	mutating func removeExpiredIdentityPlan(at publicationTime: Date) {
@@ -613,6 +798,8 @@ enum AppGroupQuotaFile {
 	static let faults = "quota-delivery-fault-v1"
 	static let lock = "quota-authorization-v1.lock"
 	static let draftPrefix = "quota-snapshot-v1."
+	/// Refusals that could not be written to the receipts yet.
+	static let pendingPrefix = "quota-pending-v1."
 	static let maximumBytes = 1024 * 1024
 	static let lockWait: TimeInterval = 0.5
 
@@ -885,6 +1072,8 @@ struct AppGroupQuotaCandidate: Sendable {
 		let client: AppGroupQuotaClient
 	}
 	fileprivate let drafts: [String: Draft]
+	/// Every client was decided about, so nothing of an earlier App is left.
+	let decidesAll: Bool
 }
 
 struct AppGroupAuthorizedQuota: Equatable, Sendable {
@@ -896,11 +1085,52 @@ struct AppGroupAuthorizedQuota: Equatable, Sendable {
 	/// False when a client moved on after the candidate was read. It is left
 	/// out here; a new candidate reads what replaced it.
 	let isCurrent: Bool
+	/// The clients that were published or refused at least once.
+	let decided: Set<String>
+
+	/// This publication together with what `old`, the section of an earlier App,
+	/// still says about the clients nothing was decided about.
+	func carrying(_ old: AppGroupSubscriptionV1?) -> (subscription: AppGroupSubscriptionV1, carriedOver: Set<String>) {
+		guard let old = old?.leftOver(by: decided) else { return (subscription, []) }
+		let left = old.clients.filter { !decided.contains($0.client) }
+		let clients = subscription.clients + left
+		// Without a selection of its own this publication keeps the old one,
+		// which must not hide what was published since.
+		let selected = subscription.selectedClients ?? old.selectedClients.map { $0 + subscription.clients.map(\.client) }
+		return (AppGroupSubscriptionV1(authorized: DesktopSubscriptionClientV1.supportedClients.compactMap { name in clients.first { $0.client == name } },
+			reading: subscription.reading, selectedClients: selected), Set(left.map(\.client)))
+	}
 }
 
 /// The only way quota reaches the Widget. It never consults the v1 slot.
 struct AppGroupQuotaReader: Sendable {
 	let directoryURL: URL
+
+	/// The clients the App has published or refused at least once, and whether
+	/// there are receipts. The locks, the fault slots and an unapproved draft
+	/// are also left by a first publication that failed, so they decide nothing.
+	/// Receipts that cannot be read may have refused anyone. Only the holder of
+	/// the writer lease may rely on receipts read here, outside their lock.
+	func decided() -> (clients: Set<String>, hasReceipts: Bool) {
+		// A pending refusal is removed only after the receipts carry it, so
+		// this order cannot miss one that moves meanwhile.
+		let pending = pendingClients()
+		guard isThere(AppGroupQuotaFile.receipts) else { return (pending, false) }
+		guard let directory = try? AppGroupQuotaDirectory(directoryURL),
+			let receipts = (try? directory.read(AppGroupQuotaFile.receipts)).flatMap(AppGroupQuotaReceipts.decode)
+		else { return (Set(DesktopSubscriptionClientV1.supportedClients), true) }
+		return (pending.union(receipts.clients.keys), true)
+	}
+
+	private func pendingClients() -> Set<String> {
+		Set(DesktopSubscriptionClientV1.supportedClients.filter { isThere(AppGroupQuotaFile.pendingPrefix + $0) })
+	}
+
+	/// What cannot be checked counts as being there.
+	private func isThere(_ name: String) -> Bool {
+		var status = stat()
+		return lstat(directoryURL.appendingPathComponent(name).path, &status) == 0 || errno != ENOENT
+	}
 
 	/// Reads the allowed drafts without the lock. Nil when nothing usable was
 	/// ever authorized.
@@ -914,7 +1144,8 @@ struct AppGroupQuotaReader: Sendable {
 				let draft = AppGroupQuotaDraft.decode(bytes, client: client, entry: entry) else { continue }
 			drafts[client] = .init(entry: entry, bytes: bytes, client: draft.client)
 		}
-		return AppGroupQuotaCandidate(drafts: drafts)
+		return AppGroupQuotaCandidate(drafts: drafts,
+			decidesAll: DesktopSubscriptionClientV1.supportedClients.allSatisfy { receipts.clients[$0] != nil })
 	}
 
 	/// Checks the candidate against the receipts, the drafts and the fault
@@ -947,7 +1178,7 @@ struct AppGroupQuotaReader: Sendable {
 			}
 			return body(AppGroupAuthorizedQuota(
 				subscription: AppGroupSubscriptionV1(authorized: clients, reading: receipts.reading, selectedClients: receipts.selectedClients),
-				publications: publications, isCurrent: isCurrent
+				publications: publications, isCurrent: isCurrent, decided: pendingClients().union(receipts.clients.keys)
 			))
 		}
 	}

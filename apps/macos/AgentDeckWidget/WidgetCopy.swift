@@ -26,16 +26,17 @@ enum WidgetCopy {
 		"Experimental model", "Model not confirmed", "Model without a price", "Some calls have no price",
 		"Active days", "Busiest", "Busiest at", "Quietest", "Activity by hour", "Hour of week",
 		"Low", "High", "90-day context", "Updated now", "Updated %@", "Last updated %@", "unpriced",
-		"Not read", "Not applicable", "No quota window to show", "Quota owner unclear", "Quota window", "Claude and GPT",
-		"Gemini", "5-hour", "7-day", QuotaWindowSpan.daysKey, QuotaWindowSpan.hoursKey,
-		"Reset not reported", "resets in %@", "resetting now", "now", "Usage percentage unavailable",
-		"Selected clients", "Second client", "Unavailable",
-		"Not selected in Settings", "Quota not observed yet", "Discarded",
+		"Not read", "Not applicable", "No quota window to show", "Quota window", "Claude and GPT",
+		"Gemini", "%lld-hour", "%lld-day", QuotaWindowSpan.daysKey, QuotaWindowSpan.hoursKey,
+		"Reset unknown", "resets in %@", "Usage percentage unavailable",
+		"Second client", "Unavailable", "Quota unavailable", "No reading yet", "Invalidated", "Update failed", "Unconfirmed",
+		"Pending", "Last", "Expired", "No %", "Last period %@",
+		"Not selected in Settings",
 		"Not signed in to a subscription", "Not a subscription sign-in", "Personal subscription quota is unavailable for this route",
 		"Choose the clients shown by this widget.", "See subscription quota windows for Codex, Claude, or Antigravity.",
-		"Sign-in changed", "Prior quota unlinked", "Signed in %@", "Sign-in link unverified", "partly hidden", "No quota data",
+		"Sign-in changed", "Prior quota unlinked", "Signed in %@", "Sign-in link unverified", "partly hidden",
 		"Unknown client", "The saved client choice was not recognized", "An unrecognized saved client choice was skipped",
-		"read %@", "Oldest reading %@", "Read time unknown", "Partial data", "Quota windows exceed available space",
+		"Just now", "%lld min ago", "%lld h ago", "%lld d ago", "Oldest %@", "Read time unknown", "Quota windows exceed available space",
 		"Choose a supported widget size",
 		"No Widget data yet", "Open AgentDeck to refresh",
 		"Widget storage unavailable", "Open AgentDeck to retry",
@@ -70,15 +71,19 @@ enum WidgetCopy {
 		client.map { Self.client($0, bundle: bundle) } ?? text("Unavailable", bundle: bundle)
 	}
 
-	static func quotaReadTime(
-		_ stamp: String, now: Date, oldest: Bool = false, bundle: Bundle? = nil, locale: Locale = .current
-	) -> String? {
-		guard let observed = WidgetTimelinePolicy.date(stamp) else { return nil }
-		let formatter = RelativeDateTimeFormatter()
-		formatter.locale = locale
-		formatter.unitsStyle = .abbreviated
-		let relative = formatter.localizedString(for: min(observed, now), relativeTo: now)
-		return format(oldest ? "Oldest reading %@" : "read %@", value: relative, bundle: bundle)
+	/// How long ago a reading was taken, in the largest whole unit.
+	static func quotaReadingAge(_ time: WidgetQuotaReadingTime, now: Date, oldest: Bool = false, bundle: Bundle? = nil) -> String {
+		guard !time.hasUnknownTime, let observed = time.observedAt.flatMap(WidgetTimelinePolicy.date) else {
+			return text("Read time unknown", bundle: bundle)
+		}
+		let minutes = Int64(max(0, now.timeIntervalSince(observed)) / 60)
+		let age = switch minutes {
+		case 0: text("Just now", bundle: bundle)
+		case ..<60: format("%lld min ago", [minutes], bundle: bundle)
+		case ..<1440: format("%lld h ago", [minutes / 60], bundle: bundle)
+		default: format("%lld d ago", [minutes / 1440], bundle: bundle)
+		}
+		return oldest ? format("Oldest %@", value: age, bundle: bundle) : age
 	}
 
 	static func spokenLogin(_ login: WidgetSurfaceModel.Login, bundle: Bundle? = nil) -> String {

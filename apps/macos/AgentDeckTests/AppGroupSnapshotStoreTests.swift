@@ -1500,6 +1500,7 @@ final class AppGroupSnapshotStoreTestsQuotaAuthorization: XCTestCase {
 		private var time: TimeInterval = 1000
 		private var steps = [AppGroupQuotaOperation]()
 		private var hook: @Sendable (AppGroupQuotaOperation) throws -> Void = { _ in }
+		private var replaceable = true
 
 		init(_ directory: URL) { self.directory = directory }
 
@@ -1514,10 +1515,15 @@ final class AppGroupSnapshotStoreTestsQuotaAuthorization: XCTestCase {
 			onOperation { if failing($0) { throw ReplacementError.failed } }
 		}
 		func recover() { onOperation { _ in } }
+		/// Whether the shared file can be replaced.
+		var replacesFile: Bool {
+			get { lock.withLock { replaceable } }
+			set { lock.withLock { replaceable = newValue } }
+		}
 
 		var store: AppGroupSnapshotStore {
-			AppGroupSnapshotStore(directoryURL: directory, atomicReplace: { source, destination in
-				guard rename(source.path, destination.path) == 0 else { throw ReplacementError.failed }
+			AppGroupSnapshotStore(directoryURL: directory, atomicReplace: { [self] source, destination in
+				guard replacesFile, rename(source.path, destination.path) == 0 else { throw ReplacementError.failed }
 			}, beforeQuotaOperation: { [self] operation in
 				let current = lock.withLock { steps.append(operation); return hook }
 				try current(operation)
@@ -1538,6 +1544,19 @@ final class AppGroupSnapshotStoreTestsQuotaAuthorization: XCTestCase {
 		}
 		func receipts() throws -> AppGroupQuotaReceipts { try store.quotaState().receipts }
 		func slot(_ client: String) throws -> AppGroupQuotaFaults.Slot { try XCTUnwrap(store.quotaState().faults.slots[client]) }
+		/// The quota section of the shared file.
+		func oldSlot() throws -> AppGroupSubscriptionV1 {
+			try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: Data(contentsOf: store.snapshotURL)).subscription
+		}
+		func oldPercents(_ client: String = "claude") throws -> [Double?]? {
+			try oldSlot().clients.first { $0.client == client }?.windows.map(\.usedPercent)
+		}
+		/// What the Widget reads for a client: published figures, or old ones.
+		func shownPercents(_ client: String) -> [Double?]? {
+			guard case let .known(snapshot) = store.readExisting() else { return nil }
+			return snapshot.subscription.recordsWithFigures[client]?.windows.map(\.usedPercent)
+		}
+		var decided: Set<String> { reader.decided().clients }
 		func files() throws -> [String: Data] {
 			try Dictionary(uniqueKeysWithValues: FileManager.default.contentsOfDirectory(atPath: directory.path).map {
 				try ($0, Data(contentsOf: directory.appendingPathComponent($0)))
@@ -1606,7 +1625,13 @@ final class AppGroupSnapshotStoreTestsQuotaAuthorization: XCTestCase {
 				client["plan_display"] = ["state": "known", "name": "Plus", "short_name": "Plus", "basis": "mapping", "source": "codex_rate_limits", "raw": [], "reason": NSNull()]
 				client["identity"] = ["state": "identified", "freshness": "current", "current_until": reading.until, "email_masked": email,
 					"quota_association": "confirmed", "organization_name": "private-organization-sentinel", "source": "codex_rate_limits"]
+				if client["client"] as? String == "claude" { delivery["comparison"] = "same" }
+			} else if reading.kind == "snapshot", !reading.windows, client["client"] as? String != "antigravity" {
+				// The producer always says that it has not asked yet.
+				client["identity"] = ["state": "unknown", "unknown_reason": "never_probed", "freshness": "last_read", "source": "codex_account_read"]
+				delivery["comparison"] = NSNull()
 			}
+			client["delivery"] = delivery
 			return client
 		}
 		edit(&presentation)
@@ -2375,6 +2400,458 @@ final class AppGroupSnapshotStoreTestsQuotaAuthorization: XCTestCase {
 			XCTAssertEqual(try harness.store.read().subscription, shown?.subscription, name)
 		}
 		XCTAssertEqual(harness.operations, [])
+	}
+
+	// MARK: The figures an earlier App left
+
+	/// An App from before the authorized publication last wrote these figures.
+	private func upgraded(_ readings: [String: Reading] = ["claude": Reading(percent: 10, email: "c***e@example.test")],
+		only: [String]? = nil) throws -> Harness {
+		let harness = try harness()
+		let source = try snapshot(readings)
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(source.subscription)) as? Object)
+		if let only { object["clients"] = (object["clients"] as? [Object])?.filter { only.contains($0["client"] as? String ?? "") } }
+		let old = try JSONDecoder().decode(AppGroupSubscriptionV1.self, from: JSONSerialization.data(withJSONObject: object))
+		try harness.store.write(source.replacingSubscription(old), publicationTime: at)
+		XCTAssertEqual(try harness.files().keys.sorted(), [AppGroupSnapshotStore.fileName])
+		return harness
+	}
+
+	/// None of these sections could be read, whole or for the client in question.
+	private func unread() throws -> [(String, AppGroupDesktopSnapshotV1)] {
+		try ["unreadable settings", "unverified root"].map { name in
+			(name, try snapshot(JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: producerSection(name)))))
+		} + [("none", snapshot(.unavailable)),
+			// Settings were read, but no figure yet; the same sign-in is current.
+			("same sign-in", snapshot(["codex": Reading(windows: false), "claude": Reading(email: "c***e@example.test", windows: false), "antigravity": Reading(windows: false)])),
+			// One without old figures is published without any, or refused.
+			("figures not read", snapshot(["codex": Reading(windows: false), "claude": Reading(windows: false),
+				"antigravity": Reading(kind: "withdrawal", reason: "signed_out")])),
+			("another not selected", snapshot(["codex": Reading(windows: false), "claude": Reading(windows: false)]) { $0["selected_clients"] = ["codex", "claude"] })]
+	}
+
+	func testOldFiguresAreWrittenBackUntilTheFirstPublicationReplacesThem() async throws {
+		let harness = try upgraded(only: ["claude", "codex"])
+		let old = try harness.oldSlot()
+		XCTAssertEqual(Set(old.recordsWithFigures.keys), ["claude", "codex"])
+		var publisher = harness.publisher(now: at)
+		var generation: UInt64 = 0
+		for (name, section) in try unread() + unread() {
+			generation += 1
+			if generation == 13 { publisher = harness.publisher(now: at.addingTimeInterval(3600)) } // restarted
+			_ = await publisher.publish(section, generation: generation)
+			XCTAssertEqual(try harness.oldPercents(), [10, 11], name)
+			XCTAssertEqual(try harness.oldPercents("codex"), [40, 41], name)
+			XCTAssertEqual(harness.shownPercents("claude"), [10, 11], name)
+			XCTAssertEqual(harness.shownPercents("codex"), [40, 41], name)
+			XCTAssertTrue(harness.decided.isSubset(of: ["antigravity"]), name)
+			let (reloads, operations) = (harness.quotaReloads, harness.operations)
+			generation += 1
+			_ = await publisher.publish(section, generation: generation)
+			XCTAssertEqual(harness.quotaReloads, reloads, "\(name): the same figures are not announced again")
+			XCTAssertEqual(harness.operations, operations, name)
+		}
+		XCTAssertEqual(harness.decided, ["antigravity"])
+		XCTAssertFalse(harness.operations.contains { [.writeDraft(client: "claude"), .writeDraft(client: "codex")].contains($0) })
+		XCTAssertEqual(try harness.oldSlot(), old.writtenBack(from: at.addingTimeInterval(-3600)), "only the sign-in's deadline is settled")
+		XCTAssertNotEqual(try harness.oldSlot(), old)
+
+		// The old figures stay in the file until the new ones are approved.
+		let seen = TimelineReloadRecorder()
+		harness.onOperation { [harness] operation in
+			guard operation == .writeReceipts(.approval) else { return }
+			XCTAssertEqual(try harness.oldPercents(), [10, 11])
+			seen.record([])
+		}
+		let reloads = harness.quotaReloads
+		_ = await publisher.publish(try snapshot(["claude": Reading(percent: 10)]), generation: generation + 1)
+		XCTAssertEqual(seen.calls.count, 1)
+		harness.recover()
+		XCTAssertEqual(harness.percents("claude"), [10, 11])
+		XCTAssertFalse(try harness.oldSlot().available)
+		XCTAssertEqual(try harness.oldSlot().clients, [])
+		XCTAssertEqual(harness.quotaReloads, reloads + 1, "the first publication is announced even with equal figures")
+
+		// Losing every file of the publication does not bring them back.
+		for name in try harness.files().keys where name.hasPrefix("quota-") {
+			try FileManager.default.removeItem(at: harness.directory.appendingPathComponent(name))
+		}
+		XCTAssertEqual(harness.decided, [])
+		for (name, section) in try unread() {
+			_ = await harness.publisher(now: at).publish(section, generation: 1)
+			XCTAssertEqual(try harness.oldSlot().recordsWithFigures, [:], name)
+		}
+	}
+
+	/// The section changed while the write waited, so the file is prepared again.
+	func testOldFiguresSurviveASecondPreparation() async throws {
+		let harness = try upgraded()
+		let clock = PublicationTestClock(at)
+		let publisher = WidgetSnapshotPublisher(store: harness.store, reloader: WidgetTimelineReloader { _ in }, now: { clock.date },
+			beforeCommit: { clock.date = clock.date.addingTimeInterval(20 * 60) })
+		let section = try snapshot(["codex": Reading(windows: false), "claude": Reading(email: "c***e@example.test", windows: false), "antigravity": Reading(windows: false)])
+		XCTAssertNotEqual(section.forPublication(at: at), section.forPublication(at: at.addingTimeInterval(20 * 60)), "the sign-in expires in between")
+		_ = await publisher.publish(section, generation: 1)
+		XCTAssertEqual(try harness.oldPercents(), [10, 11])
+	}
+
+	func testAFirstRefusalEndsTheOldFigures() async throws {
+		func oldClients(_ harness: Harness) throws -> Set<String> { try Set(harness.oldSlot().recordsWithFigures.keys) }
+		let others: Set = ["codex", "antigravity"]
+		// Together with the section that says so.
+		for (reason, kind) in [("signed_out", DesktopQuotaContextV1.Reason.signedOut), ("identity_key_reset", .identityKeyReset)] {
+			let harness = try upgraded()
+			_ = await harness.publisher(now: at).publish(try snapshot(["codex": Reading(windows: false), "antigravity": Reading(windows: false),
+				"claude": Reading(kind: "withdrawal", reason: reason)]), generation: 1)
+			XCTAssertEqual(harness.reason("claude"), kind)
+			XCTAssertEqual(try oldClients(harness), others, reason)
+		}
+		// Another account is signed in and has no reading of its own yet.
+		let other = try upgraded()
+		_ = await other.publisher(now: at).publish(try snapshot(["codex": Reading(windows: false), "claude": Reading(email: "d***d@example.test", windows: false),
+			"antigravity": Reading(windows: false)]), generation: 1)
+		XCTAssertEqual(other.percents("claude"), [])
+		XCTAssertEqual(try oldClients(other), others)
+		// Ahead of a publication that has no quota.
+		let harness = try upgraded()
+		let publisher = harness.publisher(now: at)
+		await publisher.withdrawQuota(["claude": .signedOut])
+		XCTAssertEqual(harness.decided, ["claude"])
+		XCTAssertEqual(harness.quotaReloads, 1, "the Widget still shows them")
+		_ = await publisher.publish(try snapshot(.unavailable), generation: 1)
+		XCTAssertEqual(try oldClients(harness), others)
+
+		// While a publication without quota waits for its commit.
+		let late = try upgraded()
+		let barrier = PublicationBarrier()
+		let waiting = late.publisher(now: at, beforeCommit: { await barrier.waitOnce() })
+		let section = try snapshot(.unavailable)
+		let publication = Task { await waiting.publish(section, generation: 1) }
+		await barrier.waitUntilBlocked()
+		await waiting.withdrawQuota(["claude": .signedOut])
+		await barrier.resume()
+		_ = await publication.value
+		XCTAssertEqual(try oldClients(late), others)
+
+		// The refusal cannot be written, not even as pending.
+		let failing = try upgraded()
+		failing.fail { $0 == .writeReceipts(.withdrawal) }
+		let obstacle = failing.directory.appendingPathComponent(AppGroupQuotaFile.pendingPrefix + "claude.tmp")
+		try FileManager.default.createDirectory(at: obstacle, withIntermediateDirectories: false)
+		let blocked = failing.publisher(now: at)
+		await blocked.withdrawQuota(["claude": .signedOut])
+		XCTAssertEqual(failing.decided, [])
+		let undelivered = await blocked.undeliveredQuotaClients
+		XCTAssertEqual(undelivered, ["claude"])
+		_ = await blocked.publish(try snapshot(.unavailable), generation: 1)
+		XCTAssertEqual(try oldClients(failing), others)
+	}
+
+	/// The sign-in beside the old figures is not the current one any more. They
+	/// go with the first call that can tell, before the shared file is prepared.
+	func testAnotherSignInRefusesOldFiguresAheadOfThePublication() async throws {
+		for windows in [false, true] {
+			let moved = ["codex": Reading(windows: false), "claude": Reading(percent: 70, email: "d***d@example.test", windows: windows), "antigravity": Reading(windows: false)]
+			let harness = try upgraded()
+			let before = try harness.files()[AppGroupSnapshotStore.fileName]
+			let publisher = harness.publisher(now: at)
+			let delivered = await publisher.withdrawQuota(requiredBy: try section(moved))
+			XCTAssertTrue(delivered)
+			XCTAssertEqual(try harness.files()[AppGroupSnapshotStore.fileName], before)
+			XCTAssertEqual(harness.reason("claude"), .contextChanged)
+			XCTAssertNil(harness.shownPercents("claude"))
+			XCTAssertEqual(harness.shownPercents("codex"), [40, 41])
+			XCTAssertEqual(harness.quotaReloads, 1)
+			await publisher.withdrawQuota(requiredBy: try section(moved))
+			XCTAssertEqual(harness.quotaReloads, 1, "refused once")
+			_ = await publisher.publish(try snapshot(moved), generation: 1)
+			XCTAssertEqual(harness.percents("claude"), windows ? [70, 71] : [])
+			XCTAssertEqual(harness.reader.read()?.subscription.clients.first { $0.client == "claude" }?.identity.value?.emailMasked.value, "d***d@example.test")
+
+			// It holds when the refusal cannot be written, and after a restart.
+			let failing = try upgraded()
+			failing.fail { $0 == .writeReceipts(.withdrawal) }
+			let refused = await failing.publisher(now: at).withdrawQuota(requiredBy: try section(moved))
+			XCTAssertFalse(refused)
+			XCTAssertEqual(failing.decided, ["claude"])
+			_ = await failing.publisher(now: at).publish(try snapshot(.unavailable), generation: 1)
+			XCTAssertNil(try failing.oldPercents())
+			XCTAssertEqual(try failing.oldPercents("codex"), [40, 41])
+			failing.recover()
+			_ = await failing.publisher(now: at).publish(try snapshot(moved), generation: 1)
+			XCTAssertEqual(failing.percents("claude"), windows ? [70, 71] : [])
+		}
+	}
+
+	/// Two accounts can share a mask. The producer then says that what it read
+	/// so far was rejected, which is a refusal of the old figures too.
+	func testRejectedReadingsEndTheOldFiguresOfTheSameMask() async throws {
+		let harness = try upgraded(["codex": Reading(percent: 20, email: "c***e@example.test")])
+		_ = await harness.publisher(now: at).publish(try snapshot(["codex": Reading(rejectedThrough: 5, email: "c***e@example.test", windows: false),
+			"claude": Reading(windows: false), "antigravity": Reading(windows: false)]), generation: 1)
+		XCTAssertNil(harness.shownPercents("codex"))
+		XCTAssertNil(try harness.oldPercents("codex"))
+		XCTAssertEqual(try harness.oldPercents("claude"), [40, 41])
+	}
+
+	/// What was learnt about an account is not lost with the write that would
+	/// have kept it, nor with a publication another one overtook.
+	func testAFailedAccountCheckOutlivesTheWriteThatShouldHaveKeptIt() async throws {
+		func confirmed(_ harness: Harness) throws -> Bool? { try harness.oldSlot().clients.first { $0.client == "claude" }?.attributionConfirmed }
+		let failed = try snapshot(["codex": Reading(windows: false), "claude": Reading(windows: false), "antigravity": Reading(windows: false)]) { presentation in
+			presentation["clients"] = (presentation["clients"] as? [Object])?.map { source in
+				guard source["client"] as? String == "claude", var identity = source["identity"] as? Object else { return source }
+				(identity["unknown_reason"], identity["failure"]) = ("probe_failed", "probe_failed")
+				return source.merging(["identity": identity]) { $1 }
+			}
+		}
+		let nothing = try snapshot(.unavailable)
+
+		let harness = try upgraded()
+		let publisher = harness.publisher(now: at)
+		harness.replacesFile = false
+		_ = await publisher.publish(failed, generation: 1)
+		XCTAssertEqual(try confirmed(harness), true, "nothing could be written")
+		// Nor by a lesser finding: the account answers with another plan.
+		_ = await publisher.publish(try snapshot(["codex": Reading(windows: false), "claude": Reading(email: "c***e@example.test", windows: false),
+			"antigravity": Reading(windows: false)]) { presentation in
+			presentation["clients"] = (presentation["clients"] as? [Object])?.map { source in
+				guard source["client"] as? String == "claude", let plan = source["plan_display"] as? Object else { return source }
+				return source.merging(["plan_display": plan.merging(["short_name": "Pro"]) { $1 }]) { $1 }
+			}
+		}, generation: 2)
+		harness.replacesFile = true
+		let reloads = harness.quotaReloads
+		_ = await publisher.publish(nothing, generation: 3)
+		XCTAssertEqual(try confirmed(harness), false)
+		XCTAssertEqual(harness.quotaReloads, reloads + 1)
+		XCTAssertEqual(harness.shownPercents("claude"), [10, 11])
+		_ = await publisher.publish(nothing, generation: 4)
+		XCTAssertEqual(harness.quotaReloads, reloads + 1, "told once")
+
+		let overtaken = try upgraded()
+		let barrier = PublicationBarrier()
+		let waiting = overtaken.publisher(now: at, beforeCommit: { await barrier.waitOnce() })
+		let first = Task { await waiting.publish(failed, generation: 1) }
+		await barrier.waitUntilBlocked()
+		_ = await waiting.publish(nothing, generation: 2)
+		await barrier.resume()
+		let result = await first.value
+		XCTAssertEqual(result, .superseded)
+		XCTAssertEqual(try confirmed(overtaken), false)
+		XCTAssertEqual(try overtaken.oldSlot().clients.first { $0.client == "codex" }, try upgraded().oldSlot().clients.first { $0.client == "codex" })
+	}
+
+	/// How the last update went is kept until it is written, too, and the newest
+	/// report counts.
+	func testAFailedUpdateOutlivesTheWriteThatShouldHaveKeptIt() async throws {
+		func update(_ failure: Any) throws -> AppGroupDesktopSnapshotV1 {
+			try snapshot(["codex": Reading(windows: false), "claude": Reading(email: "c***e@example.test", windows: false), "antigravity": Reading(windows: false)]) { presentation in
+				presentation["clients"] = (presentation["clients"] as? [Object])?.map { source in
+					source.merging(["failure": source["client"] as? String == "claude" ? failure : "never_probed"]) { $1 }
+				}
+			}
+		}
+		for (reports, expected) in [(["probe_failed"], DesktopQuotaReasonV1.probeFailed), (["probe_failed", "never_probed"], .probeFailed), (["probe_failed", NSNull()], nil), ([NSNull(), "parse_failed"], .parseFailed)] as [([Any], DesktopQuotaReasonV1?)] {
+			let harness = try upgraded()
+			let publisher = harness.publisher(now: at)
+			harness.replacesFile = false
+			var generation: UInt64 = 0
+			for report in reports {
+				generation += 1
+				_ = await publisher.publish(try update(report), generation: generation)
+			}
+			XCTAssertEqual(try harness.oldSlot().clients.compactMap(\.failure), [], "nothing could be written")
+			harness.replacesFile = true
+			_ = await publisher.publish(try snapshot(.unavailable), generation: generation + 1)
+			XCTAssertEqual(try harness.oldSlot().clients.first { $0.client == "claude" }?.failure, expected)
+			XCTAssertEqual(try harness.oldSlot().clients.first { $0.client == "claude" }?.attributionConfirmed, true)
+			XCTAssertEqual(try harness.oldSlot().clients.filter { $0.client != "claude" }.compactMap(\.failure), [])
+		}
+	}
+
+	/// What was learnt while another writer was busy speaks of the record of
+	/// then, and of nothing published before it arrived or since.
+	func testWhatIsHeldForABusyWriterReachesNoLaterFigures() async throws {
+		let idle = Reading(windows: false)
+		func move(_ presentation: inout Object, to revision: Int) {
+			var transaction = presentation["transaction"] as! Object
+			transaction["revision"] = revision
+			presentation["transaction"] = transaction
+		}
+		func failed(revision: Int) throws -> AppGroupDesktopSnapshotV1 {
+			try snapshot(["codex": idle, "claude": idle, "antigravity": idle]) { presentation in
+				move(&presentation, to: revision)
+				presentation["clients"] = (presentation["clients"] as? [Object])?.map { source in
+					guard source["client"] as? String == "claude", var identity = source["identity"] as? Object else { return source }
+					(identity["unknown_reason"], identity["failure"]) = ("probe_failed", "probe_failed")
+					return source.merging(["identity": identity, "failure": "probe_failed"]) { $1 }
+				}
+			}
+		}
+		func hold(_ publisher: WidgetSnapshotPublisher, _ harness: Harness, _ value: AppGroupDesktopSnapshotV1) async throws {
+			let other = try harness.store.acquiringWriter()
+			let result = await publisher.publish(value, generation: 1)
+			XCTAssertEqual(result, .superseded)
+			withExtendedLifetime(other) {}
+		}
+		func claude(_ harness: Harness) throws -> AppGroupQuotaClient? { try harness.oldSlot().clients.first { $0.client == "claude" } }
+
+		// The other writer publishes this client's first figures meanwhile.
+		let published = try upgraded(), barrier = PublicationBarrier()
+		let owner = published.publisher(now: at, beforeCommit: { await barrier.waitOnce() })
+		let first = try snapshot(["codex": idle, "claude": Reading(percent: 60, email: "c***e@example.test"), "antigravity": idle])
+		let writing = Task { await owner.publish(first, generation: 1) }
+		await barrier.waitUntilBlocked()
+		let late = published.publisher(now: at)
+		let busy = await late.publish(try failed(revision: 90), generation: 1)
+		XCTAssertEqual(busy, .superseded)
+		await barrier.resume()
+		_ = await writing.value
+		_ = await late.publish(try snapshot(.unavailable), generation: 2)
+		XCTAssertEqual(published.shownPercents("claude"), [60, 61])
+		let shown = published.reader.read()?.subscription.clients.first { $0.client == "claude" }
+		XCTAssertEqual(shown?.attributionConfirmed, true)
+		XCTAssertEqual(shown?.identity.value?.emailMasked.value, "c***e@example.test")
+		XCTAssertNil(shown?.failure)
+
+		// Other old figures, or another account's, stand there meanwhile.
+		for (reading, holds) in [(Reading(percent: 10, email: "c***e@example.test"), true), (Reading(percent: 20, email: "c***e@example.test"), false),
+			(Reading(percent: 10, email: "d***e@example.test"), false)] {
+			let harness = try upgraded(), publisher = harness.publisher(now: at)
+			try await hold(publisher, harness, failed(revision: 90))
+			try harness.store.write(harness.store.read().replacingSubscription(upgraded(["claude": reading]).oldSlot()), publicationTime: at)
+			_ = await publisher.publish(try snapshot(.unavailable), generation: 2)
+			XCTAssertEqual(try claude(harness)?.attributionConfirmed, !holds)
+			XCTAssertEqual(try claude(harness)?.failure, holds ? .probeFailed : nil)
+		}
+
+		// Once written it is not held any longer: another writer's later success
+		// stands.
+		let shared = try upgraded(), one = shared.publisher(now: at)
+		_ = await one.publish(try failed(revision: 90), generation: 1)
+		XCTAssertEqual(try claude(shared)?.failure, .probeFailed)
+		_ = await shared.publisher(now: at).publish(try snapshot(["codex": idle, "claude": Reading(email: "c***e@example.test", windows: false), "antigravity": idle]), generation: 1)
+		XCTAssertNil(try claude(shared)?.failure)
+		_ = await one.publish(try snapshot(.unavailable), generation: 2)
+		XCTAssertNil(try claude(shared)?.failure)
+		XCTAssertEqual(try claude(shared)?.attributionConfirmed, false)
+
+		// Something newer had been published when it arrived.
+		for (revision, holds) in [(79, false), (81, true)] {
+			let harness = try upgraded()
+			func codex(revision: Int) throws -> AppGroupDesktopSnapshotV1 {
+				try snapshot(["codex": Reading(percent: 70), "claude": Reading(email: "c***e@example.test", windows: false), "antigravity": idle]) { move(&$0, to: revision) }
+			}
+			_ = await harness.publisher(now: at).publish(try codex(revision: 80), generation: 1)
+			XCTAssertEqual(harness.decided, ["codex"])
+			let publisher = harness.publisher(now: at)
+			try await hold(publisher, harness, failed(revision: revision))
+			_ = await publisher.publish(try codex(revision: 90), generation: 2)
+			XCTAssertEqual(try claude(harness)?.attributionConfirmed, !holds, "\(revision)")
+			XCTAssertEqual(harness.shownPercents("claude"), [10, 11])
+			XCTAssertEqual(harness.shownPercents("codex"), [70, 71])
+		}
+	}
+
+	/// Receipts that cannot be read may have refused anyone, for the App too.
+	func testTheAppReadsNoOldFiguresBesideUnreadableReceipts() async throws {
+		let harness = try upgraded()
+		XCTAssertEqual(try harness.store.read().subscription, try harness.oldSlot(), "nothing was decided")
+		let url = harness.directory.appendingPathComponent(AppGroupQuotaFile.receipts)
+		try Data("{".utf8).write(to: url)
+		try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+		XCTAssertEqual(try harness.store.read().subscription, .unavailable)
+	}
+
+	/// The first figures equal the old ones: they are announced once, and the
+	/// file is written again without the old ones even if its first write failed.
+	func testAClientsOwnFirstFiguresReplaceOnlyItsOldOnes() async throws {
+		let harness = try upgraded()
+		let publisher = harness.publisher(now: at)
+		let waiting = try snapshot(["codex": Reading(windows: false), "claude": Reading(windows: false), "antigravity": Reading(windows: false)])
+		_ = await publisher.publish(waiting, generation: 1)
+		XCTAssertEqual(harness.decided, [])
+		let reloads = harness.quotaReloads
+		let first = try snapshot(["codex": Reading(windows: false), "claude": Reading(percent: 10, email: "c***e@example.test"), "antigravity": Reading(windows: false)])
+		harness.replacesFile = false
+		_ = await publisher.publish(first, generation: 2)
+		XCTAssertEqual(harness.decided, [], "nothing is published beside a file that was not written")
+		XCTAssertEqual(harness.shownPercents("claude"), [10, 11])
+		harness.replacesFile = true
+		_ = await publisher.publish(first, generation: 3)
+		XCTAssertEqual(harness.decided, ["claude"])
+		XCTAssertEqual(harness.quotaReloads, reloads + 1)
+		XCTAssertNil(try harness.oldPercents())
+		for (client, percents) in [("codex", [40, 41]), ("antigravity", [40])] as [(String, [Double?])] {
+			XCTAssertEqual(try harness.oldPercents(client), percents)
+			XCTAssertEqual(harness.shownPercents(client), percents)
+		}
+		XCTAssertEqual(harness.shownPercents("claude"), [10, 11])
+	}
+
+	/// A publication that names no selection keeps the old one for what is left
+	/// of the old figures, and hides nothing it publishes itself.
+	func testTheOldSelectionHidesNothingPublishedSince() async throws {
+		let harness = try upgraded(only: ["claude", "codex"])
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: harness.store.snapshotURL)) as? Object)
+		var old = try XCTUnwrap(object["subscription"] as? Object)
+		old["selected_clients"] = ["claude"]
+		object["subscription"] = old
+		try JSONSerialization.data(withJSONObject: object).write(to: harness.store.snapshotURL)
+		_ = await harness.publisher(now: at).publish(try snapshot(["claude": Reading(windows: false), "codex": Reading(percent: 70)]) {
+			$0["selected_clients"] = NSNull()
+		}, generation: 1)
+		XCTAssertNil(try harness.receipts().selectedClients)
+		XCTAssertEqual(harness.shownPercents("codex"), [70, 71])
+		XCTAssertEqual(harness.shownPercents("claude"), [10, 11])
+
+		// Nothing but a refusal: the others are still not selected.
+		let refused = try upgraded(only: ["claude"])
+		try JSONSerialization.data(withJSONObject: object).write(to: refused.store.snapshotURL)
+		await refused.publisher(now: at).withdrawQuota(["claude": .signedOut])
+		guard case let .known(snapshot) = refused.store.readExisting() else { return XCTFail("unreadable") }
+		XCTAssertEqual(snapshot.subscription.selectedClients, ["claude"])
+		XCTAssertEqual(snapshot.subscription.quotaAccess(for: "codex"), .notSelected)
+	}
+
+	/// The receipts decide; the shared file follows.
+	func testOldFiguresLeftBesideAPublicationAreRemovedByTheNextWrite() async throws {
+		for ends in [false, true] {
+			var harness = try upgraded()
+			var publisher = harness.publisher(now: at)
+			let image = TimelineReloadRecorder()
+			harness.onOperation { [harness] operation in
+				guard operation == .readBackReceipts(.approval) else { return }
+				if ends { _ = try harness.image(named: "ended") } else { harness.replacesFile = false }
+				image.record([])
+			}
+			let result = await publisher.publish(try snapshot(["claude": Reading(percent: 70)]), generation: 1)
+			XCTAssertEqual(image.calls.count, 1)
+			if ends {
+				harness = Harness(harness.directory.deletingLastPathComponent().appendingPathComponent("ended"))
+				publisher = harness.publisher(now: at)
+			} else {
+				guard case .published = result else { return XCTFail("\(result)") }
+			}
+			harness.recover()
+			harness.replacesFile = true
+			XCTAssertEqual(harness.percents("claude"), [70, 71])
+			XCTAssertEqual(try harness.oldPercents(), [10, 11], "ends \(ends)")
+			_ = await publisher.publish(try snapshot(.unavailable), generation: 2)
+			XCTAssertEqual(harness.percents("claude"), [70, 71])
+			XCTAssertEqual(try harness.oldSlot().recordsWithFigures, [:], "ends \(ends)")
+		}
+	}
+
+	/// A state without figures has nothing to protect: any section replaces it.
+	func testAnOldSectionWithoutFiguresGivesWayToAnythingRead() async throws {
+		let harness = try upgraded(only: [])
+		let publisher = harness.publisher(now: at)
+		_ = await publisher.publish(try snapshot(["codex": Reading(windows: false), "claude": Reading(windows: false),
+			"antigravity": Reading(kind: "withdrawal", reason: "signed_out")]), generation: 1)
+		XCTAssertEqual(harness.reason("antigravity"), .signedOut)
+		XCTAssertFalse(try harness.oldSlot().available)
 	}
 
 	// MARK: Withdrawals

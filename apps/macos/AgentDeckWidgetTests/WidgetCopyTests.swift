@@ -126,29 +126,29 @@ final class WidgetCopyTests: XCTestCase {
 
 	func testReviewedAntigravityQuotaAndUsageCopy() throws {
 		let expected = [
-			("Selected clients", "已选客户端"),
 			("Second client", "第二客户端"),
-			("Quota owner unclear", "额度归属未确认"),
 			("Sign-in link unverified", "登录关联未确认"),
 			("Read time unknown", "读取时间未知"),
-			("Partial data", "部分缺失"),
-			("5-hour", "5 小时"),
-			("7-day", "7 天"),
-			("Oldest reading %@", "最旧读数 %@"),
 			("Unknown client", "未知客户端"),
 			("The saved client choice was not recognized", "已保存的客户端选择无法识别"),
 			("An unrecognized saved client choice was skipped", "已保存的客户端选择无法识别，未采用"),
 			("Not selected in Settings", "未在设置中选中"),
 			("Not read", "未读取"),
-			("Quota not observed yet", "尚未读到额度"),
 			("Unavailable", "不可用"),
-			("Discarded", "已失效"),
 			("Not a subscription sign-in", "非订阅登录"),
-			("Stale", "已过期"),
-			("resetting now", "即将重置"),
-			("now", "即将"),
-			("Reset not reported", "重置时间未报告"),
 			("Usage data unavailable for this client", "所选客户端的用量数据不可用"),
+			// quota-stability ux/widget.md: the short marks and reasons.
+			("Last", "上次"),
+			("Expired", "已过期"),
+			("Update failed", "更新失败"),
+			("Unconfirmed", "账号未确认"),
+			("Pending", "本期待更新"),
+			("No %", "无百分比"),
+			("Reset unknown", "重置未知"),
+			("No reading yet", "尚无读数"),
+			("Invalidated", "已失效"),
+			("Quota unavailable", "额度不可用"),
+			("Just now", "刚刚"),
 		]
 		for language in ["en", "zh-Hans"] {
 			let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: language, ofType: "lproj"))))
@@ -161,4 +161,28 @@ final class WidgetCopyTests: XCTestCase {
 		}
 	}
 
+	func testQuotaReadingAgesPeriodsAndSpansAreExactInBothLanguages() throws {
+		let now = Date(timeIntervalSince1970: 1_791_806_400)
+		func time(_ seconds: Double) -> WidgetQuotaReadingTime {
+			.init(observedAt: ISO8601DateFormatter().string(from: now.addingTimeInterval(-seconds)), hasUnknownTime: false)
+		}
+		let ages: [(Double, String, String)] = [
+			(-30, "Just now", "刚刚"), (59, "Just now", "刚刚"), (60, "1 min ago", "1 分钟前"), (42 * 60 + 59, "42 min ago", "42 分钟前"),
+			(3599, "59 min ago", "59 分钟前"), (3600, "1 h ago", "1 小时前"), (86399, "23 h ago", "23 小时前"), (86400, "1 d ago", "1 天前"),
+			(10 * 86400, "10 d ago", "10 天前"),
+		]
+		for language in ["en", "zh-Hans"] {
+			let english = language == "en"
+			let bundle = try XCTUnwrap(Bundle(path: XCTUnwrap(WidgetCopy.resourceBundle.path(forResource: language, ofType: "lproj"))))
+			for (seconds, en, zh) in ages {
+				XCTAssertEqual(WidgetCopy.quotaReadingAge(time(seconds), now: now, bundle: bundle), english ? en : zh)
+				XCTAssertEqual(WidgetCopy.quotaReadingAge(time(seconds), now: now, oldest: true, bundle: bundle), english ? "Oldest \(en)" : "最早 \(zh)")
+			}
+			let unknown = WidgetQuotaReadingTime(observedAt: nil, hasUnknownTime: true)
+			XCTAssertEqual(WidgetCopy.quotaReadingAge(unknown, now: now, oldest: true, bundle: bundle), english ? "Read time unknown" : "读取时间未知")
+			XCTAssertEqual(WidgetCopy.format("Last period %@", value: "82%", bundle: bundle), english ? "Last period 82%" : "上期 82%")
+			XCTAssertEqual(WidgetCopy.format("%lld-hour", [5], bundle: bundle), english ? "5-hour" : "5 小时")
+			XCTAssertEqual(WidgetCopy.format("%lld-day", [7], bundle: bundle), english ? "7-day" : "7 天")
+		}
+	}
 }
