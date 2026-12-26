@@ -150,7 +150,8 @@ func (r *reader) Read(p []byte) (int, error) {
 		if e.Bytes == 0 {
 			return n, err
 		}
-		e.Calls = 0
+		// The metrics of the call belong to the prefix as well.
+		e.Calls, e.MetricBytes, e.MetricCalls = 0, 0, 0
 		// Only the read crossing prior can be pending. CopyN stops here.
 		r.pending = e
 		return n, err
@@ -173,7 +174,7 @@ func At(r io.ReaderAt, domain, path, reason string) io.ReaderAt {
 	return &atReader{ReaderAt: r, event: event{Domain: domain, Source: path, Phase: "prefix_verify", Reason: reason, Calls: 1}}
 }
 
-func Proof(ctx context.Context, r io.Reader, path, reason string) io.Reader {
+func Proof(ctx context.Context, r io.Reader, path string, measured bool, reason string) io.Reader {
 	s, _ := ctx.Value(key{}).(scope)
 	if s.path != "" {
 		path = s.path
@@ -181,7 +182,11 @@ func Proof(ctx context.Context, r io.Reader, path, reason string) io.Reader {
 	if s.domain == "" {
 		s.domain = "usage"
 	}
-	return Reader(r, s.domain, path, "prefix_verify", reason)
+	proof := Reader(r, s.domain, path, "prefix_verify", reason)
+	if recorder, ok := proof.(*reader); ok {
+		recorder.measured = measured
+	}
+	return proof
 }
 
 func Body(ctx context.Context, r io.Reader, path string, prior int64, verify, measured bool, reason string) io.Reader {

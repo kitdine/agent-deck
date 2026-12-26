@@ -6,6 +6,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/installation"
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/spf13/cobra"
 )
 
@@ -14,6 +15,9 @@ type desktopStateLocation struct {
 	Channel   string `json:"channel,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 	StateRoot string `json:"state_root"`
+	// MigrationRequired asks the App to run "state migrate" before it holds its
+	// long-lived ownership session. It is absent when nothing is pending.
+	MigrationRequired bool `json:"migration_required,omitempty"`
 }
 
 // newDesktopStateLocationCommand is the App's per-round query for the state
@@ -46,6 +50,10 @@ func newDesktopStateLocationCommand(opts *commandOptions) *cobra.Command {
 		}
 		if data.StateRoot == "" {
 			return fmt.Errorf("state root unresolved")
+		}
+		// State with a newer database cannot be upgraded; reading it says so.
+		if data.MigrationRequired, err = store.StateMigrationPending(cmd.Context(), data.StateRoot); err != nil && !errors.Is(err, store.ErrSchemaAhead) {
+			return err
 		}
 		return writeEnvelope(opts.stdout, opts.format, "desktop.state-location", data, false, nil)
 	}}

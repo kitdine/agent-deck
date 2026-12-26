@@ -34,7 +34,7 @@ v0.11.0，Lane A。基线为 `ff403e65a01001fba6697989cc68d50a9dea8431`。来源
 
 ## 范围外
 
-`TestOwnershipDoctorAndRefusalGoldenBehindBarrier/doctor_refused/text` 在主线上同样失败，原因是拒绝提示的金标没有跟上已合入的文案。该项的修复在版本化客户端适配器分支里，随它合入，不属于本记录。没有运行 `cmd/agentdeck` 整包、全量与 race。
+`TestOwnershipDoctorAndRefusalGoldenBehindBarrier/doctor_refused/text` 在主线上同样失败，原因是拒绝提示的金标没有跟上已合入的文案。该项的金标与原型同步在提交 `96335827`，随 Claude compact 用量与遥测结算的合入进入主线，不属于本记录。没有运行 `cmd/agentdeck` 整包、全量与 race。
 
 ## Review — Round 1
 

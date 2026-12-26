@@ -17,6 +17,10 @@ import "github.com/kitdine/agent-deck/internal/store"
 // client scope, so it requires a same-version publication of both domains.
 // Migration 41 only adds checkpoint proof, absent from the projection.
 // Migration 42 changes usage ownership and needs a same-version publication.
+// Migration 43 moves both databases to coverage storage 2, so nothing older
+// can be retained.
+// Migration 44 adds the Claude request index, which decides what is counted.
+// It requires a same-version publication.
 func compatibleServingCoreSchema(stored, current int) bool {
 	if stored <= 0 || current > store.CurrentSchemaVersion {
 		return false
@@ -43,4 +47,17 @@ func compatibleServingCoreSchema(stored, current int) bool {
 		return stored == store.AntigravitySchemaVersion
 	}
 	return false
+}
+
+// retainedCoreSchema decides which stored core schema may still be served.
+// Tests replace it: schemas 43 and 44 retain no predecessor, and the rules for a
+// retained one must keep working for the next additive migration.
+var retainedCoreSchema = compatibleServingCoreSchema
+
+// compatibleServingGeneration accepts only state whose two databases both have
+// the current coverage storage. An older pair stays readable for inspection,
+// but neither its own publication nor a new one may be served from it.
+func compatibleServingGeneration(stored, current store.ServingGeneration) bool {
+	return current.SessionSchema == store.ServingStorageVersion && stored.SessionSchema == current.SessionSchema &&
+		retainedCoreSchema(stored.CoreSchema, current.CoreSchema)
 }

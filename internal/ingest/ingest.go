@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -51,6 +53,30 @@ type Source struct {
 	// Link is the generation of the symbolic links that keep an unreadable
 	// source from being resolved.
 	Link string `json:"-"`
+	// Format is the registered format discovery chose, or "" for the client's
+	// default format. A directory that could not be listed has none.
+	Format string `json:",omitempty"`
+}
+
+// Serves reports whether the source's format derives facts in domain.
+func (s Source) Serves(domain Domain) bool {
+	format, ok := defaultRegistry.Format(s.Format)
+	return !ok || format.Serves(domain)
+}
+
+// SourcesFor keeps the sources whose format serves domain. The result is nil
+// only for a nil inventory, which asks a scan to discover its own.
+func SourcesFor(domain Domain, sources []Source) []Source {
+	if !slices.ContainsFunc(sources, func(s Source) bool { return !s.Serves(domain) }) {
+		return sources
+	}
+	served := make([]Source, 0, len(sources))
+	for _, source := range sources {
+		if source.Serves(domain) {
+			served = append(served, source)
+		}
+	}
+	return served
 }
 
 type EventKind string
@@ -223,6 +249,28 @@ func discoveryRoots(home string) []discoveryRoot {
 	}
 }
 
+// fileFormat reports whether the root lists a file of this name, and the
+// format of its source. Claude keeps a session's model call records at
+// <project>/<session>/subagents/model-calls/<name>.jsonl.record; a record
+// anywhere else is not a source.
+func (r discoveryRoot) fileFormat(path string) (format string, ok bool) {
+	if strings.HasSuffix(path, ".jsonl") || r.client == "codex" && strings.HasSuffix(path, ".jsonl.zst") {
+		return "", true
+	}
+	if r.client != "claude" || !strings.HasSuffix(path, ".jsonl.record") {
+		return "", false
+	}
+	relative, err := filepath.Rel(r.path, path)
+	if err != nil {
+		return "", false
+	}
+	parts := strings.Split(relative, string(filepath.Separator))
+	if len(parts) != 5 || parts[2] != "subagents" || parts[3] != "model-calls" {
+		return "", false
+	}
+	return FormatClaudeModelCalls, true
+}
+
 func sourceRoot(home, path string) discoveryRoot {
 	for _, root := range discoveryRoots(home) {
 		if strings.HasPrefix(filepath.Clean(path), root.path+string(filepath.Separator)) {
@@ -299,7 +347,8 @@ func PlanHidden(home string, sources []Source, known []string) ([]Source, []stri
 			continue
 		}
 		if link := linkGeneration(root.client, path); link != "" {
-			sources = append(sources, Source{Client: root.client, Path: path, Priority: root.priority, Identity: "unreadable", ReadError: errLeadsNowhere, Link: link})
+			format, _ := root.fileFormat(filepath.Clean(path))
+			sources = append(sources, Source{Client: root.client, Path: path, Priority: root.priority, Identity: "unreadable", ReadError: errLeadsNowhere, Link: link, Format: format})
 			observed[path] = true
 		}
 	}
@@ -338,8 +387,8 @@ func Discover(home string) ([]Source, error) {
 						results <- Source{Client: root.client, Path: unlistedPath(root.client, path), Priority: root.priority, Identity: "unreadable", ReadError: walkErr}
 						return nil
 					}
-					if entry.IsDir() || (!strings.HasSuffix(entry.Name(), ".jsonl") &&
-						(root.client != "codex" || !strings.HasSuffix(entry.Name(), ".jsonl.zst"))) {
+					format, listed := root.fileFormat(path)
+					if entry.IsDir() || !listed {
 						return nil
 					}
 					path, info, err := statSource(sourceNames(root.client, path), os.Stat)
@@ -359,6 +408,7 @@ func Discover(home string) ([]Source, error) {
 						}
 						source.ReadError = err
 					}
+					source.Format = format
 					results <- source
 					return nil
 				})
@@ -530,7 +580,7 @@ func NewCoordinator(sources []Source, options Options) *Coordinator {
 	if antigravityMetrics == nil {
 		antigravityMetrics = options.Metrics
 	}
-	return &Coordinator{
+	c := &Coordinator{
 		metrics: options.Metrics, antigravityMetrics: antigravityMetrics,
 		sources: ordered, entries: entries,
 		active: map[string]bool{ConsumerUsage: true, ConsumerSession: true},
@@ -538,6 +588,16 @@ func NewCoordinator(sources []Source, options Options) *Coordinator {
 		budget: budget, workers: workers, open: open, wake: make(chan struct{}, 1), done: make(chan struct{}),
 		planning: options.RequirePlans, sealed: map[string]bool{}, planReady: make(chan struct{}), released: make(chan struct{}),
 	}
+	// A domain plans only the sources it is served, so the others must not
+	// hold its seal or their own reads.
+	for _, source := range ordered {
+		for _, domain := range []Domain{DomainUsage, DomainSession} {
+			if !source.Serves(domain) {
+				c.Skip(source.Path, string(domain))
+			}
+		}
+	}
+	return c
 }
 
 func (c *Coordinator) Start(parent context.Context) {
@@ -1233,4 +1293,233 @@ func (c *Coordinator) Close() {
 		c.cancel()
 		<-c.done
 	}
+}
+
+// SourcesFor filters an explicit capture. Even a nil capture means no
+// sources here, never permission to perform a second discovery.
+func (r *Registry) SourcesFor(domain Domain, sources []Source) []Source {
+	out := make([]Source, 0, len(sources))
+	for _, s := range sources {
+		if format, ok := r.Format(s.Format); !ok || format.Serves(domain) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// UsageReplayGroup binds one full archive read to every affected session.
+// The writer must revalidate all generations before clearing any of them.
+// Members includes logical dependencies absent from the last-session-only
+// checkpoint. An empty or incomplete closure cannot certify completion.
+type UsageReplayGroup struct {
+	Key      sourceid.Key
+	Sessions []UsageReplayMember
+}
+
+type UsageReplayMember struct {
+	Capture UsageReplayCapture
+	Members []sourceid.Key
+}
+
+const usageReplayMembersPrefix = "scan.replay-members."
+const sessionReplayMembersPrefix = "agentdeck:replay-members:v1:"
+
+// The core settings row is keyed by the pending row's unique generation.
+// The session index has no settings table, so its members travel with the
+// owning row's evidence. Both domains keep completed_sources as []string.
+type sessionReplayEvidence struct {
+	Digest  string
+	Members []sourceid.Key
+}
+
+func readSessionReplayEvidence(value string) (sessionReplayEvidence, error) {
+	if data, ok := strings.CutPrefix(value, sessionReplayMembersPrefix); ok {
+		var evidence sessionReplayEvidence
+		err := json.Unmarshal([]byte(data), &evidence)
+		return evidence, err
+	}
+	return sessionReplayEvidence{Digest: value}, nil
+}
+
+func usageReplayMembersKey(generation uint64) string {
+	return fmt.Sprintf("%s%d", usageReplayMembersPrefix, generation)
+}
+
+func readReplayMembers(ctx context.Context, tx *sql.Tx, deps DependencySet, generation uint64) ([]sourceid.Key, error) {
+	switch deps.Domain {
+	case DomainUsage:
+		var data string
+		err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", usageReplayMembersKey(generation)).Scan(&data)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var members []sourceid.Key
+		err = json.Unmarshal([]byte(data), &members)
+		return members, err
+	case DomainSession:
+		var data string
+		err := tx.QueryRowContext(ctx, `SELECT evidence_digest FROM session_replay_pending
+  WHERE generation=? AND client=? AND target_kind='session' AND target_key=?`, generation, deps.Client, deps.Session).Scan(&data)
+		if err != nil {
+			return nil, err
+		}
+		evidence, err := readSessionReplayEvidence(data)
+		return evidence.Members, err
+	default:
+		return nil, ErrReplayDomainUnsupported
+	}
+}
+
+func unionReplayMembers(deps *DependencySet, members []sourceid.Key) error {
+	for _, key := range members {
+		if key.Stored == "" || key.Client != deps.Client {
+			return errors.New("invalid explicit replay member")
+		}
+	}
+	deps.Members = slices.Concat(deps.Members, members)
+	slices.SortFunc(deps.Members, func(a, b sourceid.Key) int { return strings.Compare(a.Stored, b.Stored) })
+	deps.Members = slices.CompactFunc(deps.Members, func(a, b sourceid.Key) bool { return a.Stored == b.Stored })
+	return nil
+}
+
+// BindReplayMembers records the complete expected set on a pending session
+// generation. Rebinding that generation preserves previously bound members.
+func BindReplayMembers(ctx context.Context, tx *sql.Tx, deps DependencySet, generation uint64) error {
+	target, ok := replayStoreFor(deps.Domain)
+	if !ok {
+		return ErrReplayDomainUnsupported
+	}
+	var evidenceDigest string
+	if err := tx.QueryRowContext(ctx, `SELECT evidence_digest FROM `+target.table+`
+ WHERE generation=? AND client=? AND target_kind='session' AND target_key=?`, generation, deps.Client, deps.Session).Scan(&evidenceDigest); err != nil {
+		return err
+	}
+	prior, err := readReplayMembers(ctx, tx, deps, generation)
+	if err != nil {
+		return err
+	}
+	if err = unionReplayMembers(&deps, prior); err != nil {
+		return err
+	}
+	if slices.Equal(prior, deps.Members) {
+		return nil
+	}
+	if deps.Domain == DomainUsage {
+		encoded, err := json.Marshal(deps.Members)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?)
+  ON CONFLICT(key) DO UPDATE SET value=excluded.value`, usageReplayMembersKey(generation), string(encoded))
+		return err
+	}
+	evidence, err := readSessionReplayEvidence(evidenceDigest)
+	if err != nil {
+		return err
+	}
+	evidence.Members = deps.Members
+	encoded, err := json.Marshal(evidence)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE session_replay_pending SET evidence_digest=? WHERE generation=?", sessionReplayMembersPrefix+string(encoded), generation)
+	return err
+}
+
+// ReplayCompletionDependencies returns the authoritative closure for a
+// captured session generation in the writer's transaction. It unions
+// committed rows, the writer's explicit members and any durably bound
+// members. Complete=false, an empty set or an error forbids deleting the
+// session row. The caller must separately compare capture and completion.
+func (r *Registry) ReplayCompletionDependencies(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture ReplayCapture, domain Domain, members []sourceid.Key) (DependencySet, error) {
+	target, ok := replayStoreFor(domain)
+	if !ok {
+		return DependencySet{}, ErrReplayDomainUnsupported
+	}
+	var current bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+target.table+`
+  WHERE generation=? AND client=? AND target_kind='session' AND target_key=?)`, capture.SessionGeneration, key.Client, capture.Session).Scan(&current); err != nil {
+		return DependencySet{}, err
+	}
+	if !current {
+		return DependencySet{}, nil
+	}
+	rows, err := target.rows(ctx, tx, capture.Session)
+	if err != nil {
+		return DependencySet{}, err
+	}
+	deps := r.Dependencies(key.Client, capture.Session, domain, rows)
+	prior, err := readReplayMembers(ctx, tx, deps, capture.SessionGeneration)
+	if err != nil {
+		return DependencySet{}, err
+	}
+	err = unionReplayMembers(&deps, slices.Concat(prior, members))
+	return deps, err
+}
+
+func clearUsageReplayMembers(ctx context.Context, tx *sql.Tx, generation uint64) error {
+	_, err := tx.ExecContext(ctx, "DELETE FROM settings WHERE key=?", usageReplayMembersKey(generation))
+	return err
+}
+
+// An unambiguous explicit assignment lets a new file capture its session
+// before its first checkpoint. The writer still verifies the parsed session.
+func bindFirstUsageSession(ctx context.Context, q replayQueryer, key sourceid.Key, capture *ReplayCapture) error {
+	return q.QueryRowContext(ctx, `SELECT CASE WHEN count(*)=1 THEN max(p.target_key) ELSE '' END,
+ CASE WHEN count(*)=1 THEN max(p.generation) ELSE 0 END FROM usage_replay_pending p
+ JOIN settings s ON s.key=?||p.generation
+ WHERE p.client=? AND p.target_kind='session'
+ AND EXISTS(SELECT 1 FROM json_each(s.value) m WHERE json_extract(m.value,'$.Stored')=?)
+ AND NOT EXISTS(SELECT 1 FROM json_each(p.completed_sources) WHERE value=?)`, usageReplayMembersPrefix, key.Client, key.Stored, key.Stored).Scan(&capture.Session, &capture.SessionGeneration)
+}
+
+// PendingReplaySets returns explicit memberships independently of checkpoint
+// rows. The caller captures each member's current pending generations.
+func PendingReplaySets(ctx context.Context, db *sql.DB, domain Domain) ([]DependencySet, error) {
+	var query, arg string
+	switch domain {
+	case DomainUsage:
+		query = `SELECT p.client,p.target_key,s.value FROM usage_replay_pending p
+   JOIN settings s ON s.key=?||p.generation WHERE p.target_kind='session' ORDER BY p.client,p.target_key`
+		arg = usageReplayMembersPrefix
+	case DomainSession:
+		query = `SELECT client,target_key,evidence_digest FROM session_replay_pending
+   WHERE target_kind='session' AND evidence_digest GLOB ? ORDER BY client,target_key`
+		arg = sessionReplayMembersPrefix + "*"
+	default:
+		return nil, ErrReplayDomainUnsupported
+	}
+	rows, err := db.QueryContext(ctx, query, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var sets []DependencySet
+	for rows.Next() {
+		deps := DependencySet{Domain: domain, Complete: true}
+		var data string
+		if err := rows.Scan(&deps.Client, &deps.Session, &data); err != nil {
+			return nil, err
+		}
+		var members []sourceid.Key
+		if domain == DomainUsage {
+			if err := json.Unmarshal([]byte(data), &members); err != nil {
+				return nil, err
+			}
+		} else {
+			evidence, err := readSessionReplayEvidence(data)
+			if err != nil {
+				return nil, err
+			}
+			members = evidence.Members
+		}
+		if err := unionReplayMembers(&deps, members); err != nil {
+			return nil, err
+		}
+		sets = append(sets, deps)
+	}
+	return sets, rows.Err()
 }

@@ -163,25 +163,34 @@ func writeCompressed(t *testing.T, path string, content []byte) {
 	write(t, path, string(encoder.EncodeAll(content, nil)))
 }
 
-// PendingPublicFixtures are usage-only sources. Their synthetic storage is
-// independent of any installed client; T2 must wire their readers to Scan.
-func PendingPublicFixtures() []Fixture {
+// UsageOnlyFixtures are sources without a session index. Their synthetic
+// storage is independent of any installed client.
+func UsageOnlyFixtures() []Fixture {
 	return []Fixture{
-		{Name: "DBSession", Client: sourceid.OpenCode, OtherClient: sourceid.Codex, Skip: skipT2,
+		{Name: "DBSession", Client: sourceid.OpenCode, OtherClient: sourceid.Codex,
 			Install: databaseFixture, Correction: outputCorrection},
-		{Name: "Sidecar", Client: sourceid.Claude, OtherClient: sourceid.Codex, Skip: skipT2, Install: sidecarFixture,
-			Correction: outputCorrection},
+		{Name: "Sidecar", Client: sourceid.Claude, OtherClient: sourceid.Codex, Install: sidecarFixture, ForcedUsageReplacements: 1,
+			Correction: func(r Record) (Record, Record, int64, int64) {
+				// A rewritten return does not prove that the counted one was wrong.
+				return r, amended(r), r.Input, r.Output
+			}},
 	}
 }
 
+// sidecarFixture writes the model calls Claude Code records beside a session.
 func sidecarFixture(t *testing.T, home, id string) (Copy, Copy) {
 	t.Helper()
 	encode := func(r Record) string {
-		return fmt.Sprintf(`{"session":%q,"call":%d,"revision":%d,"input":%d,"output":%d}`+"\n",
-			id, r.Number, r.Revision, r.Input, r.Output)
+		sent := fmt.Sprintf("sent-%d-%d", r.Number, r.Revision)
+		return fmt.Sprintf(`{"type":"attachment","uuid":%q,"parentUuid":null,"sessionId":%q,"timestamp":%q,"version":"2.1.0","attachment":{"type":"model_call","source":"compact","sent":{"model":"claude-sonnet-4-6"}}}`+"\n",
+			sent, id, timestamp(r)) +
+			fmt.Sprintf(`{"type":"attachment","uuid":"came-%d-%d","parentUuid":%q,"sessionId":%q,"timestamp":%q,"version":"2.1.0","attachment":{"type":"model_call","source":"compact","came":{"requestId":"request-%d","isAnswered":true,"usage":{"input_tokens":%d,"output_tokens":%d,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}`+"\n",
+				r.Number, r.Revision, sent, id, timestamp(r), r.Number, r.Input, r.Output)
 	}
-	return fileCopy(filepath.Join(home, "synthetic-sidecar", "active", id+".jsonl"), "", encode),
-		fileCopy(filepath.Join(home, "synthetic-sidecar", "archive", id+".jsonl"), "", encode)
+	path := func(project string) string {
+		return filepath.Join(home, ".claude", "projects", project, id, "subagents", "model-calls", "calls.jsonl.record")
+	}
+	return fileCopy(path("z-active"), "", encode), fileCopy(path("a-copy"), "", encode)
 }
 
 func databaseFixture(t *testing.T, home, id string) (Copy, Copy) {

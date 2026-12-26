@@ -216,6 +216,9 @@ final class DesktopCopyTests: XCTestCase {
 				DesktopCopy.refreshFailedShowingPrevious: "Refresh failed · showing previous data",
 				DesktopCopy.firstRefreshFailed: "First refresh failed · no data is available yet",
 				DesktopCopy.firstRefreshEmpty: "No data available yet",
+				DesktopCopy.stateBusyShowingPrevious: "AgentDeck data is in use · showing previous data",
+				DesktopCopy.stateBusyNoData: "AgentDeck data is in use · no data is available yet",
+				DesktopCopy.stateBusyDetail: "Another AgentDeck program is upgrading or using AgentDeck data. Try again shortly.",
 				DesktopCopy.widgetPublicationFailed: "Menu-bar data is current · Widgets may be out of date",
 			],
 			"zh-Hans": [
@@ -228,6 +231,9 @@ final class DesktopCopyTests: XCTestCase {
 				DesktopCopy.refreshFailedShowingPrevious: "刷新失败 · 正在显示上次数据",
 				DesktopCopy.firstRefreshFailed: "首次刷新失败 · 还没有可显示的数据",
 				DesktopCopy.firstRefreshEmpty: "还没有可显示的数据",
+				DesktopCopy.stateBusyShowingPrevious: "AgentDeck 数据正在使用中 · 正在显示上次数据",
+				DesktopCopy.stateBusyNoData: "AgentDeck 数据正在使用中 · 还没有可显示的数据",
+				DesktopCopy.stateBusyDetail: "另一个 AgentDeck 程序正在升级或使用数据，请稍后重试。",
 				DesktopCopy.widgetPublicationFailed: "菜单栏数据已更新 · 小组件可能仍是旧数据",
 			],
 		]

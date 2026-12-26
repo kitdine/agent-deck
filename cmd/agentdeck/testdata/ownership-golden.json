@@ -23,6 +23,18 @@
     "json": "{\n  \"schema_version\": 1,\n  \"command\": \"watch\",\n  \"generated_at\": \"2026-11-05T12:00:00Z\",\n  \"data\": null,\n  \"warnings\": [],\n  \"partial\": false,\n  \"error\": {\n    \"code\": \"state_ownership_refused\",\n    \"message\": \"This AgentDeck is not the installed program and cannot use the real state directory.\",\n    \"details\": {\n      \"resource\": \"state_root\",\n      \"reason\": \"receipt_other_executable\"\n    }\n  }\n}",
     "exit": 1
   },
+  "busy_state": {
+    "stdout": "",
+    "stderr": "state_ownership_refused: Another AgentDeck program is upgrading or using AgentDeck data. Try again shortly.\n  resource: state_root\n  reason: ownership_busy\n  next: Wait for the other program to finish, then retry. If it stays busy, quit AgentDeck.app and stop any agentdeck watch or telemetry listener.\n  diagnose: agentdeck doctor\n",
+    "json": "{\n  \"schema_version\": 1,\n  \"command\": \"scan\",\n  \"generated_at\": \"2026-11-05T12:00:00Z\",\n  \"data\": null,\n  \"warnings\": [],\n  \"partial\": false,\n  \"error\": {\n    \"code\": \"state_ownership_refused\",\n    \"message\": \"Another AgentDeck program is upgrading or using AgentDeck data. Try again shortly.\",\n    \"details\": {\n      \"resource\": \"state_root\",\n      \"reason\": \"ownership_busy\"\n    }\n  }\n}",
+    "exit": 1
+  },
+  "busy_client_config": {
+    "stdout": "",
+    "stderr": "state_ownership_refused: Another AgentDeck program is upgrading or using AgentDeck data, so client configuration was not changed. Try again shortly.\n  resource: client_config\n  reason: ownership_busy\n  next: Wait for the other program to finish, then retry. If it stays busy, quit AgentDeck.app and stop any agentdeck watch or telemetry listener.\n  diagnose: agentdeck doctor\n",
+    "json": "{\n  \"schema_version\": 1,\n  \"command\": \"telemetry.enable\",\n  \"generated_at\": \"2026-11-05T12:00:00Z\",\n  \"data\": null,\n  \"warnings\": [],\n  \"partial\": false,\n  \"error\": {\n    \"code\": \"state_ownership_refused\",\n    \"message\": \"Another AgentDeck program is upgrading or using AgentDeck data, so client configuration was not changed. Try again shortly.\",\n    \"details\": {\n      \"resource\": \"client_config\",\n      \"reason\": \"ownership_busy\"\n    }\n  }\n}",
+    "exit": 1
+  },
   "doctor_installed": {
     "stdout": "status: healthy\nmode: quick\nwarnings: 0\nerrors: 0\ninstallation: ok\n  channel: homebrew_cask\nstate: ok\nmanaged_command_owner: ok\n",
     "stderr": "",
@@ -42,9 +54,15 @@
     "exit": 0
   },
   "doctor_refused": {
-    "stdout": "status: unhealthy\nmode: quick\nwarnings: 1\nerrors: 1\ninstallation: warning (not_installed)\n  reason: receipt_other_executable\n  state: isolated ~/.agentdeck-dev\n  next: Expected for development builds. If this should be your installation, reinstall it with Homebrew, make install, or make install-macos-app.\nstate: error (state_ownership_refused)\n  reason: receipt_other_executable\n  next: Omit --state-dir to use the isolated state, or run the installed agentdeck.\nchecks_skipped: the requested state directory was refused; no other diagnostics ran\n",
+    "stdout": "status: unhealthy\nmode: quick\nwarnings: 1\nerrors: 1\ninstallation: warning (not_installed)\n  reason: receipt_other_executable\n  state: isolated ~/.agentdeck-dev\n  next: Expected for development builds. If this should be your installation, reinstall it with Homebrew, make install, or make install-macos-app.\nstate: error (state_ownership_refused)\n  reason: receipt_other_executable\n  next: Run the installed agentdeck to diagnose this directory, passing the same --state-dir.\nchecks_skipped: the requested state directory was refused; no other diagnostics ran\n",
     "stderr": "",
     "json": "{\n  \"schema_version\": 1,\n  \"command\": \"doctor\",\n  \"generated_at\": \"2026-11-05T12:00:00Z\",\n  \"data\": {\n    \"mode\": \"quick\",\n    \"status\": \"unhealthy\",\n    \"healthy\": false,\n    \"checks\": [\n      {\n        \"name\": \"installation\",\n        \"status\": \"warning\",\n        \"code\": \"not_installed\",\n        \"reason\": \"receipt_other_executable\"\n      },\n      {\n        \"name\": \"state\",\n        \"status\": \"error\",\n        \"code\": \"state_ownership_refused\",\n        \"reason\": \"receipt_other_executable\"\n      }\n    ],\n    \"problems\": 2,\n    \"warnings\": 1,\n    \"errors\": 1\n  },\n  \"warnings\": [\n    \"checks_skipped\"\n  ],\n  \"partial\": true\n}",
+    "exit": 0
+  },
+  "doctor_busy": {
+    "stdout": "status: unhealthy\nmode: quick\nwarnings: 0\nerrors: 1\ninstallation: ok\n  channel: make\nstate: error (state_ownership_refused)\n  reason: ownership_busy\n  next: Wait for the other program to finish, then retry. If it stays busy, quit AgentDeck.app and stop any agentdeck watch or telemetry listener.\nchecks_skipped: the requested state directory was refused; no other diagnostics ran\n",
+    "stderr": "",
+    "json": "{\n  \"schema_version\": 1,\n  \"command\": \"doctor\",\n  \"generated_at\": \"2026-11-05T12:00:00Z\",\n  \"data\": {\n    \"mode\": \"quick\",\n    \"status\": \"unhealthy\",\n    \"healthy\": false,\n    \"checks\": [\n      {\n        \"name\": \"installation\",\n        \"status\": \"ok\",\n        \"reason\": \"make\"\n      },\n      {\n        \"name\": \"state\",\n        \"status\": \"error\",\n        \"code\": \"state_ownership_refused\",\n        \"reason\": \"ownership_busy\"\n      }\n    ],\n    \"problems\": 1,\n    \"warnings\": 0,\n    \"errors\": 1\n  },\n  \"warnings\": [\n    \"checks_skipped\"\n  ],\n  \"partial\": true\n}",
     "exit": 0
   },
   "doctor_command_owner": {

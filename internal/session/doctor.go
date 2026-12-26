@@ -56,7 +56,12 @@ func CheckHealth(ctx context.Context, stateRoot string, full bool) (Health, erro
 		if err = database.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&health.Integrity); err != nil {
 			return Health{}, err
 		}
-		rows, queryErr := database.QueryContext(ctx, "SELECT source_path, identity FROM session_sources ORDER BY source_path")
+		owned, ownedErr := logicalSessionOwnedColumn(ctx, database, "s")
+		if ownedErr != nil {
+			return Health{}, ownedErr
+		}
+		// A database source names no file.
+		rows, queryErr := database.QueryContext(ctx, "SELECT source_path, identity FROM session_sources s WHERE NOT "+owned+" ORDER BY source_path")
 		if queryErr != nil {
 			return Health{}, queryErr
 		}

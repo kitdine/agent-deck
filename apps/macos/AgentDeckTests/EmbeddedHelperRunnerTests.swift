@@ -794,7 +794,7 @@ extension EmbeddedHelperRunnerTests {
         let session = NativeOwnershipSession(accountHome: { account }, lockWait: .milliseconds(30))
         defer { session.close() }
         do { _ = try await session.resolve { try await query.next() }; XCTFail("exclusive lock ignored") }
-        catch { XCTAssertEqual(error as? HelperExecutionError, .timedOut) }
+        catch { XCTAssertEqual(error as? HelperExecutionError, .stateBusy) }
         let calls = await query.calls
         XCTAssertEqual(calls, 1)
     }
@@ -1008,7 +1008,7 @@ private actor OriginOwnershipProbe: EmbeddedHelperProcess {
 extension EmbeddedHelperRunnerTests {
 	/// One helper `desktop snapshot --wire-version 2` line whose publication
 	/// carries sparse health: a summary without rows, checks set to `checks`.
-	private func sparseHealthServingLine(checks: Any) throws -> Data {
+	private func sparseHealthServingLine(checks: Any, coreSchema: Int = 44, sessionSchema: Int = 2) throws -> Data {
 		let generatedAt = "2026-08-13T10:00:00Z"
 		var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? [String: Any])
 		payload["generated_at"] = generatedAt
@@ -1024,8 +1024,8 @@ extension EmbeddedHelperRunnerTests {
 			"window_start": "2026-08-13T00:00:00Z", "window_end": "2026-08-14T00:00:00Z", "generated_at": generatedAt,
 			"active_generation": "1:3/2:4", "pricing_revision": 3, "data_observed_through": generatedAt, "freshness": "stale",
 			"usage_coverage": coverage, "session_coverage": coverage,
-			"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2, "core_schema": 31,
-				"session_schema": 1, "usage_revision": 3, "session_revision": 4] as [String: Any],
+			"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2, "core_schema": coreSchema,
+				"session_schema": sessionSchema, "usage_revision": 3, "session_revision": 4] as [String: Any],
 		]
 		var line = try JSONSerialization.data(withJSONObject: [
 			"schema_version": 1, "command": "desktop.serving", "partial": false, "warnings": [String](),
@@ -1033,6 +1033,138 @@ extension EmbeddedHelperRunnerTests {
 		] as [String: Any])
 		line.append(0x0A)
 		return line
+	}
+
+	// Only a publication of two databases on the current coverage storage may
+	// be restored: neither an older pair nor half an upgrade.
+	func testRestoreRejectsMixedServingStorageVersion() async throws {
+		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		let stateRoot = home.appendingPathComponent(".agentdeck")
+		try FileManager.default.createDirectory(at: stateRoot, withIntermediateDirectories: true)
+		addTeardownBlock { try? FileManager.default.removeItem(at: home) }
+		XCTAssertTrue(FileManager.default.createFile(atPath: stateRoot.appendingPathComponent("agentdeck.sqlite3").path, contents: Data()))
+		let bundle = try makeEmbeddedHelperBundle(in: home.appendingPathComponent("bundle"))
+		let pairs = [(44, 1), (43, 1), (44, 3), (45, 2), (44, 0)]
+		let process = RecordingHelperProcess(behaviors: try (pairs + [(44, 2)]).map { core, session in
+			.output(HelperProcessOutput(exitStatus: 0, stdout: try sparseHealthServingLine(checks: [Any](), coreSchema: core, sessionSchema: session)))
+		})
+		let runner = EmbeddedHelperRunner(appBundleURL: bundle, process: process, environment: ["HOME": home.path])
+		for (core, session) in pairs {
+			do {
+				_ = try await runner.readServingSnapshot()
+				XCTFail("restored core \(core) with session storage \(session)")
+			} catch is CancellationError {
+				XCTFail("restore was cancelled")
+			} catch {}
+		}
+		let current = try await runner.readServingSnapshot()
+		XCTAssertEqual(current.header.generation.coreSchema, 44)
+		XCTAssertEqual(current.header.generation.sessionSchema, 2)
+	}
+
+	// The upgrade needs the ownership lock exclusively, so it must run before
+	// this App takes its long-lived shared lock, or after giving it up again.
+	func testProtectedMigrationPrecedesSharedOwnershipSession() async throws {
+		let location = ["desktop", "state-location", "--format", "json"]
+		let migrate = ["--format", "json", "state", "migrate"]
+		struct Case {
+			let name: String
+			let pending: [Bool]
+			var status: Int32 = 0
+			var reason: String?
+			let calls: [[String]]
+			let error: HelperExecutionError?
+		}
+		for item in [
+			Case(name: "nothing pending", pending: [false], calls: [location, location], error: nil),
+			Case(name: "pending", pending: [true, false], calls: [location, migrate, location, location], error: nil),
+			Case(name: "pending under the lock", pending: [false, true, false], calls: [location, location, migrate, location, location], error: nil),
+			Case(name: "still pending", pending: [true], calls: [location, migrate, location], error: .timedOut),
+			Case(name: "always restored", pending: [false, true, false, true], calls: [location, location, migrate, location, location], error: .timedOut),
+			Case(name: "failed", pending: [true], status: 1, calls: [location, migrate], error: .nonZeroExit(1)),
+			Case(name: "busy", pending: [true], status: 1, reason: "ownership_busy", calls: [location, migrate], error: .stateBusy),
+			Case(name: "refused", pending: [true], status: 1, reason: "receipt_other_executable", calls: [location, migrate], error: .nonZeroExit(1)),
+			Case(name: "lock unavailable", pending: [true], status: 1, reason: "ownership_lock_unavailable", calls: [location, migrate], error: .nonZeroExit(1)),
+		] {
+			let account = try ownershipTestAccount()
+			let process = MigratingHelperProcess(account: account, pending: item.pending, migrationStatus: item.status, migrationReason: item.reason)
+			let bundle = try makeEmbeddedHelperBundle(in: account.appendingPathComponent("bundle"))
+			let session = NativeOwnershipSession(accountHome: { account })
+			let runner = EmbeddedHelperRunner(appBundleURL: bundle, process: process, environment: ["HOME": account.path], ownershipSession: session)
+			do {
+				let root = try await runner.resolveStateRoot()
+				XCTAssertNil(item.error, item.name)
+				XCTAssertEqual(root.path, account.appendingPathComponent(".agentdeck").path, item.name)
+			} catch {
+				XCTAssertEqual(error as? HelperExecutionError, item.error, item.name)
+			}
+			let calls = await process.calls, exclusive = await process.exclusiveDuringMigration, budget = await process.migrationTimeout
+			XCTAssertEqual(calls, item.calls, item.name)
+			XCTAssertEqual(exclusive, item.calls.filter { $0 == migrate }.map { _ in true }, "\(item.name): the App held its lock during the upgrade")
+			if item.calls.contains(migrate) { XCTAssertEqual(budget, EmbeddedHelperRunner.stateMigrationTimeout, item.name) }
+			XCTAssertEqual(try exclusiveOwnershipIsFree(account), item.error != nil, "\(item.name): shared session afterwards")
+			session.close()
+			XCTAssertTrue(try exclusiveOwnershipIsFree(account), item.name)
+		}
+	}
+
+	// Under the lock, a busy helper and a changed root both give the lock up
+	// and start over from the first query, within a limit.
+	func testOwnershipRecheckStartsOverWhenBusyOrMoved() async throws {
+		struct Case {
+			let name: String
+			let answers: [StateLocationProcess.Answer]
+			let calls: Int?
+			let root: String?
+			var error = HelperExecutionError.malformedOutput
+		}
+		for item in [
+			Case(name: "busy once", answers: [.owned, .busy, .owned, .owned], calls: 4, root: ".agentdeck"),
+			Case(name: "ownership busy at the entry", answers: [.ownershipBusy, .owned, .owned], calls: 3, root: ".agentdeck"),
+			Case(name: "moved and back", answers: [.owned, .isolated, .owned, .owned], calls: 4, root: ".agentdeck"),
+			Case(name: "moved for good", answers: [.owned, .isolated], calls: 3, root: "isolated"),
+			Case(name: "always busy", answers: [.owned, .busy], calls: nil, root: nil, error: .stateBusy),
+			Case(name: "ownership always busy", answers: [.ownershipBusy], calls: nil, root: nil, error: .stateBusy),
+			Case(name: "always moving", answers: [.owned, .isolated, .owned, .isolated, .owned, .isolated, .owned, .isolated, .owned, .isolated, .owned, .isolated], calls: nil, root: nil, error: .timedOut),
+			Case(name: "other failure", answers: [.owned, .broken], calls: 2, root: nil),
+			// A lock file nobody holds but that cannot be opened: no waiting, not busy.
+			Case(name: "lock unavailable", answers: [.lockUnavailable], calls: 1, root: nil),
+		] {
+			let account = try ownershipTestAccount()
+			let process = StateLocationProcess(account: account, answers: item.answers)
+			let bundle = try makeEmbeddedHelperBundle(in: account.appendingPathComponent("bundle"))
+			let session = NativeOwnershipSession(accountHome: { account }, restartWait: .milliseconds(item.calls == nil ? 40 : 5_000), restartDelay: .milliseconds(20))
+			let runner = EmbeddedHelperRunner(appBundleURL: bundle, process: process, environment: ["HOME": account.path], ownershipSession: session)
+			do {
+				let root = try await runner.resolveStateRoot()
+				XCTAssertEqual(root.lastPathComponent, item.root, item.name)
+			} catch {
+				XCTAssertNil(item.root, "\(item.name): \(error)")
+				XCTAssertEqual(error as? HelperExecutionError, item.error, item.name)
+			}
+			let calls = await process.calls, heldBeforeRestart = await process.heldAtEntry
+			if let expected = item.calls { XCTAssertEqual(calls, expected, item.name) } else { XCTAssertLessThanOrEqual(calls, 8, item.name) }
+			XCTAssertFalse(heldBeforeRestart, "\(item.name): started over with the lock held")
+			XCTAssertEqual(try exclusiveOwnershipIsFree(account), item.root != ".agentdeck", item.name)
+			session.close()
+		}
+	}
+
+	func testOwnershipRestartNeverBeginsAfterItsWindow() async throws {
+		let account = try ownershipTestAccount()
+		let process = StateLocationProcess(account: account, answers: [.ownershipBusy])
+		let bundle = try makeEmbeddedHelperBundle(in: account.appendingPathComponent("bundle"))
+		let session = NativeOwnershipSession(accountHome: { account }, restartWait: .seconds(3), restartDelay: .seconds(4))
+		let runner = EmbeddedHelperRunner(appBundleURL: bundle, process: process, environment: ["HOME": account.path], ownershipSession: session)
+		do {
+			_ = try await runner.resolveStateRoot()
+			XCTFail("resolved a root nobody answered")
+		} catch {
+			XCTAssertEqual(error as? HelperExecutionError, .stateBusy)
+		}
+		let calls = await process.calls
+		XCTAssertEqual(calls, 1)
+		session.close()
 	}
 
 	// The helper serves a sparse publication's health with checks as []; the
@@ -1066,6 +1198,90 @@ extension EmbeddedHelperRunnerTests {
 		} catch DecodingError.valueNotFound(_, let context) {
 			XCTAssertEqual(context.codingPath.last?.stringValue, "checks")
 		}
+	}
+}
+
+private func ownershipTestAccount() throws -> URL {
+	let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+	try FileManager.default.createDirectory(at: root.appendingPathComponent("Library/Application Support/AgentDeck"), withIntermediateDirectories: true)
+	return root.resolvingSymlinksInPath()
+}
+
+private func exclusiveOwnershipIsFree(_ account: URL) throws -> Bool {
+	let fd = Darwin.open(account.appendingPathComponent("Library/Application Support/AgentDeck/ownership.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+	guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+	defer { Darwin.close(fd) }
+	return flock(fd, LOCK_EX | LOCK_NB) == 0
+}
+
+/// A helper that answers location queries from a list, repeating the last.
+private actor StateLocationProcess: EmbeddedHelperProcess {
+	enum Answer { case owned, isolated, busy, ownershipBusy, lockUnavailable, broken }
+	private let account: URL
+	private var answers: [Answer]
+	private var entry = true
+	private(set) var calls = 0
+	private(set) var heldAtEntry = false
+
+	init(account: URL, answers: [Answer]) {
+		self.account = account
+		self.answers = answers
+	}
+
+	func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration) async throws -> HelperProcessOutput {
+		calls += 1
+		let answer = answers.count > 1 ? answers.removeFirst() : answers[0]
+		if entry, try !exclusiveOwnershipIsFree(account) { heldAtEntry = true }
+		func failure(_ error: [String: Any]) throws -> HelperProcessOutput {
+			entry = true
+			return HelperProcessOutput(exitStatus: 1, stdout: Data(), stderr: try JSONSerialization.data(withJSONObject: ["schema_version": 1, "error": error] as [String: Any]))
+		}
+		switch answer {
+		case .busy: return try failure(["code": "state_busy", "message": "busy"])
+		case .ownershipBusy: return try failure(["code": "state_ownership_refused", "message": "refused", "details": ["resource": "state_root", "reason": "ownership_busy"]])
+		case .lockUnavailable: return try failure(["code": "state_ownership_refused", "message": "refused", "details": ["resource": "state_root", "reason": "ownership_lock_unavailable"]])
+		case .broken: return try failure(["code": "runtime_error", "message": "broken"])
+		case .owned, .isolated:
+			entry = answer == .isolated
+			return HelperProcessOutput(exitStatus: 0, stdout: try JSONSerialization.data(withJSONObject: [
+				"schema_version": 1, "command": "desktop.state-location", "partial": false,
+				"data": ["installed": answer == .owned, "state_root": account.appendingPathComponent(answer == .owned ? ".agentdeck" : "isolated").path]] as [String: Any]))
+		}
+	}
+}
+
+/// A helper whose state needs an upgrade according to `pending`, one answer
+/// per location query. Its upgrade checks that it could own the state alone.
+private actor MigratingHelperProcess: EmbeddedHelperProcess {
+	private let account: URL
+	private var pending: [Bool]
+	private let migrationStatus: Int32
+	private let migrationReason: String?
+	private(set) var calls = [[String]]()
+	private(set) var exclusiveDuringMigration = [Bool]()
+	private(set) var migrationTimeout: Duration?
+
+	init(account: URL, pending: [Bool], migrationStatus: Int32, migrationReason: String?) {
+		self.migrationReason = migrationReason
+		self.account = account
+		self.pending = pending
+		self.migrationStatus = migrationStatus
+	}
+
+	func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration) async throws -> HelperProcessOutput {
+		calls.append(arguments)
+		if arguments.contains("state-location") {
+			let needed = pending.count > 1 ? pending.removeFirst() : pending[0]
+			var data: [String: Any] = ["installed": true, "state_root": account.appendingPathComponent(".agentdeck").path]
+			if needed { data["migration_required"] = true }
+			return HelperProcessOutput(exitStatus: 0, stdout: try JSONSerialization.data(withJSONObject: [
+				"schema_version": 1, "command": "desktop.state-location", "partial": false, "data": data] as [String: Any]))
+		}
+		exclusiveDuringMigration.append(try exclusiveOwnershipIsFree(account))
+		migrationTimeout = timeout
+		let stderr = try migrationReason.map { try JSONSerialization.data(withJSONObject: ["schema_version": 1, "error": [
+			"code": "state_ownership_refused", "message": "refused", "details": ["resource": "state_root", "reason": $0]] as [String: Any]] as [String: Any]) }
+		return HelperProcessOutput(exitStatus: migrationStatus, stdout: Data(), stderr: stderr ?? Data())
 	}
 }
 
@@ -1236,7 +1452,8 @@ extension EmbeddedHelperRunnerTests {
 				stdout = usageRoundStream(scan: scan, session: "failed", partial: true, failure: "unknown_schema")
 				stderr = usageRoundFailure(scan: scan)
 			}
-			let snapshot = try servingCoordinatorFixture(id: "retry", full: true, generationChanges: ["core_schema": 42])
+			let snapshot = try servingCoordinatorFixture(id: "retry", full: true,
+				generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema])
 			let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 			let prefix = scan ? Data() : try usageRoundPublication(snapshot)
 			let retry = prefix + usageRoundStream(scan: scan, count: "0", round: "retry")

@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-24
+updated: 2026-12-25
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -75,6 +75,14 @@ credential-owned provider configuration 的正式命令契约。执行状态以
   只有服务于真实状态的安装版 App 持有长期所有权会话；未安装 App 不持有该会话。
   Debug 的 App/Widget 标识、App Group 和偏好域独立。真实双 App 同时运行在本主题中
   获用户明确豁免，已有原生/替身验证不等于该实测已执行。
+- 已安装的程序也可能被拒绝：reason 为 `ownership_busy` 时，表示另一个 AgentDeck
+  程序正在升级或使用数据，与是否已安装无关。稍后重试即可；一直占用时，退出
+  AgentDeck.app，并停止 `agentdeck watch` 或 telemetry 接收端。不需要换程序，也不需要
+  去掉 `--state-dir`。
+- 只有锁被占用才是 `ownership_busy`。`ownership.lock` 因权限等其他原因打不开或锁不上时，
+  reason 为 `ownership_lock_unavailable`：说明锁文件不可用，提示检查当前账户对
+  `~/Library/Application Support/AgentDeck/ownership.lock` 的读写权限后重试；不等待，
+  也不说有其他程序占用。
 
 ### Formula 首次认领与升级
 
@@ -92,7 +100,7 @@ JSON 使用 `command: "install.claim"`，data 为
 后续同 prefix、同 formula 升级时，若旧回执有效、旧 keg 已被清理、当前程序就是新
 opt 目标，首次正常状态访问会在排他锁内自动续登；不需要再次 claim。保留旧 keg、
 切换 stable/RC 或另一 Homebrew prefix 都不自动续登。续登因占用失败时本次访问会
-被拒绝，不会悄悄读空的开发数据；停止旧会话后重试。保留旧 keg 但确实需要迁移时，
+被拒绝（reason 为 `ownership_busy`），不会悄悄读空的开发数据；停止旧会话后重试。保留旧 keg 但确实需要迁移时，
 先停止原拥有者，再对当前 keg 显式 `install claim --takeover`。
 
 ### 源码 CLI 与本地 App 安装
@@ -518,7 +526,7 @@ Detail，并立即把高度归还给列表；
 
 | 命令 | 含义与典型用例 | 参数与 Flags | 必填规则 | 示例 |
 | --- | --- | --- | --- | --- |
-| `usage scan` | 增量扫描本地 Codex/Claude/Antigravity usage sources | 无 | 无 | `agentdeck usage scan` |
+| `usage scan` | 增量扫描本地 Codex、Claude（含 compact 伴随记录）和 Antigravity 用量来源 | 无 | 无 | `agentdeck usage scan` |
 | `usage summary [daily\|weekly\|monthly]` | 默认扫描后汇总全部历史，或按本机时区快捷查看今天、本周（周一开始）、本月 | 可选周期位置参数、`--no-scan` | 否；`--no-scan` 直接使用已存聚合 | `agentdeck usage summary weekly --no-scan` |
 | `usage stats` | 默认扫描后输出 KPI、趋势、封顶模型列表、cache hit、client/provider 占比、均值、峰值、计价覆盖和 activity，并在非交互 text 中加入 Work Kind、Workflow、Tooling；`--interactive` 显式打开不含 work signals 的只读 TTY viewer；`--activity` 的 `MODEL ACTIVITY` range 在 text 中使用本机时区并在值后标出 | `--period`、`--from/--to`、`--group-by`、`--metric`、`--client`、`--model`、`--provider`、`--activity`、`--no-scan`、`--top`、`--interactive` | 默认 `7d/auto/tokens`；日期必须成对；`--provider` 接受精确 runtime provider 名称且不做枚举校验；`--activity` 必须与 `--model` 同用；`--no-scan` 直接使用已存聚合；`--top` 必须为非负整数，不传使用各区块默认封顶，`0` 还原未封顶完整文本列表，正整数 N 统一覆盖该次输出的封顶值；`--interactive` 仅允许 text、TTY stdin/stdout、非 dumb TERM 且至少 48x10 | `agentdeck usage stats --provider official --no-scan` |
 | `usage signals` | 默认同步扫描后读取持久化 Work Signals 派生，按同一 scope 展示 Activity、Workflow、Tooling；扫描失败时返回上次已提交数据并标记 `partial: true` / `scan_incomplete` | 复用 `--period`、`--client`、`--format`、`--no-color`；新增可重复 `--kind`，以及 `--sub`、`--activity`；没有 `--top` 或 `--no-scan` | 每次报告前都尝试扫描，没有 stored-only 模式；`--kind` 选择模块；`--activity` 接受 category 或 subcategory、隐含 `--sub`、让三组模块使用同一批 turns，并在过滤 scope 内重算 share 而不改变绝对 cost/event | `agentdeck usage signals --period 7d --client codex --kind activity --sub` |
@@ -610,18 +618,25 @@ JSON 的 `pricing.cost` 以十进制字符串返回金额，`status` 为 `comple
 `pricing.cost` 同值。显示成本为基准金额乘以已确认路由的倍率，路由不确定时采用
 1。 `provider_cost`、`known_provider_cost` 保留既有归因条件。
 
-`usage scan` 目标计数：
+Claude 用量扫描也读取会话目录下 `subagents/model-calls/*.jsonl.record` 中的
+compact 调用。普通助手日志和伴随记录若证明是同一请求，只计一次。证据不足时保留
+已计用量，待核实后再决定是否补计。所有客户端已计的用量在删除来源后仍保留。
+升级后第一次用量扫描会检查仍在磁盘上、可发现的伴随记录，仅按需要补读相关普通日志。
+无法从现存记录核实的历史调用不会补计。详见
+[用量采集与归因](cli-design.md#usage-collection-and-attribution)。
+
+`usage scan` 与 `usage rebuild` 的 JSON 计数：
 
 | 字段 | 含义 |
 | --- | --- |
 | `files` | 本次扫描的 source files |
-| `imported` | 首次插入的唯一 usage events |
+| `imported` | 首次插入的唯一 usage event 键。Claude 等量接管时新建的助手事件键也计入，该请求的实际用量不增加 |
 | `updated` | 已存在 event snapshot 被更新的数量 |
-| `ignored_non_usage` | 合法且正常、但本来就不是 usage 的消息、工具和元数据事件 |
-| `unsupported_usage` | 看似 usage 记录但缺少必要 ID、model、session 或 token 字段 |
+| `ignored_non_usage` | 合法非用量记录。Claude 伴随文件中的非模型调用记录，以及无用量或用量为零的返回也计入 |
+| `unsupported_usage` | 看似用量但缺少必要证据或格式不受支持的记录，也含新报告的 Claude compact 重叠待核计数 |
 | `malformed` | 本次用量扫描跳过的无效完整 JSON 行。Antigravity 从备用日志补回的行不计入 |
 | `source_resets` | 截断或内容替换引发的源重扫次数。同内容压缩、解压以及内容未变化的显式 rebuild 不计入 |
-| `replaced` | 本次改动过的已存在 event 数（即 `updated` 计入的那些），加上因内容重置、解析器版本变化或强制重建而从头重读的、已有检查点的 Codex 与 Claude 来源数；Antigravity 来源只经被更新的 event 计入 |
+| `replaced` | 本次改动过的已存在 event 数（即 `updated` 计入的那些），加上因内容重置、解析器版本变化或强制重建而从头重读的、已有检查点的 Codex 与 Claude 来源数；Antigravity 来源只经被更新的 event 计入。Claude 伴随文件正常追加时即使整读，来源本身也不因此计入 |
 | `unsupported` | 不是各分类的总和。Codex 与 Claude 的记录只在 `unsupported_usage` 增加时同步加一，两者对这两个客户端相等；`ignored_non_usage` 和 `malformed` 的记录不计入。Antigravity 每遇到一条缺少有效 `created_at` 或 `step_index` 的 `PLANNER_RESPONSE` 加一，这条记录被跳过、不计为调用；Antigravity 的记录不计入 `unsupported_usage` 和 `ignored_non_usage` |
 | `removed` | 恒为 0。来源消失时已入库的 usage 保留；离开会话索引的会话由会话扫描自己的 `removed` 计数 |
 | `native_conflicts` | 仅在非零时出现，统计无法调和的 Antigravity 步骤证据：选中日志与已准入的跨根副本对某一步的时间、模型或 Token 不一致，副本与补全所用的 generation 记录不一致，或选中日志超过 256 MiB 证据上限而无法核对副本时，每个来源计 1；某一步的时间、模型、Token 或计价选择器与同一键下已入库的调用不同时，每步计 1。先入库的调用保持原值，后到的步骤连同其工具调用和 work signal 被拒；不冲突的步骤照常发布。有冲突的来源不写 usage 检查点和覆盖，作为不可读的 `transcript` 来源以 `source_unreadable` 报告，每次扫描从头重读，`watch` 下一轮照常重试；`usage rebuild` 把它记为 `usage_source_rebuild_failed`，不计入它的任何计数 |
@@ -656,8 +671,9 @@ AgentDeck 按文件结构识别各客户端的日志格式，不看客户端版�
 升级到核心 Schema 42 不会为补记来源身份而重读来源日志。只支持更早 Schema 的旧版无法打开
 升级后的核心库，桌面快照在升级后的首次发布中重新生成。
 
-只监视用量的 `watch --domains usage` 不会打开或创建会话库及其侧文件，也不会借用
-会话侧证明。
+只监视用量的 `watch --domains usage` 在各轮扫描中不会打开或创建会话库及其侧文件，也不会借用
+会话侧证明。启动时遇到旧版状态会先升级，规则见
+[CLI 设计](cli-design.md#transactions-recovery-and-concurrency)。
 
 `replaced`、`unsupported`、`removed`、`native_conflicts` 四项只出现在 JSON 里，text 输出不显示它们；text 输出只显示表中其余各项。
 
@@ -854,7 +870,7 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
 - 压缩文件内容无效、截断、为空或超出解码上限时，扫描会记住这一文件代际，等文件、解码器或
   上限变化后再解码。打开、读取和权限错误会记录供诊断，后续扫描会重试，不能据此跳过同一代际。
   `usage rebuild` 与 `session rebuild` 会重新读取全部源。失败记录损坏时忽略并重建。
-- Codex 源的 `.jsonl` 与 `.jsonl.zst` 都不存在时才判定源已移除，Claude 源只看 `.jsonl`。
+- Codex 源的 `.jsonl` 与 `.jsonl.zst` 都不存在时才判定源已移除，Claude 普通转录源只看 `.jsonl`，compact 伴随源按 `.jsonl.record` 判定。
   父级不是目录的路径视为不存在，文件名处是目录时也没有源。根目录本身可以是符号链接，路径沿用原拼写；
   根或其上级链接悬空或成环时按无法列出的目录处理。源文件自身是这种链接，或已入库的源位于根以下的
   这种目录链接之下时，按不可读源报告；已入库的源取自用量与会话两个索引，其中一个打不开时使用另一个。名称或其上最近的现存目录是这种链接时，源不判定为移除。
@@ -888,6 +904,8 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   `usage diagnose --format json` 以 `usage_evidence_conflict` 给出暂缓的候选数，不列出键、
   路径或内容。来源没有再变化时不会为此重读。
 - 归属按客户端区分。不同客户端的会话号相同时互不去重、互不接管，也不会互相撤销用量。
+- Claude compact 伴随文件因
+  截断、删行或改写而少了调用时，也保留已计用量。
 - Scanner 保留 partial-line、stable event key、source mutation 和 exact run byte-range
   契约。性能优化不能通过跳过必要 mutation detection 获得。
 - `usage rebuild` 是显式全量验证/重建入口；它不再全局先删后扫，而是逐 source 在单个
@@ -895,7 +913,8 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   events、cursor、event-to-run binding、run-source byte-range metadata 和 session
   aggregation。相同 stable event key 出现在多个 source 时，canonical path 的确定性
   优先级决定 event owner；rebuild 按同一优先级处理，低优先级 source 不得跨 transaction
-  改写尚未成功重建的 owner。命令以 `partial: true` 返回
+  改写尚未成功重建的 owner。Claude compact 伴随记录先核对相关普通日志，再按会话和请求去重。
+  命令以 `partial: true` 返回
   `usage_source_unstable` 或 `usage_source_rebuild_failed` warning，并且不推进 watch
   checkpoint。`--quiet` 仍必须显示该 partial warning，只能静默没有 warning 的完整
   text 成功。普通 `usage scan` 和 watch 使用增量路径。
@@ -1605,7 +1624,9 @@ provider 切换和配额/提醒设置。
   监听本机端口。可选的配额刷新会让
   Go helper 启动已认证客户端探测，可能产生客户端的厂商网络流量。Go helper
   与既有 AgentDeck 状态始终是权威，应用持有的一切都是它们的可丢弃投影。
-- **升级后恢复旧快照**：核心 Schema 42 改变了用量归属，只复用同为 Schema 42 的桌面
+- **升级后恢复旧快照**：当前核心 Schema 44 只复用同为 Schema 44 的桌面发布，且用量库
+  和会话库均须支持覆盖存储 2。核心 Schema 43 也只复用同代发布。
+  核心 Schema 42 改变了用量归属，只复用同为 Schema 42 的桌面
   发布，升级后由首次发布重新生成。核心 Schema 41 可在首次刷新前恢复符合条件的 Schema 40
   桌面发布，仍显示为旧数据并保留该快照自己的日期和覆盖范围。同一状态根、两库身份、
   会话 schema、本地日期、时区、内容格式及编译计价指纹都须符合要求。新结果未准备好
@@ -1919,7 +1940,8 @@ restore 为目标机器创建新 key，并在一个 transaction 中替换 snapsh
 按原文处理，不会改读名字中对应位置为 `A` 的目录。会话库不存在时不会创建它。
 
 只支持核心 Schema 40 的旧版无法打开 Schema 41 核心库，也无法恢复含该库的归档；只支持
-Schema 41 的旧版同样无法打开或恢复 Schema 42。备份保留已计入的用量、已确认的对应关系、
+Schema 41 的旧版同样无法打开或恢复 Schema 42。只支持 Schema 43 的旧版无法打开或恢复
+Schema 44。备份保留已计入的用量、已确认的对应关系、
 脱离来源的记录和暂缓的候选；恢复后，暂缓的候选在新机器取得有效的本机证据之前仍保持暂缓。
 `backup inspect` 仍可能成功，恢复前请核对 `data.database_schemas`。独立会话库仍显示 Schema 1，
 因此这个版本号无法防止旧写者破坏新证明。避免在同一个状态根混用新旧 App 或 CLI。
@@ -1954,7 +1976,7 @@ SQLite 正常轮转侧文件与客户端替换外部日志仍受支持。
 | --- | --- | --- | --- | --- |
 | `usage hook setup\|status\|remove` | 安装、检查或移除 Codex/Claude 的 AgentDeck-owned session-route Hook entries；不修改无关 hooks，Codex trust 限制由 status 明示 | `--client codex\|claude\|all` | 可选；默认 `all` | `agentdeck usage hook setup --client codex` |
 | `doctor` | quick read-only diagnostics；检查 key 权限、按 sealed key version 推导的 key ID、算法/版本、nonce 和 secret ownership，不解密。quick 与 full 都会在开启了 Antigravity 额度捕获而其设置里已没有 AgentDeck 登记的状态行命令时，报告 `antigravity_capture_inactive` 与重新开启的命令；某个客户端的额度锁文件被替换或损坏、新读数无法保存时，报告 `quota_delivery_unavailable`，恢复方式是 `agentdeck desktop quota-refresh --manual --format json` | `--full`：额外认证全部 credential ciphertext，并增加 usage、session、extension 和价格深度检查 | 无 | `agentdeck doctor --full` |
-| `state migrate` | 显式将本地 core state 迁移到当前 schema；doctor 永不自动迁移 | 无 | 无 | `agentdeck state migrate` |
+| `state migrate` | 显式将本地核心库与会话库迁移到当前 schema；doctor 永不自动迁移 | 无 | 无 | `agentdeck state migrate` |
 | `watch` | 前台监控 local sources；复用各 domain 已成功 scan 的 checkpoint，不重复 bootstrap 已完成的扫描；text 行首时间使用本机时区并在值后标出，NDJSON 保持 UTC | `--interval <duration>`；`--domains <list>` | 均可选；interval 默认 `1m`，domains 默认 `usage,session,extension` | `agentdeck watch --interval 30s --domains usage --format ndjson` |
 | `run <codex\|claude> [-- <args...>]` | 兼容的低层 launcher；启动客户端并建立 exact/estimated usage attribution，允许无 child args；session resume 以 Hook boundary 为主 | client：位置参数；dash 后参数可为空 | client 必填 | `agentdeck run codex --` |
 | `version` | 输出 release、commit、branch、Go version 和 UTC build time | 无 | 无 | `agentdeck version --format json` |
@@ -1988,7 +2010,7 @@ v0.7.0 的历史支持版本是 35。当时旧 Schema 12 报告 `schema_outdated
 `0`；普通读写命令因 `schema_ahead` 拒绝时退出 `1`。已有元数据损坏处理不改成
 未来版本错误。Text 和 JSON 都不输出原始 SQL、SQLite 查询或驱动错误。
 `state migrate` 的 text 成功信息明确确认完成，JSON 返回 `migrated: true`。
-普通命令首次以可写方式打开旧 core 库时也会自动按顺序迁移；并非只能手动迁移。
+普通命令确定要写入旧版状态时也会自动按顺序迁移；并非只能手动迁移。
 Schema 35 会清空旧会话分类缓存并使相关派生投影失效；下一次正常扫描重新分类前，
 既有会话可能暂时显示 `unknown`。保存的分类偏好和人工覆盖不会被清除。
 已发布 v0.6.5 支持 core schema 30，v0.7.0 支持 35；可重建的 sessions 索引单独按列检查，
@@ -2029,6 +2051,9 @@ Antigravity 不新增独立检查名，doctor 不探测额度也不接管客户�
 state（error / `state_ownership_refused`）两项，成功 envelope 的 partial 为 true，
 warnings 为 `["checks_skipped"]`，仍 exit 0。文本说明
 `the requested state directory was refused; no other diagnostics ran`。
+已安装的程序等不到所有权锁时，doctor 同样只输出这两项，installation 为 ok，
+state 的 reason 为 `ownership_busy`，下一步是等另一个程序结束后重试。锁文件打不开时
+state 的 reason 为 `ownership_lock_unavailable`，下一步是检查锁文件的访问权限。
 隔离根不存在则保留原 state_missing 短路语义；不把未执行检查当作已通过。
 已安装正常访问以及 schema_ahead 的版本对、退出码和只读诊断契约不变。
 
@@ -2076,7 +2101,7 @@ daemon 重启、真实数据库重建或可执行的 OS `recovery_command`。
 - `watch` text 以本地时间和领域语义显示完成/跳过摘要；NDJSON 保持版本化、机器可读事件。各 domain 的 changes 都表示真实 added+updated+removed 逻辑变化，extension 不使用 found 总数。Usage 以逻辑 events/records、session 以当前可见 documents 为单位；删除重复 source 且仍有副本接管时为 0，删除最后来源时为实际消失的逻辑行数，而不是 source path 数。
 - Session 的可见 document 序列按 kind/text 内容做确定性差分，不按数组位置或 source path 识别：开头、中间或末尾插入/删除一条只计一个逻辑变化，单条内容替换计一个 updated，重复文本仍保持确定对齐。
 - `--domains` 允许只监控需要的 domain。`--domains usage` 不得隐式运行 session 或
-  extension scanner，也不得创建或打开 `sessions.sqlite3`。
+  extension scanner，各轮扫描也不得创建或打开 `sessions.sqlite3`。
 - 后续 poll 先比较廉价 inventory，仅把新增、append、mutated、removed paths 交给对应
   scanner；单个 changed path 不能触发全域内容读取。
 - Standalone scan 与 watch 必须共用同一个 inventory、checkpoint 和 incremental scanner
@@ -2112,7 +2137,7 @@ JSON 失败 envelope 的 `error.code` 是机器契约；完整代码表和 exit 
 | `backup inspect <unreadable>` | `backup_unreadable` | 只说明 backup archive 不可读，不回显 path 或 errno |
 | `session show <unknown>` | `session_not_found` | 保留 `no session "<id>" is known`；stale-index 提示也保持原文 |
 | `extension show <missing>` | `extension_not_found` | 保留 `extension_not_found: <id>` |
-| 普通命令被真实状态/客户端配置守卫拒绝 | `state_ownership_refused` | 不含路径；details 仅 resource（state_root 或 client_config）与 reason |
+| 普通命令被真实状态/客户端配置守卫拒绝 | `state_ownership_refused` | 不含路径；details 仅 resource（state_root 或 client_config）与 reason；reason 为 `ownership_busy` 时，message 说明另一个 AgentDeck 程序正在升级或使用数据；为 `ownership_lock_unavailable` 时，message 说明所有权锁文件打不开；其他 reason 说明本程序不是已安装的程序 |
 | `install claim` 被拒绝 | `install_claim_refused` | 不显示其他拥有者路径；details 仅 reason（not_current_formula_keg、owned_by_other、owner_running） |
 
 两个 `backup inspect` 分类都发生在 passphrase 已成功读入、命令开始打开 archive 之后。

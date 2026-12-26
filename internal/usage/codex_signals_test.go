@@ -98,7 +98,7 @@ func TestCodexSignalUpgradeReplaysOnlyOutdatedSources(t *testing.T) {
 	if state != signalStateClassified || kind != "debugging" {
 		t.Fatalf("history state=%q kind=%q", state, kind)
 	}
-	if err := database.DB.QueryRowContext(ctx, `SELECT parser_version FROM usage_source_files WHERE path=?`, claude).Scan(&version); err != nil || version != ParserVersion {
+	if err := database.DB.QueryRowContext(ctx, `SELECT parser_version FROM usage_source_files WHERE path=?`, claude).Scan(&version); err != nil || version != currentUsageRevision("claude") {
 		t.Fatalf("unrelated Claude source version=%d err=%v, want the current version", version, err)
 	}
 	result, err := service.Scan(ctx)

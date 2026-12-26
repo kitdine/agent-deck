@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
+	"modernc.org/sqlite"
 
 	"github.com/kitdine/agent-deck/internal/activity"
 	"github.com/kitdine/agent-deck/internal/backup"
@@ -123,6 +125,11 @@ type commandOptions struct {
 	resolvedStateRoot string
 	stateRootError    error
 	stateRootResolved bool
+	// ownershipPredates tells that this process had an ownership session
+	// before stateRoot asked for one, so no upgrade may end it.
+	ownershipPredates bool
+	// readsOlderState tells that openQueryStore found an older core.
+	readsOlderState bool
 }
 
 type inputError struct {
@@ -895,6 +902,9 @@ func newRootCommandWithError(stdin io.Reader, stdout, stderr io.Writer) *cobra.C
 			if opts.format == "ndjson" && commandPath != "agentdeck watch" && commandPath != "agentdeck scan" && commandPath != "agentdeck desktop bootstrap" {
 				return &inputError{err: fmt.Errorf("ndjson format is supported only by watch and scan")}
 			}
+			if command.CommandPath() == "agentdeck usage hook event" {
+				return nil // Its event decides whether, and how long, it waits for the state.
+			}
 			return prepareOwnershipCommand(opts, command)
 		},
 		Args: exactArgs(0),
@@ -1269,6 +1279,13 @@ func runShellLifecycle(ctx context.Context, opts *commandOptions, operation stri
 }
 
 func setShellSetupDeclined(ctx context.Context, opts *commandOptions, declined bool) error {
+	stateDir, err := opts.stateRoot()
+	if err != nil {
+		return err
+	}
+	if stored, err := shellSetupDeclined(ctx, stateDir); err != nil || stored == declined {
+		return err
+	}
 	database, _, err := opts.openStore(ctx)
 	if err != nil {
 		return err
@@ -1280,6 +1297,19 @@ func setShellSetupDeclined(ctx context.Context, opts *commandOptions, declined b
 		preferenceErr = database.DeleteSetting(ctx, shellSetupDeclinedSetting)
 	}
 	return errors.Join(preferenceErr, database.Close())
+}
+
+func shellSetupDeclined(ctx context.Context, stateDir string) (bool, error) {
+	if stateDatabaseAbsent(stateDir, coreDatabaseName) {
+		return false, nil
+	}
+	database, err := store.OpenReadOnly(ctx, stateDir)
+	if err != nil {
+		return false, err
+	}
+	defer database.Close()
+	_, declined, err := database.Setting(ctx, shellSetupDeclinedSetting)
+	return declined, err
 }
 
 type shellEligibilityStatus struct {
@@ -1792,6 +1822,67 @@ func wrapArgumentValidators(command *cobra.Command) {
 	}
 }
 
+// upgradedStateRoot is the root for a command that is about to write: its input
+// has been accepted, and it holds no database or lock yet. An older pair is
+// upgraded first, with the ownership session this command took in stateRoot
+// ended for that time. Commands that only read, or that write nothing after
+// all, use stateRoot instead and leave older state as it is.
+func (o *commandOptions) upgradedStateRoot(ctx context.Context) (string, error) {
+	return o.upgradeState(ctx, store.StateMigrationPending)
+}
+
+func (o *commandOptions) upgradeState(ctx context.Context, migrationPending func(context.Context, string) (bool, error)) (string, error) {
+	root, err := o.stateRoot()
+	if err != nil {
+		return "", err
+	}
+	pending, err := migrationPending(ctx, root)
+	if err != nil || !pending {
+		return root, err
+	}
+	if err := installation.FinishStateMigration(ctx, root, o.ownershipPredates); err != nil {
+		return "", err
+	}
+	o.stateRootResolved = false
+	resolved, err := o.stateRoot()
+	if err != nil {
+		return "", err
+	}
+	if resolved != root {
+		return "", installation.ErrStateMoved
+	}
+	if pending, err = store.StateMigrationPending(ctx, root); err == nil && pending {
+		err = store.ErrMigrationRequired
+	}
+	return root, err
+}
+
+// checkStored runs the part of a write's validation that needs stored rows
+// while the state still has its older version, so that a refused request
+// upgrades nothing. On current state the write itself does the same checks. A
+// question the older layout cannot answer is left to the write.
+func (o *commandOptions) checkStored(ctx context.Context, check func(*store.Store) error) error {
+	root, err := o.stateRoot()
+	if err != nil {
+		return err
+	}
+	pending, err := store.StateMigrationPending(ctx, root)
+	if err != nil || !pending || stateDatabaseAbsent(root, coreDatabaseName) {
+		return err
+	}
+	core, err := store.OpenReadOnly(ctx, root)
+	if err != nil {
+		return err
+	}
+	defer core.Close()
+	err = check(core)
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		return nil
+	}
+	return err
+}
+
 func (o *commandOptions) stateRoot() (string, error) {
 	if err := o.validateFormat(); err != nil {
 		return "", err
@@ -1800,6 +1891,7 @@ func (o *commandOptions) stateRoot() (string, error) {
 		return o.resolvedStateRoot, o.stateRootError
 	}
 	o.stateRootResolved = true
+	o.ownershipPredates = platform.StateOwnershipHeld()
 	if o.stateDir != "" {
 		o.resolvedStateRoot, o.stateRootError = installation.StateRoot(o.stateDir)
 	} else {
@@ -1818,7 +1910,7 @@ func requestScanRound(ctx context.Context, opts *commandOptions, scope scanrunti
 }
 
 func requestScanRoundWithProgress(ctx context.Context, opts *commandOptions, scope scanruntime.Scope, onProgress func(scanruntime.Progress)) (scanruntime.Result, error) {
-	stateRoot, err := opts.stateRoot()
+	stateRoot, err := opts.upgradedStateRoot(ctx)
 	if err != nil {
 		return scanruntime.Result{}, err
 	}
@@ -2139,7 +2231,7 @@ func newScanWorkerCommand(opts *commandOptions) *cobra.Command {
 		Annotations: map[string]string{internalRuntimeSurfaceOnlyAnnotation: "true"},
 		Args:        exactArgs(0),
 		RunE: func(command *cobra.Command, _ []string) error {
-			stateRoot, err := opts.stateRoot()
+			stateRoot, err := opts.upgradedStateRoot(command.Context())
 			if err != nil {
 				return err
 			}
@@ -2159,6 +2251,21 @@ func (o *commandOptions) shellStateRoot() string {
 	return root
 }
 
+// settleStored is checkStored for a request that may need no write at all.
+// settled reports that check has answered it, so nothing is upgraded for it.
+func (o *commandOptions) settleStored(ctx context.Context, check func(*store.Store) (bool, error)) (settled bool, err error) {
+	err = o.checkStored(ctx, func(core *store.Store) error {
+		done, err := check(core)
+		settled = done && err == nil
+		return err
+	})
+	return settled, err
+}
+
+func (o *commandOptions) storedService(core *store.Store) provider.Service {
+	return provider.Service{Store: core, Vault: newCredentialVault(o.resolvedStateRoot), StateRoot: o.resolvedStateRoot}
+}
+
 func (o *commandOptions) validateFormat() error {
 	if o.format != "text" && o.format != "json" && o.format != "ndjson" {
 		return &inputError{err: fmt.Errorf("invalid format %q", o.format)}
@@ -2166,58 +2273,111 @@ func (o *commandOptions) validateFormat() error {
 	return nil
 }
 
+type storeOpener func(context.Context) (*store.Store, string, error)
+
+// openStore opens the core for a write; see upgradedStateRoot.
 func (o *commandOptions) openStore(ctx context.Context) (*store.Store, string, error) {
-	stateDir, err := o.stateRoot()
+	stateDir, err := o.upgradedStateRoot(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, stateDir, err
 	}
 	database, err := store.Open(ctx, stateDir)
 	return database, stateDir, err
 }
 
+// openQueryStore opens the core for a command that only reads. An older core
+// is read as it is. Without one, an empty core is created as ever. That is a
+// write, which upgrades an older session index that is there alone.
+func (o *commandOptions) openQueryStore(ctx context.Context) (*store.Store, string, error) {
+	stateDir, err := o.stateRoot()
+	if err != nil {
+		return nil, "", err
+	}
+	if stateDatabaseAbsent(stateDir, coreDatabaseName) {
+		return o.openStore(ctx)
+	}
+	open := store.Open
+	if o.readsOlderState, err = store.CoreIsOlder(ctx, stateDir); err != nil {
+		return nil, stateDir, err
+	}
+	if o.readsOlderState {
+		open = store.OpenReadOnly
+	}
+	database, err := open(ctx, stateDir)
+	return database, stateDir, err
+}
+
+// olderStateError explains a query that an older layout cannot answer.
+func (o *commandOptions) olderStateError(err error) error {
+	var sqliteErr *sqlite.Error
+	if o.readsOlderState && errors.As(err, &sqliteErr) {
+		return fmt.Errorf("%w: %w", store.ErrMigrationRequired, err)
+	}
+	return err
+}
+
 func newProviderCommand(opts *commandOptions) *cobra.Command {
 	providerCmd := &cobra.Command{Use: "provider", Short: "Manage providers"}
-	withService := func(run func(context.Context, provider.Service, []string) (any, error)) func(*cobra.Command, []string) error {
+	withService := func(open storeOpener, run func(context.Context, provider.Service, []string) (any, error)) func(*cobra.Command, []string) error {
 		return func(cmd *cobra.Command, args []string) error {
-			database, stateDir, err := opts.openStore(cmd.Context())
+			database, stateDir, err := open(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer database.Close()
 			data, err := run(cmd.Context(), provider.Service{Store: database, Vault: newCredentialVault(stateDir), StateRoot: stateDir}, args)
 			if err != nil {
-				return err
+				return opts.olderStateError(err)
 			}
 			return writeResult(opts.stdout, opts.format, commandOutputName(cmd), data, opts.quiet)
 		}
 	}
 	var configPath, useClient, useCredential string
 	var useVia, noShellSetup bool
-	use := &cobra.Command{Use: "use <name>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
+	resolveUse := func(ctx context.Context, s provider.Service, name string) (provider.Client, error) {
 		client := provider.Client(useClient)
-		if args[0] == provider.OfficialProviderName {
-			if useCredential != "" {
-				return nil, &inputError{err: fmt.Errorf("official does not accept credentials")}
-			}
-			if client == "" {
-				client = provider.ClientCodex
-			}
+		if client != "" && client != provider.ClientCodex && client != provider.ClientClaude {
+			return "", fmt.Errorf("%w: client", provider.ErrInvalidProvider)
 		}
-		if client == "" {
-			result, err := s.Show(ctx, args[0])
-			if err != nil {
-				return nil, err
+		if name == provider.OfficialProviderName {
+			if useCredential != "" {
+				return "", &inputError{err: fmt.Errorf("official does not accept credentials")}
 			}
-			clients := map[string]bool{}
-			for _, mapping := range result.Definition.Clients {
-				clients[mapping.Client] = true
-			}
-			if len(clients) != 1 {
-				return nil, &inputError{err: fmt.Errorf("--client is required when provider supports multiple clients")}
-			}
-			for value := range clients {
-				client = provider.Client(value)
-			}
+			return cmp.Or(client, provider.ClientCodex), nil
+		}
+		result, err := s.Show(ctx, name)
+		if err != nil {
+			return "", err
+		}
+		clients := map[string]bool{}
+		for _, mapping := range result.Definition.Clients {
+			clients[mapping.Client] = true
+		}
+		if client != "" {
+			return client, nil
+		}
+		if len(clients) != 1 {
+			return "", &inputError{err: fmt.Errorf("--client is required when provider supports multiple clients")}
+		}
+		for value := range clients {
+			client = provider.Client(value)
+		}
+		return client, nil
+	}
+	use := &cobra.Command{Use: "use <name>", Args: cobra.ExactArgs(1), RunE: checked(opts, func(ctx context.Context, core *store.Store, args []string) error {
+		service := opts.storedService(core)
+		client, err := resolveUse(ctx, service, args[0])
+		if err == nil && configPath == "" {
+			service.Home, err = userHomeDir()
+		}
+		if err != nil {
+			return err
+		}
+		return service.CheckUse(ctx, args[0], client, useCredential, configPath, useVia)
+	}, withService(opts.openStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
+		client, err := resolveUse(ctx, s, args[0])
+		if err != nil {
+			return nil, err
 		}
 		if configPath == "" {
 			home, err := userHomeDir()
@@ -2237,7 +2397,7 @@ func newProviderCommand(opts *commandOptions) *cobra.Command {
 			reportRouteChangeAttributionGuidance(ctx, opts, s, client, previousEligibility)
 		}
 		return withTextResource(nil, args[0]), nil
-	})}
+	}))}
 	use.Flags().StringVar(&configPath, "config-path", "", "Override the automatically resolved client configuration path")
 	use.Flags().StringVar(&useClient, "client", "", "Client to switch: codex or claude")
 	use.Flags().StringVar(&useCredential, "credential", "", "Credential shorthand, not the generated reference")
@@ -2246,20 +2406,7 @@ func newProviderCommand(opts *commandOptions) *cobra.Command {
 	var wrapperURL, wrapperKind string
 	var clearWrapper bool
 	var setWrapper *cobra.Command
-	setWrapper = &cobra.Command{Use: "set-wrapper <name>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
-		urlGiven := setWrapper.Flags().Changed("url")
-		if urlGiven == clearWrapper {
-			if clearWrapper {
-				return nil, &inputError{err: fmt.Errorf("--url and --clear are mutually exclusive")}
-			}
-			return nil, &inputError{err: fmt.Errorf("--url or --clear is required")}
-		}
-		// --kind describes the URL being stored, so it has nothing to describe
-		// while clearing. Rejecting the combination is clearer than silently
-		// dropping a flag the user typed.
-		if clearWrapper && setWrapper.Flags().Changed("kind") {
-			return nil, &inputError{err: fmt.Errorf("--kind cannot be combined with --clear")}
-		}
+	runSetWrapper := func(ctx context.Context, s provider.Service, args []string) (any, error) {
 		result, dropped, err := s.SetWrapper(ctx, args[0], wrapperURL, wrapperKind, clearWrapper)
 		if err != nil {
 			return nil, err
@@ -2269,39 +2416,61 @@ func newProviderCommand(opts *commandOptions) *cobra.Command {
 			reportProjectAttributionGuidance(opts, provider.ProjectAttributionAdvisory)
 		}
 		return withTextResource(result.Definition, args[0]), nil
-	})}
+	}
+	setWrapper = &cobra.Command{Use: "set-wrapper <name>", Args: cobra.ExactArgs(1), RunE: validated(func(*cobra.Command, []string) error {
+		urlGiven := setWrapper.Flags().Changed("url")
+		if urlGiven == clearWrapper {
+			if clearWrapper {
+				return &inputError{err: fmt.Errorf("--url and --clear are mutually exclusive")}
+			}
+			return &inputError{err: fmt.Errorf("--url or --clear is required")}
+		}
+		// --kind describes the URL being stored, so it has nothing to describe
+		// while clearing. Rejecting the combination is clearer than silently
+		// dropping a flag the user typed.
+		if clearWrapper {
+			if setWrapper.Flags().Changed("kind") {
+				return &inputError{err: fmt.Errorf("--kind cannot be combined with --clear")}
+			}
+			return nil
+		}
+		if _, err := provider.NormalizeWrapperURL(wrapperURL); err != nil {
+			return err
+		}
+		_, err := provider.NormalizeWrapperKind(wrapperKind)
+		return err
+	}, checked(opts, storedProvider, settled(opts, tryStored(opts, runSetWrapper), withService(opts.openStore, runSetWrapper))))}
 	setWrapper.Flags().StringVar(&wrapperURL, "url", "", "Wrapper base URL; a final /v1 is removed like a Codex-bound endpoint")
 	setWrapper.Flags().BoolVar(&clearWrapper, "clear", false, "Remove the provider's wrapper URL")
 	setWrapper.Flags().StringVar(&wrapperKind, "kind", "", "Protocol the wrapper speaks: plain (default) or headroom")
 	var endpoint, clientsValue, multiplierValue, credentialName string
-	add := &cobra.Command{Use: "add <name>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
-		clients, err := parseClients(clientsValue)
+	newProvider := newCredentialRequest{opts: opts}
+	add := &cobra.Command{Use: "add <name>", Args: cobra.ExactArgs(1), RunE: validated(func(_ *cobra.Command, args []string) error {
+		if err := validateNewCredential(args[0], endpoint, multiplierValue, clientsValue, credentialName); err != nil {
+			return err
+		}
+		return newProvider.set(args[0], endpoint, multiplierValue, clientsValue, credentialName)
+	}, settled(opts, func(ctx context.Context, core *store.Store, args []string) (any, bool, error) {
+		s := opts.storedService(core)
+		plan, err := newProvider.prepare(ctx, s)
+		if err != nil || !plan.Noop {
+			return nil, false, err
+		}
+		shown, err := s.Show(ctx, args[0])
+		return shown.Definition, true, err
+	}, withService(opts.openStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
+		plan, err := newProvider.prepare(ctx, s)
 		if err != nil {
 			return nil, err
 		}
-		name, err := provider.NormalizeCredentialName(credentialName)
-		if err != nil {
-			return nil, err
-		}
-		definition := provider.Definition{Name: args[0], Endpoint: endpoint, Clients: clients, Multiplier: multiplierValue}
-		plan, err := s.PlanProviderCredential(ctx, definition, name)
-		if err != nil {
-			return nil, err
-		}
-		if plan.Noop {
-			shown, showErr := s.Show(ctx, args[0])
-			return shown.Definition, showErr
-		}
-		value, err := readCredential(opts.stdin, opts.stderr, plan.Reference)
-		if err != nil {
-			return nil, err
-		}
-		if _, err = s.AddProviderWithCredential(ctx, definition, name, value); err != nil {
-			return nil, err
+		if !plan.Noop {
+			if _, err = s.AddProviderWithCredential(ctx, newProvider.definition, newProvider.name, newProvider.value); err != nil {
+				return nil, err
+			}
 		}
 		shown, err := s.Show(ctx, args[0])
 		return shown.Definition, err
-	})}
+	})))}
 	add.Flags().StringVar(&endpoint, "endpoint", "", "Credential base endpoint without userinfo, query, or fragment; Codex-bound final /v1 is normalized")
 	add.Flags().StringVar(&clientsValue, "clients", "", "Comma-separated credential client bindings")
 	add.Flags().StringVar(&multiplierValue, "multiplier", "1", "Credential cost multiplier")
@@ -2310,7 +2479,7 @@ func newProviderCommand(opts *commandOptions) *cobra.Command {
 	_ = add.MarkFlagRequired("clients")
 	var updateEndpoint, updateClients, updateMultiplier, updateCredential string
 	var update *cobra.Command
-	update = &cobra.Command{Use: "update <name>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
+	runUpdate := func(ctx context.Context, s provider.Service, args []string) (any, error) {
 		var ep, mult *string
 		var clients []provider.Client
 		if update.Flags().Changed("endpoint") {
@@ -2326,26 +2495,38 @@ func newProviderCommand(opts *commandOptions) *cobra.Command {
 				return nil, err
 			}
 		}
-		if ep == nil && mult == nil && clients == nil {
-			return nil, &inputError{err: fmt.Errorf("at least one update flag is required")}
-		}
 		if _, err := s.UpdateDefinition(ctx, args[0], updateCredential, ep, clients, mult); err != nil {
 			return nil, err
 		}
 		shown, err := s.Show(ctx, args[0])
 		return shown.Definition, err
-	})}
+	}
+	update = &cobra.Command{Use: "update <name>", Args: cobra.ExactArgs(1), RunE: validated(func(command *cobra.Command, args []string) error {
+		if args[0] == provider.OfficialProviderName {
+			return fmt.Errorf("%w: %q is a built-in provider", provider.ErrInvalidProvider, args[0])
+		}
+		if !command.Flags().Changed("endpoint") && !command.Flags().Changed("multiplier") && !command.Flags().Changed("clients") {
+			return &inputError{err: fmt.Errorf("at least one update flag is required")}
+		}
+		return validateCredentialUpdate(command, updateEndpoint, updateMultiplier, updateClients)
+	}, checked(opts, storedProvider, settled(opts, tryStored(opts, runUpdate), withService(opts.openStore, runUpdate))))}
 	update.Flags().StringVar(&updateEndpoint, "endpoint", "", "Replacement endpoint without userinfo, query, or fragment")
 	update.Flags().StringVar(&updateClients, "clients", "", "Replacement clients")
 	update.Flags().StringVar(&updateMultiplier, "multiplier", "", "Replacement multiplier")
 	update.Flags().StringVar(&updateCredential, "credential", "", "Credential shorthand, not a reference; inferred when unique")
-	remove := &cobra.Command{Use: "remove <name>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
+	remove := &cobra.Command{Use: "remove <name>", Args: cobra.ExactArgs(1), RunE: validated(func(_ *cobra.Command, args []string) error {
+		if args[0] == provider.OfficialProviderName {
+			return fmt.Errorf("%w: %q is a built-in provider", provider.ErrInvalidProvider, args[0])
+		}
+		return nil
+	}, checked(opts, storedProvider, withService(opts.openStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
 		return withTextResource(nil, args[0]), s.RemoveProvider(ctx, args[0])
-	})}
+	})))}
+	recoverOperations := func(ctx context.Context, s provider.Service, _ []string) (any, error) { return s.Recover(ctx) }
 	providerCmd.AddCommand(
-		&cobra.Command{Use: "list", Args: cobra.NoArgs, RunE: withService(func(ctx context.Context, s provider.Service, _ []string) (any, error) { return s.List(ctx) })},
-		&cobra.Command{Use: "current", Args: cobra.NoArgs, RunE: withService(func(ctx context.Context, s provider.Service, _ []string) (any, error) { return s.Current(ctx) })},
-		&cobra.Command{Use: "status [name]", Args: cobra.MaximumNArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
+		&cobra.Command{Use: "list", Args: cobra.NoArgs, RunE: withService(opts.openQueryStore, func(ctx context.Context, s provider.Service, _ []string) (any, error) { return s.List(ctx) })},
+		&cobra.Command{Use: "current", Args: cobra.NoArgs, RunE: withService(opts.openQueryStore, func(ctx context.Context, s provider.Service, _ []string) (any, error) { return s.Current(ctx) })},
+		&cobra.Command{Use: "status [name]", Args: cobra.MaximumNArgs(1), RunE: withService(opts.openQueryStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
 			values, err := s.Status(ctx)
 			if err != nil || len(args) == 0 {
 				return values, err
@@ -2357,12 +2538,12 @@ func newProviderCommand(opts *commandOptions) *cobra.Command {
 			}
 			return nil, sql.ErrNoRows
 		})},
-		&cobra.Command{Use: "show <name>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
+		&cobra.Command{Use: "show <name>", Args: cobra.ExactArgs(1), RunE: withService(opts.openQueryStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
 			return s.Show(ctx, args[0])
 		})},
 		add, update, remove,
 		use, setWrapper,
-		&cobra.Command{Use: "recover", Args: cobra.NoArgs, RunE: withService(func(ctx context.Context, s provider.Service, _ []string) (any, error) { return s.Recover(ctx) })},
+		&cobra.Command{Use: "recover", Args: cobra.NoArgs, RunE: settled(opts, tryStored(opts, recoverOperations), withService(opts.openStore, recoverOperations))},
 	)
 	return providerCmd
 }
@@ -2632,6 +2813,140 @@ func reportDroppedWrapperKind(opts *commandOptions, dropped string) {
 	_, _ = fmt.Fprintf(opts.stderr, "advisory: wrapper kind reset to %s (was %s); pass --kind %s to keep it\n", provider.WrapperKindPlain, dropped, dropped)
 }
 
+// validated runs a check that needs no state before run opens any. Unlike a
+// PreRunE it leaves missing required flags to the parser.
+func validated(check, run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(command *cobra.Command, args []string) error {
+		if err := check(command, args); err != nil {
+			return err
+		}
+		return run(command, args)
+	}
+}
+
+// checked runs check on older state before run upgrades it.
+func checked(opts *commandOptions, check func(context.Context, *store.Store, []string) error, run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(command *cobra.Command, args []string) error {
+		if err := opts.checkStored(command.Context(), func(core *store.Store) error { return check(command.Context(), core, args) }); err != nil {
+			return err
+		}
+		return run(command, args)
+	}
+}
+
+// settled runs check on older state first. When check answers the request,
+// nothing has to be written and the state stays as it is.
+func settled(opts *commandOptions, check func(context.Context, *store.Store, []string) (any, bool, error), run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(command *cobra.Command, args []string) error {
+		var data any
+		done, err := opts.settleStored(command.Context(), func(core *store.Store) (done bool, err error) {
+			data, done, err = check(command.Context(), core, args)
+			return done, err
+		})
+		if err != nil {
+			return err
+		}
+		if done {
+			return writeResult(opts.stdout, opts.format, commandOutputName(command), data, opts.quiet)
+		}
+		return run(command, args)
+	}
+}
+
+// tryStored makes the write itself the check. On an older core, which is open
+// for reading, it ends in its own refusal, in success without a write, or at
+// its first write statement. Before that statement it must have no effect
+// outside the database.
+func tryStored(opts *commandOptions, run func(context.Context, provider.Service, []string) (any, error)) func(context.Context, *store.Store, []string) (any, bool, error) {
+	return func(ctx context.Context, core *store.Store, args []string) (any, bool, error) {
+		data, err := run(ctx, opts.storedService(core), args)
+		return data, err == nil, err
+	}
+}
+
+// newCredentialRequest is one "provider add" or "credential add". It may be
+// prepared twice, on older state and again for the write, but asks for the
+// value once.
+type newCredentialRequest struct {
+	opts       *commandOptions
+	definition provider.Definition
+	name       string
+	value      string
+	// existing refuses a credential for a provider that does not exist.
+	existing bool
+}
+
+func (r *newCredentialRequest) set(name, endpoint, multiplier, clients, credentialName string) (err error) {
+	r.definition = provider.Definition{Name: name, Endpoint: endpoint, Multiplier: multiplier}
+	if r.definition.Clients, err = parseClients(clients); err != nil {
+		return err
+	}
+	r.name, err = provider.NormalizeCredentialName(credentialName)
+	return err
+}
+
+func (r *newCredentialRequest) prepare(ctx context.Context, s provider.Service) (provider.CredentialAddPlan, error) {
+	plan, err := s.PlanProviderCredential(ctx, r.definition, r.name)
+	if err != nil {
+		return plan, err
+	}
+	if r.existing && !plan.ProviderExists {
+		return plan, fmt.Errorf("%w: provider does not exist", provider.ErrInvalidProvider)
+	}
+	if plan.Noop {
+		return plan, nil
+	}
+	if r.value == "" {
+		if r.value, err = readCredential(r.opts.stdin, r.opts.stderr, plan.Reference); err != nil {
+			return plan, err
+		}
+	}
+	return plan, s.CheckCredentialStorage(ctx)
+}
+
+func storedProvider(ctx context.Context, core *store.Store, args []string) error {
+	_, err := (provider.Service{Store: core}).Show(ctx, args[0])
+	return err
+}
+
+func validateNewCredential(name, endpoint, multiplier, clientsValue, credentialName string) error {
+	clients, err := parseClients(clientsValue)
+	if err != nil {
+		return err
+	}
+	if strings.EqualFold(strings.TrimSpace(name), provider.OfficialProviderName) {
+		return fmt.Errorf("%w: %q is a built-in provider", provider.ErrInvalidProvider, provider.OfficialProviderName)
+	}
+	if credentialName, err = provider.NormalizeCredentialName(credentialName); err != nil {
+		return err
+	}
+	reference, err := provider.CredentialReference(name, credentialName)
+	if err != nil {
+		return err
+	}
+	_, err = provider.Validate(provider.Definition{Name: name, Endpoint: endpoint, CredentialRef: reference, Multiplier: multiplier, Clients: clients})
+	return err
+}
+
+func validateCredentialUpdate(command *cobra.Command, endpoint, multiplier, clients string) error {
+	if command.Flags().Changed("clients") {
+		if _, err := parseClients(clients); err != nil {
+			return err
+		}
+	}
+	if command.Flags().Changed("endpoint") {
+		if _, err := provider.NormalizeCredentialEndpoint(endpoint, false); err != nil {
+			return err
+		}
+	}
+	if command.Flags().Changed("multiplier") {
+		if _, err := provider.NormalizeMultiplier(multiplier); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func parseClients(value string) ([]provider.Client, error) {
 	parts := strings.Split(value, ",")
 	if strings.TrimSpace(value) == "" {
@@ -2651,22 +2966,22 @@ func parseClients(value string) ([]provider.Client, error) {
 }
 func newCredentialCommand(opts *commandOptions) *cobra.Command {
 	cmd := &cobra.Command{Use: "credential", Short: "Manage named provider credentials"}
-	withService := func(run func(context.Context, provider.Service, []string) (any, error)) func(*cobra.Command, []string) error {
+	withService := func(open storeOpener, run func(context.Context, provider.Service, []string) (any, error)) func(*cobra.Command, []string) error {
 		return func(command *cobra.Command, args []string) error {
-			database, stateDir, err := opts.openStore(command.Context())
+			database, stateDir, err := open(command.Context())
 			if err != nil {
 				return err
 			}
 			defer database.Close()
 			data, err := run(command.Context(), provider.Service{Store: database, Vault: newCredentialVault(stateDir), StateRoot: stateDir}, args)
 			if err != nil {
-				return err
+				return opts.olderStateError(err)
 			}
 			return writeResult(opts.stdout, opts.format, commandOutputName(command), data, opts.quiet)
 		}
 	}
 	var listClient string
-	list := &cobra.Command{Use: "list [provider]", Args: cobra.MaximumNArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
+	list := &cobra.Command{Use: "list [provider]", Args: cobra.MaximumNArgs(1), RunE: withService(opts.openQueryStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
 		if err := validateOptionalClient(listClient); err != nil {
 			return nil, err
 		}
@@ -2678,37 +2993,35 @@ func newCredentialCommand(opts *commandOptions) *cobra.Command {
 	})}
 	list.Flags().StringVar(&listClient, "client", "", "Filter by client")
 	var showName string
-	show := &cobra.Command{Use: "show <provider>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
+	show := &cobra.Command{Use: "show <provider>", Args: cobra.ExactArgs(1), RunE: withService(opts.openQueryStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
 		return s.ShowCredential(ctx, args[0], showName)
 	})}
 	show.Flags().StringVar(&showName, "credential", "default", "Credential shorthand, not the generated reference")
 	var addName, addClients, addEndpoint, addMultiplier string
-	add := &cobra.Command{Use: "add <provider>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
-		clients, err := parseClients(addClients)
+	newCredential := newCredentialRequest{opts: opts, existing: true}
+	add := &cobra.Command{Use: "add <provider>", Args: cobra.ExactArgs(1), RunE: validated(func(_ *cobra.Command, args []string) error {
+		if err := validateNewCredential(args[0], addEndpoint, addMultiplier, addClients, addName); err != nil {
+			return err
+		}
+		return newCredential.set(args[0], addEndpoint, addMultiplier, addClients, addName)
+	}, settled(opts, func(ctx context.Context, core *store.Store, args []string) (any, bool, error) {
+		s := opts.storedService(core)
+		plan, err := newCredential.prepare(ctx, s)
+		if err != nil || !plan.Noop {
+			return nil, false, err
+		}
+		shown, err := s.ShowCredential(ctx, args[0], newCredential.name)
+		return shown, true, err
+	}, withService(opts.openStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
+		plan, err := newCredential.prepare(ctx, s)
 		if err != nil {
 			return nil, err
-		}
-		name, err := provider.NormalizeCredentialName(addName)
-		if err != nil {
-			return nil, err
-		}
-		definition := provider.Definition{Name: args[0], Endpoint: addEndpoint, Multiplier: addMultiplier, Clients: clients}
-		plan, err := s.PlanProviderCredential(ctx, definition, name)
-		if err != nil {
-			return nil, err
-		}
-		if !plan.ProviderExists {
-			return nil, fmt.Errorf("%w: provider does not exist", provider.ErrInvalidProvider)
 		}
 		if plan.Noop {
-			return s.ShowCredential(ctx, args[0], name)
+			return s.ShowCredential(ctx, args[0], newCredential.name)
 		}
-		value, err := readCredential(opts.stdin, opts.stderr, plan.Reference)
-		if err != nil {
-			return nil, err
-		}
-		return s.AddCredential(ctx, args[0], name, addEndpoint, addMultiplier, clients, value)
-	})}
+		return s.AddCredential(ctx, args[0], newCredential.name, addEndpoint, addMultiplier, newCredential.definition.Clients, newCredential.value)
+	})))}
 	add.Flags().StringVar(&addName, "credential", "default", "Credential shorthand, not a reference")
 	add.Flags().StringVar(&addEndpoint, "endpoint", "", "Credential base endpoint without userinfo, query, or fragment; Codex-bound final /v1 is normalized")
 	add.Flags().StringVar(&addClients, "clients", "", "Comma-separated credential client bindings")
@@ -2717,50 +3030,78 @@ func newCredentialCommand(opts *commandOptions) *cobra.Command {
 	_ = add.MarkFlagRequired("clients")
 	var updateName, updateClients, updateEndpoint, updateMultiplier string
 	var rotate bool
+	var rotated string
 	var update *cobra.Command
-	update = &cobra.Command{Use: "update <provider>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
-		var clients []provider.Client
-		var err error
+	updateFields := func() (endpoint *string, clients []provider.Client, multiplier *string, err error) {
 		if update.Flags().Changed("clients") {
-			clients, err = parseClients(updateClients)
-			if err != nil {
-				return nil, err
+			if clients, err = parseClients(updateClients); err != nil {
+				return nil, nil, nil, err
 			}
 		}
-		var value *string
-		if rotate {
-			item, showErr := s.ShowCredential(ctx, args[0], updateName)
-			if showErr != nil {
-				return nil, showErr
-			}
-			read, readErr := readCredential(opts.stdin, opts.stderr, item.Reference)
-			if readErr != nil {
-				return nil, readErr
-			}
-			value = &read
-		}
-		var ep, multiplier *string
 		if update.Flags().Changed("endpoint") {
-			ep = &updateEndpoint
+			endpoint = &updateEndpoint
 		}
 		if update.Flags().Changed("multiplier") {
 			multiplier = &updateMultiplier
 		}
-		if clients == nil && value == nil && ep == nil && multiplier == nil {
-			return nil, &inputError{err: fmt.Errorf("--endpoint, --multiplier, --clients, or --rotate is required")}
+		return endpoint, clients, multiplier, nil
+	}
+	readRotated := func(ctx context.Context, s provider.Service, args []string) error {
+		item, err := s.ShowCredential(ctx, args[0], updateName)
+		if err == nil && rotate && rotated == "" {
+			rotated, err = readCredential(opts.stdin, opts.stderr, item.Reference)
+		}
+		return err
+	}
+	update = &cobra.Command{Use: "update <provider>", Args: cobra.ExactArgs(1), RunE: validated(func(command *cobra.Command, _ []string) error {
+		if !command.Flags().Changed("clients") && !rotate && !command.Flags().Changed("endpoint") && !command.Flags().Changed("multiplier") {
+			return &inputError{err: fmt.Errorf("--endpoint, --multiplier, --clients, or --rotate is required")}
+		}
+		return validateCredentialUpdate(command, updateEndpoint, updateMultiplier, updateClients)
+	}, checked(opts, func(ctx context.Context, core *store.Store, args []string) error {
+		s := opts.storedService(core)
+		ep, clients, multiplier, err := updateFields()
+		if err != nil {
+			return err
+		}
+		if err := readRotated(ctx, s, args); err != nil {
+			return err
+		}
+		if rotate {
+			if err := s.CheckCredentialStorage(ctx); err != nil {
+				return err
+			}
+		}
+		// Without the value it refuses invalid metadata before it writes.
+		_, err = s.UpdateNamedCredential(ctx, args[0], updateName, ep, clients, multiplier, nil)
+		return err
+	}, withService(opts.openStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
+		ep, clients, multiplier, err := updateFields()
+		if err != nil {
+			return nil, err
+		}
+		var value *string
+		if rotate {
+			if err := readRotated(ctx, s, args); err != nil {
+				return nil, err
+			}
+			value = &rotated
 		}
 		result, err := s.UpdateNamedCredential(ctx, args[0], updateName, ep, clients, multiplier, value)
 		return withTextResource(result, args[0]+"/"+updateName), err
-	})}
+	})))}
 	update.Flags().StringVar(&updateName, "credential", "default", "Credential shorthand, not the generated reference")
 	update.Flags().StringVar(&updateEndpoint, "endpoint", "", "Replacement credential base endpoint without userinfo, query, or fragment")
 	update.Flags().StringVar(&updateClients, "clients", "", "Replacement client bindings")
 	update.Flags().StringVar(&updateMultiplier, "multiplier", "", "Replacement credential multiplier")
 	update.Flags().BoolVar(&rotate, "rotate", false, "Securely prompt for a replacement credential value")
 	var removeName string
-	remove := &cobra.Command{Use: "remove <provider>", Args: cobra.ExactArgs(1), RunE: withService(func(ctx context.Context, s provider.Service, args []string) (any, error) {
+	remove := &cobra.Command{Use: "remove <provider>", Args: cobra.ExactArgs(1), RunE: checked(opts, func(ctx context.Context, core *store.Store, args []string) error {
+		_, err := (provider.Service{Store: core}).ShowCredential(ctx, args[0], removeName)
+		return err
+	}, withService(opts.openStore, func(ctx context.Context, s provider.Service, args []string) (any, error) {
 		return withTextResource(nil, args[0]+"/"+removeName), s.RemoveNamedCredential(ctx, args[0], removeName)
-	})}
+	}))}
 	remove.Flags().StringVar(&removeName, "credential", "default", "Credential shorthand, not the generated reference")
 	cmd.AddCommand(list, show, add, update, remove)
 	return cmd
@@ -2819,6 +3160,16 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 			}
 			interactive := command.Name() == "show" && showInteractive || command == cmd && sessionInteractive
 			readOnly := command.Name() == "show" && showTokens || interactive
+			needsCore := command.Name() == "show" && showActivity || readOnly
+			// A query answers from an older index as it is. Only exclude
+			// writes, and its caller has upgraded the state before.
+			var stored bool
+			if !readOnly && command.Name() != "exclude" {
+				if stored, err = store.StateMigrationPending(command.Context(), stateDir); err != nil {
+					return err
+				}
+				readOnly = stored
+			}
 			var lock *store.Lock
 			if !readOnly {
 				if err = platform.EnsureStateRoot(stateDir); err != nil {
@@ -2852,6 +3203,8 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 			case readOnly && command.Name() == "show" && errors.Is(err, os.ErrNotExist):
 				client, _ := command.Flags().GetString("client")
 				return sessionShowNotFound(command.Context(), opts, client, args[0])
+			case stored && errors.Is(err, os.ErrNotExist):
+				sessions = nil // List and search report an empty index.
 			default:
 				return err
 			}
@@ -2859,7 +3212,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if command.Name() == "show" && showActivity || readOnly {
+			if needsCore {
 				openCore := store.OpenWithLockHeld
 				if readOnly {
 					openCore = store.OpenReadOnly
@@ -2878,6 +3231,10 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 			}
 			data, err := run(command.Context(), sessions, home, args)
 			if err != nil {
+				if stored && isSelectionUnavailable(err) {
+					// Classification needs both databases on one version.
+					return errors.Join(err, store.ErrMigrationRequired)
+				}
 				return err
 			}
 			if _, ok := data.(sessionViewerCompleted); ok {
@@ -3197,12 +3554,41 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 	show.MarkFlagsMutuallyExclusive("interactive", "all")
 	show.MarkFlagsMutuallyExclusive("interactive", "activity")
 	show.MarkFlagsMutuallyExclusive("interactive", "tokens")
+	excluded := func() any {
+		return withTextResource(map[string]any{"excluded": true}, excludeKind+":"+excludeValue)
+	}
 	excludeSessions := withSessions(func(ctx context.Context, s *store.Store, _ string, _ []string) (any, error) {
-		err := session.Exclude(ctx, s.DB, excludeKind, excludeValue)
-		return withTextResource(map[string]any{"excluded": err == nil}, excludeKind+":"+excludeValue), err
+		return excluded(), session.Exclude(ctx, s.DB, excludeKind, excludeValue)
 	})
-	exclude := &cobra.Command{Use: "exclude", Args: cobra.NoArgs, RunE: func(command *cobra.Command, args []string) error {
+	excludeSettled := func(ctx context.Context) (bool, error) {
 		stateRoot, err := opts.stateRoot()
+		if err != nil {
+			return false, err
+		}
+		if pending, err := store.StateMigrationPending(ctx, stateRoot); err != nil || !pending || stateDatabaseAbsent(stateRoot, "sessions.sqlite3") {
+			return false, err
+		}
+		index, err := store.OpenSessionsReadOnly(ctx, stateRoot)
+		if err != nil {
+			return false, nil // The upgrade reports what is wrong with it.
+		}
+		defer index.Close()
+		settled, err := session.ExclusionSettled(ctx, index.DB, excludeKind, excludeValue)
+		return settled && err == nil, ctx.Err()
+	}
+	exclude := &cobra.Command{Use: "exclude", Args: cobra.NoArgs, RunE: func(command *cobra.Command, args []string) error {
+		if !slices.Contains([]string{"project", "path", "session", "client"}, excludeKind) {
+			return errors.New("exclusion kind must be project, path, session, or client")
+		}
+		if strings.TrimSpace(excludeValue) == "" {
+			return errors.New("exclusion value is required")
+		}
+		if settled, err := excludeSettled(command.Context()); err != nil {
+			return err
+		} else if settled {
+			return writeResult(opts.stdout, opts.format, commandOutputName(command), excluded(), opts.quiet)
+		}
+		stateRoot, err := opts.upgradedStateRoot(command.Context())
 		if err != nil {
 			return err
 		}
@@ -3226,7 +3612,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 		list, search, show, exclude,
 		newSessionClassifyCommand(opts), newSessionScopeCommand(opts), newSessionOriginSourceCommand(opts),
 		&cobra.Command{Use: "rebuild", Args: cobra.NoArgs, RunE: func(command *cobra.Command, _ []string) error {
-			stateRoot, err := opts.stateRoot()
+			stateRoot, err := opts.upgradedStateRoot(command.Context())
 			if err != nil {
 				return err
 			}
@@ -3349,6 +3735,12 @@ func newSessionPurgeCommand(opts *commandOptions) *cobra.Command {
 		if err = platform.EnsureStateRoot(stateDir); err != nil {
 			return err
 		}
+		if err = discardBlockingSessionIndex(cmd.Context(), stateDir); err != nil {
+			return err
+		}
+		if stateDir, err = opts.upgradedStateRoot(cmd.Context()); err != nil {
+			return err
+		}
 		err = scanruntime.WithMaintenance(cmd.Context(), stateDir, 5*time.Second, func(ctx context.Context) error {
 			lock, lockErr := store.AcquireLock(ctx, stateDir, 5*time.Second)
 			if lockErr != nil {
@@ -3364,11 +3756,47 @@ func newSessionPurgeCommand(opts *commandOptions) *cobra.Command {
 	}}
 }
 
+// discardBlockingSessionIndex removes a damaged or newer session index that
+// keeps an older core from being upgraded. Purging it is the way out, so the
+// purge cannot wait for the upgrade.
+func discardBlockingSessionIndex(ctx context.Context, stateDir string) error {
+	older, err := store.CoreIsOlder(ctx, stateDir)
+	if err != nil || !older {
+		return err
+	}
+	if err = store.CheckStatePair(ctx, stateDir); !errors.Is(err, store.ErrSessionStorageRefused) {
+		return nil // The upgrade reports anything else.
+	}
+	scan, err := store.AcquireScanLock(ctx, stateDir, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer scan.Release()
+	lock, err := store.AcquireLock(ctx, stateDir, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	return errors.Join(removeSessionIndex(stateDir, os.Remove), lock.Release())
+}
+
+func removeSessionIndex(stateDir string, remove func(string) error) error {
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := remove(filepath.Join(stateDir, "sessions.sqlite3") + suffix); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func newStateCommand(opts *commandOptions) *cobra.Command {
 	cmd := &cobra.Command{Use: "state", Short: "Maintain AgentDeck state"}
 	cmd.AddCommand(&cobra.Command{Use: "migrate", Args: exactArgs(0), RunE: func(command *cobra.Command, _ []string) error {
-		stateDir, err := opts.stateRoot()
+		stateDir, err := opts.upgradedStateRoot(command.Context())
 		if err != nil {
+			return err
+		}
+		// Success must mean a usable pair, also when nothing was pending.
+		if err := store.CheckStatePair(command.Context(), stateDir); err != nil {
 			return err
 		}
 		database, err := store.Open(command.Context(), stateDir)
@@ -3392,12 +3820,7 @@ func purgeSessionIndex(ctx context.Context, stateDir string, openCore func(conte
 	if err = core.Close(); err != nil {
 		return err
 	}
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		if err = remove(filepath.Join(stateDir, "sessions.sqlite3") + suffix); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	return nil
+	return removeSessionIndex(stateDir, remove)
 }
 
 func validateOptionalClient(client string) error {
@@ -3437,11 +3860,37 @@ func extensionScanFingerprintWriter(ctx context.Context, database *store.Store, 
 	return nil
 }
 
+func storedExtension(ctx context.Context, core *store.Store, args []string) error {
+	if strings.HasPrefix(args[0], platform.AntigravityClient+":") {
+		return extension.ErrReadOnly
+	}
+	_, err := extension.Show(ctx, core, args[0])
+	return err
+}
+
+// adoptableExtension is the check of "extension adopt": on a core that is open
+// for reading, the adoption ends in its refusal or at its write.
+func adoptableExtension(ctx context.Context, core *store.Store, args []string) error {
+	_, err := extension.Adopt(ctx, core, args[0])
+	return err
+}
+
+func adoptedExtension(ctx context.Context, core *store.Store, args []string) error {
+	if err := storedExtension(ctx, core, args); err != nil {
+		return err
+	}
+	value, err := core.ExtensionByID(ctx, args[0])
+	if err == nil && !value.Managed {
+		err = fmt.Errorf("%w: %s", store.ErrExtensionNotFound, args[0])
+	}
+	return err
+}
+
 func newExtensionCommand(opts *commandOptions) *cobra.Command {
 	cmd := &cobra.Command{Use: "extension", Short: "Inspect native extensions"}
-	withExtensions := func(run func(context.Context, *store.Store, string, string, []string) (any, error)) func(*cobra.Command, []string) error {
+	withExtensions := func(open storeOpener, run func(context.Context, *store.Store, string, string, []string) (any, error)) func(*cobra.Command, []string) error {
 		return func(command *cobra.Command, args []string) error {
-			database, _, err := opts.openStore(command.Context())
+			database, _, err := open(command.Context())
 			if err != nil {
 				return err
 			}
@@ -3456,7 +3905,7 @@ func newExtensionCommand(opts *commandOptions) *cobra.Command {
 			}
 			data, err := run(command.Context(), database, home, workdir, args)
 			if err != nil {
-				return err
+				return opts.olderStateError(err)
 			}
 			if command.Name() == "scan" {
 				if err := extensionScanFingerprintWriter(command.Context(), database, home, workdir); err != nil {
@@ -3468,14 +3917,14 @@ func newExtensionCommand(opts *commandOptions) *cobra.Command {
 	}
 	var listClient, listKind string
 	var list *cobra.Command
-	scan := &cobra.Command{Use: "scan", Args: exactArgs(0), RunE: withExtensions(func(ctx context.Context, s *store.Store, home, workdir string, _ []string) (any, error) {
+	scan := &cobra.Command{Use: "scan", Args: exactArgs(0), RunE: withExtensions(opts.openStore, func(ctx context.Context, s *store.Store, home, workdir string, _ []string) (any, error) {
 		result, err := extension.Scan(ctx, s, home, workdir)
 		if err == nil && opts.verbose {
 			result.Roots, result.Workdir = extensionWatchRoots(home, workdir), workdir
 		}
 		return result, err
 	})}
-	list = &cobra.Command{Use: "list", Args: exactArgs(0), RunE: withExtensions(func(ctx context.Context, s *store.Store, _, _ string, _ []string) (any, error) {
+	list = &cobra.Command{Use: "list", Args: exactArgs(0), RunE: withExtensions(opts.openQueryStore, func(ctx context.Context, s *store.Store, _, _ string, _ []string) (any, error) {
 		if listClient != "" && !sessionorigin.KnownClient(listClient) {
 			return nil, &inputError{err: fmt.Errorf("invalid extension client %q", listClient)}
 		}
@@ -3497,7 +3946,7 @@ func newExtensionCommand(opts *commandOptions) *cobra.Command {
 	list.Flags().StringVar(&listClient, "client", "", "Filter inventory by client")
 	list.Flags().StringVar(&listKind, "kind", "", "Filter inventory by kind")
 	cmd.AddCommand(scan, list,
-		&cobra.Command{Use: "show <id>", Args: exactArgs(1), RunE: withExtensions(func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
+		&cobra.Command{Use: "show <id>", Args: exactArgs(1), RunE: withExtensions(opts.openQueryStore, func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
 			return extension.Show(ctx, s, args[0])
 		})},
 		&cobra.Command{Use: "doctor", Args: exactArgs(0), RunE: func(command *cobra.Command, _ []string) error {
@@ -3519,16 +3968,16 @@ func newExtensionCommand(opts *commandOptions) *cobra.Command {
 			}
 			return writeResult(opts.stdout, opts.format, commandOutputName(command), report, opts.quiet)
 		}},
-		&cobra.Command{Use: "adopt <id>", Args: exactArgs(1), RunE: withExtensions(func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
+		&cobra.Command{Use: "adopt <id>", Args: exactArgs(1), RunE: checked(opts, adoptableExtension, withExtensions(opts.openStore, func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
 			return extension.Adopt(ctx, s, args[0])
-		})},
-		&cobra.Command{Use: "release <id>", Args: exactArgs(1), RunE: withExtensions(func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
+		}))},
+		&cobra.Command{Use: "release <id>", Args: exactArgs(1), RunE: checked(opts, adoptedExtension, withExtensions(opts.openStore, func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
 			return withTextResource(nil, args[0]), extension.Release(ctx, s, args[0])
-		})},
-		&cobra.Command{Use: "enable <id>", Args: exactArgs(1), RunE: withExtensions(func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
+		}))},
+		&cobra.Command{Use: "enable <id>", Args: exactArgs(1), RunE: withExtensions(opts.openQueryStore, func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
 			return withTextResource(nil, args[0]), extension.SetEnabled(ctx, s, args[0], true)
 		})},
-		&cobra.Command{Use: "disable <id>", Args: exactArgs(1), RunE: withExtensions(func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
+		&cobra.Command{Use: "disable <id>", Args: exactArgs(1), RunE: withExtensions(opts.openQueryStore, func(ctx context.Context, s *store.Store, _, _ string, args []string) (any, error) {
 			return withTextResource(nil, args[0]), extension.SetEnabled(ctx, s, args[0], false)
 		})},
 	)
@@ -3591,9 +4040,30 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 		if opts.format == "json" {
 			return &inputError{err: fmt.Errorf("watch requires text or ndjson format")}
 		}
-		stateDir, err := opts.stateRoot()
+		requested := map[string]bool{}
+		for _, domain := range strings.Split(domainsValue, ",") {
+			domain = strings.TrimSpace(domain)
+			if domain != "usage" && domain != "session" && domain != "extension" {
+				return &inputError{err: fmt.Errorf("invalid watch domain %q", domain)}
+			}
+			requested[domain] = true
+		}
+		// Older state is upgraded once, before the first round. That, and
+		// looking whether an interrupted upgrade was finished, is the only
+		// time a watcher without the session domain touches the session
+		// database.
+		migrationPending := store.StateMigrationPending
+		if !requested["session"] {
+			migrationPending = store.CoreMigrationPending
+		}
+		stateDir, err := opts.upgradeState(command.Context(), migrationPending)
 		if err != nil {
 			return err
+		}
+		if !requested["session"] {
+			// The upgrade is finished. A note that is left behind only makes
+			// the next start look again.
+			_ = store.ClearSessionUpgrade(command.Context(), stateDir)
 		}
 		home, err := userHomeDir()
 		if err != nil {
@@ -3624,14 +4094,6 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				_ = database.Close()
 			}
 		}()
-		requested := map[string]bool{}
-		for _, domain := range strings.Split(domainsValue, ",") {
-			domain = strings.TrimSpace(domain)
-			if domain != "usage" && domain != "session" && domain != "extension" {
-				return &inputError{err: fmt.Errorf("invalid watch domain %q", domain)}
-			}
-			requested[domain] = true
-		}
 		filtered := watch.SourceSet{}
 		// Snapshots precede the lock. Only a changed session fingerprint
 		// authorizes opening a new writable index for this poll.
@@ -3782,7 +4244,11 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 			InitialFingerprints: initial,
 			Sources:             filtered,
 			Lock: func(ctx context.Context) (func() error, error) {
-				release, err := scanruntime.AcquireMaintenance(ctx, stateDir, 0)
+				acquire := scanruntime.AcquireCoreMaintenance
+				if requested["session"] {
+					acquire = scanruntime.AcquireMaintenance
+				}
+				release, err := acquire(ctx, stateDir, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -3931,15 +4397,28 @@ func newBackupCommand(opts *commandOptions) *cobra.Command {
 	command := &cobra.Command{Use: "backup", Short: "Manage encrypted portable backups"}
 	var includeSessions bool
 	create := &cobra.Command{Use: "create [path]", Args: rangeArgs(0, 1), RunE: func(command *cobra.Command, args []string) error {
-		database, stateDir, err := opts.openStore(command.Context())
-		if err != nil {
-			return err
-		}
-		defer database.Close()
 		passphrase, err := readPassphrase(opts.stdin)
 		if err != nil {
 			return err
 		}
+		stateDir, err := opts.stateRoot()
+		if err != nil {
+			return err
+		}
+		// The archive holds the state in the version it has. Without a core,
+		// it holds an empty new one, and an older session index follows it.
+		open := store.OpenReadOnly
+		if stateDatabaseAbsent(stateDir, coreDatabaseName) {
+			open = store.Open
+			if stateDir, err = opts.upgradedStateRoot(command.Context()); err != nil {
+				return err
+			}
+		}
+		database, err := open(command.Context(), stateDir)
+		if err != nil {
+			return err
+		}
+		defer database.Close()
 		destination := ""
 		if len(args) == 1 {
 			destination = args[0]
@@ -4165,7 +4644,62 @@ func writeUsageHookText(opts *commandOptions, operation string, summary usagehoo
 	return nil
 }
 
+// A Hook that finds older state upgrades it while the client waits. These
+// bound how long it waits for another program first, well below what the
+// clients allow a Hook without its own timeout: 600 seconds in Codex and
+// Claude, but only 1.5 seconds for Claude's SessionEnd. The upgrade itself is
+// not cut short, and one that the client ends is finished by the next writer.
+var (
+	hookUpgradeWait    = 2 * time.Minute
+	hookSessionEndWait = time.Second
+)
+
+// upgradeForHook upgrades older state, waiting for other programs until
+// deadline, and returns the root when the event may be stored below it: there
+// was nothing to upgrade, the upgrade completed, or it failed here because
+// another program completed it. After any other failure the event is lost, and
+// the pair is left as the failure left it for the next writer.
+func (o *commandOptions) upgradeForHook(ctx context.Context, deadline time.Time) (root string, ok bool) {
+	root, err := o.stateRoot()
+	if err != nil {
+		return "", false
+	}
+	pending, err := store.StateMigrationPending(ctx, root)
+	var ahead *store.SchemaAhead
+	if errors.As(err, &ahead) {
+		// Opening a newer core records the refusal; an older one is kept from
+		// the write by its version.
+		older, err := store.CoreIsOlder(ctx, root)
+		return root, err == nil && !older
+	}
+	if err != nil || !pending {
+		return root, err == nil
+	}
+	upgradeErr := installation.FinishStateMigrationBefore(ctx, root, o.ownershipPredates, deadline)
+	o.stateRootResolved = false
+	if resolved, err := o.stateRoot(); err != nil || resolved != root {
+		return "", false
+	}
+	if upgradeErr == nil {
+		return root, true
+	}
+	pending, err = store.StateMigrationPending(ctx, root)
+	return root, err == nil && !pending && store.CheckStatePair(ctx, root) == nil
+}
+
+// recordsHookEvent reports whether an accepted event is one that is stored.
+func recordsHookEvent(home string, client usagehook.Client, event usagehook.Event) bool {
+	switch event.Name {
+	case "ConfigChange":
+		return managedClaudeConfigChange(home, event)
+	case "SessionStart":
+		return validHookTranscript(home, client, event)
+	}
+	return true
+}
+
 func runUsageHookEvent(ctx context.Context, opts *commandOptions, client usagehook.Client) error {
+	started := time.Now()
 	contents, err := io.ReadAll(io.LimitReader(opts.stdin, usagehook.MaxEventBytes+1))
 	if err != nil || len(contents) > usagehook.MaxEventBytes {
 		// Hook delivery is fail-open: malformed or oversized client input must
@@ -4176,7 +4710,21 @@ func runUsageHookEvent(ctx context.Context, opts *commandOptions, client usageho
 	if parseErr != nil {
 		return nil
 	}
-	database, stateRoot, openErr := opts.openStore(ctx)
+	home, homeErr := userHomeDir()
+	if homeErr != nil || !recordsHookEvent(home, client, event) {
+		return nil
+	}
+	wait := hookUpgradeWait
+	if event.Name == "SessionEnd" {
+		wait = hookSessionEndWait
+	}
+	deadline := started.Add(wait)
+	defer platform.LimitOwnershipWait(deadline)()
+	stateRoot, ok := opts.upgradeForHook(ctx, deadline)
+	if !ok {
+		return nil
+	}
+	database, openErr := store.OpenBefore(ctx, stateRoot, deadline)
 	if openErr != nil {
 		var ahead *store.SchemaAhead
 		if errors.As(openErr, &ahead) {
@@ -4185,22 +4733,12 @@ func runUsageHookEvent(ctx context.Context, opts *commandOptions, client usageho
 		return nil
 	}
 	defer database.Close()
-	home, homeErr := userHomeDir()
-	if homeErr != nil {
-		return nil
-	}
-	if client == usagehook.ClientClaude && event.Name == "ConfigChange" {
-		if !managedClaudeConfigChange(home, event) {
-			return nil
-		}
+	if event.Name == "ConfigChange" {
 		deliveryID, idErr := newHookDeliveryID()
 		if idErr != nil {
 			return nil
 		}
 		_ = reconcileClaudeConfigChange(ctx, database, home, event.SessionID, deliveryID)
-		return nil
-	}
-	if event.Name == "SessionStart" && !validHookTranscript(home, client, event) {
 		return nil
 	}
 	deliveryID, idErr := newHookDeliveryID()
@@ -4407,24 +4945,23 @@ func openUsageReportStore(ctx context.Context, opts *commandOptions, storedOnly 
 	}
 	if err == nil {
 		version, versionErr := database.SchemaVersion(ctx)
-		if versionErr == nil && version == store.CurrentSchemaVersion {
-			return database, nil
-		}
-		_ = database.Close()
 		if versionErr != nil {
-			return nil, versionErr
+			return nil, errors.Join(versionErr, database.Close())
 		}
+		opts.readsOlderState = version < store.CurrentSchemaVersion
+		return database, nil
 	}
-	// An ordinary report still initializes a fresh root and migrates older
-	// supported schemas. Current databases only need the read connection.
-	database, _, err = opts.openStore(ctx)
+	// An ordinary report still initializes a fresh root.
+	database, _, err = opts.openQueryStore(ctx)
 	return database, err
 }
 
 func newUsageCommand(opts *commandOptions) *cobra.Command {
 	cmd := &cobra.Command{Use: "usage", Short: "Inspect usage and pricing"}
 	var statsInteractive bool
-	withUsage := func(run func(context.Context, *usage.Service, *store.Store, []string) (any, bool, []string, error)) func(*cobra.Command, []string) error {
+	// A report that scans first upgrades older state, once check has accepted
+	// its input. One without a check only reads what is stored.
+	withUsage := func(check func([]string) error, run func(context.Context, *usage.Service, *store.Store, []string) (any, bool, []string, error)) func(*cobra.Command, []string) error {
 		return func(command *cobra.Command, args []string) error {
 			if command.Name() == "stats" && statsInteractive && opts.format != "text" {
 				return &inputError{err: errors.New("usage stats --interactive requires text output")}
@@ -4435,6 +4972,16 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 				}
 			}
 			storedOnly, _ := command.Flags().GetBool("no-scan")
+			if check != nil {
+				if err := check(args); err != nil {
+					return err
+				}
+				if !storedOnly {
+					if _, err := opts.upgradedStateRoot(command.Context()); err != nil {
+						return err
+					}
+				}
+			}
 			database, err := openUsageReportStore(command.Context(), opts, storedOnly)
 			if err != nil {
 				return err
@@ -4448,7 +4995,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 			service.Progress = newUsageProgress(opts.stderr, opts.quiet)
 			data, partial, warnings, err := run(command.Context(), service, database, args)
 			if err != nil {
-				return err
+				return opts.olderStateError(err)
 			}
 			if opts.format == "text" && !statsInteractive && usageScanIncomplete(commandOutputName(command), partial, warnings) {
 				if _, err = fmt.Fprintln(opts.stderr, "Warning: "+usageWarningScanIncomplete); err != nil {
@@ -4491,19 +5038,21 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		}
 	}
 	var summaryNoScan bool
-	summary := &cobra.Command{Use: "summary [daily|weekly|monthly]", Args: cobra.MaximumNArgs(1), RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, args []string) (any, bool, []string, error) {
+	summaryPeriods := map[string]string{"daily": "today", "weekly": "week", "monthly": "month"}
+	summary := &cobra.Command{Use: "summary [daily|weekly|monthly]", Args: cobra.MaximumNArgs(1), RunE: withUsage(func(args []string) error {
+		if len(args) > 0 && summaryPeriods[args[0]] == "" {
+			return &inputError{err: fmt.Errorf("usage summary period must be daily, weekly, or monthly")}
+		}
+		return nil
+	}, func(ctx context.Context, s *usage.Service, _ *store.Store, args []string) (any, bool, []string, error) {
 		var scanErr error
 		if !summaryNoScan {
 			_, scanErr = runUsageScanRound(ctx, opts, s.Progress)
 		}
 		var from, to time.Time
 		if len(args) > 0 {
-			period := map[string]string{"daily": "today", "weekly": "week", "monthly": "month"}[args[0]]
-			if period == "" {
-				return nil, false, nil, &inputError{err: fmt.Errorf("usage summary period must be daily, weekly, or monthly")}
-			}
 			var err error
-			from, to, err = resolveUsageRange(ctx, s, period, "", "", commandNow(), displayLocation())
+			from, to, err = resolveUsageRange(ctx, s, summaryPeriods[args[0]], "", "", commandNow(), displayLocation())
 			if err != nil {
 				return nil, false, nil, err
 			}
@@ -4516,19 +5065,27 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	var statsActivity, statsNoScan bool
 	var statsTop int
 	var statsScope sessionScopeFlag
-	stats := &cobra.Command{Use: "stats", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, database *store.Store, _ []string) (any, bool, []string, error) {
+	stats := &cobra.Command{Use: "stats", Args: cobra.NoArgs, RunE: withUsage(func([]string) error {
 		if statsClient != "" && !sessionorigin.KnownClient(statsClient) {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats client must be codex, claude or antigravity")}
+			return &inputError{err: fmt.Errorf("usage stats client must be codex, claude or antigravity")}
 		}
 		if statsMetric != "tokens" && statsMetric != "cost" && statsMetric != "sessions" {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats metric must be tokens, cost, or sessions")}
+			return &inputError{err: fmt.Errorf("usage stats metric must be tokens, cost, or sessions")}
 		}
 		if statsActivity && statsModel == "" {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats --activity requires --model")}
+			return &inputError{err: fmt.Errorf("usage stats --activity requires --model")}
 		}
 		if statsTop < 0 {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats --top must be zero or positive")}
+			return &inputError{err: fmt.Errorf("usage stats --top must be zero or positive")}
 		}
+		if err := validateUsageRange(statsPeriod, statsFrom, statsTo); err != nil {
+			return err
+		}
+		if !slices.Contains([]string{"auto", "hour", "day", "week", "month"}, statsGroup) {
+			return &inputError{err: fmt.Errorf("usage stats group-by must be auto, hour, day, week, or month")}
+		}
+		return nil
+	}, func(ctx context.Context, s *usage.Service, database *store.Store, _ []string) (any, bool, []string, error) {
 		var scanErr error
 		if !statsNoScan {
 			_, scanErr = runUsageScanRound(ctx, opts, s.Progress)
@@ -4542,9 +5099,6 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		group := statsGroup
 		if group == "auto" {
 			group = automaticUsageGroup(from, to)
-		}
-		if group != "hour" && group != "day" && group != "week" && group != "month" {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage stats group-by must be auto, hour, day, week, or month")}
 		}
 		options := usage.StatsOptions{From: from, To: to, GroupBy: group, Metric: statsMetric, Client: statsClient, Model: statsModel, Provider: statsProvider, Timezone: displayTimezoneName(location, now), Location: location, Activity: statsActivity}
 		warnings := map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil]
@@ -4588,13 +5142,20 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	var signalsKinds []string
 	var signalsSub bool
 	var signalsScope sessionScopeFlag
-	signals := &cobra.Command{Use: "signals", Short: "Show activity, workflow, and tooling signals", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, database *store.Store, _ []string) (any, bool, []string, error) {
+	signals := &cobra.Command{Use: "signals", Short: "Show activity, workflow, and tooling signals", Args: cobra.NoArgs, RunE: withUsage(func([]string) error {
 		if signalsClient != "" && !sessionorigin.KnownClient(signalsClient) {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage signals client must be codex, claude or antigravity")}
+			return &inputError{err: fmt.Errorf("usage signals client must be codex, claude or antigravity")}
 		}
 		if signalsActivity != "" && !usage.ValidActivityFilter(signalsActivity) {
-			return nil, false, nil, &inputError{err: fmt.Errorf("usage signals activity must be a documented category or subcategory")}
+			return &inputError{err: fmt.Errorf("usage signals activity must be a documented category or subcategory")}
 		}
+		for _, kind := range signalsKinds {
+			if kind != "activity" && kind != "workflow" && kind != "tooling" {
+				return errors.New("usage signals kind must be activity, workflow, or tooling")
+			}
+		}
+		return validateUsageRange(signalsPeriod, "", "")
+	}, func(ctx context.Context, s *usage.Service, database *store.Store, _ []string) (any, bool, []string, error) {
 		_, scanErr := runUsageScanRound(ctx, opts, s.Progress)
 		now := time.Now()
 		from, to, err := resolveUsageRange(ctx, s, signalsPeriod, "", "", now, displayLocation())
@@ -4633,7 +5194,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		summary,
 		stats,
 		signals,
-		&cobra.Command{Use: "sessions", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
+		&cobra.Command{Use: "sessions", Args: cobra.NoArgs, RunE: withUsage(nil, func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 			rows, catalog, err := s.ReadSessionRowsWithPriceCatalog(ctx, usage.SessionRowsOptions{})
 			if err != nil {
 				return nil, false, nil, err
@@ -4644,7 +5205,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 			}
 			return usageReportWithPriceCatalog{data: newUsageSessionsReport(rows), catalog: catalog}, rows.Partial, rows.Warnings, nil
 		})},
-		&cobra.Command{Use: "diagnose", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
+		&cobra.Command{Use: "diagnose", Args: cobra.NoArgs, RunE: withUsage(nil, func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 			data, err := s.Diagnose(ctx)
 			if err != nil {
 				return nil, false, nil, err
@@ -4655,7 +5216,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 			return data, false, nil, nil
 		})},
 		&cobra.Command{Use: "rebuild", Args: cobra.NoArgs, RunE: func(command *cobra.Command, _ []string) error {
-			stateRoot, err := opts.stateRoot()
+			stateRoot, err := opts.upgradedStateRoot(command.Context())
 			if err != nil {
 				return err
 			}
@@ -4707,6 +5268,16 @@ func usageSelectionWindow(period, explicitFrom string, from, to time.Time) sessi
 		period = ""
 	}
 	return sessionorigin.Selection{Period: period, From: from, To: to}
+}
+
+// validateUsageRange refuses what resolveUsageRange would refuse. Only the
+// period "all", which is always valid, needs stored data.
+func validateUsageRange(period, fromText, toText string) error {
+	if period == "all" && fromText == "" && toText == "" {
+		return nil
+	}
+	_, _, err := resolveUsageRange(context.Background(), nil, period, fromText, toText, commandNow(), nil)
+	return err
 }
 
 func resolveUsageRange(ctx context.Context, service *usage.Service, period, fromText, toText string, now time.Time, location *time.Location) (time.Time, time.Time, error) {
@@ -4869,9 +5440,9 @@ func timezoneNameFromPath(path string) string {
 }
 
 func newPriceCommand(opts *commandOptions) *cobra.Command {
-	withUsage := func(run func(context.Context, *usage.Service, *store.Store, []string) (any, bool, []string, error)) func(*cobra.Command, []string) error {
+	withUsage := func(open storeOpener, run func(context.Context, *usage.Service, *store.Store, []string) (any, bool, []string, error)) func(*cobra.Command, []string) error {
 		return func(command *cobra.Command, args []string) error {
-			database, _, err := opts.openStore(command.Context())
+			database, _, err := open(command.Context())
 			if err != nil {
 				return err
 			}
@@ -4882,14 +5453,14 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 			}
 			data, partial, warnings, err := run(command.Context(), newUsageService(database, home), database, args)
 			if err != nil {
-				return err
+				return opts.olderStateError(err)
 			}
 			return writePriceEnvelope(opts.stdout, opts.format, commandOutputName(command), data, partial, warnings, opts.quiet, opts.verbose)
 		}
 	}
 	price := &cobra.Command{Use: "price", Short: "Manage price catalogs"}
 	var listProvider, listAt string
-	list := &cobra.Command{Use: "list [model]", Args: cobra.MaximumNArgs(1), RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, args []string) (any, bool, []string, error) {
+	list := &cobra.Command{Use: "list [model]", Args: cobra.MaximumNArgs(1), RunE: withUsage(opts.openQueryStore, func(ctx context.Context, s *usage.Service, _ *store.Store, args []string) (any, bool, []string, error) {
 		if listProvider != "" && !usage.ValidModelProvider(listProvider) {
 			return nil, false, nil, &inputError{err: fmt.Errorf("unknown first-party price provider %q", listProvider)}
 		}
@@ -4915,29 +5486,31 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 	list.Flags().StringVar(&listProvider, "provider", "", "Filter by first-party model provider")
 	list.Flags().StringVar(&listAt, "at", "", "Tariff query date (UTC) or RFC 3339 timestamp")
 	price.AddCommand(
-		&cobra.Command{Use: "history", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
+		&cobra.Command{Use: "history", Args: cobra.NoArgs, RunE: withUsage(opts.openQueryStore, func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 			data, err := s.PriceHistory(ctx)
 			return data, false, nil, err
 		})},
-		&cobra.Command{Use: "status", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
+		&cobra.Command{Use: "status", Args: cobra.NoArgs, RunE: withUsage(opts.openQueryStore, func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 			data, err := s.PriceStatus(ctx)
 			return data, false, nil, err
 		})},
 		list,
 	)
 	var snapshotPath string
-	update := &cobra.Command{Use: "update", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
+	update := &cobra.Command{Use: "update", Args: cobra.NoArgs, RunE: withUsage(opts.openStore, func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 		data, err := s.UpdateModelsDev(ctx, snapshotPath, usage.PriceHTTPClient())
 		return data, false, nil, err
 	})}
 	update.Flags().StringVar(&snapshotPath, "file", "", "Import a local models.dev JSON or gzip snapshot")
 	price.AddCommand(update)
 	var override *cobra.Command
-	override = &cobra.Command{Use: "override", Args: cobra.NoArgs, RunE: withUsage(func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
+	// Everything the import refuses, it refuses before its first statement. Run
+	// on an older core that is open for reading, it is therefore the check.
+	importOverride := func(ctx context.Context, s *usage.Service) (any, error) {
 		file, _ := override.Flags().GetString("file")
 		contents, err := os.ReadFile(file)
 		if err != nil {
-			return nil, false, nil, err
+			return nil, err
 		}
 		if bytes.HasPrefix(bytes.TrimSpace(contents), []byte("{")) {
 			var catalog struct {
@@ -4948,22 +5521,29 @@ func newPriceCommand(opts *commandOptions) *cobra.Command {
 				} `json:"sources"`
 			}
 			if err := json.Unmarshal(contents, &catalog); err != nil {
-				return nil, false, nil, err
+				return nil, err
 			}
 			var sourceURL string
 			if len(catalog.Sources) > 0 {
 				sourceURL = strings.TrimSpace(catalog.Sources[0].URL)
 			}
 			err := s.ImportOfficialCatalog(ctx, contents, sourceURL)
-			return map[string]any{"version": catalog.Version, "models": len(catalog.Models)}, false, nil, err
+			return map[string]any{"version": catalog.Version, "models": len(catalog.Models)}, err
 		}
 		var values []usage.OfficialOverride
 		if err = json.Unmarshal(contents, &values); err != nil {
-			return nil, false, nil, err
+			return nil, err
 		}
 		err = s.ImportOfficialOverrides(ctx, values)
-		return map[string]any{"overrides": len(values)}, false, nil, err
-	})}
+		return map[string]any{"overrides": len(values)}, err
+	}
+	override = &cobra.Command{Use: "override", Args: cobra.NoArgs, RunE: checked(opts, func(ctx context.Context, core *store.Store, _ []string) error {
+		_, err := importOverride(ctx, newUsageService(core, ""))
+		return err
+	}, withUsage(opts.openStore, func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
+		data, err := importOverride(ctx, s)
+		return data, false, nil, err
+	}))}
 	override.Flags().String("file", "", "Official component override array or price catalog JSON")
 	_ = override.MarkFlagRequired("file")
 	price.AddCommand(override)
@@ -4997,6 +5577,14 @@ func newRunCommand(opts *commandOptions) *cobra.Command {
 	}, RunE: func(cmd *cobra.Command, args []string) error {
 		if args[0] != "codex" && args[0] != "claude" {
 			return &inputError{err: fmt.Errorf("usage: agentdeck run <codex|claude> -- <client arguments>")}
+		}
+		if err := opts.checkStored(cmd.Context(), func(core *store.Store) error {
+			if _, err := core.CurrentProviderSnapshot(cmd.Context(), args[0]); errors.Is(err, sql.ErrNoRows) {
+				return errors.New("no provider selection for client")
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		database, stateRoot, err := opts.openStore(cmd.Context())
 		if err != nil {

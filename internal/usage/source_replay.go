@@ -18,8 +18,9 @@ import (
 )
 
 // Detaching changes only the source locator. Request facts and run bindings
-// remain attached to the already counted event key.
-func detachUsageFact(ctx context.Context, tx *sql.Tx, client sourceid.Client, key, path, thread, family string, offset int64) error {
+// remain attached to the already counted event key. proof is the revision that
+// had read the source from its start, or 0 when that is not proven.
+func detachUsageFact(ctx context.Context, tx *sql.Tx, client sourceid.Client, key, path, thread, family string, offset int64, proof int) error {
 	history := sourceid.Detached(sourceid.Key{Client: client, Stored: path}).Stored
 	if history == "" || offset < 0 || offset == math.MaxInt64 {
 		return errors.New("invalid historical usage source or range")
@@ -35,13 +36,14 @@ func detachUsageFact(ctx context.Context, tx *sql.Tx, client sourceid.Client, ke
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO usage_correction_evidence(
-		client,kind,evidence_key,thread_id,range_start,range_end,source_path,record_family,source_evidence)
-		VALUES(?,'detached',?,?,?,?,?,?,?) ON CONFLICT(client,kind,evidence_key) DO UPDATE SET
+		client,kind,evidence_key,thread_id,range_start,range_end,source_path,record_family,source_evidence,proof_revision)
+		VALUES(?,'detached',?,?,?,?,?,?,?,?) ON CONFLICT(client,kind,evidence_key) DO UPDATE SET
 		thread_id=excluded.thread_id,range_start=excluded.range_start,range_end=excluded.range_end,
-		source_path=excluded.source_path,record_family=excluded.record_family,source_evidence=excluded.source_evidence
-		WHERE (thread_id,range_start,range_end,source_path,record_family,source_evidence) IS NOT
-			(excluded.thread_id,excluded.range_start,excluded.range_end,excluded.source_path,excluded.record_family,excluded.source_evidence)`,
-		client, key, thread, offset, offset+1, path, family, history)
+		source_path=excluded.source_path,record_family=excluded.record_family,source_evidence=excluded.source_evidence,
+		proof_revision=excluded.proof_revision
+		WHERE (thread_id,range_start,range_end,source_path,record_family,source_evidence,proof_revision) IS NOT
+			(excluded.thread_id,excluded.range_start,excluded.range_end,excluded.source_path,excluded.record_family,excluded.source_evidence,excluded.proof_revision)`,
+		client, key, thread, offset, offset+1, path, family, history, proof)
 	return err
 }
 
@@ -51,11 +53,17 @@ type replayUsageFact struct {
 	vector                     store.UsageEvidenceVector
 }
 
-func replayFactsForSource(ctx context.Context, tx *sql.Tx, entry InventoryEntry) ([]replayUsageFact, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT event_key,session_id,event_id,source_offset,source_path,event_at,model,
+// The unary plus keeps the client out of index selection. Without it SQLite
+// prefers the (client, session_id) index and reads every event of the client
+// for each source. Rows come in no particular order: callers look them up by
+// key, and the old keys of pending evidence are sorted when stored.
+const replayFactsForSourceSQL = `SELECT event_key,session_id,event_id,source_offset,source_path,event_at,model,
 		input_tokens,cached_input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,cache_write_5m_tokens,cache_write_1h_tokens,cache_write_tokens
 		FROM usage_events
-		WHERE client=? AND source_path IN (?,?)`, entry.Client, entry.Path, sourceid.Detached(entry.sourceKey()).Stored)
+		WHERE +client=? AND source_path IN (?,?)`
+
+func replayFactsForSource(ctx context.Context, tx *sql.Tx, entry InventoryEntry) ([]replayUsageFact, error) {
+	rows, err := tx.QueryContext(ctx, replayFactsForSourceSQL, entry.Client, entry.Path, sourceid.Detached(entry.sourceKey()).Stored)
 	if err != nil {
 		return nil, err
 	}
@@ -82,11 +90,24 @@ func (p *preparedSource) replayComplete() bool {
 }
 
 func (p *preparedSource) detachMissingReplayFacts(ctx context.Context, tx *sql.Tx, previous []replayUsageFact) error {
-	seen := make(map[string]bool, len(p.events))
-	for _, event := range p.events {
+	events := p.events
+	if whole, ok := p.claudeWholeSource(); ok {
+		events = whole
+	}
+	seen := make(map[string]bool, len(events))
+	for _, event := range events {
 		seen[event.Key] = true
 	}
-	client := sourceid.Client(p.entry.Client)
+	client, proof := sourceid.Client(p.entry.Client), 0
+	if client == sourceid.Claude {
+		proven, err := claudeSourceProven(ctx, tx, p.entry.Path)
+		if err != nil {
+			return err
+		}
+		if proven {
+			proof = currentUsageRevision(p.entry.Client)
+		}
+	}
 	for _, fact := range previous {
 		if seen[fact.key] || fact.source != p.entry.Path || client == sourceid.Codex && codexResponseDigest(fact.key) != "" {
 			continue
@@ -96,7 +117,7 @@ func (p *preparedSource) detachMissingReplayFacts(ctx context.Context, tx *sql.T
 			thread = p.checkpoint.thread.String
 		}
 		family := ingest.DefaultRegistry().UsageFamily(ingest.FactIdentity{Client: client, EventKey: fact.key}).Name
-		if err := detachUsageFact(ctx, tx, client, fact.key, p.entry.Path, thread, family, fact.offset); err != nil {
+		if err := detachUsageFact(ctx, tx, client, fact.key, p.entry.Path, thread, family, fact.offset, proof); err != nil {
 			return err
 		}
 	}
@@ -514,6 +535,47 @@ func (p *preparedSource) unpairedLegacyReplayKeys(prior []replayUsageFact) map[[
 	return missing
 }
 
+// heldLegacyReplay keeps the decision of an earlier rewrite when the same
+// source is read in full again. Its bytes prove nothing new, so a record that
+// waits for a counted one missing from the source keeps waiting. Waits for
+// telemetry name no record of this source and are decided on their own.
+func (p *preparedSource) heldLegacyReplay(ctx context.Context, tx *sql.Tx, prior []replayUsageFact) (map[pendingReplayPosition][]string, error) {
+	missing := make(map[string]bool)
+	for _, fact := range prior {
+		if fact.source != p.entry.Path {
+			missing[fact.key] = true
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	for _, event := range p.events {
+		delete(missing, event.Key)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT candidate_key,range_start,old_keys FROM usage_correction_evidence
+	  WHERE client='codex' AND kind='pending' AND record_family='codex_legacy' AND source_path=?`, p.entry.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	held := make(map[pendingReplayPosition][]string)
+	for rows.Next() {
+		position := pendingReplayPosition{path: p.entry.Path, family: "codex_legacy"}
+		var raw string
+		var old []string
+		if err := rows.Scan(&position.candidate, &position.offset, &raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(raw), &old); err != nil {
+			return nil, err
+		}
+		if old = slices.DeleteFunc(old, func(key string) bool { return !missing[key] }); len(old) > 0 {
+			held[position] = old
+		}
+	}
+	return held, rows.Err()
+}
+
 // Pin possible replacements to their own turn and, when available, the
 // interval between two ordered unchanged records of the same source.
 func replayOverlapByTurn(prior []replayUsageFact, events []Event, path string) map[pendingReplayPosition][]string {
@@ -845,6 +907,10 @@ func finalClaudeReplayEvents(events []Event) ([]Event, map[string][]Event) {
 	snapshots := make(map[string][]Event)
 	for i, event := range events {
 		if last[event.Key] == i {
+			// Every line of a message belongs to its request.
+			for earlier := snapshots[event.Key]; event.RequestID == "" && len(earlier) > 0; earlier = earlier[:len(earlier)-1] {
+				event.RequestID = earlier[len(earlier)-1].RequestID
+			}
 			final = append(final, event)
 		} else {
 			snapshots[event.Key] = append(snapshots[event.Key], event)

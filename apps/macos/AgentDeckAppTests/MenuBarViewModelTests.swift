@@ -122,7 +122,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			"data_observed_through": "2026-08-13T10:00:00Z", "freshness": "current",
 			"usage_coverage": coverage, "session_coverage": coverage,
 			"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-				"core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+				"core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4],
 		]]
 		let publication = try decodeDesktopServingSnapshotV2(JSONSerialization.data(withJSONObject: body))
 		let host = DateWindowServingHost(publication)
@@ -222,7 +222,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			"data_observed_through": "2026-08-13T10:00:00Z", "freshness": "current",
 			"usage_coverage": coverage, "session_coverage": coverage,
 			"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-				"core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+				"core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4],
 		]]
 		let publication = try decodeDesktopServingSnapshotV2(JSONSerialization.data(withJSONObject: body))
 		let host = DateWindowServingHost(publication)
@@ -556,7 +556,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			"data_observed_through": envelope.generatedAt, "freshness": "current",
 			"usage_coverage": usageCoverage, "session_coverage": coverage,
 			"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-				"core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+				"core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4],
 		]
 		return try decodeDesktopServingSnapshotV2(JSONSerialization.data(withJSONObject: ["header": header, "payload": payload]))
 	}
@@ -1116,6 +1116,27 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertTrue(model.scanProgressCounts?.contains { $0.value == t(DesktopCopy.failing) } == true)
 	}
 
+	// Only a state another program holds is described as in use.
+	func testBusyStateNamesItsCauseAndOtherFailuresDoNot() async {
+		for (error, busy) in [(HelperExecutionError.stateBusy, true), (.timedOut, false), (.nonZeroExit(1), false)] {
+			let first = await makeModel(host: StubDesktopHost(behavior: .failure(error)))
+			await first.coordinator.refresh()
+			XCTAssertEqual(first.surface, .errorSurface)
+			XCTAssertEqual(first.notices.map(\.text), [t(busy ? DesktopCopy.stateBusyNoData : DesktopCopy.firstRefreshFailed)], "\(error)")
+			XCTAssertEqual(first.errorBodyCopy, t(busy ? DesktopCopy.stateBusyDetail : DesktopCopy.firstRefreshEmpty), "\(error)")
+
+			let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+			let retained = await makeModel(host: host)
+			await retained.coordinator.refresh()
+			host.behavior = .failure(error)
+			await retained.coordinator.refresh()
+			XCTAssertEqual(retained.surface, .dataSurface)
+			XCTAssertEqual(retained.refreshActionText, t(DesktopCopy.retry))
+			XCTAssertEqual(retained.notices.first?.text, t(busy ? DesktopCopy.stateBusyShowingPrevious : DesktopCopy.refreshFailedShowingPrevious), "\(error)")
+			XCTAssertNil(retained.errorBodyCopy)
+		}
+	}
+
 	func testDegradedDataSurfaceShowsRetainedTerminalDomainOutcome() async {
 		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
 		let model = await makeModel(host: host)
@@ -1169,7 +1190,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(firstFailure.errorBodyCopy, t(DesktopCopy.firstRefreshEmpty))
 	}
 
-	private func roundModel() throws -> (MenuBarViewModel, AsyncStream<HelperProcessLinesOutput>.Continuation) {
+	private func roundModel(snapshotStore: AppGroupSnapshotStore? = nil) throws -> (MenuBarViewModel, AsyncStream<HelperProcessLinesOutput>.Continuation) {
 		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 		try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
 		addTeardownBlock { try? FileManager.default.removeItem(at: home) }
@@ -1178,7 +1199,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			environment: ["HOME": home.path], ownershipSession: NativeOwnershipSession(accountHome: { home }),
 			pairedUsageHelper: true)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:05:00Z"))
-		let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: nil, wallNow: { now })
+		let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: snapshotStore, wallNow: { now })
 		let model = MenuBarViewModel(coordinator: coordinator,
 			switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
 			preferences: DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()), now: { now })
@@ -1186,7 +1207,7 @@ final class MenuBarViewModelTests: XCTestCase {
 	}
 
 	private func roundReply(_ id: String, count: Int64 = 3, partial: Bool = false, sessionFailed: Bool = false,
-		generatedAt: String? = nil, envelope: DesktopWireEnvelopeV1? = nil) throws -> HelperProcessLinesOutput {
+		generatedAt: String? = nil, envelope: DesktopWireEnvelopeV1? = nil, sessionSchema: Int = 2) throws -> HelperProcessLinesOutput {
 		func event(_ type: String, _ data: [String: Any]) throws -> Data {
 			try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": "desktop.bootstrap",
 				"type": type, "data": data])
@@ -1205,7 +1226,7 @@ final class MenuBarViewModelTests: XCTestCase {
 				"data_observed_through": generatedAt, "freshness": "current",
 				"usage_coverage": coverage, "session_coverage": coverage,
 				"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-					"core_schema": 42, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+					"core_schema": 43, "session_schema": sessionSchema, "usage_revision": 3, "session_revision": 4],
 			]
 			lines.append(try event("publication", ["payload": payload, "header": header]))
 		}
@@ -1218,6 +1239,40 @@ final class MenuBarViewModelTests: XCTestCase {
 		let error = Data(#"{"schema_version":1,"command":"desktop.bootstrap","error":{"code":"runtime_error"}}"#.utf8)
 		return HelperProcessLinesOutput(exitStatus: sessionFailed ? 1 : 0, stdoutLines: lines,
 			stdoutBytes: lines.reduce(0) { $0 + $1.count + 1 }, stderr: sessionFailed ? error : Data())
+	}
+
+	// While only one state database is upgraded, no answer of the helper may
+	// replace the public batch that the Widget reads.
+	func testMixedServingStorageKeepsLastValidWidgetBatch() async throws {
+		let store = healthySnapshotStore()
+		let (model, sender) = try roundModel(snapshotStore: store)
+		defer { sender.finish() }
+		sender.yield(try roundReply("valid", generatedAt: "2026-08-13T10:00:00Z"))
+		await model.coordinator.requestExplicitManualRefresh()
+		let batch = try store.read()
+		let shown = model.coordinator.latestSnapshot
+		XCTAssertEqual(batch.generatedAt, "2026-08-13T10:00:00Z")
+		XCTAssertEqual(model.coordinator.servingHeader?.publicationID, "valid")
+
+		for (id, reply) in [
+			("sessions-behind", try roundReply("sessions-behind", generatedAt: "2026-08-13T10:01:00Z", sessionSchema: 1)),
+			("sessions-ahead", try roundReply("sessions-ahead", generatedAt: "2026-08-13T10:02:00Z", sessionSchema: 3)),
+			// The helper itself refuses a half upgraded pair.
+			("half-upgraded", HelperProcessLinesOutput(exitStatus: 1, stdoutLines: [], stdoutBytes: 0,
+				stderr: Data(#"{"schema_version":1,"command":"desktop.bootstrap","error":{"code":"state_busy"}}"#.utf8))),
+		] {
+			sender.yield(reply)
+			await model.coordinator.requestExplicitManualRefresh()
+			XCTAssertEqual(try store.read(), batch, id)
+			XCTAssertEqual(model.coordinator.latestSnapshot, shown, id)
+			XCTAssertEqual(model.coordinator.servingHeader?.publicationID, "valid", id)
+			if case .degraded = model.coordinator.state {} else { XCTFail("\(id) counted as a successful refresh") }
+		}
+
+		sender.yield(try roundReply("upgraded", generatedAt: "2026-08-13T10:03:00Z"))
+		await model.coordinator.requestExplicitManualRefresh()
+		XCTAssertEqual(try store.read().generatedAt, "2026-08-13T10:03:00Z")
+		XCTAssertEqual(model.coordinator.servingHeader?.publicationID, "upgraded")
 	}
 
 	func testUsageRoundSurvivesFiltersAndReopenAndAnnouncesOncePerCompletion() async throws {
