@@ -279,7 +279,7 @@ func TestCodexSessionTreeLegacyCopyAlreadyReadOrGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "old.jsonl")
-	if err := os.WriteFile(path, []byte("{}\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"type":"event_msg","payload":{"type":"task_started"}}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)

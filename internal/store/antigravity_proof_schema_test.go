@@ -15,8 +15,8 @@ func TestAntigravityProofSchemaFresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer core.Close()
-	if version, err := core.SchemaVersion(ctx); err != nil || version != 41 {
-		t.Errorf("fresh core schema = %d, want 41: %v", version, err)
+	if version, err := core.SchemaVersion(ctx); err != nil || version != CurrentSchemaVersion {
+		t.Errorf("fresh core schema = %d, want %d: %v", version, CurrentSchemaVersion, err)
 	}
 	sessions, err := OpenSessions(ctx, root)
 	if err != nil {
@@ -144,8 +144,8 @@ func TestAntigravityProofSchemaSessionUpgrade(t *testing.T) {
 		}
 		if ownershipCount(t, index.DB, `SELECT count(*) FROM session_sources JOIN session_metadata USING(source_path)
 			WHERE source_path='/p' AND identity='i' AND cursor=0 AND session_id='s'`) != 1 ||
-			ownershipCount(t, index.DB, "SELECT count(*) FROM serving_generation WHERE schema_version=1") != 1 {
-			t.Fatal("session checkpoint, metadata or serving schema changed")
+			ownershipCount(t, index.DB, "SELECT schema_version FROM serving_generation") != ServingStorageVersion {
+			t.Fatal("session checkpoint, metadata or serving schema is not the expected one")
 		}
 		if err := index.Close(); err != nil {
 			t.Fatal(err)
@@ -192,24 +192,25 @@ func TestAntigravityProofSchemaUpgradeRollsBackAndRetries(t *testing.T) {
 		t.Fatal("partial migration persisted")
 	}
 	ownershipExec(t, raw, "DROP TRIGGER interrupt_upgrade")
-	for _, open := range []func(context.Context, string) (*Store, error){Open, OpenReadOnly} {
-		core, err := open(ctx, root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkProofProjection(t, core, "usage_source_files", false)
-		if version, err := core.SchemaVersion(ctx); err != nil || version != 41 {
-			t.Fatalf("upgraded schema=%d: %v", version, err)
-		}
-		if got, err := core.DerivedSnapshotGeneration(ctx); err != nil || got != want {
-			t.Fatalf("core generation=%+v, want %+v: %v", got, want, err)
-		}
-		if ownershipCount(t, core.DB, `SELECT count(*) FROM usage_source_files JOIN usage_events ON source_path=path
-			WHERE path='p' AND cursor=17 AND prefix_hash='hash' AND turn_id='turn' AND event_key='k' AND input_tokens=37`) != 1 {
-			t.Fatal("usage checkpoint or event changed")
-		}
-		if err := core.Close(); err != nil {
-			t.Fatal(err)
-		}
+	if err := migrate(ctx, raw, migrations[:AntigravityProofSchemaVersion]); err != nil {
+		t.Fatal(err)
+	}
+	core, err := OpenReadOnly(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkProofProjection(t, core, "usage_source_files", false)
+	if version, err := core.SchemaVersion(ctx); err != nil || version != 41 {
+		t.Fatalf("upgraded schema=%d: %v", version, err)
+	}
+	if got, err := core.DerivedSnapshotGeneration(ctx); err != nil || got != want {
+		t.Fatalf("core generation=%+v, want %+v: %v", got, want, err)
+	}
+	if ownershipCount(t, core.DB, `SELECT count(*) FROM usage_source_files JOIN usage_events ON source_path=path
+		WHERE path='p' AND cursor=17 AND prefix_hash='hash' AND turn_id='turn' AND event_key='k' AND input_tokens=37`) != 1 {
+		t.Fatal("usage checkpoint or event changed")
+	}
+	if err := core.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

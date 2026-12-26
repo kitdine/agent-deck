@@ -3,9 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 	"strings"
 	"time"
 )
@@ -39,10 +40,21 @@ func PreserveSourceCoverage(ctx context.Context, tx *sql.Tx) (func() error, erro
 	}, nil
 }
 
+// InventorySource is one accepted source. A file is bound by End. A logical
+// member of a database container is bound by Token instead, names its
+// container, and uses the container's lineage as its identity.
 type InventorySource struct {
 	Path     string
 	Identity string
 	End      int64
+
+	Token     string
+	Client    sourceid.Client
+	Container string
+}
+
+func (s InventorySource) logical() bool {
+	return s.Token != "" || s.Client != "" || s.Container != ""
 }
 
 type SourceCoverage struct {
@@ -64,6 +76,13 @@ const inventoryInsertBatch = 128 // 512 parameters, below SQLite's legacy 999 li
 // them, and rows a crash leaves behind stay unreachable like every superseded
 // inventory.
 func (s *Store) AcceptInventory(ctx context.Context, id string, epoch int64, sources []InventorySource, capturedAt time.Time) error {
+	return s.AcceptInventoryWithContainers(ctx, id, epoch, sources, nil, capturedAt)
+}
+
+// AcceptInventoryWithContainers also freezes the database containers this
+// domain enumerated completely. Every logical source belongs to one of them,
+// and a container without members still has to be completed.
+func (s *Store) AcceptInventoryWithContainers(ctx context.Context, id string, epoch int64, sources []InventorySource, containers []InventoryContainer, capturedAt time.Time) error {
 	if s.readOnly || id == "" || epoch <= 0 {
 		return errors.New("invalid inventory acceptance")
 	}
@@ -72,7 +91,10 @@ func (s *Store) AcceptInventory(ctx context.Context, id string, epoch int64, sou
 			return errors.New("invalid inventory source")
 		}
 	}
-	if err := s.stageInventory(ctx, id, epoch, sources, capturedAt); err != nil {
+	if err := validateLogicalInventory(s.coverageDomain(), sources, containers); err != nil {
+		return err
+	}
+	if err := s.stageInventory(ctx, id, epoch, sources, capturedAt, containers...); err != nil {
 		return errors.Join(err, s.discardInventory(ctx, id))
 	}
 	if err := s.switchCoverageHead(ctx, id); err != nil {
@@ -81,12 +103,34 @@ func (s *Store) AcceptInventory(ctx context.Context, id string, epoch int64, sou
 	return nil
 }
 
-func (s *Store) stageInventory(ctx context.Context, id string, epoch int64, sources []InventorySource, capturedAt time.Time) error {
+func (s *Store) stageInventory(ctx context.Context, id string, epoch int64, sources []InventorySource, capturedAt time.Time, containers ...InventoryContainer) error {
 	insertSQL := func(rows int) string {
 		return `INSERT INTO source_domain_checkpoints(inventory_id,source_path,identity,captured_end) VALUES ` + strings.Repeat("(?,?,?,?),", rows-1) + "(?,?,?,?)"
 	}
-	if _, err := s.DB.ExecContext(ctx, `INSERT INTO inventory_runs(inventory_id,epoch,captured_at,source_count,state) VALUES (?,?,?,?,'pending')`, id, epoch, capturedAt.UTC().Format(time.RFC3339Nano), len(sources)); err != nil {
+	const insertLogical = `INSERT INTO source_domain_checkpoints(inventory_id,source_path,identity,captured_end,committed_end,bound_kind,captured_token,container_client,container_slot)
+		SELECT ?1,json_extract(value,'$[0]'),json_extract(value,'$[1]'),NULL,NULL,'logical',json_extract(value,'$[2]'),json_extract(value,'$[3]'),json_extract(value,'$[4]') FROM json_each(?2)`
+	var logical [][5]string
+	if len(containers) > 0 {
+		files := make([]InventorySource, 0, len(sources))
+		for _, source := range sources {
+			if source.logical() {
+				logical = append(logical, [5]string{source.Path, source.Identity, source.Token, string(source.Client), source.Container})
+			} else {
+				files = append(files, source)
+			}
+		}
+		sources = files
+	}
+	if _, err := s.DB.ExecContext(ctx, `INSERT INTO inventory_runs(inventory_id,epoch,captured_at,source_count,state) VALUES (?,?,?,?,'pending')`, id, epoch, capturedAt.UTC().Format(time.RFC3339Nano), len(sources)+len(logical)); err != nil {
 		return err
+	}
+	for _, item := range containers {
+		capture, manifest := item.Capture, item.Manifest
+		if _, err := s.DB.ExecContext(ctx, `INSERT INTO inventory_containers(inventory_id,client,container_slot,format_id,format_revision,registration_version,lineage_state,lineage,generation,projection_digest,member_count,members_digest)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, id, capture.Client, capture.ContainerKey, capture.FormatID, capture.FormatRevision, int64(capture.RegistrationVersion),
+			lineageStateName(capture.State), capture.Lineage, capture.Generation, capture.ProjectionDigest, manifest.MemberCount, manifest.MembersDigest); err != nil {
+			return err
+		}
 	}
 	args := make([]any, 0, inventoryInsertBatch*4)
 	for start := 0; start < len(sources); start += inventoryInsertBatch {
@@ -96,6 +140,15 @@ func (s *Store) stageInventory(ctx context.Context, id string, epoch int64, sour
 			args = append(args, id, source.Path, source.Identity, source.End)
 		}
 		if _, err := s.DB.ExecContext(ctx, insertSQL(end-start), args...); err != nil {
+			return err
+		}
+	}
+	for start := 0; start < len(logical); start += inventoryInsertBatch {
+		batch, err := json.Marshal(logical[start:min(start+inventoryInsertBatch, len(logical))])
+		if err != nil {
+			return err
+		}
+		if _, err := s.DB.ExecContext(ctx, insertLogical, id, string(batch)); err != nil {
 			return err
 		}
 	}
@@ -191,6 +244,9 @@ func (s *Store) discardInventory(ctx context.Context, id string) error {
 	if _, err = tx.ExecContext(ctx, `DELETE FROM source_domain_checkpoints WHERE inventory_id=?`, id); err != nil {
 		return err
 	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM inventory_containers WHERE inventory_id=?`, id); err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM inventory_runs WHERE inventory_id=?`, id); err != nil {
 		return err
 	}
@@ -203,6 +259,37 @@ func CommitSourceCoverage(ctx context.Context, tx *sql.Tx, inventoryID, path, id
 	return commitSourceCoverage(inventoryID, path, identity, capturedEnd, committedEnd, func(args ...any) (sql.Result, error) {
 		return tx.ExecContext(ctx, commitSourceCoverageSQL, args...)
 	})
+}
+
+// CommitUsageSourceCoverage records the read watermark even when the source
+// has unresolved accounting evidence. Its inventory can finish partially
+// and telemetry may still settle unrelated executions.
+func CommitUsageSourceCoverage(ctx context.Context, tx *sql.Tx, inventoryID, path, identity, client string, capturedEnd, committedEnd int64) error {
+	return commitSourceCoverage(inventoryID, path, identity, capturedEnd, committedEnd, func(args ...any) (sql.Result, error) {
+		return tx.ExecContext(ctx, `UPDATE source_domain_checkpoints
+SET committed_end=?1,state=CASE
+ WHEN captured_end<>?2 THEN 'pending'
+ WHEN EXISTS(SELECT 1 FROM usage_correction_evidence
+   WHERE client=?7 AND kind='pending' AND source_path=?4) THEN 'failed'
+ ELSE 'complete' END
+WHERE inventory_id=?3 AND source_path=?4 AND identity=?5 AND captured_end=?6`, append(args, client)...)
+	})
+}
+
+// RefreshUsageEvidenceCoverage updates a fully read source when a later
+// source resolves or introduces one of its accounting conflicts in the same
+// inventory. It leaves an unfinished read and every terminal inventory alone.
+func RefreshUsageEvidenceCoverage(ctx context.Context, tx *sql.Tx, inventoryID string, client sourceid.Client, path string) error {
+	if inventoryID == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE source_domain_checkpoints
+	  SET state=CASE WHEN EXISTS (SELECT 1 FROM usage_correction_evidence WHERE client=? AND kind='pending' AND source_path=?)
+	    THEN 'failed' ELSE 'complete' END
+	  WHERE inventory_id=? AND source_path=? AND (committed_end=captured_end OR committed_token=captured_token) AND state IN ('complete','failed')
+	    AND EXISTS (SELECT 1 FROM inventory_runs i WHERE i.inventory_id=? AND i.state='pending')`,
+		client, path, inventoryID, path, inventoryID)
+	return err
 }
 
 const commitSourceCoverageSQL = `UPDATE source_domain_checkpoints SET committed_end=?,state=CASE WHEN captured_end=? THEN 'complete' ELSE 'pending' END WHERE inventory_id=? AND source_path=? AND identity=? AND captured_end=?`
@@ -243,7 +330,7 @@ func commitSourceCoverage(inventoryID, path, identity string, capturedEnd, commi
 		return err
 	}
 	if n != 1 {
-		return errors.New("source coverage does not match accepted inventory")
+		return ErrCoverageConflict
 	}
 	return nil
 }
@@ -269,11 +356,16 @@ func (s *Store) FinishInventory(ctx context.Context, id, state string) error {
 	defer func() { release() }()
 	if state == "complete" {
 		var total, committed, expected int
-		if err = tx.QueryRowContext(ctx, `SELECT i.source_count,count(c.source_path),coalesce(sum(c.state='complete' AND c.committed_end=c.captured_end),0) FROM inventory_runs i LEFT JOIN source_domain_checkpoints c ON c.inventory_id=i.inventory_id WHERE i.inventory_id=? GROUP BY i.inventory_id`, id).Scan(&expected, &total, &committed); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT i.source_count,count(c.source_path),coalesce(sum(c.state='complete' AND (c.committed_end=c.captured_end OR c.committed_token=c.captured_token)),0) FROM inventory_runs i LEFT JOIN source_domain_checkpoints c ON c.inventory_id=i.inventory_id WHERE i.inventory_id=? GROUP BY i.inventory_id`, id).Scan(&expected, &total, &committed); err != nil {
 			return err
 		}
 		if expected != total || total != committed {
 			return ErrCoverageIncomplete
+		}
+		// Containers bind their own round and registration; checking them here
+		// also covers a run without any member.
+		if err = s.verifyContainers(ctx, tx, id, nil); err != nil {
+			return err
 		}
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE inventory_runs SET state=? WHERE inventory_id=? AND state='pending'`, state, id)
@@ -313,6 +405,11 @@ func (s *Store) reclaimSupersededInventories(ctx context.Context) error {
 			tx.Rollback()
 			return err
 		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM inventory_containers WHERE inventory_id IN (SELECT inventory_id FROM inventory_runs WHERE `+obsolete+`)
+			AND NOT EXISTS(SELECT 1 FROM source_domain_checkpoints c WHERE c.inventory_id=inventory_containers.inventory_id)`); err != nil {
+			tx.Rollback()
+			return err
+		}
 		runs, err := tx.ExecContext(ctx, `DELETE FROM inventory_runs WHERE inventory_id IN (SELECT inventory_id FROM inventory_runs WHERE `+obsolete+` AND NOT EXISTS(SELECT 1 FROM source_domain_checkpoints c WHERE c.inventory_id=inventory_runs.inventory_id) LIMIT ?)`, inventoryInsertBatch)
 		if err != nil {
 			tx.Rollback()
@@ -332,32 +429,60 @@ func (s *Store) reclaimSupersededInventories(ctx context.Context) error {
 // ReadSourceCoverage is stored-only. Legacy absence is unknown; SQL failures
 // are errors, never manufactured complete coverage.
 func (s *Store) ReadSourceCoverage(ctx context.Context) (SourceCoverage, error) {
-	var present int
-	if err := s.DB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name='domain_coverage_heads'`).Scan(&present); err != nil {
+	var present, containers bool
+	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='domain_coverage_heads'),
+	  EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='inventory_containers')`).Scan(&present, &containers); err != nil {
 		return SourceCoverage{}, err
 	}
-	if present == 0 {
+	if !present {
 		return SourceCoverage{State: "unknown"}, nil
+	}
+	// Coverage storage version 1, read without upgrading it, has neither
+	// containers nor tokens.
+	bound, containerCount := `c.committed_end=c.captured_end`, `0`
+	if containers {
+		bound = `(c.committed_end=c.captured_end OR c.committed_token=c.captured_token)`
+		containerCount = `(SELECT count(*) FROM inventory_containers k WHERE k.inventory_id=i.inventory_id)`
 	}
 	var coverage SourceCoverage
 	var runState string
-	epochTable := "derived_snapshot_generation"
-	if filepath.Base(s.path) == "sessions.sqlite3" {
-		epochTable = "session_index_generation"
-	}
-	query := fmt.Sprintf(`SELECT i.inventory_id,i.captured_at,i.source_count,i.state,(SELECT count(*) FROM source_domain_checkpoints c WHERE c.inventory_id=i.inventory_id AND c.state='complete' AND c.committed_end=c.captured_end) FROM domain_coverage_heads h JOIN inventory_runs i ON i.inventory_id=h.inventory_id JOIN %s g ON g.singleton=h.singleton AND g.epoch=i.epoch WHERE h.singleton=1`, epochTable)
-	err := s.DB.QueryRowContext(ctx, query).Scan(&coverage.InventoryID, &coverage.ObservedAt, &coverage.Sources, &runState, &coverage.Committed)
+	var slots int
+	epochTable := s.epochTable()
+	query := fmt.Sprintf(`SELECT i.inventory_id,i.captured_at,i.source_count,i.state,(SELECT count(*) FROM source_domain_checkpoints c WHERE c.inventory_id=i.inventory_id AND c.state='complete' AND %s),%s FROM domain_coverage_heads h JOIN inventory_runs i ON i.inventory_id=h.inventory_id JOIN %s g ON g.singleton=h.singleton AND g.epoch=i.epoch WHERE h.singleton=1`, bound, containerCount, epochTable)
+	err := s.DB.QueryRowContext(ctx, query).Scan(&coverage.InventoryID, &coverage.ObservedAt, &coverage.Sources, &runState, &coverage.Committed, &slots)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SourceCoverage{State: "unknown"}, nil
 	}
 	if err != nil {
 		return SourceCoverage{}, err
 	}
+	if slots > 0 && runState == "complete" {
+		if err := s.verifyCompleteRun(ctx, coverage.InventoryID); errors.Is(err, ErrCoverageIncomplete) {
+			runState = "partial"
+		} else if err != nil {
+			return SourceCoverage{}, err
+		}
+	}
 	coverage.State = "partial"
 	if runState == "complete" && coverage.Committed == coverage.Sources {
 		coverage.State = "complete"
 	} else if runState == "update_pending" || (runState == "pending" && coverage.Committed == 0) {
 		coverage.State = "update_pending"
+	}
+	if coverage.State == "complete" && epochTable == "derived_snapshot_generation" {
+		var present, pending bool
+		if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master
+		  WHERE type='table' AND name='usage_correction_evidence')`).Scan(&present); err != nil {
+			return SourceCoverage{}, err
+		}
+		if present {
+			if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_correction_evidence WHERE kind='pending')`).Scan(&pending); err != nil {
+				return SourceCoverage{}, err
+			}
+			if pending {
+				coverage.State = "partial"
+			}
+		}
 	}
 	return coverage, nil
 }

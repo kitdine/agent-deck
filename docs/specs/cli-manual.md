@@ -75,6 +75,14 @@ credential-owned provider configuration 的正式命令契约。执行状态以
   只有服务于真实状态的安装版 App 持有长期所有权会话；未安装 App 不持有该会话。
   Debug 的 App/Widget 标识、App Group 和偏好域独立。真实双 App 同时运行在本主题中
   获用户明确豁免，已有原生/替身验证不等于该实测已执行。
+- 已安装的程序也可能被拒绝：reason 为 `ownership_busy` 时，表示另一个 AgentDeck
+  程序正在升级或使用数据，与是否已安装无关。稍后重试即可；一直占用时，退出
+  AgentDeck.app，并停止 `agentdeck watch` 或 telemetry 接收端。不需要换程序，也不需要
+  去掉 `--state-dir`。
+- 只有锁被占用才是 `ownership_busy`。`ownership.lock` 因权限等其他原因打不开或锁不上时，
+  reason 为 `ownership_lock_unavailable`：说明锁文件不可用，提示检查当前账户对
+  `~/Library/Application Support/AgentDeck/ownership.lock` 的读写权限后重试；不等待，
+  也不说有其他程序占用。
 
 ### Formula 首次认领与升级
 
@@ -92,7 +100,7 @@ JSON 使用 `command: "install.claim"`，data 为
 后续同 prefix、同 formula 升级时，若旧回执有效、旧 keg 已被清理、当前程序就是新
 opt 目标，首次正常状态访问会在排他锁内自动续登；不需要再次 claim。保留旧 keg、
 切换 stable/RC 或另一 Homebrew prefix 都不自动续登。续登因占用失败时本次访问会
-被拒绝，不会悄悄读空的开发数据；停止旧会话后重试。保留旧 keg 但确实需要迁移时，
+被拒绝（reason 为 `ownership_busy`），不会悄悄读空的开发数据；停止旧会话后重试。保留旧 keg 但确实需要迁移时，
 先停止原拥有者，再对当前 keg 显式 `install claim --takeover`。
 
 ### 源码 CLI 与本地 App 安装
@@ -641,8 +649,9 @@ Antigravity 优先读取主日志。主日志不可用时才以可识别的备�
 `source_proof_unverifiable`，与日志本身不可读的 `source_unreadable` 区分。
 原有结果保留，后续扫描会自动重试这些来源。
 
-只监视用量的 `watch --domains usage` 不会打开或创建会话库及其侧文件，也不会借用
-会话侧证明。
+只监视用量的 `watch --domains usage` 在各轮扫描中不会打开或创建会话库及其侧文件，也不会借用
+会话侧证明。启动时遇到旧版状态会先升级，规则见
+[CLI 设计](cli-design.md#transactions-recovery-and-concurrency)。
 
 `replaced`、`unsupported`、`removed`、`native_conflicts` 四项只出现在 JSON 里，text 输出不显示它们；text 输出只显示表中其余各项。
 
@@ -1892,7 +1901,7 @@ SQLite 正常轮转侧文件与客户端替换外部日志仍受支持。
 | --- | --- | --- | --- | --- |
 | `usage hook setup\|status\|remove` | 安装、检查或移除 Codex/Claude 的 AgentDeck-owned session-route Hook entries；不修改无关 hooks，Codex trust 限制由 status 明示 | `--client codex\|claude\|all` | 可选；默认 `all` | `agentdeck usage hook setup --client codex` |
 | `doctor` | quick read-only diagnostics；检查 key 权限、按 sealed key version 推导的 key ID、算法/版本、nonce 和 secret ownership，不解密。quick 与 full 都会在开启了 Antigravity 额度捕获而其设置里已没有 AgentDeck 登记的状态行命令时，报告 `antigravity_capture_inactive` 与重新开启的命令；某个客户端的额度锁文件被替换或损坏、新读数无法保存时，报告 `quota_delivery_unavailable`，恢复方式是 `agentdeck desktop quota-refresh --manual --format json` | `--full`：额外认证全部 credential ciphertext，并增加 usage、session、extension 和价格深度检查 | 无 | `agentdeck doctor --full` |
-| `state migrate` | 显式将本地 core state 迁移到当前 schema；doctor 永不自动迁移 | 无 | 无 | `agentdeck state migrate` |
+| `state migrate` | 显式将本地核心库与会话库迁移到当前 schema；doctor 永不自动迁移 | 无 | 无 | `agentdeck state migrate` |
 | `watch` | 前台监控 local sources；复用各 domain 已成功 scan 的 checkpoint，不重复 bootstrap 已完成的扫描；text 行首时间使用本机时区并在值后标出，NDJSON 保持 UTC | `--interval <duration>`；`--domains <list>` | 均可选；interval 默认 `1m`，domains 默认 `usage,session,extension` | `agentdeck watch --interval 30s --domains usage --format ndjson` |
 | `run <codex\|claude> [-- <args...>]` | 兼容的低层 launcher；启动客户端并建立 exact/estimated usage attribution，允许无 child args；session resume 以 Hook boundary 为主 | client：位置参数；dash 后参数可为空 | client 必填 | `agentdeck run codex --` |
 | `version` | 输出 release、commit、branch、Go version 和 UTC build time | 无 | 无 | `agentdeck version --format json` |
@@ -1925,7 +1934,7 @@ v0.7.0 的历史支持版本是 35。当时旧 Schema 12 报告 `schema_outdated
 `0`；普通读写命令因 `schema_ahead` 拒绝时退出 `1`。已有元数据损坏处理不改成
 未来版本错误。Text 和 JSON 都不输出原始 SQL、SQLite 查询或驱动错误。
 `state migrate` 的 text 成功信息明确确认完成，JSON 返回 `migrated: true`。
-普通命令首次以可写方式打开旧 core 库时也会自动按顺序迁移；并非只能手动迁移。
+普通命令确定要写入旧版状态时也会自动按顺序迁移；并非只能手动迁移。
 Schema 35 会清空旧会话分类缓存并使相关派生投影失效；下一次正常扫描重新分类前，
 既有会话可能暂时显示 `unknown`。保存的分类偏好和人工覆盖不会被清除。
 已发布 v0.6.5 支持 core schema 30，v0.7.0 支持 35；可重建的 sessions 索引单独按列检查，
@@ -1966,6 +1975,9 @@ Antigravity 不新增独立检查名，doctor 不探测额度也不接管客户�
 state（error / `state_ownership_refused`）两项，成功 envelope 的 partial 为 true，
 warnings 为 `["checks_skipped"]`，仍 exit 0。文本说明
 `the requested state directory was refused; no other diagnostics ran`。
+已安装的程序等不到所有权锁时，doctor 同样只输出这两项，installation 为 ok，
+state 的 reason 为 `ownership_busy`，下一步是等另一个程序结束后重试。锁文件打不开时
+state 的 reason 为 `ownership_lock_unavailable`，下一步是检查锁文件的访问权限。
 隔离根不存在则保留原 state_missing 短路语义；不把未执行检查当作已通过。
 已安装正常访问以及 schema_ahead 的版本对、退出码和只读诊断契约不变。
 
@@ -2013,7 +2025,7 @@ daemon 重启、真实数据库重建或可执行的 OS `recovery_command`。
 - `watch` text 以本地时间和领域语义显示完成/跳过摘要；NDJSON 保持版本化、机器可读事件。各 domain 的 changes 都表示真实 added+updated+removed 逻辑变化，extension 不使用 found 总数。Usage 以逻辑 events/records、session 以当前可见 documents 为单位；删除重复 source 且仍有副本接管时为 0，删除最后来源时为实际消失的逻辑行数，而不是 source path 数。
 - Session 的可见 document 序列按 kind/text 内容做确定性差分，不按数组位置或 source path 识别：开头、中间或末尾插入/删除一条只计一个逻辑变化，单条内容替换计一个 updated，重复文本仍保持确定对齐。
 - `--domains` 允许只监控需要的 domain。`--domains usage` 不得隐式运行 session 或
-  extension scanner，也不得创建或打开 `sessions.sqlite3`。
+  extension scanner，各轮扫描也不得创建或打开 `sessions.sqlite3`。
 - 后续 poll 先比较廉价 inventory，仅把新增、append、mutated、removed paths 交给对应
   scanner；单个 changed path 不能触发全域内容读取。
 - Standalone scan 与 watch 必须共用同一个 inventory、checkpoint 和 incremental scanner
@@ -2049,7 +2061,7 @@ JSON 失败 envelope 的 `error.code` 是机器契约；完整代码表和 exit 
 | `backup inspect <unreadable>` | `backup_unreadable` | 只说明 backup archive 不可读，不回显 path 或 errno |
 | `session show <unknown>` | `session_not_found` | 保留 `no session "<id>" is known`；stale-index 提示也保持原文 |
 | `extension show <missing>` | `extension_not_found` | 保留 `extension_not_found: <id>` |
-| 普通命令被真实状态/客户端配置守卫拒绝 | `state_ownership_refused` | 不含路径；details 仅 resource（state_root 或 client_config）与 reason |
+| 普通命令被真实状态/客户端配置守卫拒绝 | `state_ownership_refused` | 不含路径；details 仅 resource（state_root 或 client_config）与 reason；reason 为 `ownership_busy` 时，message 说明另一个 AgentDeck 程序正在升级或使用数据；为 `ownership_lock_unavailable` 时，message 说明所有权锁文件打不开；其他 reason 说明本程序不是已安装的程序 |
 | `install claim` 被拒绝 | `install_claim_refused` | 不显示其他拥有者路径；details 仅 reason（not_current_formula_keg、owned_by_other、owner_running） |
 
 两个 `backup inspect` 分类都发生在 passphrase 已成功读入、命令开始打开 archive 之后。

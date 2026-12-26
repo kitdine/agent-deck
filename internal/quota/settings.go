@@ -77,6 +77,9 @@ func (s Settings) AlertConfig() AlertConfig {
 	return AlertConfig{Enabled: s.AlertsEnabled, Thresholds: slices.Clone(s.AlertThresholds), ResetNotice: s.ResetNotice}
 }
 
+// probeClients defines both admission and canonical selection order.
+var probeClients = []Client{ClientCodex, ClientClaude, ClientAntigravity}
+
 // Validate rejects states the settings group cannot reach: status-line consent
 // while reading is off (requirements.md clause 14), an interval outside C9's
 // three values, and thresholds outside the offered choices.
@@ -95,7 +98,7 @@ func (s Settings) Validate() error {
 	}
 	seenClients := make(map[Client]bool, len(s.ProbeClients))
 	for _, client := range s.ProbeClients {
-		if client != ClientCodex && client != ClientClaude && client != ClientAntigravity {
+		if !slices.Contains(probeClients, client) {
 			return fmt.Errorf("unsupported quota client %q", client)
 		}
 		if seenClients[client] {
@@ -242,7 +245,7 @@ func ParseProbeClients(value string) ([]Client, error) {
 	seen := map[Client]bool{}
 	for _, part := range strings.Split(value, ",") {
 		client := Client(strings.TrimSpace(part))
-		if client != ClientCodex && client != ClientClaude && client != ClientAntigravity {
+		if !slices.Contains(probeClients, client) {
 			return nil, fmt.Errorf("%q is not a quota client selection (codex, claude, antigravity)", value)
 		}
 		if seen[client] {
@@ -251,7 +254,7 @@ func ParseProbeClients(value string) ([]Client, error) {
 		seen[client] = true
 	}
 	clients := make([]Client, 0, len(seen))
-	for _, client := range []Client{ClientCodex, ClientClaude, ClientAntigravity} {
+	for _, client := range probeClients {
 		if seen[client] {
 			clients = append(clients, client)
 		}

@@ -19,6 +19,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/store/storetest"
 	"github.com/kitdine/agent-deck/internal/usage"
 )
 
@@ -435,6 +436,26 @@ func TestQuotaSessionReportLegacySchemaIsReadOnly(t *testing.T) {
 		t.Run(fmt.Sprint(schema), func(t *testing.T) {
 			f := newQuotaCLIFixture(t, quota.ClientCodex)
 			f.event("legacy", quotaFixtureSession, f.baseline, 0, 1_000_000, f.eligible(), true)
+			f.exec(storetest.CoreSchema42)
+			sessions, err := store.OpenSessions(f.ctx, f.state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			index := storetest.SessionStorage1
+			if schema < 32 {
+				// v0.6.5 has the document and metadata index, without the
+				// newer serving storage or source identity index.
+				index += `
+					DROP TABLE source_domain_checkpoints;
+					DROP TABLE domain_coverage_heads;
+					DROP TABLE inventory_runs;
+					DROP TABLE serving_generation;
+					DROP INDEX session_sources_identity;`
+			}
+			_, err = sessions.DB.ExecContext(f.ctx, index)
+			if err = errors.Join(err, sessions.Close()); err != nil {
+				t.Fatal(err)
+			}
 			f.exec(`DROP TRIGGER quota_samples_on_session_delete; DROP TRIGGER quota_samples_on_provider_selection;
 				DROP TRIGGER quota_samples_on_observed_provider; DROP TABLE quota_session_samples;`)
 			if schema < store.PricingFactsSchemaVersion {
@@ -446,22 +467,6 @@ func TestQuotaSessionReportLegacySchemaIsReadOnly(t *testing.T) {
 				// Schema 32 introduced the projection revision. The legacy
 				// Tokens reader must work without this table.
 				f.exec(`DROP TABLE usage_derived_metadata`)
-				index, err := store.OpenSessions(f.ctx, f.state)
-				if err != nil {
-					t.Fatal(err)
-				}
-				// v0.6.5 has the document and metadata index, without the
-				// newer serving storage or source identity index.
-				_, err = index.DB.ExecContext(f.ctx, `
-					DROP TABLE source_domain_checkpoints;
-					DROP TABLE domain_coverage_heads;
-					DROP TABLE inventory_runs;
-					DROP TABLE serving_generation;
-					DROP INDEX session_sources_identity;`)
-				closeErr := index.Close()
-				if err := errors.Join(err, closeErr); err != nil {
-					t.Fatal(err)
-				}
 			}
 			before := f.readOnlyState()
 			report := f.show().Data

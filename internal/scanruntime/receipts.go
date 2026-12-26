@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -15,14 +16,21 @@ import (
 const (
 	receiptJournalFilename = "scan-receipts.json"
 	receiptJournalVersion  = 1
-	maxReceipts            = 256
-	maxExpiredReceipts     = maxReceipts
-	receiptRetention       = 15 * time.Minute
+	// A journal with a bound receipt carries an obligation that a version 1
+	// reader would drop, so it is written as version 2 while it has one.
+	boundReceiptJournalVersion = 2
+
+	maxReceipts        = 256
+	maxExpiredReceipts = maxReceipts
+	receiptRetention   = 15 * time.Minute
 )
 
 var ErrReceiptJournalFull = errors.New("scan receipt journal is full")
 
-var syncReceiptDirectory = syncDirectory
+var (
+	installReceiptJournal = os.Rename
+	syncReceiptDirectory  = syncDirectory
+)
 
 type installedReceiptError struct{ err error }
 
@@ -58,11 +66,26 @@ type scanReceipt struct {
 	TerminalAt    *time.Time   `json:"terminal_at,omitempty"`
 	Result        *Result      `json:"result,omitempty"`
 	AppOwned      bool         `json:"app_owned,omitempty"`
+	// Sweep is the OpenCode history sweep that an accepted request with a
+	// usage domain waits for: the first one frozen after its acceptance. Empty
+	// means that none was yet. Once set it never changes, and the terminal
+	// state clears it. There is one OpenCode slot per home.
+	Sweep string `json:"opencode_sweep,omitempty"`
+}
+
+// awaitsSweep reports an accepted request whose usage waits for OpenCode when
+// the round's plan has its slot.
+func (r scanReceipt) awaitsSweep() bool {
+	return r.State == receiptAccepted && r.Scope != ScopeSession
 }
 
 type receiptJournal struct {
 	path    string
 	entries map[string]scanReceipt
+	// unconfirmed is set while nothing proves that the installed document
+	// survives a crash: its directory was not synchronized, or another process
+	// installed it.
+	unconfirmed bool
 }
 
 type receiptJournalDocument struct {
@@ -88,6 +111,7 @@ func openReceiptJournal(stateRoot string) (*receiptJournal, error) {
 	if err = os.Chmod(journal.path, platform.FileMode); err != nil {
 		return nil, err
 	}
+	journal.unconfirmed = true
 	contents, err := os.ReadFile(journal.path)
 	if err != nil {
 		return nil, err
@@ -96,7 +120,7 @@ func openReceiptJournal(stateRoot string) (*receiptJournal, error) {
 	if err = json.Unmarshal(contents, &document); err != nil {
 		return nil, fmt.Errorf("decode scan receipt journal: %w", err)
 	}
-	if document.Version != receiptJournalVersion {
+	if document.Version != receiptJournalVersion && document.Version != boundReceiptJournalVersion {
 		return nil, fmt.Errorf("unsupported scan receipt journal version %d", document.Version)
 	}
 	for _, receipt := range document.Entries {
@@ -143,6 +167,10 @@ func (j *receiptJournal) accept(receipt scanReceipt) error {
 }
 
 func (j *receiptJournal) terminal(roundID string, result Result) error {
+	return j.terminalResults(roundID, func(string) Result { return result })
+}
+
+func (j *receiptJournal) terminalResults(roundID string, result func(string) Result) error {
 	before := cloneReceiptEntries(j.entries)
 	changed := false
 	now := time.Now().UTC()
@@ -151,10 +179,11 @@ func (j *receiptJournal) terminal(roundID string, result Result) error {
 			continue
 		}
 		if receipt.State == receiptAccepted {
-			copy := result
+			copy := result(id)
 			receipt.State = receiptTerminal
 			receipt.TerminalAt = &now
 			receipt.Result = &copy
+			receipt.Sweep = ""
 		}
 		receipt.RoundTerminal = true
 		j.entries[id] = receipt
@@ -173,10 +202,15 @@ func (j *receiptJournal) terminal(roundID string, result Result) error {
 	return nil
 }
 
+// terminalReceipt records the result of the round that owns the request. A
+// round that handed the request over no longer does.
 func (j *receiptJournal) terminalReceipt(id string, result Result) error {
 	receipt, found := j.entries[id]
 	if !found {
 		return errors.New("scan receipt not found")
+	}
+	if receipt.RoundID != result.RoundID {
+		return errors.New("scan receipt belongs to another round")
 	}
 	if receipt.State == receiptTerminal {
 		return nil
@@ -190,6 +224,7 @@ func (j *receiptJournal) terminalReceipt(id string, result Result) error {
 	receipt.State = receiptTerminal
 	receipt.TerminalAt = &now
 	receipt.Result = &copy
+	receipt.Sweep = ""
 	j.entries[id] = receipt
 	if installed, err := j.save(); err != nil {
 		if !installed {
@@ -201,6 +236,33 @@ func (j *receiptJournal) terminalReceipt(id string, result Result) error {
 	return nil
 }
 
+// amend changes the accepted requests that change selects, all of them in one
+// replacement of the journal or none. It writes nothing without one.
+func (j *receiptJournal) amend(change func(*scanReceipt) bool) (ids []string, err error) {
+	before := cloneReceiptEntries(j.entries)
+	for id, receipt := range before {
+		if receipt.State == receiptAccepted && change(&receipt) {
+			j.entries[id] = receipt
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	sort.Strings(ids)
+	if installed, err := j.save(); err != nil {
+		if !installed {
+			j.entries = before
+			return nil, err
+		}
+		return ids, &installedReceiptError{err: err}
+	}
+	return ids, nil
+}
+
+// recoverable lists the receipts of unfinished rounds, by round in the order
+// the rounds were observed: a handed over request keeps its acceptance time
+// but belongs to the later round.
 func (j *receiptJournal) recoverable() []scanReceipt {
 	ret := make([]scanReceipt, 0)
 	for _, receipt := range j.entries {
@@ -209,6 +271,9 @@ func (j *receiptJournal) recoverable() []scanReceipt {
 		}
 	}
 	sort.Slice(ret, func(i, k int) bool {
+		if ret[i].Observation != ret[k].Observation {
+			return ret[i].Observation < ret[k].Observation
+		}
 		if !ret[i].AcceptedAt.Equal(ret[k].AcceptedAt) {
 			return ret[i].AcceptedAt.Before(ret[k].AcceptedAt)
 		}
@@ -310,6 +375,16 @@ func (j *receiptJournal) prune(now time.Time) error {
 	return nil
 }
 
+// confirm makes the installed document durable if that is not proven yet, by
+// installing it once more.
+func (j *receiptJournal) confirm() error {
+	if !j.unconfirmed {
+		return nil
+	}
+	_, err := j.save()
+	return err
+}
+
 // save reports whether the replacement document was installed. An error after
 // rename means durability is uncertain, but memory must continue to describe
 // the document that live readers and a restarted worker can already observe.
@@ -324,7 +399,11 @@ func (j *receiptJournal) save() (bool, error) {
 		}
 		return entries[i].ID < entries[k].ID
 	})
-	contents, err := json.Marshal(receiptJournalDocument{Version: receiptJournalVersion, Entries: entries})
+	version := receiptJournalVersion
+	if slices.ContainsFunc(entries, func(receipt scanReceipt) bool { return receipt.Sweep != "" }) {
+		version = boundReceiptJournalVersion
+	}
+	contents, err := json.Marshal(receiptJournalDocument{Version: version, Entries: entries})
 	if err != nil {
 		return false, err
 	}
@@ -349,13 +428,18 @@ func (j *receiptJournal) save() (bool, error) {
 	if err = temporary.Close(); err != nil {
 		return false, err
 	}
-	if err = os.Rename(temporaryPath, j.path); err != nil {
+	if err = installReceiptJournal(temporaryPath, j.path); err != nil {
 		return false, err
 	}
+	j.unconfirmed = true
 	if err = syncReceiptDirectory(filepath.Dir(j.path)); err != nil {
 		return true, err
 	}
-	return true, os.Chmod(j.path, platform.FileMode)
+	if err = os.Chmod(j.path, platform.FileMode); err != nil {
+		return true, err
+	}
+	j.unconfirmed = false
+	return true, nil
 }
 
 func syncDirectory(path string) error {

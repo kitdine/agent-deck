@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -40,6 +41,8 @@ func TelemetrySourcePath(client, sessionID string) string {
 // sessions, minus excluded ones. It is idempotent, so it also regenerates the
 // projection after a purge or rebuild.
 func ProjectTelemetrySessions(ctx context.Context, db *sql.DB, sessions []TelemetrySession) error {
+	format, _ := ingest.DefaultRegistry().Format(ingest.FormatCodexOTel)
+	revision := format.Revisions[ingest.DomainSession].Current
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -64,12 +67,12 @@ func ProjectTelemetrySessions(ctx context.Context, db *sql.DB, sessions []Teleme
 		want[path] = true
 		if _, err = tx.ExecContext(ctx, `INSERT INTO session_sources(source_path,identity,cursor,partial_line,size,modified_at,prefix_hash,priority,parser_version,scanned_at) VALUES(?,?,0,X'',0,0,'',?,?,?)
 ON CONFLICT(source_path) DO UPDATE SET priority=excluded.priority,parser_version=excluded.parser_version
-WHERE (session_sources.priority,session_sources.parser_version) IS NOT (excluded.priority,excluded.parser_version)`, path, path, telemetrySourcePriority, ParserVersion, scannedAt); err != nil {
+WHERE (session_sources.priority,session_sources.parser_version) IS NOT (excluded.priority,excluded.parser_version)`, path, path, telemetrySourcePriority, revision, scannedAt); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO session_metadata(source_path,client,session_id,project,model,parser_version,first_at,last_at) VALUES(?,?,?,'',?,?,?,?)
 ON CONFLICT(source_path,client,session_id) DO UPDATE SET model=excluded.model,first_at=excluded.first_at,last_at=excluded.last_at,parser_version=excluded.parser_version
-WHERE (session_metadata.model,session_metadata.first_at,session_metadata.last_at,session_metadata.parser_version) IS NOT (excluded.model,excluded.first_at,excluded.last_at,excluded.parser_version)`, path, item.Client, item.SessionID, item.Model, ParserVersion, item.FirstAt, item.LastAt); err != nil {
+WHERE (session_metadata.model,session_metadata.first_at,session_metadata.last_at,session_metadata.parser_version) IS NOT (excluded.model,excluded.first_at,excluded.last_at,excluded.parser_version)`, path, item.Client, item.SessionID, item.Model, revision, item.FirstAt, item.LastAt); err != nil {
 			return err
 		}
 	}

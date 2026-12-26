@@ -11,9 +11,32 @@ type ingestionExecutor interface {
 }
 
 const lookupUsageEventSQL = `SELECT e.source_path,CASE WHEN f.path IS NULL OR f.changed_at<0 THEN 0 ELSE 1 END,e.event_at,e.model,COALESCE(e.turn_index,0),e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_read_tokens,e.cache_creation_tokens,e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens,p.facts_json FROM usage_events e LEFT JOIN usage_source_files f ON f.path=e.source_path LEFT JOIN usage_request_facts p ON p.event_key=e.event_key WHERE e.event_key=?`
+const lookupUnresolvedReplaySQL = `SELECT EXISTS(SELECT 1 FROM usage_correction_evidence
+  WHERE client=? AND kind='pending' AND source_path=? AND candidate_key=?
+  AND EXISTS(SELECT 1 FROM json_each(old_keys) WHERE value=?))`
 const upsertUsageEventSQL = `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,turn_index,input_tokens,cached_input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,cache_write_5m_tokens,cache_write_1h_tokens,cache_write_tokens,source_path,source_offset)VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_key) DO UPDATE SET event_at=excluded.event_at,model=excluded.model,turn_index=excluded.turn_index,input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,cache_read_tokens=excluded.cache_read_tokens,cache_creation_tokens=excluded.cache_creation_tokens,cache_write_5m_tokens=excluded.cache_write_5m_tokens,cache_write_1h_tokens=excluded.cache_write_1h_tokens,cache_write_tokens=excluded.cache_write_tokens,source_path=excluded.source_path,source_offset=excluded.source_offset WHERE (usage_events.event_at,usage_events.model,usage_events.turn_index,usage_events.input_tokens,usage_events.cached_input_tokens,usage_events.output_tokens,usage_events.cache_read_tokens,usage_events.cache_creation_tokens,usage_events.cache_write_5m_tokens,usage_events.cache_write_1h_tokens,usage_events.cache_write_tokens,usage_events.source_path,usage_events.source_offset) IS NOT (excluded.event_at,excluded.model,excluded.turn_index,excluded.input_tokens,excluded.cached_input_tokens,excluded.output_tokens,excluded.cache_read_tokens,excluded.cache_creation_tokens,excluded.cache_write_5m_tokens,excluded.cache_write_1h_tokens,excluded.cache_write_tokens,excluded.source_path,excluded.source_offset)`
 const upsertRequestFactsSQL = `INSERT INTO usage_request_facts(event_key,facts_json) VALUES(?,?)
 ON CONFLICT(event_key) DO UPDATE SET facts_json=excluded.facts_json`
+
+// replaceUsageEventSQL corrects a counted record of a database source under
+// its key. Unlike the upsert it also moves the record to its current session.
+const replaceUsageEventSQL = `UPDATE usage_events SET session_id=?,event_id=?,event_at=?,model=?,turn_index=?,
+  input_tokens=?,cached_input_tokens=?,output_tokens=?,cache_read_tokens=?,cache_creation_tokens=?,
+  cache_write_5m_tokens=?,cache_write_1h_tokens=?,cache_write_tokens=?,source_path=?,source_offset=?
+  WHERE event_key=? AND client=?`
+
+// saveLogicalSourceSQL never lets another client, kind or lineage take over a
+// key. The earliest known session start wins, as for files.
+const saveLogicalSourceSQL = `INSERT INTO usage_source_files(path,identity,size,cursor,prefix_hash,session_id,session_started_at,
+  parser_version,imported,replaced,client,source_kind,format_id,adapter_cursor,changed_at)
+  VALUES(?,?,?,?,'',?,?,?,?,?,?,?,?,?,0)
+  ON CONFLICT(path) DO UPDATE SET session_id=excluded.session_id,parser_version=excluded.parser_version,
+    session_started_at=CASE WHEN excluded.session_started_at='' OR (usage_source_files.session_started_at<>''
+      AND usage_source_files.session_started_at<excluded.session_started_at) THEN usage_source_files.session_started_at ELSE excluded.session_started_at END,
+    imported=usage_source_files.imported+excluded.imported,replaced=usage_source_files.replaced+excluded.replaced,
+    format_id=excluded.format_id,adapter_cursor=excluded.adapter_cursor,changed_at=0
+  WHERE usage_source_files.client=excluded.client AND usage_source_files.source_kind=excluded.source_kind
+    AND usage_source_files.identity=excluded.identity`
 const backfillRequestFactsSQL = `INSERT INTO usage_request_facts(event_key,facts_json) SELECT event_key,? FROM usage_events
 WHERE event_key=? AND source_path=? AND event_at=? AND model=? AND input_tokens=? AND cached_input_tokens=? AND output_tokens=? AND cache_read_tokens=? AND cache_creation_tokens=? AND cache_write_5m_tokens=? AND cache_write_1h_tokens=? AND cache_write_tokens=?
 ON CONFLICT(event_key) DO UPDATE SET facts_json=excluded.facts_json WHERE usage_request_facts.facts_json IS NOT excluded.facts_json`
@@ -53,7 +76,7 @@ type ingestionStatements struct{ statements map[string]*sql.Stmt }
 
 func prepareIngestion(ctx context.Context, tx *sql.Tx) (*ingestionStatements, error) {
 	p := &ingestionStatements{statements: make(map[string]*sql.Stmt)}
-	for _, q := range []string{lookupUsageEventSQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL, nameAntigravityToolReplaySQL, nameAntigravityRequestToolsSQL, lookupAntigravityToolRequestModelSQL} {
+	for _, q := range []string{lookupUsageEventSQL, lookupUnresolvedReplaySQL, upsertUsageEventSQL, upsertRequestFactsSQL, deleteRequestFactsSQL, lookupToolActivitySQL, startToolActivitySQL, deleteToolFilesSQL, upsertToolFileSQL, completeToolActivitySQL, completeAntigravityToolReplaySQL, nameAntigravityToolReplaySQL, nameAntigravityRequestToolsSQL, lookupAntigravityToolRequestModelSQL} {
 		s, e := tx.PrepareContext(ctx, q)
 		if e != nil {
 			p.Close()

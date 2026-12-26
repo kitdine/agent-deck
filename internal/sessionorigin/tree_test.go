@@ -109,31 +109,33 @@ func TestCodexSessionTreeSelectionRetriesTheTwoStoreVector(t *testing.T) {
 }
 
 func TestCodexSessionTreeTelemetryOwnershipPreservesScope(t *testing.T) {
+	const background = "019a1234-abcd-7000-8000-000000000011"
+	const mixed = "019a1234-abcd-7000-8000-000000000012"
 	s := openStores(t)
-	for _, id := range []string{"background", "override", "mixed"} {
+	for _, id := range []string{background, "override", mixed} {
 		s.settleBackground(t, "codex-app-server", "codex-tui", id)
 	}
 	const first, last = "2026-10-29T09:00:00Z", "2026-10-29T09:10:00Z"
 	s.indexCopy(t, "codex", "root", "/codex/root.jsonl", "root", "", "/work", first, last, 1)
 	s.indexCopy(t, "codex", "legacy", "/codex/legacy.jsonl", "legacy", "", "/work", first, last, 1)
-	s.indexCopy(t, "codex", "mixed", "/codex/mixed.jsonl", "mixed", "", "/work", first, last, 1)
-	s.indexCopy(t, "claude", "background", "/claude/background.jsonl", "claude", "", "/work", first, last, 1)
+	s.indexCopy(t, "codex", mixed, "/codex/mixed.jsonl", mixed, "", "/work", first, last, 1)
+	s.indexCopy(t, "claude", background, "/claude/background.jsonl", "claude", "", "/work", first, last, 1)
 	if _, err := s.sessions.DB.Exec(`UPDATE session_metadata SET record_facts=? WHERE source_path='/codex/root.jsonl';
 UPDATE session_metadata SET parent_id='root' WHERE source_path IN ('/codex/mixed.jsonl','/codex/legacy.jsonl');
 INSERT INTO session_documents(source_path,client,session_id,event_at,kind,text) VALUES
-('/codex/mixed.jsonl','codex','mixed','2026-10-29T09:10:00Z','user','orchard'),
-('/claude/background.jsonl','claude','background','2026-10-29T09:10:00Z','user','orchard')`, session.FactCodexTreeRoot); err != nil {
+('/codex/mixed.jsonl','codex','`+mixed+`','2026-10-29T09:10:00Z','user','orchard'),
+('/claude/background.jsonl','claude','`+background+`','2026-10-29T09:10:00Z','user','orchard')`, session.FactCodexTreeRoot); err != nil {
 		t.Fatal(err)
 	}
 	s.reconcile(t, ReconcileOptions{})
 	s.override(t, "codex", "override", ClassWork)
 	old := s.selectScope(t, Selection{Scope: ScopeAll})
-	for _, id := range []string{"mixed", "legacy"} {
+	for _, id := range []string{mixed, "legacy"} {
 		if n := old.Tree.Node(session.TreeKey{Client: "codex", ID: id}); n.Root != "" || !reflect.DeepEqual(n.Warnings, []string{session.TreeReindexRequired}) {
 			t.Fatalf("an old file borrowed a telemetry root: %s %+v", id, n)
 		}
 	}
-	if old.TreeScope("codex", "mixed") != old.Sessions[indexOf(t, old.Sessions, "codex/mixed")].Origin.Effective ||
+	if old.TreeScope("codex", mixed) != old.Sessions[indexOf(t, old.Sessions, "codex/"+mixed)].Origin.Effective ||
 		old.TreeScope("codex", "legacy") != ClassUnknown {
 		t.Fatal("an indexed file copy changed the active telemetry owner's scope")
 	}
@@ -143,9 +145,9 @@ UPDATE session_sources SET parser_version=? WHERE source_path='/codex/mixed.json
 		t.Fatal(err)
 	}
 	read := s.selectScope(t, Selection{Scope: ScopeAll})
-	if n := read.Tree.Node(session.TreeKey{Client: "codex", ID: "mixed"}); n.Root != "" ||
+	if n := read.Tree.Node(session.TreeKey{Client: "codex", ID: mixed}); n.Root != "" ||
 		!reflect.DeepEqual(n.Warnings, []string{session.TreeUnresolved}) ||
-		read.TreeScope("codex", "mixed") != read.Sessions[indexOf(t, read.Sessions, "codex/mixed")].Origin.Effective {
+		read.TreeScope("codex", mixed) != read.Sessions[indexOf(t, read.Sessions, "codex/"+mixed)].Origin.Effective {
 		t.Fatalf("reading the archive changed the active telemetry scope or invented a root: %+v", n)
 	}
 	if _, err := s.sessions.DB.Exec(`UPDATE session_metadata SET record_facts=? WHERE source_path='/codex/mixed.jsonl'`,
@@ -158,27 +160,27 @@ UPDATE session_sources SET parser_version=? WHERE source_path='/codex/mixed.json
 		roots int
 		docs  int
 	}{
-		{ScopeWork, []string{"claude/background", "codex/legacy", "codex/mixed", "codex/override", "codex/root"}, 3, 2},
-		{ScopeAuxiliary, []string{"codex/background"}, 1, 0},
-		{ScopeAll, []string{"claude/background", "codex/background", "codex/legacy", "codex/mixed", "codex/override", "codex/root"}, 4, 2},
+		{ScopeWork, []string{"claude/" + background, "codex/" + mixed, "codex/legacy", "codex/override", "codex/root"}, 3, 2},
+		{ScopeAuxiliary, []string{"codex/" + background}, 1, 0},
+		{ScopeAll, []string{"claude/" + background, "codex/" + background, "codex/" + mixed, "codex/legacy", "codex/override", "codex/root"}, 4, 2},
 	} {
 		got := s.selectScope(t, Selection{Scope: tc.scope})
 		if !reflect.DeepEqual(keysOfSorted(got.Sessions), tc.want) || got.RootCounts.Sessions != tc.roots ||
 			!reflect.DeepEqual(got.RootCoverageGaps, map[string]int{session.TreeReindexRequired: 1}) {
 			t.Fatalf("scope=%s rows=%v roots=%+v coverage=%v", tc.scope, keysOfSorted(got.Sessions), got.RootCounts, got.RootCoverageGaps)
 		}
-		if got.TreeScope("codex", "background") != ClassAuxiliary || got.TreeScope("codex", "override") != ClassWork ||
-			got.SessionFilter().Allows("codex", "background") != (tc.scope != ScopeWork) ||
+		if got.TreeScope("codex", background) != ClassAuxiliary || got.TreeScope("codex", "override") != ClassWork ||
+			got.SessionFilter().Allows("codex", background) != (tc.scope != ScopeWork) ||
 			got.SessionFilter().Allows("codex", "override") != (tc.scope != ScopeAuxiliary) ||
-			got.SessionFilter().Allows("claude", "background") != (tc.scope != ScopeAuxiliary) ||
-			got.SessionFilter().Allows("codex", "mixed") != (tc.scope != ScopeAuxiliary) {
+			got.SessionFilter().Allows("claude", background) != (tc.scope != ScopeAuxiliary) ||
+			got.SessionFilter().Allows("codex", mixed) != (tc.scope != ScopeAuxiliary) {
 			t.Fatalf("scope=%s filter disagrees with root origin", tc.scope)
 		}
-		n := got.Tree.Node(session.TreeKey{Client: "codex", ID: "background"})
-		if n.Root != "background" || n.Parent != "" || len(n.Children) != 0 || len(n.Warnings) != 0 {
+		n := got.Tree.Node(session.TreeKey{Client: "codex", ID: background})
+		if n.Root != background || n.Parent != "" || len(n.Children) != 0 || len(n.Warnings) != 0 {
 			t.Fatalf("telemetry-only ownership: %+v", n)
 		}
-		if n := got.Tree.Node(session.TreeKey{Client: "codex", ID: "mixed"}); n.Root != "root" || n.Parent != "root" {
+		if n := got.Tree.Node(session.TreeKey{Client: "codex", ID: mixed}); n.Root != "root" || n.Parent != "root" {
 			t.Fatalf("typed rollout did not outrank telemetry: %+v", n)
 		}
 		search := s.selectScope(t, Selection{Scope: tc.scope, Query: "orchard"})
@@ -187,12 +189,14 @@ UPDATE session_sources SET parser_version=? WHERE source_path='/codex/mixed.json
 		}
 	}
 	// Ownership can advance in core before the index drops its projection.
-	if _, err := s.core.DB.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset)
-VALUES('new-file','codex','background','turn','2026-10-29T09:11:00Z','gpt-5.4',1,'/codex/new.jsonl',0)`); err != nil {
+	s.publishEquivalentRollout(t, background)
+	// Remove the independent rollout role proof so only the stale index
+	// projection can claim this root. The counted execution stays intact.
+	if _, err := s.core.DB.Exec(`UPDATE usage_source_files SET turn_id='' WHERE client='codex' AND thread_id=?`, background); err != nil {
 		t.Fatal(err)
 	}
 	view := s.selectScope(t, Selection{Scope: ScopeAll})
-	n := view.Tree.Node(session.TreeKey{Client: "codex", ID: "background"})
+	n := view.Tree.Node(session.TreeKey{Client: "codex", ID: background})
 	if n.Root != "" || !reflect.DeepEqual(n.Warnings, []string{session.TreeUnresolved}) {
 		t.Fatalf("stale projection retained ownership after the marker moved: %+v", n)
 	}
@@ -203,14 +207,11 @@ VALUES('new-file','codex','background','turn','2026-10-29T09:11:00Z','gpt-5.4',1
 		t.Fatal(err)
 	}
 	s.reconcile(t, ReconcileOptions{})
-	s.wantOrigin(t, "codex", "mixed", ClassAuxiliary, ReasonMaintenanceOrigin, RuleCodexOTelTUIBackgroundV1)
-	if _, err := s.core.DB.Exec(`INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset)
-VALUES('new-mixed-file','codex','mixed','turn','2026-10-29T09:11:00Z','gpt-5.4',1,'/codex/mixed.jsonl',0)`); err != nil {
-		t.Fatal(err)
-	}
+	s.wantOrigin(t, "codex", mixed, ClassAuxiliary, ReasonMaintenanceOrigin, RuleCodexOTelTUIBackgroundV1)
+	s.publishEquivalentRollout(t, mixed)
 	now := s.selectScope(t, Selection{Scope: ScopeWork})
-	direct := now.Sessions[indexOf(t, now.Sessions, "codex/mixed")]
-	if n := now.Tree.Node(session.TreeKey{Client: "codex", ID: "mixed"}); n.Root != "mixed" ||
+	direct := now.Sessions[indexOf(t, now.Sessions, "codex/"+mixed)]
+	if n := now.Tree.Node(session.TreeKey{Client: "codex", ID: mixed}); n.Root != mixed ||
 		len(n.Warnings) != 0 || direct.Origin.Effective != ClassWork || direct.Origin.ReasonCode != ReasonOriginInputMismatch {
 		t.Fatalf("moved owner: node=%+v origin=%+v", n, direct.Origin)
 	}

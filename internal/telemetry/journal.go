@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -235,7 +236,7 @@ func (j *Journal) ReadFrom(cursor store.TelemetryCursor, limit int) ([]Record, s
 			file.Close()
 			return nil, cursor, err
 		}
-		reader := bufio.NewReader(file)
+		reader := bufio.NewReader(readset.Journal(file, s.path))
 		for len(records) < limit {
 			line, err := reader.ReadBytes('\n')
 			if err == io.EOF {

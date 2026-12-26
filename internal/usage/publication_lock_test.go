@@ -138,7 +138,9 @@ func TestSourcePublicationSerializesExternalWriter(t *testing.T) {
 				want = 20
 			}
 			if mode == "rewrite" {
-				want = 30
+				if n := identityCount(t, New(base, home), `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`); n != 1 {
+					t.Fatalf("rewrite recorded %d unresolved candidates", n)
+				}
 			}
 			if tokens != want {
 				t.Fatalf("tokens=%d want=%d", tokens, want)

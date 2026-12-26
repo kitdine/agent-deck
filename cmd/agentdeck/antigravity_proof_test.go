@@ -91,10 +91,12 @@ func TestAntigravityProofWatchUsageIsolation(t *testing.T) {
 			case strings.HasSuffix(line, "/watch-end"):
 				inside = false
 			case strings.Contains(line, "/sessions.sqlite3"):
-				if inside {
+				// The first window starts without a core. Only then does the
+				// watch look whether an older session index is there alone.
+				if inside && (windows != 1 || !strings.HasPrefix(line, "stat ")) {
 					t.Fatalf("usage watch touched session storage: %s", line)
 				}
-				control = true
+				control = control || !inside
 			case inside && strings.Contains(line, "/agentdeck.sqlite3"):
 				core++
 			case inside && windows == 2 && strings.Contains(line, "/.codex/sessions"):
@@ -104,7 +106,7 @@ func TestAntigravityProofWatchUsageIsolation(t *testing.T) {
 		if !control || inside || windows != 7 || core == 0 || idle < 2 {
 			t.Fatalf("incomplete access trace: control=%t windows=%d core=%d unchanged probes=%d", control, windows, core, idle)
 		}
-		t.Logf("%d usage-only windows, %d core file observations, %d unchanged discovery observations, zero session file observations", windows, core, idle)
+		t.Logf("%d usage-only windows, %d core file observations, %d unchanged discovery observations, session storage never opened", windows, core, idle)
 		return
 	}
 

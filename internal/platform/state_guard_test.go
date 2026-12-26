@@ -230,3 +230,167 @@ func TestGuardStateRootFailsClosedOnUnresolvablePathsAndMissingResolver(t *testi
 	_, err = GuardStateRoot(filepath.Join(r.account, "isolated"))
 	requireStateRefusal(t, err, "real_root_unresolved")
 }
+
+// A migration never waits for a session of its own process, never turns one
+// into an exclusive session, and lets nobody else in while it runs.
+func TestStateMigrationOwnsProtectedStateAlone(t *testing.T) {
+	r, real := ownershipFixture(t)
+	r.installed.Store(true)
+	if StateMigrationAdmitted(real) || StateOwnershipHeld() {
+		t.Fatal("admitted without a session")
+	}
+	if _, err := GuardStateRoot(real); err != nil {
+		t.Fatal(err)
+	}
+	if StateMigrationAdmitted(real) || !StateOwnershipHeld() {
+		t.Fatal("a shared session admitted an upgrade")
+	}
+	started := time.Now()
+	_, err := AcquireStateMigration(t.Context(), real)
+	requireStateRefusal(t, err, "ownership_busy")
+	if waited := time.Since(started); waited > time.Second {
+		t.Fatalf("waited %v for this process's own session", waited)
+	}
+	if !StateOwnershipHeld() {
+		t.Fatal("a refused upgrade dropped the caller's session")
+	}
+	if err := ReleaseStateOwnership(); err != nil {
+		t.Fatal(err)
+	}
+
+	release, err := AcquireStateMigration(t.Context(), real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !StateMigrationAdmitted(real) {
+		t.Fatal("the exclusive session does not admit an upgrade")
+	}
+	// Guards inside the upgrade reuse its session.
+	if got, err := GuardStateRoot(real); err != nil || got != real {
+		t.Fatalf("nested guard = %q, %v", got, err)
+	}
+	if err := RevalidateOwnership(real); err != nil || !StateMigrationAdmitted(real) {
+		t.Fatalf("nested revalidation: %v", err)
+	}
+	for _, exclusive := range []bool{false, true} {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		lock, err := AcquireOwnershipLock(ctx, r.account, exclusive)
+		cancel()
+		if err == nil {
+			lock.Release()
+			t.Fatalf("another program was admitted during the upgrade, exclusive=%t", exclusive)
+		}
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	if StateMigrationAdmitted(real) || StateOwnershipHeld() {
+		t.Fatal("the session outlived the upgrade")
+	}
+	lock, err := AcquireOwnershipLock(t.Context(), r.account, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock.Release()
+}
+
+func TestStateMigrationAdmissionByRootAndInstallation(t *testing.T) {
+	r, real := ownershipFixture(t)
+	custom := filepath.Join(filepath.Dir(real), "custom")
+	release, err := AcquireStateMigration(t.Context(), custom)
+	if err != nil || StateOwnershipHeld() || !StateMigrationAdmitted(custom) {
+		t.Fatalf("a custom root needs no ownership session: %v", err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	// Not the installed program.
+	_, err = AcquireStateMigration(t.Context(), real)
+	requireStateRefusal(t, err, "receipt_other_executable")
+	// Another program holds a shared session past the caller's deadline.
+	r.installed.Store(true)
+	other, err := AcquireOwnershipLock(t.Context(), r.account, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Release()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := AcquireStateMigration(ctx, real); !errors.Is(err, context.DeadlineExceeded) || StateOwnershipHeld() {
+		t.Fatalf("upgrade beside another program: %v", err)
+	}
+}
+
+// A caller with its own limit waits exactly that long for its shared session,
+// be it more or less than the usual time.
+func TestLimitOwnershipWaitReplacesTheUsualWait(t *testing.T) {
+	r, real := ownershipFixture(t)
+	r.installed.Store(true)
+	other, err := AcquireOwnershipLock(t.Context(), r.account, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Release()
+	restore := LimitOwnershipWait(time.Now().Add(20 * time.Millisecond))
+	started := time.Now()
+	_, err = GuardStateRoot(real)
+	requireStateRefusal(t, err, "ownership_busy")
+	if waited := time.Since(started); waited >= ownershipLockWait {
+		t.Fatalf("waited %v", waited)
+	}
+	restore()
+
+	restore = LimitOwnershipWait(time.Now().Add(time.Minute))
+	timer := time.AfterFunc(ownershipLockWait+200*time.Millisecond, func() { _ = other.Release() })
+	defer timer.Stop()
+	if _, err := GuardStateRoot(real); err != nil {
+		t.Fatalf("gave up before the limit: %v", err)
+	}
+	restore()
+	if !stateOwnership.waitUntil.IsZero() {
+		t.Fatal("the limit outlived its caller")
+	}
+}
+
+// A lock file nobody holds but that cannot be opened is not another program at
+// work: neither the shared nor the exclusive entry reports it as busy, and
+// neither waits for a holder that does not exist.
+func TestUnusableOwnershipLockIsNotBusy(t *testing.T) {
+	r, real := ownershipFixture(t)
+	r.installed.Store(true)
+	dir := filepath.Join(r.account, "Library", "Application Support", "AgentDeck")
+	if err := os.MkdirAll(dir, DirectoryMode); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "ownership.lock")
+	if err := os.WriteFile(path, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	_, err := GuardStateRoot(real)
+	requireStateRefusal(t, err, "ownership_lock_unavailable")
+	var refused *ErrStateOwnershipRefused
+	if !errors.As(err, &refused) || refused.Busy() || !refused.LockUnavailable() ||
+		refused.Error() != "AgentDeck could not open its ownership lock file. Check access to the lock file." {
+		t.Fatalf("refusal %#v reads %q", refused, err)
+	}
+	_, err = AcquireStateMigration(t.Context(), real)
+	requireStateRefusal(t, err, "ownership_lock_unavailable")
+	if waited := time.Since(started); waited >= ownershipLockWait {
+		t.Fatalf("waited %v for a holder that does not exist", waited)
+	}
+	if StateOwnershipHeld() {
+		t.Fatal("a refused entry kept a session")
+	}
+	// The cause is the file, not this program: once it is usable again the
+	// installed program gets its session.
+	if err := os.Chmod(path, FileMode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GuardStateRoot(real); err != nil {
+		t.Fatal(err)
+	}
+}

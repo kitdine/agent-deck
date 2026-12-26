@@ -22,6 +22,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/telemetry"
 	"github.com/kitdine/agent-deck/internal/usage"
 	"github.com/spf13/cobra"
+	"modernc.org/sqlite"
 )
 
 // Session-scope sources reported in session_selection.source_default.
@@ -711,6 +712,44 @@ func runClassifyQueryOrSet(ctx context.Context, opts *commandOptions, client, se
 	reader := openSessionSelectionReader(ctx, stateRoot, sessions)
 	defer reader.Close()
 	target, err := locateClassifiedSession(ctx, opts, reader, client, sessionID)
+	if set != "" && (err == nil || isSelectionUnavailable(err)) {
+		// The override is a write. Upgrade older state with every handle
+		// closed, then read the target again.
+		pending, pendingErr := store.StateMigrationPending(ctx, stateRoot)
+		if pendingErr != nil {
+			return pendingErr
+		}
+		if pending && err == nil {
+			binding, err := sessionorigin.ResolveBinding(ctx, sessions, target.Client, target.SessionID)
+			var sqliteErr *sqlite.Error
+			if err != nil && !errors.As(err, &sqliteErr) {
+				return unconfirmedIdentityError(err)
+			}
+			if err == nil {
+				var receipt sessionorigin.Receipt
+				settled, err := opts.settleStored(ctx, func(core *store.Store) (_ bool, err error) {
+					receipt, err = setOverride(ctx, sessionorigin.Service{Store: storedOrigin{core}}, target, set, requestID, binding, expected)
+					return true, err
+				})
+				if err != nil {
+					return err
+				}
+				if settled {
+					return writeSetOverride(opts, receipt)
+				}
+			}
+		}
+		if pending {
+			reader.Close()
+			if err := sessions.Close(); err != nil {
+				return err
+			}
+			if _, err := opts.upgradedStateRoot(ctx); err != nil {
+				return err
+			}
+			return runClassifyQueryOrSet(ctx, opts, client, sessionID, set, requestID, expected)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -721,7 +760,7 @@ func runClassifyQueryOrSet(ctx context.Context, opts *commandOptions, client, se
 	}
 	binding, err := sessionorigin.ResolveBinding(ctx, sessions, target.Client, target.SessionID)
 	if err != nil {
-		return &originCommandError{code: sessionorigin.CodeIdentityUnavailable, message: "The session identity is not confirmed; no override was written.", exit: 1, err: err}
+		return unconfirmedIdentityError(err)
 	}
 	reader.Close()
 	core, _, err := opts.openStore(ctx)
@@ -729,21 +768,41 @@ func runClassifyQueryOrSet(ctx context.Context, opts *commandOptions, client, se
 		return err
 	}
 	defer core.Close()
-	service := sessionorigin.Service{Store: core}
+	receipt, err := setOverride(ctx, sessionorigin.Service{Store: core}, target, set, requestID, binding, expected)
+	if err != nil {
+		return err
+	}
+	return writeSetOverride(opts, receipt)
+}
+
+// storedOrigin answers mutations from an older core that is open for reading:
+// a conflict, a mismatch or a repeated request needs no write.
+type storedOrigin struct{ *store.Store }
+
+func (s storedOrigin) ApplyOriginMutation(ctx context.Context, mutation store.OriginMutation) (store.OriginReceipt, error) {
+	return s.TryOriginMutation(ctx, mutation)
+}
+
+func unconfirmedIdentityError(err error) error {
+	return &originCommandError{code: sessionorigin.CodeIdentityUnavailable, message: "The session identity is not confirmed; no override was written.", exit: 1, err: err}
+}
+
+func setOverride(ctx context.Context, service sessionorigin.Service, target sessionorigin.SelectedSession, set, requestID string, binding *store.OriginBinding, expected *int64) (sessionorigin.Receipt, error) {
 	request := sessionorigin.OverrideSetRequest{RequestID: requestID, Client: target.Client, SessionID: target.SessionID, Value: set, Binding: binding}
 	if expected != nil {
 		request.ExpectedRevision = *expected
 	} else {
-		revision, revisionErr := service.OverrideRevision(ctx, target.Client, target.SessionID)
-		if revisionErr != nil {
-			return originServiceError(revisionErr)
+		revision, err := service.OverrideRevision(ctx, target.Client, target.SessionID)
+		if err != nil {
+			return sessionorigin.Receipt{}, originServiceError(err)
 		}
 		request.ExpectedRevision, request.ImplicitExpected = revision, true
 	}
 	receipt, err := service.SetOverride(ctx, request)
-	if err != nil {
-		return originServiceError(err)
-	}
+	return receipt, originServiceError(err)
+}
+
+func writeSetOverride(opts *commandOptions, receipt sessionorigin.Receipt) error {
 	data := classificationSetResult{Receipt: receipt, PublicationPending: receipt.Outcome == sessionorigin.OutcomeSaved}
 	return writeOriginEnvelope(opts, "session.classify", data, false, receipt.Warnings, func(w io.Writer) error {
 		return renderClassificationReceipt(w, data.Receipt, data.PublicationPending, false, data.Receipt.Replayed)
@@ -751,12 +810,22 @@ func runClassifyQueryOrSet(ctx context.Context, opts *commandOptions, client, se
 }
 
 func runClassifyClear(ctx context.Context, opts *commandOptions, client, sessionID, requestID string, expected *int64) error {
+	request := sessionorigin.OverrideClearRequest{RequestID: requestID, Client: client, SessionID: sessionID, ExpectedRevision: expected}
+	var result sessionorigin.ClearResult
+	if settled, err := opts.settleStored(ctx, func(core *store.Store) (_ bool, err error) {
+		result, err = (sessionorigin.Service{Store: storedOrigin{core}}).ClearOverride(ctx, request)
+		return true, originServiceError(err)
+	}); err != nil {
+		return err
+	} else if settled {
+		return writeClearOverride(opts, result, false)
+	}
 	core, stateRoot, err := opts.openStore(ctx)
 	if err != nil {
 		return err
 	}
 	defer core.Close()
-	result, err := (sessionorigin.Service{Store: core}).ClearOverride(ctx, sessionorigin.OverrideClearRequest{RequestID: requestID, Client: client, SessionID: sessionID, ExpectedRevision: expected})
+	result, err = (sessionorigin.Service{Store: core}).ClearOverride(ctx, request)
 	if err != nil {
 		return originServiceError(err)
 	}
@@ -774,6 +843,10 @@ func runClassifyClear(ctx context.Context, opts *commandOptions, client, session
 	} else if !errors.Is(openErr, os.ErrNotExist) {
 		refreshPending = true
 	}
+	return writeClearOverride(opts, result, refreshPending)
+}
+
+func writeClearOverride(opts *commandOptions, result sessionorigin.ClearResult, refreshPending bool) error {
 	if refreshPending {
 		result.Warnings = append(result.Warnings, "classification_refresh_pending")
 	}
@@ -1117,26 +1190,45 @@ func runScopeGet(ctx context.Context, opts *commandOptions) error {
 }
 
 func runScopeSet(ctx context.Context, opts *commandOptions, value, requestID string, expected *int64) error {
+	var receipt sessionorigin.Receipt
+	if settled, err := opts.settleStored(ctx, func(core *store.Store) (_ bool, err error) {
+		if _, err := core.OriginPreference(ctx); err != nil {
+			return false, err
+		}
+		receipt, err = setDefaultScope(ctx, sessionorigin.Service{Store: storedOrigin{core}}, value, requestID, expected)
+		return true, err
+	}); err != nil {
+		return err
+	} else if settled {
+		return writeSetScope(opts, receipt)
+	}
 	core, _, err := opts.openStore(ctx)
 	if err != nil {
 		return err
 	}
 	defer core.Close()
-	service := sessionorigin.Service{Store: core}
+	if receipt, err = setDefaultScope(ctx, sessionorigin.Service{Store: core}, value, requestID, expected); err != nil {
+		return err
+	}
+	return writeSetScope(opts, receipt)
+}
+
+func setDefaultScope(ctx context.Context, service sessionorigin.Service, value, requestID string, expected *int64) (sessionorigin.Receipt, error) {
 	request := sessionorigin.ScopeRequest{RequestID: requestID, Value: value}
 	if expected != nil {
 		request.ExpectedRevision = *expected
 	} else {
 		current := service.DefaultScope(ctx)
 		if !current.Confirmed {
-			return scopeReadFailure(errors.New("default scope read failed"))
+			return sessionorigin.Receipt{}, scopeReadFailure(errors.New("default scope read failed"))
 		}
 		request.ExpectedRevision, request.ImplicitExpected = *current.Revision, true
 	}
 	receipt, err := service.SetDefaultScope(ctx, request)
-	if err != nil {
-		return originServiceError(err)
-	}
+	return receipt, originServiceError(err)
+}
+
+func writeSetScope(opts *commandOptions, receipt sessionorigin.Receipt) error {
 	data := classificationSetResult{Receipt: receipt, PublicationPending: receipt.Outcome == sessionorigin.OutcomeSaved}
 	return writeOriginEnvelope(opts, "session.scope.set", data, false, receipt.Warnings, func(w io.Writer) error {
 		return renderScopeReceipt(w, receipt, data.PublicationPending, receipt.Replayed)
@@ -1264,6 +1356,9 @@ func runOriginSourceSet(ctx context.Context, opts *commandOptions, dataDir strin
 func runOriginSourceDisable(ctx context.Context, opts *commandOptions) error {
 	var warnings []string
 	invalidated, configured := false, false
+	if _, err := opts.upgradedStateRoot(ctx); err != nil {
+		return err
+	}
 	err := withOriginSourceLock(ctx, opts, func(stateRoot string) error {
 		config, err := sessionorigin.LoadSourceConfig(stateRoot)
 		if err != nil {
@@ -1570,7 +1665,13 @@ func originSourceStatusLine(source originSourceStatus) string {
 // its membership never depends on classification, so it keeps the historical
 // set without origin and reports session_selection as unavailable. Work and
 // auxiliary fail instead of showing an untrusted list or zero.
+//
+// Without an index, sessions is nil and every scope is empty.
 func scopedSessionList(ctx context.Context, opts *commandOptions, sessions *store.Store, scope, client string, meta *sessionSelectionMeta) ([]sessionListItem, bool, error) {
+	if sessions == nil {
+		meta.Availability, meta.UnknownCount = selectionAvailable, new(int)
+		return []sessionListItem{}, true, nil
+	}
 	stateRoot, err := opts.stateRoot()
 	if err != nil {
 		return nil, false, err
@@ -1613,6 +1714,10 @@ func sessionIndexEmpty(ctx context.Context, sessions *store.Store) bool {
 }
 
 func scopedSessionSearch(ctx context.Context, opts *commandOptions, sessions *store.Store, scope, client, query string, meta *sessionSelectionMeta) ([]sessionDocumentItem, error) {
+	if sessions == nil {
+		meta.Availability, meta.UnknownCount = selectionAvailable, new(int)
+		return []sessionDocumentItem{}, nil
+	}
 	stateRoot, err := opts.stateRoot()
 	if err != nil {
 		return nil, err

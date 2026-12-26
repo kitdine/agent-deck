@@ -132,6 +132,8 @@ public enum HelperExecutionError: Error, Equatable, Sendable, LocalizedError {
     case invalidRecentLimit(Int)
     case launchFailed
     case timedOut
+    /// Another AgentDeck program kept the state for longer than this one waits.
+    case stateBusy
     case cancelled
     case nonZeroExit(Int32)
     case outputLimitExceeded
@@ -147,6 +149,8 @@ public enum HelperExecutionError: Error, Equatable, Sendable, LocalizedError {
             return "The embedded AgentDeck helper could not start."
         case .timedOut:
             return "The embedded AgentDeck helper timed out."
+        case .stateBusy:
+            return "Another AgentDeck program is upgrading or using AgentDeck data."
         case .cancelled:
             return "The desktop refresh was cancelled."
         case .nonZeroExit:
@@ -460,7 +464,12 @@ private final class CaptureBarrier: @unchecked Sendable {
 struct NativeStateLocation: Decodable, Sendable {
     let installed: Bool
     let stateRoot: String
-    enum CodingKeys: String, CodingKey { case installed; case stateRoot = "state_root" }
+    /// The helper found databases of an older version. Absent in its answer
+    /// when nothing is pending.
+    var migrationRequired: Bool? = nil
+    enum CodingKeys: String, CodingKey {
+        case installed, stateRoot = "state_root", migrationRequired = "migration_required"
+    }
 
     static func decode(_ data: Data) throws -> Self {
         struct Envelope: Decodable {
@@ -478,6 +487,23 @@ struct NativeStateLocation: Decodable, Sendable {
             throw HelperExecutionError.malformedOutput
         }
         return envelope.data
+    }
+}
+
+/// Another program holds the state, for example a CLI that is upgrading it.
+struct NativeStateBusy: Error {
+    static func isReported(in stderr: Data) -> Bool {
+        struct Envelope: Decodable {
+            struct Failure: Decodable {
+                struct Details: Decodable { let reason: String? }
+                let code: String
+                let details: Details?
+            }
+            let error: Failure
+        }
+        guard let failure = try? JSONDecoder().decode(Envelope.self, from: stderr).error else { return false }
+        return failure.code == "state_busy"
+            || failure.code == "state_ownership_refused" && failure.details?.reason == "ownership_busy"
     }
 }
 
@@ -510,14 +536,18 @@ private final class NativeOwnershipDescriptor: @unchecked Sendable {
 actor NativeOwnershipSession {
     private let accountHome: @Sendable () throws -> URL
     private let lockWait: Duration
+    private let restartWait: Duration
+    private let restartDelay: Duration
     private nonisolated let descriptor = NativeOwnershipDescriptor()
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
     init(accountHome: @escaping @Sendable () throws -> URL = NativeOwnershipSession.systemAccountHome,
-         lockWait: Duration = .seconds(5)) {
+         lockWait: Duration = .seconds(5), restartWait: Duration = .seconds(60), restartDelay: Duration = .milliseconds(500)) {
         self.accountHome = accountHome
         self.lockWait = lockWait
+        self.restartWait = restartWait
+        self.restartDelay = restartDelay
     }
 
     nonisolated func close() { descriptor.release(stop: true) }
@@ -557,64 +587,120 @@ actor NativeOwnershipSession {
         }
     }
 
-    func resolve(query: @Sendable () async throws -> NativeStateLocation) async throws -> URL {
+    /// An older state is upgraded before the shared lock is taken: the helper
+    /// needs the lock exclusively, so this session never waits for it while
+    /// holding its own. When the state is busy, or its root changed until the
+    /// lock was held, the lock is given up and everything starts over. No new
+    /// attempt starts after restartWait; one that is under way, and with it an
+    /// upgrade, is not cut short.
+    func resolve(
+        query: @Sendable () async throws -> NativeStateLocation,
+        migrate: @Sendable () async throws -> Void = { throw HelperExecutionError.malformedOutput }
+    ) async throws -> URL {
         if busy { await withCheckedContinuation { waiters.append($0) } }
         busy = true
         defer {
             if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
         }
-        do {
-            try descriptor.checkOpen()
-            try Task.checkCancellation()
-            var location = try await query()
-            try descriptor.checkOpen()
-            let account = URL(fileURLWithPath: try Self.physicalPath(accountHome()))
-            let realRoot = try Self.physicalPath(account.appendingPathComponent(".agentdeck"))
-            func ownsRealState(_ value: NativeStateLocation) throws -> Bool {
-                guard value.installed else { return false }
-                return try Self.physicalPath(URL(fileURLWithPath: value.stateRoot)) == realRoot
-            }
-            if try !ownsRealState(location) {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: restartWait)
+        var upgraded = false
+        while true {
+            var expired = HelperExecutionError.timedOut
+            do {
+                if let root = try await enter(query: query, migrate: migrate, upgradedUnderLock: &upgraded) { return root }
+            } catch is NativeStateBusy {
+                expired = .stateBusy
+            } catch {
                 descriptor.release()
-            } else if !descriptor.isHeld {
-                let directory = account.appendingPathComponent("Library/Application Support/AgentDeck")
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                       attributes: [.posixPermissions: 0o700])
-                let path = directory.appendingPathComponent("ownership.lock").path
-                let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
-                guard fd >= 0 else { throw HelperExecutionError.launchFailed }
-                var transferred = false
-                defer { if !transferred { Darwin.close(fd) } }
-                var info = stat()
-                guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-                      fchmod(fd, 0o600) == 0 else { throw HelperExecutionError.launchFailed }
-                let clock = ContinuousClock()
-                let deadline = clock.now.advanced(by: lockWait)
-                while flock(fd, LOCK_SH | LOCK_NB) != 0 {
-                    guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else {
-                        throw HelperExecutionError.launchFailed
-                    }
-                    try descriptor.checkOpen()
-                    try Task.checkCancellation()
-                    guard clock.now < deadline else { throw HelperExecutionError.timedOut }
-                    try await Task.sleep(for: .milliseconds(10))
+                throw error
+            }
+            descriptor.release()
+            guard clock.now.advanced(by: restartDelay) < deadline else { throw expired }
+            try await Task.sleep(for: restartDelay)
+            guard clock.now < deadline else { throw expired }
+        }
+    }
+
+    /// One attempt. It returns nil when the root changed before the lock was
+    /// held. A state that still needs an upgrade under the lock is upgraded
+    /// without it, once per resolve.
+    private func enter(
+        query: @Sendable () async throws -> NativeStateLocation,
+        migrate: @Sendable () async throws -> Void,
+        upgradedUnderLock restarted: inout Bool
+    ) async throws -> URL? {
+        try descriptor.checkOpen()
+        try Task.checkCancellation()
+        var location = try await query()
+        try descriptor.checkOpen()
+        if location.migrationRequired == true {
+            location = try await upgrade(query: query, migrate: migrate)
+        }
+        let account = URL(fileURLWithPath: try Self.physicalPath(accountHome()))
+        let realRoot = try Self.physicalPath(account.appendingPathComponent(".agentdeck"))
+        func ownsRealState(_ value: NativeStateLocation) throws -> Bool {
+            guard value.installed else { return false }
+            return try Self.physicalPath(URL(fileURLWithPath: value.stateRoot)) == realRoot
+        }
+        while try ownsRealState(location), !descriptor.isHeld {
+            let directory = account.appendingPathComponent("Library/Application Support/AgentDeck")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                   attributes: [.posixPermissions: 0o700])
+            let path = directory.appendingPathComponent("ownership.lock").path
+            let fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+            guard fd >= 0 else { throw HelperExecutionError.launchFailed }
+            var transferred = false
+            defer { if !transferred { Darwin.close(fd) } }
+            var info = stat()
+            guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  fchmod(fd, 0o600) == 0 else { throw HelperExecutionError.launchFailed }
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: lockWait)
+            while flock(fd, LOCK_SH | LOCK_NB) != 0 {
+                guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else {
+                    throw HelperExecutionError.launchFailed
                 }
-                // Publish even the provisional descriptor to the synchronous
-                // close path before awaiting the lock-held recheck.
-                transferred = true
-                try descriptor.install(fd)
-                location = try await query()
                 try descriptor.checkOpen()
                 try Task.checkCancellation()
-                if try !ownsRealState(location) { descriptor.release() }
+                guard clock.now < deadline else { throw HelperExecutionError.stateBusy }
+                try await Task.sleep(for: .milliseconds(10))
             }
-            try Task.checkCancellation()
+            // Publish even the provisional descriptor to the synchronous
+            // close path before awaiting the lock-held recheck.
+            transferred = true
+            try descriptor.install(fd)
+            location = try await query()
             try descriptor.checkOpen()
-            return URL(fileURLWithPath: location.stateRoot, isDirectory: true).standardizedFileURL
-        } catch {
-            descriptor.release()
-            throw error
+            try Task.checkCancellation()
+            if location.migrationRequired == true {
+                guard !restarted else { throw HelperExecutionError.timedOut }
+                restarted = true
+                location = try await upgrade(query: query, migrate: migrate)
+                continue
+            }
+            if try !ownsRealState(location) { return nil }
         }
+        if try !ownsRealState(location) { descriptor.release() }
+        try Task.checkCancellation()
+        try descriptor.checkOpen()
+        return URL(fileURLWithPath: location.stateRoot, isDirectory: true).standardizedFileURL
+    }
+}
+
+extension NativeOwnershipSession {
+    private func upgrade(
+        query: @Sendable () async throws -> NativeStateLocation,
+        migrate: @Sendable () async throws -> Void
+    ) async throws -> NativeStateLocation {
+        descriptor.release()
+        try Task.checkCancellation()
+        try await migrate()
+        try descriptor.checkOpen()
+        let location = try await query()
+        try descriptor.checkOpen()
+        guard location.migrationRequired != true else { throw HelperExecutionError.timedOut }
+        return location
     }
 }
 
@@ -625,6 +711,9 @@ public struct EmbeddedHelperRunner: Sendable {
 	public static let defaultTimeout: Duration = .seconds(30)
 	public static let quotaRefreshTimeout: Duration = .seconds(55)
 	public static let indexRefreshTimeout: Duration = .seconds(120)
+	/// An upgrade rewrites tables of a multi-gigabyte state. Stopping it early
+	/// only rolls it back, and the next attempt starts over.
+	public static let stateMigrationTimeout: Duration = .seconds(900)
 	public static let maximumStreamLineBytes = 96 * 1024
 	public static let maximumStreamLines = 2_048
 	public static let maximumSnapshotBytes = 64 * 1024 * 1024
@@ -712,16 +801,25 @@ public struct EmbeddedHelperRunner: Sendable {
 
     /// The result belongs to this operation only; never infer it from HOME.
     public func resolveStateRoot() async throws -> URL {
-        try await ownershipSession.resolve {
+        try await ownershipSession.resolve(query: {
             let output = try await process.run(
                 executableURL: embeddedHelperURL(),
                 arguments: ["desktop", "state-location", "--format", "json"],
                 environment: environment, timeout: timeout)
+            if output.exitStatus != 0, NativeStateBusy.isReported(in: output.stderr) { throw NativeStateBusy() }
             guard output.exitStatus == 0, !output.stdoutTruncated, !output.stderrTruncated else {
                 throw HelperExecutionError.malformedOutput
             }
             return try NativeStateLocation.decode(output.stdout)
-        }
+        }, migrate: {
+            let output = try await process.run(
+                executableURL: embeddedHelperURL(),
+                arguments: ["--format", "json", "state", "migrate"],
+                environment: environment, timeout: Self.stateMigrationTimeout)
+            guard output.exitStatus == 0 else {
+                throw NativeStateBusy.isReported(in: output.stderr) ? HelperExecutionError.stateBusy : .nonZeroExit(output.exitStatus)
+            }
+        })
     }
 
     public func closeOwnershipSession() { ownershipSession.close() }
@@ -3673,6 +3771,7 @@ public final class DesktopRefreshCoordinator {
 				case let .nonZeroExit(status): helperKind = 6; exitStatus = Int64(status)
 				case .outputLimitExceeded: helperKind = 7
 				case .malformedOutput: helperKind = 8
+				case .stateBusy: helperKind = 9
 				}
 			}
 			PerfTrace.mark(.refreshFailed, PerfCount("issue", code), PerfCount("helper_kind", helperKind),

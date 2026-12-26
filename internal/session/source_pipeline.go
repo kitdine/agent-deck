@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/perftrace"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 	"github.com/kitdine/agent-deck/internal/store"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -95,6 +97,8 @@ type sessionWriter struct {
 	started     time.Time
 	finish      func(...perftrace.Count)
 	rereads     *sessionRereadPlan
+	replays     map[string][]ingest.ReplayCapture
+	registry    *ingest.Registry
 }
 
 var beginSessionPublication = beginSessionPublicationTx
@@ -611,9 +615,37 @@ func (w *sessionWriter) publish(p *preparedUpdate) error {
 		w.rereads.recordFallback(update)
 	}
 	p.documents = prefix + docs
-	partial := int64(len(p.update.state.partial))
-	cursor := ingest.CoverageOffset(p.src.identity, p.src.size, p.update.state.cursor-partial)
-	return store.CommitSourceCoverage(w.ctx, w.tx, w.inventoryID, p.src.path, p.src.identity, p.src.size, cursor)
+	cursor := sessionCoverageOffset(p.src.identity, p.src.size, p.update.state.cursor, p.update.state.partial)
+	if err = store.CommitSourceCoverage(w.ctx, w.tx, w.inventoryID, p.src.path, p.src.identity, p.src.size, cursor); err != nil {
+		return err
+	}
+	return w.completeReplays(p)
+}
+
+// completeReplays ends the captured replay requests of a source whose whole
+// generation this transaction publishes with its coverage. An append, a move
+// or a confirmation read only part of it, so their requests stay pending.
+// CompleteReplay clears only the captured generations: a request registered
+// after capture survives for the next round.
+func (w *sessionWriter) completeReplays(p *preparedUpdate) error {
+	captures := w.replays[p.src.path]
+	if !p.src.replay || len(captures) == 0 || p.src.native != nil || !p.update.writeState || p.update.appendOnly {
+		return nil
+	}
+	registry := w.registry
+	if registry == nil {
+		registry = ingest.DefaultRegistry()
+	}
+	key := sourceid.Key{Client: sourceid.Client(p.src.client), Stored: p.src.path}
+	if format, ok := registry.Format(p.src.format); ok {
+		key.Kind = format.Kind
+	}
+	for _, capture := range captures {
+		if err := registry.CompleteReplay(w.ctx, w.tx, key, capture, ingest.DomainSession); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // unverified reports a batch whose connection proves nothing about which
@@ -730,7 +762,7 @@ func (w *sessionWriter) confirmUnchanged(p *preparedUpdate) error {
 	proof = observedFile(p.src, p.src.path, identity, info, changedAt, stable)
 	state := p.update.precondition.state
 	if err = validateUnchangedObservation(p.src, state.prefixHash); err == nil {
-		err = validateAcceptedRange(w.ctx, p.src.path, state)
+		err = validateAcceptedRange(w.ctx, p.src.path, state, p.src.metrics)
 	}
 	if p.src.bounded && errors.Is(err, errAcceptedRangeUnprovable) {
 		// The writer is released; the caller rebuilds the captured range.
@@ -895,7 +927,8 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 		// would block on it while later reductions wait for that reader.
 		options.Abort = func() { coordinator.ConsumerDone(ingest.ConsumerSession) }
 	}
-	writer := &sessionWriter{ctx: ctx, db: db, coordinator: coordinator, inventoryID: scan.CoverageInventoryID, round: scan.ProofRound, failures: failures, home: home}
+	writer := &sessionWriter{ctx: ctx, db: db, coordinator: coordinator, inventoryID: scan.CoverageInventoryID, round: scan.ProofRound, failures: failures, home: home,
+		replays: scan.Replays, registry: scan.Registry}
 	writer.rereads = scan.RereadRound.writerPlan(db)
 	if writer.rereads == nil && len(paths) >= 3 && len(paths) <= maxRereadPaths && db.Stats().MaxOpenConnections != 1 {
 		writer.rereads = &sessionRereadPlan{rowLimit: maxRereadRowIDs}
@@ -932,7 +965,7 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 		func(index int) ingest.Reduced[*preparedUpdate] {
 			src := paths[index]
 			src.proofRound = scan.ProofRound
-			if err := failures.Known(src.observed()); err != nil {
+			if err := failures.KnownFor(src.observed(), ingest.DomainSession); err != nil {
 				if coordinator != nil {
 					coordinator.Discard(src.path, ingest.ConsumerSession)
 				}
@@ -981,4 +1014,344 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 		return err
 	}
 	return sourceErrors
+}
+
+// notAFile fills the required file fields of a database source's
+// session_sources row. It only means "not applicable": its position is the
+// adapter cursor in session_logical_cursors, and no binding, reuse or cleanup
+// decision ever reads these values.
+const notAFile = -1
+
+// logicalSessionOwnedSQL is true for a session_sources row (named alias) that
+// a committed logical cursor owns: the same stored key, the database source
+// kind and the same lineage. Only this ownership identifies a database
+// source; file inventory never lists, stats or removes such a row.
+func logicalSessionOwnedSQL(alias string) string {
+	return "EXISTS(SELECT 1 FROM session_logical_cursors l WHERE l.source_key=" + alias + ".source_path AND l.source_kind='" +
+		string(sourceid.DBSession) + "' AND l.lineage=" + alias + ".identity)"
+}
+
+// logicalSessionOwnedColumn returns logicalSessionOwnedSQL for an index that
+// has logical cursors, and false for an older read-only index without them,
+// which cannot hold a database source.
+func logicalSessionOwnedColumn(ctx context.Context, executor sessionExecutor, alias string) (string, error) {
+	var present bool
+	if err := executor.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_logical_cursors')`).Scan(&present); err != nil {
+		return "", err
+	}
+	if !present {
+		return "0", nil
+	}
+	return logicalSessionOwnedSQL(alias), nil
+}
+
+// maxLogicalSessionCursorBytes bounds an opaque adapter cursor.
+const maxLogicalSessionCursorBytes = 64 << 10
+
+// ErrLogicalSessionWrite reports a write that contradicts itself or the
+// committed source, and that no retry with the same input can repair.
+var ErrLogicalSessionWrite = errors.New("invalid logical session write")
+
+// ErrLogicalSessionUnserved refuses a database whose format does not serve the
+// session domain. Such a client, like OpenCode, is usage-only: the session
+// index holds no container, member, coverage, cursor or projection for it.
+var ErrLogicalSessionUnserved = fmt.Errorf("%w: the format does not serve the session domain", ErrLogicalSessionWrite)
+
+// LogicalSessions is the session domain's write entry for database sources.
+// A member's search projection, its logical cursor, its coverage and the
+// completion of its captured replay requests commit in one session-index
+// transaction, or none of them do. It never decides whether a lineage
+// continues: the store checks the round, epoch, container generation and
+// captured token the caller presents.
+type LogicalSessions struct {
+	index    *store.Store
+	registry *ingest.Registry
+}
+
+// NewLogicalSessions uses the default registry when registry is nil.
+func NewLogicalSessions(index *store.Store, registry *ingest.Registry) *LogicalSessions {
+	if registry == nil {
+		registry = ingest.DefaultRegistry()
+	}
+	return &LogicalSessions{index: index, registry: registry}
+}
+
+// LogicalContainersFor keeps the containers whose format serves the session
+// domain, as SourcesFor does for files. A usage-only client contributes
+// nothing to the session inventory.
+func LogicalContainersFor(registry *ingest.Registry, containers []store.InventoryContainer) []store.InventoryContainer {
+	if registry == nil {
+		registry = ingest.DefaultRegistry()
+	}
+	out := make([]store.InventoryContainer, 0, len(containers))
+	for _, container := range containers {
+		if logicalSessionFormat(registry, container.Capture.FormatID) {
+			out = append(out, container)
+		}
+	}
+	return out
+}
+
+func logicalSessionFormat(registry *ingest.Registry, id string) bool {
+	format, ok := registry.Format(id)
+	return ok && format.Kind == sourceid.DBSession && format.Serves(ingest.DomainSession)
+}
+
+// LogicalSessionWrite is one source's projection, from a complete read of it
+// up to the captured token.
+type LogicalSessionWrite struct {
+	Mark           ingest.LogicalMark
+	FormatID       string
+	FormatRevision int
+	// Cursor is opaque and at most 64 KiB.
+	Cursor string
+	// Results replace everything the source projected before. Every
+	// document passes ApprovedDocument. None projects nothing, which still
+	// commits the cursor and coverage.
+	Results []Result
+}
+
+// LogicalSessionRound is one accepted container of a pending session
+// inventory.
+type LogicalSessionRound struct {
+	InventoryID string
+	Container   store.InventoryContainer
+	Snapshot    ingest.LogicalSnapshot
+	// Replays are the captured session-domain requests by stored key. A
+	// written member completes its own in the same transaction.
+	Replays map[string][]ingest.ReplayCapture
+}
+
+// LogicalSessionCommit is one member of a round: either a Write, or Unchanged
+// when the committed cursor, as Members returned it, still describes the
+// source and only its coverage commits.
+type LogicalSessionCommit struct {
+	Prepared  ingest.Prepared
+	Write     *LogicalSessionWrite
+	Unchanged *store.SessionLogicalCursor
+}
+
+// Members returns the committed cursors of a lineage by stored key.
+func (l *LogicalSessions) Members(ctx context.Context, client sourceid.Client, lineage string) (map[string]store.SessionLogicalCursor, error) {
+	rows, err := l.index.DB.QueryContext(ctx, `SELECT c.source_key,c.source_kind,c.format_id,c.revision,c.committed_generation,c.adapter_cursor
+	  FROM session_logical_cursors c JOIN session_sources s ON s.source_path=c.source_key AND s.identity=c.lineage
+	  WHERE c.client=? AND c.source_kind=? AND c.lineage=?`, client, sourceid.DBSession, lineage)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	members := map[string]store.SessionLogicalCursor{}
+	for rows.Next() {
+		cursor := store.SessionLogicalCursor{Key: sourceid.Key{Client: client}, Lineage: lineage}
+		if err := rows.Scan(&cursor.Key.Stored, &cursor.Key.Kind, &cursor.FormatID, &cursor.Revision, &cursor.Generation, &cursor.AdapterCursor); err != nil {
+			return nil, err
+		}
+		members[cursor.Key.Stored] = cursor
+	}
+	return members, rows.Err()
+}
+
+// CommitMembers commits one batch of a round. The first batch also admits the
+// container. A member that changed after its capture fails the whole batch:
+// nothing of it is projected, covered or completed, and the next round reads
+// it again from its committed cursor. A container without members has no
+// batch.
+func (l *LogicalSessions) CommitMembers(ctx context.Context, round LogicalSessionRound, first bool, members []LogicalSessionCommit) error {
+	if len(members) == 0 || round.Snapshot == nil {
+		return ErrLogicalSessionWrite
+	}
+	if !logicalSessionFormat(l.registry, round.Container.Capture.FormatID) {
+		return ErrLogicalSessionUnserved
+	}
+	tx, release, err := beginSessionPublication(ctx, l.index.DB)
+	if err != nil {
+		return err
+	}
+	defer release()
+	defer tx.Rollback()
+	if first {
+		if err := l.index.AdmitContainer(ctx, tx, round.InventoryID, round.Container, round.Snapshot); err != nil {
+			return err
+		}
+	}
+	for _, member := range members {
+		mark := member.Prepared.Mark
+		if (member.Write == nil) == (member.Unchanged == nil) {
+			return fmt.Errorf("%w: a member is either written or unchanged", ErrLogicalSessionWrite)
+		}
+		if member.Write != nil {
+			if member.Write.Mark != mark {
+				return ErrLogicalSessionWrite
+			}
+			if err := l.writeMember(ctx, tx, *member.Write); err != nil {
+				return err
+			}
+		} else if err := requireUnchangedLogicalSession(ctx, tx, mark, *member.Unchanged); err != nil {
+			return err
+		}
+		if err := round.Snapshot.Revalidate(ctx, mark, member.Prepared); err != nil {
+			return err
+		}
+		if err := l.index.CommitLogicalCoverage(ctx, tx, round.InventoryID, round.Container.Capture.ContainerKey, mark, member.Prepared.VerifiedToken); err != nil {
+			return err
+		}
+		if member.Write == nil {
+			// Only a complete read answers a replay request.
+			continue
+		}
+		for _, capture := range round.Replays[mark.Key.Stored] {
+			if err := l.registry.CompleteReplay(ctx, tx, mark.Key, capture, ingest.DomainSession); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func (l *LogicalSessions) writeMember(ctx context.Context, tx *sql.Tx, write LogicalSessionWrite) error {
+	mark := write.Mark
+	key, ok := sourceid.ParseStored(mark.Key.Stored, sourceid.RowIdentity{Client: mark.Key.Client, Kind: sourceid.DBSession})
+	if !ok || key != mark.Key || mark.Domain != ingest.DomainSession || mark.Lineage == "" ||
+		len(write.Cursor) > maxLogicalSessionCursorBytes || write.FormatRevision <= 0 {
+		return ErrLogicalSessionWrite
+	}
+	if !logicalSessionFormat(l.registry, write.FormatID) {
+		return ErrLogicalSessionUnserved
+	}
+	for _, result := range write.Results {
+		if result.Client != string(key.Client) || result.SessionID == "" {
+			return fmt.Errorf("%w: a result belongs to another session", ErrLogicalSessionWrite)
+		}
+		for _, document := range result.Documents {
+			approved, err := ApprovedDocument(document.Client, document.SessionID, document.Kind, document.Text)
+			if err != nil || approved.Client != result.Client || approved.SessionID != result.SessionID {
+				return fmt.Errorf("%w: a document is not approved for the session index", ErrLogicalSessionWrite)
+			}
+		}
+	}
+	path := key.Stored
+	// A row exists only as this client's database source of this lineage:
+	// a file row, a telemetry row or another lineage's row has no such
+	// cursor and is never taken over.
+	var exists, owned bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM session_sources WHERE source_path=?1),
+	  EXISTS(SELECT 1 FROM session_sources s JOIN session_logical_cursors c ON c.source_key=s.source_path AND c.lineage=s.identity
+	    WHERE s.source_path=?1 AND c.client=?2 AND c.source_kind=?3 AND c.lineage=?4)`,
+		path, key.Client, sourceid.DBSession, mark.Lineage).Scan(&exists, &owned)
+	if err != nil {
+		return err
+	}
+	if exists && !owned {
+		return fmt.Errorf("%w: the key belongs to another source", ErrLogicalSessionWrite)
+	}
+	if err := deleteSourceWithRows(ctx, tx, path, nil); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(parserContext{FormatID: write.FormatID})
+	if err != nil {
+		return err
+	}
+	// The row carries the search projection's priority and versions. Its
+	// file fields are not applicable; fact repair, which reads files,
+	// excludes the row by its cursor's ownership.
+	if err := saveSource(ctx, tx, sourceState{path: path, identity: mark.Lineage, cursor: notAFile, size: notAFile, modifiedAt: notAFile,
+		changedAt: notAFile, parserVersion: int64(write.FormatRevision), partial: []byte{}, parserContext: string(encoded)}); err != nil {
+		return err
+	}
+	for _, result := range write.Results {
+		result.SourcePath = path
+		skip, err := excluded(ctx, tx, result.Metadata)
+		if err != nil {
+			return err
+		}
+		if skip {
+			continue
+		}
+		if err := insertResult(ctx, tx, result); err != nil {
+			return err
+		}
+	}
+	return l.index.SaveSessionLogicalCursor(ctx, tx, store.SessionLogicalCursor{Key: key, FormatID: write.FormatID, Revision: write.FormatRevision,
+		Lineage: mark.Lineage, Generation: mark.Generation, AdapterCursor: write.Cursor})
+}
+
+// requireUnchangedLogicalSession keeps a source nobody wrote, or whose cursor
+// is another one by now, from being covered.
+func requireUnchangedLogicalSession(ctx context.Context, tx *sql.Tx, mark ingest.LogicalMark, member store.SessionLogicalCursor) error {
+	var current bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM session_logical_cursors c
+	  JOIN session_sources s ON s.source_path=c.source_key AND s.identity=c.lineage
+	  WHERE c.source_key=? AND c.client=? AND c.source_kind=? AND c.lineage=? AND c.format_id=? AND c.revision=? AND c.adapter_cursor=?)`,
+		mark.Key.Stored, mark.Key.Client, sourceid.DBSession, mark.Lineage, member.FormatID, member.Revision, member.AdapterCursor).Scan(&current)
+	if err == nil && (!current || member.Key != mark.Key || member.Lineage != mark.Lineage) {
+		return fmt.Errorf("%w: the source is not the one that was compared", ErrLogicalSessionWrite)
+	}
+	return err
+}
+
+// Complete ends a round whose members are all committed. In one transaction
+// it removes the search projection and cursor of each lineage source the
+// complete enumeration no longer lists, and completes the container. A
+// container without members is admitted here. A failed completion keeps
+// every projection.
+func (l *LogicalSessions) Complete(ctx context.Context, round LogicalSessionRound) (absent int, err error) {
+	if round.Snapshot == nil {
+		return 0, ErrLogicalSessionWrite
+	}
+	if !logicalSessionFormat(l.registry, round.Container.Capture.FormatID) {
+		return 0, ErrLogicalSessionUnserved
+	}
+	tx, release, err := beginSessionPublication(ctx, l.index.DB)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	defer tx.Rollback()
+	gone, err := missingLogicalSessions(ctx, tx, round.InventoryID, round.Container.Capture)
+	if err != nil {
+		return 0, err
+	}
+	if err := deleteSources(ctx, tx, gone); err != nil {
+		return 0, err
+	}
+	if len(gone) > 0 {
+		set, err := sourcePathSet(gone)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM session_logical_cursors WHERE source_key IN "+sourcePathSetSQL, set); err != nil {
+			return 0, err
+		}
+	}
+	if err := l.index.CompleteContainer(ctx, tx, round.InventoryID, round.Container, round.Snapshot); err != nil {
+		return 0, err
+	}
+	return len(gone), tx.Commit()
+}
+
+// missingLogicalSessions lists the projected sources of the container's
+// lineage that the accepted inventory does not name.
+func missingLogicalSessions(ctx context.Context, tx *sql.Tx, inventoryID string, capture ingest.ContainerCapture) ([]string, error) {
+	if capture.Lineage == "" {
+		return nil, nil
+	}
+	// The confirmed members are the lineage's committed cursors; their
+	// difference from the accepted inventory is the absence.
+	rows, err := tx.QueryContext(ctx, `SELECT c.source_key FROM session_logical_cursors c
+	  WHERE c.client=?1 AND c.source_kind=?2 AND c.lineage=?3 AND NOT EXISTS(
+	    SELECT 1 FROM source_domain_checkpoints k WHERE k.inventory_id=?4 AND k.source_path=c.source_key) ORDER BY c.source_key`,
+		capture.Client, sourceid.DBSession, capture.Lineage, inventoryID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			return nil, err
+		}
+		paths = append(paths, path)
+	}
+	return paths, rows.Err()
 }

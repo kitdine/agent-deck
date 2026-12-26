@@ -64,6 +64,9 @@ enum DesktopCopy {
 	static let refreshFailedShowingPrevious = "Refresh failed · showing previous data"
 	static let firstRefreshFailed = "First refresh failed · no data is available yet"
 	static let firstRefreshEmpty = "No data available yet"
+	static let stateBusyShowingPrevious = "AgentDeck data is in use · showing previous data"
+	static let stateBusyNoData = "AgentDeck data is in use · no data is available yet"
+	static let stateBusyDetail = "Another AgentDeck program is upgrading or using AgentDeck data. Try again shortly."
 	static let widgetPublicationFailed = "Menu-bar data is current · Widgets may be out of date"
 	static let appName = "AgentDeck"
 	static let badgedOffline = "AgentDeck — offline"
@@ -432,6 +435,7 @@ enum DesktopCopy {
 		"rollout_invalid": "The file is damaged.",
 		"rollout_truncated_or_empty": "The file is incomplete or empty.",
 		"rollout_limit_exceeded": "The file exceeds the size limit.",
+		"source_format_unrecognized": "AgentDeck doesn’t recognize this file’s format yet. Usage already counted is kept.",
 		"source_permission_denied": "AgentDeck has no permission to read it.",
 		"source_proof_unverifiable": "AgentDeck couldn’t verify the database connection. Antigravity sources were skipped this scan and will be retried automatically.",
 		"source_changed": "The file changed during the scan.",
@@ -968,7 +972,8 @@ enum DesktopCopy {
 		offline, failing, partial, emptyToday, emptySnapshot,
 		freshnessLastUpdated, retry, refreshNow, refreshTimedOut,
 		refreshAction, keyboardRefreshAction, manualRefreshHelp, refreshingAction, updatedAction, refreshFailedAction,
-		refreshFailedShowingPrevious, firstRefreshFailed, firstRefreshEmpty, widgetPublicationFailed, appName,
+		refreshFailedShowingPrevious, firstRefreshFailed, firstRefreshEmpty,
+		stateBusyShowingPrevious, stateBusyNoData, stateBusyDetail, widgetPublicationFailed, appName,
 		badgedOffline, badgedFailing, qualifierList,
 		clientFilter, periodFilter, clientAll, periodToday, period7d, period30d,
 		pricingExecutionTiers,

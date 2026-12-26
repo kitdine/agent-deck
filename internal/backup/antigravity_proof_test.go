@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/store/storetest"
 )
 
 // These are byte markers, not evidence that a scan can publish or borrow a proof.
@@ -65,7 +66,7 @@ func newProofSource(t *testing.T) proofSource {
 		}
 		execAll(t, db.DB, `INSERT INTO inventory_runs VALUES('inventory',1,'now',1,'complete');
 			INSERT INTO domain_coverage_heads VALUES(1,'inventory');
-			INSERT INTO source_domain_checkpoints VALUES('inventory','log','inode',91,91,'complete')`,
+			INSERT INTO source_domain_checkpoints(inventory_id,source_path,identity,captured_end,committed_end,state) VALUES('inventory','log','inode',91,91,'complete')`,
 			"PRAGMA wal_checkpoint(TRUNCATE)")
 		if scalar[int](t, db.DB, "PRAGMA freelist_count") == 0 {
 			t.Fatalf("%s has no free pages", table)
@@ -105,13 +106,21 @@ func (s proofSource) entries(t *testing.T, sessions bool) map[string][]byte {
 	return entries
 }
 
+// sessionClaim is the session version that belongs to a core schema.
+func sessionClaim(coreSchema int) int {
+	if coreSchema >= store.IncrementalIngestSchemaVersion {
+		return store.ServingStorageVersion
+	}
+	return 1
+}
+
 // Build an independently authenticated archive directly from dirty databases.
 // Passing Create's scrubbed output to Restore would not exercise its cleanup.
 func proofArchive(t *testing.T, entries map[string][]byte, version int) string {
 	t.Helper()
 	manifest := Manifest{SchemaVersion: ManifestSchemaVersion, DatabaseSchemas: map[string]int{coreName: version}, Included: sortedKeys(entries)}
 	if entries[sessionsName] != nil {
-		manifest.DatabaseSchemas[sessionsName] = sessionSnapshotSchemaVersion
+		manifest.DatabaseSchemas[sessionsName] = sessionClaim(version)
 	}
 	for _, name := range manifest.Included {
 		data := entries[name]
@@ -229,8 +238,10 @@ func TestAntigravityProofPortable(t *testing.T) {
 			// Synthesize the previous layouts. Only the core schema number changes.
 			if tc.oldCore {
 				version = store.AntigravitySchemaVersion
+				removeSourceRowIdentityFixture(t, source.service.Core.DB)
 				execAll(t, source.service.Core.DB, `ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
 					UPDATE schema_metadata SET version=40`, "PRAGMA wal_checkpoint(TRUNCATE)")
+				execAll(t, source.sessions.DB, storetest.SessionStorage1, "PRAGMA wal_checkpoint(TRUNCATE)")
 			}
 			if tc.oldIndex {
 				execAll(t, source.sessions.DB, `ALTER TABLE session_sources DROP COLUMN antigravity_proof`, "PRAGMA wal_checkpoint(TRUNCATE)")
@@ -263,7 +274,7 @@ func TestAntigravityProofPortable(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if manifest.DatabaseSchemas[coreName] != version || (tc.withIndex && manifest.DatabaseSchemas[sessionsName] != 1) {
+			if manifest.DatabaseSchemas[coreName] != version || (tc.withIndex && manifest.DatabaseSchemas[sessionsName] != sessionClaim(version)) {
 				t.Fatal(manifest.DatabaseSchemas)
 			}
 			root := t.TempDir()

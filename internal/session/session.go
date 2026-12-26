@@ -24,6 +24,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/activity"
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/perftrace"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -35,11 +36,11 @@ const (
 	replaceDocumentsSourceIdentity = "synthetic:replace-documents"
 )
 
+// sourceParserVersion is the session revision the format registry holds for
+// the client's default format: CodexTreeParserVersion for Codex rollouts and
+// ParserVersion otherwise.
 func sourceParserVersion(client string) int64 {
-	if client == "codex" {
-		return CodexTreeParserVersion
-	}
-	return ParserVersion
+	return int64(ingest.ClientRevision(client, ingest.DomainSession).Current)
 }
 
 const MaxPageLimit = 1000
@@ -60,13 +61,14 @@ type Document struct {
 	Text      string `json:"text"`
 }
 type Metadata struct {
-	Client     string `json:"client"`
-	SessionID  string `json:"session_id"`
-	Project    string `json:"project"`
-	SourcePath string `json:"source_path"`
-	Model      string `json:"model"`
-	FirstAt    string `json:"first_at"`
-	LastAt     string `json:"last_at"`
+	recognition ingest.Recognition
+	Client      string `json:"client"`
+	SessionID   string `json:"session_id"`
+	Project     string `json:"project"`
+	SourcePath  string `json:"source_path"`
+	Model       string `json:"model"`
+	FirstAt     string `json:"first_at"`
+	LastAt      string `json:"last_at"`
 	// Title is shown on this machine only: it is never encoded with the rest.
 	Title string `json:"-"`
 	// ProjectID and ProjectLabel are set by ResolveProjects.
@@ -236,6 +238,30 @@ type ScanOptions struct {
 	// supplied to the round. A snapshot or replacement cache cannot revoke
 	// a loan being committed against the original instance.
 	ProofRound *store.AntigravityProofRound
+	// Metrics counts the reads the session domain opens itself and its
+	// coverage batches. Coordinator counts the streams it shares, so both
+	// may use the same value.
+	Metrics *ingest.Metrics
+	// Replays are the session-domain replay requests the round captured,
+	// by stored source path. Such a file source is read again from its start,
+	// and the requests are completed in the transaction that publishes that
+	// read with its coverage. A request of another path, such as the old
+	// path of a source archived meanwhile, stays pending: it neither forces
+	// a read nor makes coverage incomplete.
+	Replays map[string][]ingest.ReplayCapture
+	// Registry resolves replay dependencies. It must be the registry that
+	// scheduled Replays; nil is the default registry.
+	Registry *ingest.Registry
+}
+
+// replayPending reports a captured request that still needs a full read.
+func replayPending(captures []ingest.ReplayCapture) bool {
+	for _, capture := range captures {
+		if capture.Pending() {
+			return true
+		}
+	}
+	return false
 }
 
 // A session-only round has no peer and need not carry a failure cache.
@@ -283,12 +309,23 @@ func ScanWithOptions(ctx context.Context, db *sql.DB, home string, options ScanO
 			paths[i].bounded = true
 		}
 	}
-	unchanged, err := unchangedSourceSet(ctx, db, paths, !options.Batch)
-	if err != nil && !ingest.IsSourceReadError(err) {
-		return ScanResult{}, err
+	replays := false
+	for i := range paths {
+		paths[i].metrics = options.Metrics
+		// Native sources keep their own read plan; their requests wait.
+		paths[i].replay = paths[i].native == nil && replayPending(options.Replays[paths[i].path])
+		replays = replays || paths[i].replay
+	}
+	unchanged := false
+	if !replays {
+		// A pending replay is never acknowledged by the unchanged set.
+		unchanged, err = unchangedSourceSet(ctx, db, paths, !options.Batch)
+		if err != nil && !ingest.IsSourceReadError(err) {
+			return ScanResult{}, err
+		}
 	}
 	if unchanged {
-		err = commitUnchangedCoverage(ctx, db, paths, options.CoverageInventoryID, options.ProofRound, options.RereadRound.writerPlan(db))
+		err = commitUnchangedCoverage(ctx, db, paths, options.CoverageInventoryID, options.ProofRound, options.RereadRound.writerPlan(db), options.Metrics)
 		if err != nil {
 			if !errors.Is(err, errUnchangedSetChanged) && !ingest.IsSourceReadError(err) {
 				return ScanResult{}, err
@@ -368,26 +405,33 @@ func scanMode(ctx context.Context, executor sessionExecutor, paths []source, pro
 		observed[filepath.Clean(p.path)] = p
 	}
 	changedPaths := map[string]bool{}
-	registeredRows, err := executor.QueryContext(ctx, "SELECT source_path,identity,size,modified_at,changed_at,priority,parser_version FROM session_sources")
+	owned, err := logicalSessionOwnedColumn(ctx, executor, "s")
+	if err != nil {
+		return ScanResult{}, err
+	}
+	registeredRows, err := executor.QueryContext(ctx, "SELECT source_path,identity,size,cursor,modified_at,changed_at,priority,parser_version,"+owned+" FROM session_sources s")
 	if err != nil {
 		return ScanResult{}, err
 	}
 	for registeredRows.Next() {
 		var path string
 		var identity string
-		var size, modified, changed, priority, parser int64
-		if err := registeredRows.Scan(&path, &identity, &size, &modified, &changed, &priority, &parser); err != nil {
+		var size, cursor, modified, changed, priority, parser int64
+		var logical bool
+		if err := registeredRows.Scan(&path, &identity, &size, &cursor, &modified, &changed, &priority, &parser, &logical); err != nil {
 			registeredRows.Close()
 			return ScanResult{}, err
 		}
 		registered[path] = true
-		if IsTelemetrySource(path) {
-			// Projected from OTel, never a file: inventory cannot remove it.
+		if IsTelemetrySource(path) || logical {
+			// Projected from OTel or a database, never a file: inventory
+			// cannot remove it.
 			continue
 		}
 		registeredIdentities[identity] = append(registeredIdentities[identity], path)
 		p, found := observed[path]
-		if (!found && fullSet) || (found && (!p.stable || p.identity != identity || p.size != size || p.modifiedAt != modified || p.changedAt != changed || int64(p.priority) != priority || parser != sourceParserVersion(p.client))) {
+		state := sourceState{path: path, identity: identity, size: size, cursor: cursor, modifiedAt: modified, changedAt: changed, priority: priority, parserVersion: parser}
+		if (!found && fullSet) || (found && !observedUnchanged(p, state, path)) {
 			changedPaths[path] = true
 		}
 	}
@@ -547,7 +591,7 @@ func sessionSourcesWithUnreadablePaths(home string, prepared []ingest.Source, un
 	}
 	paths := make([]source, 0, len(prepared))
 	for _, item := range prepared {
-		paths = append(paths, source{client: item.Client, path: item.Path, home: home, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native, unreadablePaths: unreadable})
+		paths = append(paths, source{client: item.Client, path: item.Path, home: home, priority: item.Priority, identity: item.Identity, size: item.Size, modifiedAt: item.ModifiedAt, changedAt: item.ChangedAt, stable: item.Stable, readError: item.ReadError, native: item.Native, unreadablePaths: unreadable, format: item.Format})
 	}
 	sort.Slice(paths, func(i, j int) bool {
 		if paths[i].priority != paths[j].priority {
@@ -569,6 +613,13 @@ func PlanForCoordinator(ctx context.Context, db *sql.DB, home string, prepared [
 // PlanForCoordinatorWithUnreadablePaths keeps the full discovery's removal
 // protection when planning reads for only one batch.
 func PlanForCoordinatorWithUnreadablePaths(ctx context.Context, db *sql.DB, home string, prepared []ingest.Source, coordinator *ingest.Coordinator, unreadable map[string]bool) error {
+	return PlanForCoordinatorWithReplays(ctx, db, home, prepared, coordinator, unreadable, nil)
+}
+
+// PlanForCoordinatorWithReplays also plans the whole range of every file
+// source with a pending replay in replays, the requests ScanOptions.Replays
+// passes to the same round.
+func PlanForCoordinatorWithReplays(ctx context.Context, db *sql.DB, home string, prepared []ingest.Source, coordinator *ingest.Coordinator, unreadable map[string]bool, replays map[string][]ingest.ReplayCapture) error {
 	if coordinator == nil {
 		return errors.New("shared ingestion coordinator is required")
 	}
@@ -576,9 +627,17 @@ func PlanForCoordinatorWithUnreadablePaths(ctx context.Context, db *sql.DB, home
 	if err != nil {
 		return err
 	}
-	unchanged, err := unchangedSources(ctx, db, paths)
-	if err != nil && !ingest.IsSourceReadError(err) {
-		return err
+	pending := false
+	for i := range paths {
+		paths[i].replay = paths[i].native == nil && replayPending(replays[paths[i].path])
+		pending = pending || paths[i].replay
+	}
+	unchanged := false
+	if !pending {
+		unchanged, err = unchangedSources(ctx, db, paths)
+		if err != nil && !ingest.IsSourceReadError(err) {
+			return err
+		}
 	}
 	if unchanged {
 		for _, src := range paths {
@@ -603,15 +662,26 @@ func PlanForCoordinatorWithUnreadablePaths(ctx context.Context, db *sql.DB, home
 }
 
 // observedUnchanged reports whether src's captured observation matches the
-// committed checkpoint; planning skips exactly these sources.
+// committed checkpoint. A native cursor stops at the last complete line.
+// Reuse also requires the native cursor key and a current observation.
 func observedUnchanged(src source, state sourceState, path string) bool {
-	return state.path == path && src.stable && state.identity == src.identity && state.parserVersion == sourceParserVersion(src.client) && src.size == state.size && state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt && state.priority == int64(src.priority)
+	return state.path == path && src.readError == nil && src.stable && src.changedAt != 0 &&
+		(state.cursor == src.size || ingest.CompressedIdentity(src.identity) ||
+			(src.native != nil && state.cursor >= 0 && state.cursor < src.size)) &&
+		state.identity == src.identity && state.parserVersion == sourceParserVersion(src.client) && src.size == state.size && state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt && state.priority == int64(src.priority)
 }
 
 func plannedReadRange(ctx context.Context, executor sessionExecutor, src source) (ingest.ReadRange, bool, error) {
 	path := filepath.Clean(src.path)
 	if src.readError != nil || src.native != nil || ingest.CompressedIdentity(src.identity) {
 		return ingest.ReadRange{}, false, nil
+	}
+	if src.replay {
+		plan := ingest.ReadRange{End: src.size}
+		if readset.Enabled {
+			plan.Trace = readset.SessionReason(true, true, false, 0)
+		}
+		return plan, true, nil
 	}
 	state, found, err := loadCheckpoint(ctx, executor, path, false)
 	if err != nil {
@@ -653,7 +723,11 @@ func plannedReadRange(ctx context.Context, executor sessionExecutor, src source)
 			return ingest.ReadRange{}, false, ingest.ErrSourceChanged
 		}
 	}
-	return ingest.ReadRange{Start: start, End: src.size}, true, nil
+	plan := ingest.ReadRange{Start: start, End: src.size}
+	if readset.Enabled {
+		plan.Trace = readset.SessionReason(src.rebuild, found, state.parserVersion != sourceParserVersion(src.client), start)
+	}
+	return plan, true, nil
 }
 
 type source struct {
@@ -675,6 +749,11 @@ type source struct {
 	// bounded marks a source of an accepted inventory: no read passes its
 	// captured size, so an append after capture is left to the next round.
 	bounded bool
+	// replay is a pending session replay: the source is read from its start.
+	replay bool
+	format string
+	// metrics, when set, counts the reads this domain opens itself.
+	metrics *ingest.Metrics
 }
 
 func (src source) observed() ingest.Source {
@@ -735,10 +814,14 @@ type sourcePrecondition struct {
 // writeTxRows sources. Each row is independent; the inventory stays pending
 // until every source has committed, so a split commit exposes nothing early.
 func commitUnchangedSessionCoverageBatch(ctx context.Context, db *sql.DB, sources []source, inventoryID string) error {
-	return commitUnchangedCoverage(ctx, db, sources, inventoryID, nil, nil)
+	return commitUnchangedCoverage(ctx, db, sources, inventoryID, nil, nil, nil)
 }
 
-func commitUnchangedCoverage(ctx context.Context, db *sql.DB, sources []source, inventoryID string, round *store.AntigravityProofRound, rereads *sessionRereadPlan) error {
+// commitUnchangedCoverage confirms the set block by block. A block that no
+// longer holds rolls back alone; the blocks before it stay committed and the
+// caller falls back to the per-source scan, which confirms them again. Only a
+// committed block counts as a coverage batch.
+func commitUnchangedCoverage(ctx context.Context, db *sql.DB, sources []source, inventoryID string, round *store.AntigravityProofRound, rereads *sessionRereadPlan, metrics *ingest.Metrics) error {
 	if inventoryID == "" {
 		return nil
 	}
@@ -763,15 +846,23 @@ func commitUnchangedCoverage(ctx context.Context, db *sql.DB, sources []source, 
 		if err != nil {
 			return err
 		}
+		metrics.RecordBatch(ingest.BatchSessionCoverage)
 	}
 	return nil
+}
+
+func sessionCoverageOffset(identity string, size, cursor int64, partial []byte) int64 {
+	if len(bytes.Trim(partial, " \t\r\n")) != 0 {
+		cursor -= int64(len(partial))
+	}
+	return ingest.CoverageOffset(identity, size, cursor)
 }
 
 func commitUnchangedSessionCoverageTx(ctx context.Context, tx *sql.Tx, sources []source, inventoryID string) error {
 	if inventoryID == "" {
 		return nil
 	}
-	lookup, err := tx.PrepareContext(ctx, `SELECT cursor-length(partial_line) FROM session_sources WHERE source_path=? AND identity=? AND size=? AND parser_version=? AND modified_at=? AND changed_at=?`)
+	lookup, err := tx.PrepareContext(ctx, `SELECT cursor,partial_line FROM session_sources WHERE source_path=? AND identity=? AND size=? AND parser_version=? AND modified_at=? AND changed_at=?`)
 	if err != nil {
 		return err
 	}
@@ -788,13 +879,14 @@ func commitUnchangedSessionCoverageTx(ctx context.Context, tx *sql.Tx, sources [
 			}
 		}
 		var cursor int64
-		if err = lookup.QueryRowContext(ctx, src.path, src.identity, src.size, sourceParserVersion(src.client), src.modifiedAt, src.changedAt).Scan(&cursor); errors.Is(err, sql.ErrNoRows) {
+		var partial []byte
+		if err = lookup.QueryRowContext(ctx, src.path, src.identity, src.size, sourceParserVersion(src.client), src.modifiedAt, src.changedAt).Scan(&cursor, &partial); errors.Is(err, sql.ErrNoRows) {
 			// The checkpoint no longer matches the observation it covers.
 			return errUnchangedSetChanged
 		} else if err != nil {
 			return err
 		}
-		if err = coverage.Commit(ctx, inventoryID, src.path, src.identity, src.size, ingest.CoverageOffset(src.identity, src.size, cursor)); err != nil {
+		if err = coverage.Commit(ctx, inventoryID, src.path, src.identity, src.size, sessionCoverageOffset(src.identity, src.size, cursor, partial)); err != nil {
 			return err
 		}
 	}
@@ -914,7 +1006,9 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 			state.path = path
 		}
 	}
-	unchangedMetadata := found && update.movedFrom == "" && stable && state.identity == identity && state.parserVersion == sourceParserVersion(src.client) && info.Size() == state.size && state.modifiedAt == info.ModTime().UnixNano() && state.changedAt == changedAt && state.priority == int64(src.priority)
+	unchangedMetadata := !src.replay && found && update.movedFrom == "" && stable && changedAt != 0 && state.cursor == info.Size() &&
+		state.identity == identity && state.parserVersion == sourceParserVersion(src.client) && info.Size() == state.size &&
+		state.modifiedAt == info.ModTime().UnixNano() && state.changedAt == changedAt && state.priority == int64(src.priority)
 	if unchangedMetadata {
 		if coordinator != nil {
 			coordinator.Discard(path, ingest.ConsumerSession)
@@ -923,7 +1017,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		return update, false, nil
 	}
 	rebuildCaptured := false
-	if (coordinator != nil || src.bounded) && found && update.movedFrom == "" && observedUnchanged(src, state, path) {
+	if !src.replay && (coordinator != nil || src.bounded) && found && update.movedFrom == "" && observedUnchanged(src, state, path) {
 		// Planning sealed a skip for this captured, unchanged observation.
 		// Bytes appended after that boundary belong to a later round; this
 		// round commits only the captured coverage once every accepted byte
@@ -944,7 +1038,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 			}
 		}
 		if err = validateUnchangedObservation(src, state.prefixHash); err == nil {
-			err = validateAcceptedRange(ctx, path, state)
+			err = validateAcceptedRange(ctx, path, state, src.metrics)
 		}
 		// Without a whole digest, the accepted bytes of a bounded source are
 		// rebuilt from its captured range below instead of being trusted.
@@ -960,7 +1054,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		// the committed projection, only the coverage is confirmed; the proof
 		// binds the replayed bytes to their generation for publication.
 		generation := observedFile(src, path, identity, info, changedAt, stable)
-		matches, proof, replayErr := capturedProjectionMatches(ctx, executor, src.client, state, generation)
+		matches, proof, replayErr := capturedProjectionMatches(ctx, executor, src.client, state, generation, src.metrics)
 		if replayErr != nil {
 			return sourceUpdate{}, false, replayErr
 		}
@@ -976,7 +1070,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	if captured {
 		limit = src.size
 	}
-	prefix, err := prefixHash(path, limit)
+	prefix, err := prefixHashWithMetrics(path, limit, src.metrics)
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
@@ -988,15 +1082,15 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 			// Both checks cover exactly the first 4096 bytes.
 			oldPrefix = prefix
 		} else {
-			oldPrefix, err = prefixHash(path, state.cursor)
+			oldPrefix, err = prefixHashWithMetrics(path, state.cursor, src.metrics)
 			if err != nil {
 				return sourceUpdate{}, false, err
 			}
 		}
 	}
 	oldAnchor, _, _ := ingest.UnpackPrefix(state.prefixHash)
-	update.sameGeneration = found && state.identity == identity && limit >= state.cursor && oldPrefix == oldAnchor && tailMatches(path, state)
-	update.appendOnly = !rebuildCaptured && update.sameGeneration && state.parserVersion == sourceParserVersion(src.client) &&
+	update.sameGeneration = found && state.identity == identity && limit >= state.cursor && oldPrefix == oldAnchor && tailMatchesWithMetrics(path, state, src.metrics)
+	update.appendOnly = !rebuildCaptured && !src.replay && update.sameGeneration && state.parserVersion == sourceParserVersion(src.client) &&
 		(limit > state.cursor || (update.movedFrom != "" && limit == state.cursor))
 	// An append may omit both session ID and cwd. Recover the established
 	// session from this source, never from another source or a filename.
@@ -1019,12 +1113,16 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	// Shadow parseRange so that every read below, including a full reparse,
 	// stays within a bounded source's captured size.
 	parseRange := func(client, path string, offset int64, previous []byte, meta *Metadata) ([]Result, []byte, error) {
-		if !captured {
-			return parseRange(client, path, offset, previous, meta)
-		}
 		var results []Result
 		var rest []byte
-		results, rest, update.rangeProof, err = parseCapturedRange(ctx, client, generation, offset, limit, previous, meta)
+		readCtx := ctx
+		if readset.Enabled {
+			readCtx = readset.With(ctx, "session", generation.Path, readset.SessionReason(src.rebuild, found, state.parserVersion != sourceParserVersion(client), offset))
+		}
+		if !captured {
+			return parseRangeWithMetrics(readCtx, client, path, offset, previous, src.metrics, meta)
+		}
+		results, rest, update.rangeProof, err = parseCapturedRangeWithMetrics(readCtx, client, generation, offset, limit, previous, meta, src.metrics)
 		return results, rest, err
 	}
 	if coordinator != nil && !rebuildCaptured {
@@ -1061,6 +1159,19 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
+	var priorFormat string
+	var prior int64
+	if update.appendOnly {
+		prior = state.cursor - int64(len(state.partial))
+		priorFormat = sessionFormat(state.parserContext)
+	}
+	formatID, err := previousMeta.recognition.FinishAppend(ctx, src.observed(), prior, priorFormat, partial)
+	if formatID == "" {
+		formatID = priorFormat
+	}
+	if err != nil {
+		return sourceUpdate{}, false, err
+	}
 	seedID := decodeParserContext(state.parserContext).SessionID
 	multi := len(update.results) > 1
 	if update.appendOnly {
@@ -1092,7 +1203,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 			return sourceUpdate{}, false, err
 		}
 		if !ingest.SameGeneration(*sharedSource, info) {
-			prefix, err = prefixHash(path, sharedSource.Size)
+			prefix, err = prefixHashWithMetrics(path, sharedSource.Size, src.metrics)
 			if err != nil {
 				return sourceUpdate{}, false, err
 			}
@@ -1123,7 +1234,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 	} else {
 		update.state = sourceState{path: path, identity: identity, cursor: info.Size(), size: info.Size(), modifiedAt: info.ModTime().UnixNano(), changedAt: changedAt, prefixHash: prefix, priority: int64(src.priority), parserVersion: sourceParserVersion(src.client), partial: partial}
 	}
-	tail, err := fileTailHash(path, update.state.cursor)
+	tail, err := fileTailHashWithMetrics(path, update.state.cursor, src.metrics)
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
@@ -1137,7 +1248,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		if update.appendOnly {
 			start, previous = state.cursor-int64(len(state.partial)), state.prefixHash
 		}
-		digest, err := ingest.ExtendPrefix(ctx, f, start, update.state.cursor-int64(len(partial)), previous)
+		digest, err := ingest.ExtendPrefixWithMetrics(ctx, readset.At(f, "session", path, "checkpoint_digest"), start, update.state.cursor-int64(len(partial)), previous, src.metrics)
 		_ = f.Close()
 		if err != nil {
 			return sourceUpdate{}, false, err
@@ -1145,7 +1256,7 @@ func prepareSourceUpdate(ctx context.Context, executor sessionExecutor, src sour
 		current := ingest.PackPrefix(prefix, digest, len(partial) > 0)
 		update.state.prefixHash = ingest.PackSessionPrefix(current, update.state.identity, state.prefixHash, state.identity, update.appendOnly)
 	}
-	encoded, err := json.Marshal(parserContext{Metadata: previousMeta, ProjectPriority: previousMeta.projectPriority, Multi: multi, CodexTreeOwner: previousMeta.codexTreeOwner})
+	encoded, err := json.Marshal(parserContext{FormatID: formatID, Metadata: previousMeta, ProjectPriority: previousMeta.projectPriority, Multi: multi, CodexTreeOwner: previousMeta.codexTreeOwner})
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
@@ -1525,8 +1636,12 @@ const nativeSessionCheckpointSQL = "(identity GLOB 'agy:*' OR antigravity_proof 
 
 // fileSourcePaths lists the selected registered sources that are files.
 func fileSourcePaths(ctx context.Context, executor sessionExecutor, selected func(string, bool) bool) ([]string, error) {
+	owned, err := logicalSessionOwnedColumn(ctx, executor, "s")
+	if err != nil {
+		return nil, err
+	}
 	rows, err := executor.QueryContext(ctx, "SELECT source_path,"+nativeSessionCheckpointSQL+
-		" FROM session_sources WHERE identity != ? AND substr(source_path,1,5) != 'otel:'", replaceDocumentsSourceIdentity)
+		" FROM session_sources s WHERE identity != ? AND substr(source_path,1,5) != 'otel:' AND NOT "+owned, replaceDocumentsSourceIdentity)
 	if err != nil {
 		return nil, err
 	}
@@ -1725,6 +1840,11 @@ func bestDocumentChange(candidates ...documentChangeCount) documentChangeCount {
 	return best
 }
 func prefixHash(path string, limit int64) (string, error) {
+	return prefixHashWithMetrics(path, limit, nil)
+}
+
+// prefixHashWithMetrics counts the anchor read as verification I/O.
+func prefixHashWithMetrics(path string, limit int64, metrics *ingest.Metrics) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -1734,7 +1854,7 @@ func prefixHash(path string, limit int64) (string, error) {
 		limit = 4096
 	}
 	buf := make([]byte, limit)
-	n, err := f.Read(buf)
+	n, err := metrics.MeasureRead(readset.Reader(f, "session", path, "prefix_verify", "head_anchor"), ingest.ReadVerification).Read(buf)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
@@ -1752,6 +1872,7 @@ func fileIdentity(info fs.FileInfo) (string, error) {
 // Context belongs to the source cursor, including excluded sessions. Deriving
 // it from the visible index loses both the last ID and cwd provenance.
 type parserContext struct {
+	FormatID string `json:"format_id,omitempty"`
 	Metadata
 	ProjectPriority int `json:"project_priority"`
 	// Multi records that the source holds more than one session. Its context
@@ -1764,6 +1885,12 @@ type parserContext struct {
 func parserContextMulti(encoded string) bool {
 	var value parserContext
 	return json.Unmarshal([]byte(encoded), &value) == nil && value.Multi
+}
+
+func sessionFormat(encoded string) string {
+	var value parserContext
+	_ = json.Unmarshal([]byte(encoded), &value)
+	return value.FormatID
 }
 
 func decodeParserContext(encoded string) Metadata {
@@ -1814,6 +1941,7 @@ func parsePreparedStream(ctx context.Context, client, path string, stream ingest
 }
 
 type sourceReducer struct {
+	recognition  ingest.Recognition
 	client, path string
 	byID         map[string]*Result
 	seed         Metadata
@@ -1822,13 +1950,14 @@ type sourceReducer struct {
 }
 
 func newSourceReducer(client, path string, seed Metadata) *sourceReducer {
-	return &sourceReducer{client: client, path: path, seed: seed, currentID: seed.SessionID, treeOwner: seed.codexTreeOwner, byID: map[string]*Result{}}
+	return &sourceReducer{recognition: ingest.NewRecognition(client, ingest.DomainSession), client: client, path: path, seed: seed, currentID: seed.SessionID, treeOwner: seed.codexTreeOwner, byID: map[string]*Result{}}
 }
 
 func (r *sourceReducer) consume(record ingest.Record) {
 	if record.Malformed {
 		return
 	}
+	r.recognition.Observe(record.Value)
 	id, doc, meta := extract(r.client, record.Value, r.currentID)
 	if id != "" {
 		r.currentID = id
@@ -1865,6 +1994,7 @@ func (r *sourceReducer) results(contextMeta *Metadata) []Result {
 		*contextMeta = last.Metadata
 		contextMeta.codexTreeOwner = r.treeOwner
 	}
+	contextMeta.recognition = r.recognition
 	fillProjects(r.client, r.path, r.byID)
 	out := make([]Result, 0, len(r.byID))
 	for _, result := range r.byID {
@@ -1875,7 +2005,12 @@ func (r *sourceReducer) results(contextMeta *Metadata) []Result {
 
 // parseRange consumes only complete JSONL records. The unterminated suffix is
 // returned byte-for-byte so a later append resumes without indexing partial text.
-func parseRange(client, path string, offset int64, previous []byte, initial ...*Metadata) ([]Result, []byte, error) {
+func parseRange(ctx context.Context, client, path string, offset int64, previous []byte, initial ...*Metadata) ([]Result, []byte, error) {
+	return parseRangeWithMetrics(ctx, client, path, offset, previous, nil, initial...)
+}
+
+// parseRangeWithMetrics counts the body read as a plain stream.
+func parseRangeWithMetrics(ctx context.Context, client, path string, offset int64, previous []byte, metrics *ingest.Metrics, initial ...*Metadata) ([]Result, []byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, nil, err
@@ -1884,7 +2019,7 @@ func parseRange(client, path string, offset int64, previous []byte, initial ...*
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
 		return nil, nil, err
 	}
-	contents, err := io.ReadAll(f)
+	contents, err := io.ReadAll(metrics.MeasureRead(readset.Body(ctx, f, path, offset, false, metrics != nil, ""), ingest.ReadPlain))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1894,13 +2029,24 @@ func parseRange(client, path string, offset int64, previous []byte, initial ...*
 // parseCapturedRange parses only [offset,end) of a bounded source and binds
 // the digest of the bytes it read to generation, observed before the read.
 func parseCapturedRange(ctx context.Context, client string, generation ingest.Source, offset, end int64, previous []byte, meta *Metadata) ([]Result, []byte, ingest.RangeProof, error) {
+	return parseCapturedRangeWithMetrics(ctx, client, generation, offset, end, previous, meta, nil)
+}
+
+func parseCapturedRangeWithMetrics(ctx context.Context, client string, generation ingest.Source, offset, end int64, previous []byte, meta *Metadata, metrics *ingest.Metrics) ([]Result, []byte, ingest.RangeProof, error) {
+	return parseCapturedRangeAs(ctx, client, generation, offset, end, previous, meta, metrics, ingest.ReadPlain)
+}
+
+// parseCapturedRangeAs counts the read as kind: a body read, or a replay
+// that only proves an accepted range.
+func parseCapturedRangeAs(ctx context.Context, client string, generation ingest.Source, offset, end int64, previous []byte, meta *Metadata, metrics *ingest.Metrics, kind ingest.ReadKind) ([]Result, []byte, ingest.RangeProof, error) {
 	f, err := os.Open(generation.Path)
 	if err != nil {
 		return nil, nil, ingest.RangeProof{}, err
 	}
 	defer f.Close()
 	contents := make([]byte, end-offset)
-	if _, err = io.ReadFull(io.NewSectionReader(f, offset, end-offset), contents); err != nil {
+	body := readset.Body(ctx, io.NewSectionReader(f, offset, end-offset), generation.Path, offset, false, metrics != nil, "")
+	if _, err = io.ReadFull(metrics.MeasureRead(body, kind), contents); err != nil {
 		return nil, nil, ingest.RangeProof{}, ingest.ErrSourceChanged
 	}
 	if err = ctx.Err(); err != nil {
@@ -1942,7 +2088,7 @@ func parseFile(client, path string) ([]Result, error) {
 	}
 	defer f.Close()
 	byID := map[string]*Result{}
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(readset.Reader(f, "session", path, "parse", "parse_file"))
 	scanner.Buffer(make([]byte, 4096), 8<<20)
 	currentID := ""
 	for scanner.Scan() {
@@ -2470,6 +2616,26 @@ func Exclude(ctx context.Context, db *sql.DB, kind, value string) error {
 	}
 	return tx.Commit()
 }
+
+// ExclusionSettled reports, without writing, that Exclude would change nothing.
+func ExclusionSettled(ctx context.Context, db *sql.DB, kind, value string) (settled bool, err error) {
+	column := map[string]string{"project": "project", "path": "source_path", "session": "session_id", "client": "client"}[kind]
+	if column == "" {
+		return false, nil
+	}
+	if kind == "project" || kind == "path" {
+		value = filepath.Clean(value)
+	}
+	query := `SELECT EXISTS(SELECT 1 FROM session_exclusions WHERE kind=? AND value=?) AND NOT EXISTS(SELECT 1 FROM session_metadata WHERE ` + column + `=?)`
+	args := []any{kind, value, value}
+	if kind != "project" { // Documents name no project of their own.
+		query += ` AND NOT EXISTS(SELECT 1 FROM session_documents WHERE ` + column + `=?)`
+		args = append(args, value)
+	}
+	err = db.QueryRowContext(ctx, query, args...).Scan(&settled)
+	return settled, err
+}
+
 func excluded(ctx context.Context, executor sessionExecutor, m Metadata) (bool, error) {
 	rows, err := executor.QueryContext(ctx, "SELECT kind,value FROM session_exclusions")
 	if err != nil {
@@ -2557,7 +2723,12 @@ func RebuildWithOptions(ctx context.Context, db *sql.DB, home string, options Sc
 				}
 				src.rebuildPriorIdentity = prior.identity
 			}
-			changed, documents, err := scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator, &w)
+			var changed bool
+			var documents int
+			err := options.Failures.KnownFormatFailure(src.observed(), ingest.DomainSession)
+			if err == nil {
+				changed, documents, err = scanSourceExecWithCoordinator(ctx, tx, src, options.Coordinator, &w)
+			}
 			if err != nil {
 				w.rememberAfterWrite(src.observed(), err)
 			}

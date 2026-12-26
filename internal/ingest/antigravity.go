@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/readset"
 	_ "modernc.org/sqlite"
 )
 
@@ -180,7 +181,7 @@ func antigravityRecordError(err error) error {
 	return err
 }
 
-func discoverAntigravity(home string) []Source {
+func discoverAntigravity(ctx context.Context, home string, metrics *Metrics) []Source {
 	paths, err := platform.NewAntigravityPaths(home)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || !filepath.IsAbs(home) {
@@ -199,7 +200,10 @@ func discoverAntigravity(home string) []Source {
 	observations := make(map[string]map[string]Source)
 	candidates := make(map[string][]antigravityCandidate)
 	for _, root := range roots {
-		rows, observed, err := antigravitySummaries(paths, root, nativeRoots)
+		if ctx.Err() != nil {
+			return nil
+		}
+		rows, observed, err := antigravitySummaries(ctx, paths, root, nativeRoots, metrics)
 		if err != nil {
 			failed = true
 			if root.ACP {
@@ -303,7 +307,7 @@ func discoverAntigravity(home string) []Source {
 						err = nativeErr
 					case name == platform.AntigravityFullLog:
 						var recognized bool
-						recognized, err = checkAntigravityFallback(paths, observed)
+						recognized, err = checkAntigravityFallback(ctx, paths, observed, metrics)
 						if err == nil && !recognized {
 							readErr = errAntigravityTranscript
 							unverifiedReplica = true
@@ -384,7 +388,10 @@ func discoverAntigravity(home string) []Source {
 	return sources
 }
 
-func checkAntigravityFallback(paths platform.AntigravityPaths, source Source) (bool, error) {
+func checkAntigravityFallback(ctx context.Context, paths platform.AntigravityPaths, source Source, metrics *Metrics) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	f, err := paths.Open(source.Path)
 	if err != nil {
 		return false, err
@@ -394,7 +401,8 @@ func checkAntigravityFallback(paths platform.AntigravityPaths, source Source) (b
 	if err != nil || !SameGeneration(source, stat) {
 		return false, ErrSourceChanged
 	}
-	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, min(source.Size, 4<<20)), 64<<10)
+	probe := contextReader{ctx, metrics.MeasureRead(readset.Reader(io.NewSectionReader(f, 0, min(source.Size, 4<<20)), "usage", source.Path, "discovery", "fallback_probe"), ReadVerification)}
+	reader := bufio.NewReaderSize(probe, 64<<10)
 	for range 32 {
 		line, err := readAntigravityLine(reader)
 		if errors.Is(err, io.EOF) {
@@ -491,7 +499,7 @@ func antigravityUnreadable(path string, err error) Source {
 	return Source{Client: Antigravity, Path: path, Identity: "unreadable", ReadError: err}
 }
 
-func antigravitySummaries(paths platform.AntigravityPaths, source platform.AntigravitySourceRoot, nativeRoots [3]string) (map[string]antigravityCandidate, map[string]Source, error) {
+func antigravitySummaries(ctx context.Context, paths platform.AntigravityPaths, source platform.AntigravitySourceRoot, nativeRoots [3]string, metrics *Metrics) (map[string]antigravityCandidate, map[string]Source, error) {
 	root := source.Path
 	file := filepath.Join(root, platform.AntigravitySummaryDB)
 	observed := make(map[string]Source, 3)
@@ -522,7 +530,7 @@ func antigravitySummaries(paths platform.AntigravityPaths, source platform.Antig
 	privateFile := filepath.Join(temp, platform.AntigravitySummaryDB)
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		if src := observed[file+suffix]; src.Path != "" {
-			if err = copyAntigravitySnapshot(paths, src, privateFile+suffix); err != nil {
+			if err = copyAntigravitySnapshot(ctx, paths, src, privateFile+suffix, metrics); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -538,7 +546,7 @@ func antigravitySummaries(paths platform.AntigravityPaths, source platform.Antig
 	defer db.Close()
 	var kind string
 	var hasRawSummary bool
-	err = db.QueryRow(`SELECT type, EXISTS (
+	err = db.QueryRowContext(ctx, `SELECT type, EXISTS (
 SELECT 1 FROM pragma_table_xinfo('conversation_summaries', 'main')
 WHERE name='raw_summary' AND upper(type)='BLOB' AND hidden=0
 ) FROM pragma_table_list WHERE schema='main' AND name='conversation_summaries'`).Scan(&kind, &hasRawSummary)
@@ -549,9 +557,9 @@ WHERE name='raw_summary' AND upper(type)='BLOB' AND hidden=0
 	if hasRawSummary {
 		rawSummary = `CASE WHEN typeof(raw_summary)='blob' AND length(raw_summary) BETWEEN 1 AND 1048576 THEN raw_summary END`
 	}
-	rows, err := db.Query(`SELECT conversation_id, workspace_uris, project_id, app_data_dir,
+	rows, err := db.QueryContext(ctx, `SELECT conversation_id, workspace_uris, project_id, app_data_dir,
 last_modified_time, last_user_input_time, step_count, status, parent_conversation_id,
-nesting_depth, agent_name, title, preview, ` + rawSummary + ` FROM main.conversation_summaries`)
+nesting_depth, agent_name, title, preview, `+rawSummary+` FROM main.conversation_summaries`)
 	if err != nil {
 		return nil, nil, errAntigravitySummary
 	}
@@ -623,7 +631,7 @@ func antigravityDataRoot(source platform.AntigravitySourceRoot, nativeRoots [3]s
 	return ""
 }
 
-func copyAntigravitySnapshot(paths platform.AntigravityPaths, src Source, target string) error {
+func copyAntigravitySnapshot(ctx context.Context, paths platform.AntigravityPaths, src Source, target string, metrics *Metrics) error {
 	if src.Size > 256<<20 {
 		return errAntigravitySummary
 	}
@@ -640,7 +648,8 @@ func copyAntigravitySnapshot(paths platform.AntigravityPaths, src Source, target
 	if err != nil {
 		return errAntigravitySummary
 	}
-	_, err = io.CopyN(out, f, src.Size)
+	snapshot := contextReader{ctx, metrics.MeasureRead(readset.Reader(f, "usage", src.Path, "discovery", "summary_snapshot"), ReadSnapshot)}
+	_, err = io.CopyN(out, snapshot, src.Size)
 	if errors.Join(err, out.Close()) != nil {
 		return errAntigravitySummary
 	}
@@ -787,10 +796,11 @@ func AntigravityEventKey(id, step string) string {
 }
 
 type AntigravityCapture struct {
-	Cursor   int64
-	Prefix   string
-	Append   bool
-	Conflict bool
+	unknownRecord, pendingRecord bool
+	Cursor                       int64
+	Prefix                       string
+	Append                       bool
+	Conflict                     bool
 	// A failed generation snapshot keeps a checkpoint tied to that observation.
 	RetryGenerations   bool
 	MissingGenerations bool
@@ -1088,7 +1098,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	digest := newPrefixDigest()
 	appendOnly := false
 	if cursor > 0 && cursor <= src.Size && prefix != "" {
-		if _, err = io.CopyN(digest, f, cursor); err != nil {
+		if _, err = io.CopyN(digest, contextReader{ctx, metrics.MeasureRead(readset.Proof(ctx, f, src.Path, false, "native_prefix"), ReadVerification)}, cursor); err != nil {
 			return AntigravityCapture{}, err
 		}
 		appendOnly = digest.proof().Digest == prefix
@@ -1112,8 +1122,9 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	}
 	// Bound individual native records before decoding; the unresolved suffix
 	// is read again on the next observation without storing raw fragments.
-	reader := bufio.NewReaderSize(measuredAntigravity(io.NewSectionReader(f, cursor, src.Size-cursor), metrics), 64<<10)
+	reader := bufio.NewReaderSize(readset.Body(ctx, measuredAntigravity(io.NewSectionReader(f, cursor, src.Size-cursor), metrics), src.Path, cursor, false, metrics != nil, ""), 64<<10)
 	recognized := appendOnly
+	var unknownRecord, pendingRecord bool
 	torn := 0
 	// Steps are numbered in order. When the lines torn between two numbered
 	// records are exactly the steps missing between them, each torn line held
@@ -1169,6 +1180,9 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			return AntigravityCapture{}, err
 		}
 		line, err := readAntigravityLine(reader)
+		if errors.Is(err, io.EOF) && len(bytes.Trim(line, " \t\r\n")) != 0 {
+			pendingRecord = true
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return AntigravityCapture{}, err
 		}
@@ -1177,6 +1191,7 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 			step := r.Step
 			if r.Kind == "" && len(bytes.TrimSpace(line)) != 0 {
 				if json.Valid(line) {
+					unknownRecord = true
 					step = antigravityLineStep(line)
 				} else {
 					// Antigravity can leave a record without its head. Drop
@@ -1191,7 +1206,10 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 					lastKnown = true
 					if full != nil {
 						var earlier []int64
-						last, earlier = antigravityPrefixTail(f, start)
+						last, earlier = antigravityPrefixTail(ctx, readset.At(f, readset.Domain(ctx), src.Path, "torn_lookback"), start, metrics)
+						if err := ctx.Err(); err != nil {
+							return AntigravityCapture{}, err
+						}
 						carried = int64(len(earlier))
 						pending += carried
 						pendingAt = append(earlier, pendingAt...)
@@ -1262,19 +1280,16 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 	if finalPrefix == "" {
 		finalPrefix = digest.proof().Digest
 	}
-	return AntigravityCapture{Cursor: cursor, Prefix: finalPrefix, Append: appendOnly, Torn: torn,
+	return AntigravityCapture{unknownRecord: unknownRecord, pendingRecord: pendingRecord, Cursor: cursor, Prefix: finalPrefix, Append: appendOnly, Torn: torn,
 		Recovered: recovered, PreservedPrefix: committed && extends, ProofChange: change, ProofPeer: peer}, nil
 }
 
 // measuredAntigravity counts a record stream of a log in read_bytes through
 // the same measuredInput the Coordinator uses. Prefix proofs and the lookback
-// that finds the previous step are not record streams and stay uncounted, as
-// anchor and verification hashes are for Codex and Claude.
+// that finds the previous step are not record streams: they only count as
+// verification reads, as anchor and prefix hashes do for Codex and Claude.
 func measuredAntigravity(r io.Reader, metrics *Metrics) io.Reader {
-	if metrics == nil {
-		return r
-	}
-	return measuredInput{Reader: r, metrics: metrics}
+	return metrics.MeasureRead(r, ReadLog)
 }
 
 // antigravityLineStep returns the step number of a complete record of any type.
@@ -1294,9 +1309,9 @@ func antigravityLineStep(line []byte) *int64 {
 
 // antigravityPrefixTail reads the log before offset and returns its last step
 // number, or -1, and the offsets of the lines torn after that step.
-func antigravityPrefixTail(f io.ReaderAt, offset int64) (last int64, torn []int64) {
+func antigravityPrefixTail(ctx context.Context, f io.ReaderAt, offset int64, metrics *Metrics) (last int64, torn []int64) {
 	last = -1
-	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, offset), 64<<10)
+	reader := bufio.NewReaderSize(contextReader{ctx, metrics.MeasureRead(io.NewSectionReader(f, 0, offset), ReadVerification)}, 64<<10)
 	for at := int64(0); ; {
 		line, err := readAntigravityLine(reader)
 		if len(line) > 0 && line[len(line)-1] == '\n' {
@@ -1336,7 +1351,7 @@ func antigravityFullSteps(ctx context.Context, paths platform.AntigravityPaths, 
 	if err != nil || !SameGeneration(source, before) || source.Size > antigravityFullLogLimit {
 		return steps
 	}
-	reader := bufio.NewReaderSize(measuredAntigravity(io.NewSectionReader(f, 0, before.Size()), metrics), 64<<10)
+	reader := bufio.NewReaderSize(readset.Body(ctx, measuredAntigravity(io.NewSectionReader(f, 0, before.Size()), metrics), source.Path, 0, false, metrics != nil, "recovery_log"), 64<<10)
 	for {
 		if ctx.Err() != nil {
 			return map[int64]AntigravityRecord{}
@@ -1396,6 +1411,12 @@ type AntigravityDeletionProof struct {
 }
 
 func CaptureAntigravityDeletion(home string) *AntigravityDeletionProof {
+	return CaptureAntigravityDeletionWithMetrics(context.Background(), home, nil)
+}
+
+// CaptureAntigravityDeletionWithMetrics counts the summary snapshots it copies
+// and stops with ctx. A stopped capture proves nothing.
+func CaptureAntigravityDeletionWithMetrics(ctx context.Context, home string, metrics *Metrics) *AntigravityDeletionProof {
 	paths, err := platform.NewAntigravityPaths(home)
 	if err != nil {
 		return nil
@@ -1406,7 +1427,10 @@ func CaptureAntigravityDeletion(home string) *AntigravityDeletionProof {
 	}
 	proof := &AntigravityDeletionProof{paths: paths, digest: enum.Digest, roots: enum.Roots, summaries: map[string]Source{}, listed: map[string]bool{}}
 	for _, root := range enum.Roots {
-		rows, generations, err := antigravitySummaries(paths, root, paths.Roots())
+		if ctx.Err() != nil {
+			return nil
+		}
+		rows, generations, err := antigravitySummaries(ctx, paths, root, paths.Roots(), metrics)
 		if err != nil {
 			return nil
 		}

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +24,8 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
+	"github.com/kitdine/agent-deck/internal/readset"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 )
 
 const (
@@ -49,6 +53,30 @@ type Source struct {
 	// Link is the generation of the symbolic links that keep an unreadable
 	// source from being resolved.
 	Link string `json:"-"`
+	// Format is the registered format discovery chose, or "" for the client's
+	// default format. A directory that could not be listed has none.
+	Format string `json:",omitempty"`
+}
+
+// Serves reports whether the source's format derives facts in domain.
+func (s Source) Serves(domain Domain) bool {
+	format, ok := defaultRegistry.Format(s.Format)
+	return !ok || format.Serves(domain)
+}
+
+// SourcesFor keeps the sources whose format serves domain. The result is nil
+// only for a nil inventory, which asks a scan to discover its own.
+func SourcesFor(domain Domain, sources []Source) []Source {
+	if !slices.ContainsFunc(sources, func(s Source) bool { return !s.Serves(domain) }) {
+		return sources
+	}
+	served := make([]Source, 0, len(sources))
+	for _, source := range sources {
+		if source.Serves(domain) {
+			served = append(served, source)
+		}
+	}
+	return served
 }
 
 type EventKind string
@@ -158,7 +186,7 @@ func (p RangeProof) Reprove(ctx context.Context) (RangeProof, error) {
 		return next, nil
 	}
 	hash := sha256.New()
-	if _, err = io.Copy(hash, contextReader{ctx: ctx, reader: io.NewSectionReader(file, p.Start, p.End-p.Start)}); err != nil {
+	if _, err = io.Copy(hash, contextReader{ctx: ctx, reader: readset.Reader(io.NewSectionReader(file, p.Start, p.End-p.Start), "session", p.Generation.Path, "prefix_verify", "range_reproof")}); err != nil {
 		return RangeProof{}, err
 	}
 	if !bytes.Equal(hash.Sum(nil), p.Digest[:]) {
@@ -200,6 +228,7 @@ type Options struct {
 // ReadRange is a validated byte interval needed by one domain. The coordinator
 // reads the union only after both domains seal their finite source plans.
 type ReadRange struct {
+	Trace       readset.Reason `json:"-"`
 	Start       int64
 	End         int64
 	AnchorStart int64
@@ -229,19 +258,25 @@ func sourceRoot(home, path string) discoveryRoot {
 	return discoveryRoot{}
 }
 
-// SourceClient names the client whose discovery root holds path, or "".
+// SourceClient names the client whose discovery root holds path, or "" when
+// no root holds it or its client has no registered format.
 func SourceClient(home, path string) string {
+	client := sourceRoot(home, path).client
 	if AntigravitySourceClient(home, path) {
-		return Antigravity
+		client = Antigravity
 	}
-	return sourceRoot(home, path).client
+	if _, ok := defaultRegistry.DefaultFormat(sourceid.Client(client)); !ok {
+		return ""
+	}
+	return client
 }
 
-// DiscoveredSourceGone rechecks absence using the admission policy of the client.
+// DiscoveredSourceGone rechecks absence with the Gone hook of the client's
+// default format. A path no root holds keeps the generic file policy.
 func DiscoveredSourceGone(home, path string, observed map[string]bool, stat func(string) (os.FileInfo, error)) bool {
 	client := SourceClient(home, path)
-	if client == Antigravity {
-		return AntigravityGone(home, path, observed)
+	if format, ok := defaultRegistry.DefaultFormat(sourceid.Client(client)); ok && format.Gone != nil {
+		return format.Gone(Probe{Home: home, Observed: observed, Stat: stat}, sourceid.Key{Client: format.Client, Kind: format.Kind, Stored: path})
 	}
 	return SourceGone(client, path, observed, stat)
 }
@@ -302,6 +337,13 @@ func PlanHidden(home string, sources []Source, known []string) ([]Source, []stri
 // a symbolic link; its sources keep the root's own spelling. Links below a root
 // to directories are not followed.
 func Discover(home string) ([]Source, error) {
+	return DiscoverWithMetrics(context.Background(), home, nil)
+}
+
+// DiscoverWithMetrics is Discover for a scan round. It counts the snapshots of
+// native databases it copies and stops when ctx is done, also inside a copy. A
+// stopped discovery returns no sources.
+func DiscoverWithMetrics(ctx context.Context, home string, metrics *Metrics) ([]Source, error) {
 	roots := discoveryRoots(home)
 	jobs, results := make(chan discoveryRoot), make(chan Source)
 	var wait sync.WaitGroup
@@ -312,6 +354,9 @@ func Discover(home string) ([]Source, error) {
 			for root := range jobs {
 				// The trailing separator resolves a root that is a link.
 				_ = filepath.WalkDir(root.path+string(filepath.Separator), func(path string, entry fs.DirEntry, walkErr error) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					path = filepath.Clean(path)
 					if path == root.path && walkErr == nil && !entry.IsDir() {
 						// A looping root may be observed as the link itself.
@@ -376,7 +421,13 @@ func Discover(home string) ([]Source, error) {
 		}
 		sources = append(sources, source)
 	}
-	sources = append(sources, discoverAntigravity(home)...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sources = append(sources, discoverAntigravity(ctx, home, metrics)...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sortSources(sources)
 	return sources, nil
 }
@@ -652,7 +703,8 @@ func (c *Coordinator) Plan(path, consumer string, read ReadRange) error {
 			return ErrPlanMismatch
 		}
 		anchor := make([]byte, read.Start-read.AnchorStart)
-		_, err = io.ReadFull(io.NewSectionReader(readerAt, read.AnchorStart, int64(len(anchor))), anchor)
+		anchorReader := readset.Reader(io.NewSectionReader(readerAt, read.AnchorStart, int64(len(anchor))), consumer, entry.source.Path, "prefix_verify", "plan_anchor")
+		_, err = io.ReadFull(c.metrics.MeasureRead(anchorReader, ReadVerification), anchor)
 		closeErr := file.Close()
 		if err != nil {
 			return anchorFailure(err)
@@ -913,7 +965,10 @@ func (c *Coordinator) read(ctx context.Context, source Source, readRange ReadRan
 		for peak := c.metrics.peak.Load(); active > peak && !c.metrics.peak.CompareAndSwap(peak, active); peak = c.metrics.peak.Load() {
 		}
 		defer func() { c.metrics.sourceNS.Add(time.Since(start).Nanoseconds()); c.metrics.active.Add(-1) }()
-		input = measuredInput{Reader: input, metrics: c.metrics}
+		input = c.metrics.MeasureRead(input, ReadPlain)
+	}
+	if readset.Enabled {
+		input = c.traceInput(input, source.Path, readRange)
 	}
 	// Large transcripts otherwise issue tens of thousands of small reads.
 	// Bound each active reader to 1 MiB; small files use only their own size.
@@ -1030,16 +1085,16 @@ func (c *Coordinator) read(ctx context.Context, source Source, readRange ReadRan
 	// with a new change time needs the captured range hashed a second time.
 	if !unchanged {
 		observed := sha256.New()
-		if _, err = io.Copy(observed, io.NewSectionReader(readerAt, readRange.Start, readRange.End-readRange.Start)); err != nil || !bytes.Equal(observed.Sum(nil), captured.Sum(nil)) {
+		if _, err = io.Copy(observed, readset.Reader(io.NewSectionReader(readerAt, readRange.Start, readRange.End-readRange.Start), c.growthDomain(source.Path), source.Path, "prefix_verify", "shared_growth")); err != nil || !bytes.Equal(observed.Sum(nil), captured.Sum(nil)) {
 			return nil, ErrSourceChanged
 		}
 	}
-	for _, planned := range c.entries[filepath.Clean(source.Path)].planned {
+	for consumer, planned := range c.entries[filepath.Clean(source.Path)].planned {
 		if planned.AnchorHash == "" {
 			continue
 		}
 		anchor := make([]byte, planned.Start-planned.AnchorStart)
-		if _, err = io.ReadFull(io.NewSectionReader(readerAt, planned.AnchorStart, int64(len(anchor))), anchor); err != nil {
+		if _, err = io.ReadFull(readset.Reader(io.NewSectionReader(readerAt, planned.AnchorStart, int64(len(anchor))), consumer, source.Path, "prefix_verify", "commit_anchor"), anchor); err != nil {
 			return nil, ErrSourceChanged
 		}
 		digest := sha256.Sum256(anchor)
@@ -1221,4 +1276,233 @@ func (c *Coordinator) Close() {
 		c.cancel()
 		<-c.done
 	}
+}
+
+// SourcesFor filters an explicit capture. Even a nil capture means no
+// sources here, never permission to perform a second discovery.
+func (r *Registry) SourcesFor(domain Domain, sources []Source) []Source {
+	out := make([]Source, 0, len(sources))
+	for _, s := range sources {
+		if format, ok := r.Format(s.Format); !ok || format.Serves(domain) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// UsageReplayGroup binds one full archive read to every affected session.
+// The writer must revalidate all generations before clearing any of them.
+// Members includes logical dependencies absent from the last-session-only
+// checkpoint. An empty or incomplete closure cannot certify completion.
+type UsageReplayGroup struct {
+	Key      sourceid.Key
+	Sessions []UsageReplayMember
+}
+
+type UsageReplayMember struct {
+	Capture UsageReplayCapture
+	Members []sourceid.Key
+}
+
+const usageReplayMembersPrefix = "scan.replay-members."
+const sessionReplayMembersPrefix = "agentdeck:replay-members:v1:"
+
+// The core settings row is keyed by the pending row's unique generation.
+// The session index has no settings table, so its members travel with the
+// owning row's evidence. Both domains keep completed_sources as []string.
+type sessionReplayEvidence struct {
+	Digest  string
+	Members []sourceid.Key
+}
+
+func readSessionReplayEvidence(value string) (sessionReplayEvidence, error) {
+	if data, ok := strings.CutPrefix(value, sessionReplayMembersPrefix); ok {
+		var evidence sessionReplayEvidence
+		err := json.Unmarshal([]byte(data), &evidence)
+		return evidence, err
+	}
+	return sessionReplayEvidence{Digest: value}, nil
+}
+
+func usageReplayMembersKey(generation uint64) string {
+	return fmt.Sprintf("%s%d", usageReplayMembersPrefix, generation)
+}
+
+func readReplayMembers(ctx context.Context, tx *sql.Tx, deps DependencySet, generation uint64) ([]sourceid.Key, error) {
+	switch deps.Domain {
+	case DomainUsage:
+		var data string
+		err := tx.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", usageReplayMembersKey(generation)).Scan(&data)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var members []sourceid.Key
+		err = json.Unmarshal([]byte(data), &members)
+		return members, err
+	case DomainSession:
+		var data string
+		err := tx.QueryRowContext(ctx, `SELECT evidence_digest FROM session_replay_pending
+  WHERE generation=? AND client=? AND target_kind='session' AND target_key=?`, generation, deps.Client, deps.Session).Scan(&data)
+		if err != nil {
+			return nil, err
+		}
+		evidence, err := readSessionReplayEvidence(data)
+		return evidence.Members, err
+	default:
+		return nil, ErrReplayDomainUnsupported
+	}
+}
+
+func unionReplayMembers(deps *DependencySet, members []sourceid.Key) error {
+	for _, key := range members {
+		if key.Stored == "" || key.Client != deps.Client {
+			return errors.New("invalid explicit replay member")
+		}
+	}
+	deps.Members = slices.Concat(deps.Members, members)
+	slices.SortFunc(deps.Members, func(a, b sourceid.Key) int { return strings.Compare(a.Stored, b.Stored) })
+	deps.Members = slices.CompactFunc(deps.Members, func(a, b sourceid.Key) bool { return a.Stored == b.Stored })
+	return nil
+}
+
+// BindReplayMembers records the complete expected set on a pending session
+// generation. Rebinding that generation preserves previously bound members.
+func BindReplayMembers(ctx context.Context, tx *sql.Tx, deps DependencySet, generation uint64) error {
+	target, ok := replayStoreFor(deps.Domain)
+	if !ok {
+		return ErrReplayDomainUnsupported
+	}
+	var evidenceDigest string
+	if err := tx.QueryRowContext(ctx, `SELECT evidence_digest FROM `+target.table+`
+ WHERE generation=? AND client=? AND target_kind='session' AND target_key=?`, generation, deps.Client, deps.Session).Scan(&evidenceDigest); err != nil {
+		return err
+	}
+	prior, err := readReplayMembers(ctx, tx, deps, generation)
+	if err != nil {
+		return err
+	}
+	if err = unionReplayMembers(&deps, prior); err != nil {
+		return err
+	}
+	if slices.Equal(prior, deps.Members) {
+		return nil
+	}
+	if deps.Domain == DomainUsage {
+		encoded, err := json.Marshal(deps.Members)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES(?,?)
+  ON CONFLICT(key) DO UPDATE SET value=excluded.value`, usageReplayMembersKey(generation), string(encoded))
+		return err
+	}
+	evidence, err := readSessionReplayEvidence(evidenceDigest)
+	if err != nil {
+		return err
+	}
+	evidence.Members = deps.Members
+	encoded, err := json.Marshal(evidence)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE session_replay_pending SET evidence_digest=? WHERE generation=?", sessionReplayMembersPrefix+string(encoded), generation)
+	return err
+}
+
+// ReplayCompletionDependencies returns the authoritative closure for a
+// captured session generation in the writer's transaction. It unions
+// committed rows, the writer's explicit members and any durably bound
+// members. Complete=false, an empty set or an error forbids deleting the
+// session row. The caller must separately compare capture and completion.
+func (r *Registry) ReplayCompletionDependencies(ctx context.Context, tx *sql.Tx, key sourceid.Key, capture ReplayCapture, domain Domain, members []sourceid.Key) (DependencySet, error) {
+	target, ok := replayStoreFor(domain)
+	if !ok {
+		return DependencySet{}, ErrReplayDomainUnsupported
+	}
+	var current bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+target.table+`
+  WHERE generation=? AND client=? AND target_kind='session' AND target_key=?)`, capture.SessionGeneration, key.Client, capture.Session).Scan(&current); err != nil {
+		return DependencySet{}, err
+	}
+	if !current {
+		return DependencySet{}, nil
+	}
+	rows, err := target.rows(ctx, tx, capture.Session)
+	if err != nil {
+		return DependencySet{}, err
+	}
+	deps := r.Dependencies(key.Client, capture.Session, domain, rows)
+	prior, err := readReplayMembers(ctx, tx, deps, capture.SessionGeneration)
+	if err != nil {
+		return DependencySet{}, err
+	}
+	err = unionReplayMembers(&deps, slices.Concat(prior, members))
+	return deps, err
+}
+
+func clearUsageReplayMembers(ctx context.Context, tx *sql.Tx, generation uint64) error {
+	_, err := tx.ExecContext(ctx, "DELETE FROM settings WHERE key=?", usageReplayMembersKey(generation))
+	return err
+}
+
+// An unambiguous explicit assignment lets a new file capture its session
+// before its first checkpoint. The writer still verifies the parsed session.
+func bindFirstUsageSession(ctx context.Context, q replayQueryer, key sourceid.Key, capture *ReplayCapture) error {
+	return q.QueryRowContext(ctx, `SELECT CASE WHEN count(*)=1 THEN max(p.target_key) ELSE '' END,
+ CASE WHEN count(*)=1 THEN max(p.generation) ELSE 0 END FROM usage_replay_pending p
+ JOIN settings s ON s.key=?||p.generation
+ WHERE p.client=? AND p.target_kind='session'
+ AND EXISTS(SELECT 1 FROM json_each(s.value) m WHERE json_extract(m.value,'$.Stored')=?)
+ AND NOT EXISTS(SELECT 1 FROM json_each(p.completed_sources) WHERE value=?)`, usageReplayMembersPrefix, key.Client, key.Stored, key.Stored).Scan(&capture.Session, &capture.SessionGeneration)
+}
+
+// PendingReplaySets returns explicit memberships independently of checkpoint
+// rows. The caller captures each member's current pending generations.
+func PendingReplaySets(ctx context.Context, db *sql.DB, domain Domain) ([]DependencySet, error) {
+	var query, arg string
+	switch domain {
+	case DomainUsage:
+		query = `SELECT p.client,p.target_key,s.value FROM usage_replay_pending p
+   JOIN settings s ON s.key=?||p.generation WHERE p.target_kind='session' ORDER BY p.client,p.target_key`
+		arg = usageReplayMembersPrefix
+	case DomainSession:
+		query = `SELECT client,target_key,evidence_digest FROM session_replay_pending
+   WHERE target_kind='session' AND evidence_digest GLOB ? ORDER BY client,target_key`
+		arg = sessionReplayMembersPrefix + "*"
+	default:
+		return nil, ErrReplayDomainUnsupported
+	}
+	rows, err := db.QueryContext(ctx, query, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var sets []DependencySet
+	for rows.Next() {
+		deps := DependencySet{Domain: domain, Complete: true}
+		var data string
+		if err := rows.Scan(&deps.Client, &deps.Session, &data); err != nil {
+			return nil, err
+		}
+		var members []sourceid.Key
+		if domain == DomainUsage {
+			if err := json.Unmarshal([]byte(data), &members); err != nil {
+				return nil, err
+			}
+		} else {
+			evidence, err := readSessionReplayEvidence(data)
+			if err != nil {
+				return nil, err
+			}
+			members = evidence.Members
+		}
+		if err := unionReplayMembers(&deps, members); err != nil {
+			return nil, err
+		}
+		sets = append(sets, deps)
+	}
+	return sets, rows.Err()
 }

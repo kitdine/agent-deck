@@ -28,7 +28,7 @@ func abandonedAcceptance(t *testing.T, root, id string, sources []ingest.Source)
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = acceptDomainInventory(ctx, db, id, sources, domain.sessions, time.Now())
+		err = (&round{inventoryID: id}).acceptDomainInventory(ctx, db, sources, nil, domain.sessions, time.Now())
 		if closeErr := db.Close(); err == nil {
 			err = closeErr
 		}
@@ -212,7 +212,7 @@ func TestAbandonedInventoryReclaimPreservesHeadAndLatestComplete(t *testing.T) {
 				}
 			}
 			attempt := roundInventoryID("replayed", true)
-			if err := acceptDomainInventory(bounded, db, attempt, abandoned[:3], domain.sessions, time.Now()); err != nil {
+			if err := (&round{inventoryID: attempt}).acceptDomainInventory(bounded, db, abandoned[:3], nil, domain.sessions, time.Now()); err != nil {
 				t.Fatalf("acceptance under the new attempt id: %v", err)
 			}
 			head, runs := inventoryRuns(t, db.DB)
