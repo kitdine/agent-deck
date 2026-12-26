@@ -15,6 +15,7 @@ func TestRecognitionStructures(t *testing.T) {
 		{FormatCodexRollout, `{"type":"session_meta","payload":{"session_id":"x"}}`, `{"type":"event_msg","payload":"old"}`},
 		{FormatClaudeProjectJSONL, `{"type":"assistant","message":{"usage":{"input_tokens":1}}}`, `{"type":"assistant","message":{"usage":"old"}}`},
 		{FormatClaudeProjectJSONL, `{"type":"custom-title","customTitle":"ok"}`, `{"type":"custom-title","title":"other"}`},
+		{FormatClaudeModelCalls, `{"type":"attachment","attachment":{"type":"model_call","source":"other"}}`, `{"type":"attachment","attachment":{"type":"file"}}`},
 		{FormatAntigravityTranscript, `{"type":"PLANNER_RESPONSE","step_index":1}`, `{"type":"UNKNOWN"}`},
 	} {
 		f, _ := DefaultRegistry().Format(tc.id)
@@ -38,6 +39,28 @@ func TestRecognitionStructures(t *testing.T) {
 		if f.Recognize(e) != Unrecognized || f.Recognize(evidence(tc.valid)) != Recognized || f.Recognize(StructuralEvidence{EOF: true}) != Empty {
 			t.Fatal(tc)
 		}
+	}
+}
+
+// Discovery tells a file of model calls from a transcript. Neither is accepted
+// as the other, and a failure of one kind outlives a change of the other.
+func TestRecognitionKeepsSourceKindsApart(t *testing.T) {
+	transcript, record := Source{Client: "claude", Path: "s.jsonl"}, Source{Client: "claude", Path: "s.jsonl.record", Format: FormatClaudeModelCalls}
+	message := map[string]any{"type": "assistant", "message": map[string]any{"usage": map[string]any{"input_tokens": 1.0}}}
+	call := map[string]any{"type": "attachment", "attachment": map[string]any{"type": "model_call"}}
+	for _, tc := range []struct {
+		src   Source
+		value map[string]any
+		want  string
+	}{{transcript, message, FormatClaudeProjectJSONL}, {transcript, call, ""}, {record, call, FormatClaudeModelCalls}, {record, message, ""}} {
+		r := NewSourceRecognition(tc.src, DomainUsage)
+		r.Observe(tc.value)
+		if format, err := r.Finish(tc.src, false, nil); format != tc.want || (err == nil) != (tc.want != "") {
+			t.Fatalf("%s holding %v = %q, %v", tc.src.Path, tc.value["type"], format, err)
+		}
+	}
+	if DefaultRegistry().recognitionKey(transcript, DomainUsage) == DefaultRegistry().recognitionKey(record, DomainUsage) {
+		t.Fatal("two kinds share one verdict")
 	}
 }
 
@@ -133,7 +156,7 @@ func TestRecognitionCacheKeyFields(t *testing.T) {
 	a, b := fs[0], cloneFormat(fs[0])
 	b.ID = "other"
 	key := func(first, second Format) string {
-		return MustRegistry(first, second).recognitionKey("codex", DomainUsage)
+		return MustRegistry(first, second).recognitionKey(Source{Client: "codex"}, DomainUsage)
 	}
 	want := key(a, b)
 	t.Run("priority", func(t *testing.T) {
@@ -161,7 +184,7 @@ func TestRecognitionPreRepairCacheExpires(t *testing.T) {
 					old[i].RecognizerVersion = 2
 				}
 			}
-			key := failureGeneration(src) + "\x00" + MustRegistry(old...).recognitionKey(client, domain)
+			key := failureGeneration(src) + "\x00" + MustRegistry(old...).recognitionKey(src, domain)
 			cache := NewFailureCache(map[string]FailedGeneration{src.Path: {Generation: key, Issue: SourceIssue{Reason: ReasonSourceFormatUnrecognized}, Domain: domain}})
 			if cache.KnownFor(src, domain) != nil {
 				t.Fatal(client, domain, "old failure blocked recovery")

@@ -133,7 +133,7 @@ export const OWNERSHIP = {
       ...NOT_INSTALLED_LINES("receipt_other_executable"),
       "state: error (state_ownership_refused)",
       "  reason: receipt_other_executable",
-      "  next: Omit --state-dir to use the isolated state, or run the installed agentdeck.",
+      "  next: Run the installed agentdeck to diagnose this directory, passing the same --state-dir.",
       "checks_skipped: the requested state directory was refused; no other diagnostics ran",
     ].join("\n") + "\n",
     json: envelope("doctor", doctorData("unhealthy", [

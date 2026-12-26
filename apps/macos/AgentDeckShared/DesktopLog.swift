@@ -20,6 +20,8 @@ public enum DesktopLogPolicy {
             return "embedded_helper_launch_failed"
         case .timedOut:
             return "embedded_helper_timed_out"
+        case .stateBusy:
+            return "embedded_helper_state_busy"
         case .cancelled:
             return "embedded_helper_cancelled"
         case .nonZeroExit:

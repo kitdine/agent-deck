@@ -235,9 +235,10 @@ type snapshotBeginner interface {
 	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
 }
 
-// inReadSnapshot runs read on one state of the database, so an upgrade that
-// another process commits meanwhile is seen entirely or not at all. The
-// snapshot is released before it returns.
+// inReadSnapshot runs several reads on one state of the database, so an upgrade
+// that another process commits meanwhile is seen entirely or not at all. Reads
+// outside a transaction can take the version from before it and the layout from
+// after it. The snapshot is released before it returns.
 func inReadSnapshot(ctx context.Context, db snapshotBeginner, read func(sqliteRowQueryer) error) error {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -249,8 +250,8 @@ func inReadSnapshot(ctx context.Context, db snapshotBeginner, read func(sqliteRo
 
 // servingStorageVersion returns the recorded version after checking that the
 // tables have that version's layout. It returns 0 only when none of the tables
-// exists, so a damaged database is never taken for one that predates them.
-// The caller reads it in one transaction.
+// exists, so a damaged database is never taken for one that predates them. The
+// caller supplies a transaction: the version and the layout are separate reads.
 func servingStorageVersion(ctx context.Context, db sqliteRowQueryer) (int, error) {
 	var tables int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table'

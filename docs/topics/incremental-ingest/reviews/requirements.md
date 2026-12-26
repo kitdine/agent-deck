@@ -147,3 +147,30 @@ Completion gate: VERIFIED
 #### 上轮发现处置
 
 第 2 轮本文件无开放发现。`II-R1-F1`、`II-R1-F6`、`II-R1-F7` 沿用第 2 轮 CLOSED。
+
+## Round 4 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：9.5/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：HEAD `549acab9435c53408e6fe5cda08ead7bcbaf87b2`，`docs/topics/incremental-ingest/requirements.md` blob `9543f9d371e175ca1483d67d2781cfed8f038a09`。
+- 起因。同步 `opencode-support` 的设计修订，新增三行，Round 3 通过的其余内容未改。
+- 评审者与方法。执笔为 Codex `gpt-6.2-sol`，`high`。评审为 Claude `claude-opus-5-6`，`high`，与执笔不同 harness。三次核对同步差异，本文档每次都通过，第一次之后未再改动。只读，未运行产品测试。
+- 发现。本文档无发现。同轮架构与任务文档的发现及处置见各自记录。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh incremental-ingest`、`git diff --check` 均退出 0。
+- 范围限制。未核对 `claude-compact-usage`、I3、`quota-stability` 的文档。

@@ -26,10 +26,10 @@ updated: 2026-12-19
 | 1. `model-call-parser` | [x] | [x] |
 | 2. `model-call-discovery` | [x] | [x] |
 | 3. `claude-request-index` | [x] | [x] |
-| 4. `compact-admission` | [ ] | [ ] |
-| 5. `compact-history-upgrade` | [ ] | [ ] |
-| 6. `compact-acceptance` | [ ] | [ ] |
-| 7. `compact-spec-closure` | [ ] | [ ] |
+| 4. `compact-admission` | [x] | [x] |
+| 5. `compact-history-upgrade` | [x] | [x] |
+| 6. `compact-acceptance` | [x] | [x] |
+| 7. `compact-spec-closure` | [x] | [x] |
 
 ## 依赖
 
@@ -56,7 +56,7 @@ updated: 2026-12-19
 
 ### 3. `claude-request-index`
 
-- 依赖 T1、T2 对接头。`internal/store/{migrations,store}.go` 在同一步建立[两张表](architecture.md#请求号索引与覆盖证明)，保留持有事件键，逐笔证据与待核复用 T1。迁移按 T1 → T2 → T8 两表 → I3 索引串行，若从 41 连续各占一步则为 42 → 43 → 44 → 45。以装配头实号为准，每步完成兼容验证再交接，T2 核定组合头。
+- 依赖 T1、T2 对接头。`internal/store/{migrations,store}.go` 在同一步建立[两张表](architecture.md#请求号索引与覆盖证明)，保留持有事件键，逐笔证据与待核复用 T1。迁移从 41 起按 T1 42 → T2 `checkpoint-upgrade` 43 → T8 两表 44 → T2 `logical-record-pages` 45 串行，I3 仅在需要新增 DDL 时占 46，否则不占号，T7 排最后（47 或 46）。以装配时主控核定的实号为准，每步完成兼容验证再交接，T2 核定组合头。
 - `internal/usage/{usage,ingestion_statements,cold_publish,source_pipeline}.go` 和 `claude_request_index_test.go` 负责助手归并、按会话登记已计请求、T1 `claude-call:` 编码器接线与冷查。冲突退常规事务，可能重叠的来源不得提前分块提交。完整来源标记只证从头读完，部分追加不能补证。保留旧消息缺号路径，按实际事件键核对 T1 脱离及待核证据。提升普通 Claude 用量修订，保留选择性重放（H6）。
 - 参照 `e385e969`、`bff3569f` 同步下列文件。T8 改变计量事实，Go 和 Swift 兼容表均要求新头同版发布，保留已明确的历史兼容对，拒绝超前版本。同步当前上限、前驱矩阵、快照失效与重建、当前和超前金标，不把历史样本批量改成新版本。
   - `internal/desktop/serving_schema.go`、`serving_cache.go`、同包 `{serving_schema,antigravity_proof_serving,subscription_identity}_test.go`，`cmd/agentdeck/serving_schema_contract_test.go` 的 `wantSchema` 和 `cmd/agentdeck/testdata/snapshot-performance/synthetic-snapshot.json`。

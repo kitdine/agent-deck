@@ -3,8 +3,11 @@ package usage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
@@ -14,7 +17,7 @@ import (
 )
 
 func TestUsageAdapterConformance(t *testing.T) {
-	fixtures := append(adaptertest.Builtins(), adaptertest.PendingPublicFixtures()...)
+	fixtures := append(adaptertest.Builtins(), adaptertest.UsageOnlyFixtures()...)
 	adaptertest.Run(t, ingest.DomainUsage, openUsageConformance, fixtures...)
 	t.Run("CodexDoubleWriteCompression", func(t *testing.T) {
 		adaptertest.RunCodexRepresentations(t, ingest.DomainUsage, openUsageConformance)
@@ -34,6 +37,7 @@ func openUsageConformance(t *testing.T, home, state string) adaptertest.Scanner 
 	s := New(db, home)
 	s.Now = adaptertest.Clock
 	s.MachineIdentity = func(context.Context) (string, error) { return "synthetic-conformance-machine", nil }
+	database := conformanceDatabase(t, db, home)
 	return adaptertest.Scanner{
 		Scan: func(ctx context.Context, rebuild bool) (adaptertest.Changes, error) {
 			var changes map[string]int
@@ -47,8 +51,9 @@ func openUsageConformance(t *testing.T, home, state string) adaptertest.Scanner 
 			} else {
 				changes, err = s.Scan(ctx)
 			}
-			return adaptertest.Changes{Imported: changes["imported"], Updated: changes["updated"],
-				Replaced: changes["replaced"], Removed: changes["removed"]}, err
+			logical, databaseErr := database(ctx, rebuild)
+			return adaptertest.Changes{Imported: changes["imported"] + logical.New, Updated: changes["updated"] + logical.Corrected,
+				Replaced: changes["replaced"] + logical.Corrected, Removed: changes["removed"]}, errors.Join(err, databaseErr)
 		},
 		PendingUsage: func(ctx context.Context, client sourceid.Client, thread string) ([]store.PendingUsageEvidence, error) {
 			tx, err := db.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -79,4 +84,84 @@ func openUsageConformance(t *testing.T, home, state string) adaptertest.Scanner 
 			return result, rows.Err()
 		},
 	}
+}
+
+// conformanceDatabase scans the suite's synthetic databases through the usage
+// write entry, and orders their revisions as an adapter does. The two files
+// are copies of one database in one slot: the active one is read when it
+// exists.
+func conformanceDatabase(t *testing.T, core *store.Store, home string) func(context.Context, bool) (LogicalWriteResult, error) {
+	f := &logicalFixture{t: t, core: core, registry: logicalRegistry(), database: &logicalDatabase{lineage: "fixture-lineage"}}
+	f.newer = func(revision, counted string) bool {
+		var next, prior int
+		_, nextErr := fmt.Sscanf(revision, "%d:", &next)
+		_, priorErr := fmt.Sscanf(counted, "%d:", &prior)
+		return nextErr == nil && priorErr == nil && next > prior
+	}
+	f.usage = NewLogicalUsage(core, f.registry)
+	return func(ctx context.Context, rebuild bool) (LogicalWriteResult, error) {
+		registration, err := core.ReadContainerRegistration(ctx, logicalContainer)
+		if err != nil {
+			return LogicalWriteResult{}, err
+		}
+		lose := func(kind store.ContainerFailureKind) error {
+			f.rounds++
+			id := fmt.Sprintf("lost-%d", f.rounds)
+			if err := core.AcceptInventory(ctx, id, int64(f.count(`SELECT epoch FROM derived_snapshot_generation`)), nil, adaptertest.Clock()); err != nil {
+				return err
+			}
+			if err := core.InvalidateContainer(ctx, id, store.ContainerFailure{Container: logicalContainer, RegistrationVersion: registration.Version, Kind: kind}); err != nil {
+				return err
+			}
+			return core.FinishInventory(ctx, id, "partial")
+		}
+		path := filepath.Join(home, "synthetic-active.db")
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			path = filepath.Join(home, "synthetic-archive.db")
+		}
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			if registration.Version == 0 {
+				return LogicalWriteResult{}, nil
+			}
+			return LogicalWriteResult{}, lose(store.ContainerMissing)
+		}
+		sessions, err := readConformanceDatabase(ctx, path)
+		if err != nil {
+			return LogicalWriteResult{}, errors.Join(&ingest.SourceReadError{Client: string(sourceid.OpenCode), Path: path,
+				Reason: ingest.ReasonSourceFormatUnrecognized, Remembered: true, Err: err}, lose(store.ContainerUnreadable))
+		}
+		f.database.sessions = sessions
+		result, _, held, err := f.scanWith(rebuild)
+		if err == nil && held {
+			err = errors.New("a record with a native identity was held")
+		}
+		return result, err
+	}
+}
+
+func readConformanceDatabase(ctx context.Context, path string) (map[string][]LogicalRecord, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT id,session,revision,input,output FROM fixture_records ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	sessions := map[string][]LogicalRecord{}
+	for rows.Next() {
+		var id, revision int
+		var session string
+		var input, output int64
+		if err := rows.Scan(&id, &session, &revision, &input, &output); err != nil {
+			return nil, err
+		}
+		record := nativeRecord(fmt.Sprintf("fixture-lineage:%d", id), input)
+		record.Revision = fmt.Sprintf("%d:%d:%d", revision, input, output)
+		record.Tokens["output_tokens"] = output
+		sessions[session] = append(sessions[session], record)
+	}
+	return sessions, rows.Err()
 }

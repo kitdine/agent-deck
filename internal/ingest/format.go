@@ -48,8 +48,9 @@ type Revision struct {
 	Current int
 	// CompatibleSince is the oldest stored revision that needs no replay.
 	CompatibleSince int
-	// Steps upgrade stored revisions below CompatibleSince. A stored revision
-	// no step covers, or one above Current, is replayed in full.
+	// Steps upgrade obsolete revisions and can select compatible revisions
+	// for a contextual replay. An obsolete revision without a matching step
+	// is replayed in full.
 	Steps []ReplayStep
 }
 
@@ -58,9 +59,10 @@ func (r Revision) Outdated(stored int) bool {
 	return stored < r.CompatibleSince || stored > r.Current
 }
 
-// Step returns the upgrade step covering an outdated stored revision.
+// Step returns the upgrade step covering an outdated stored revision, or a
+// compatible selective-replay step for a stored revision below Current.
 func (r Revision) Step(stored int) (ReplayStep, bool) {
-	if !r.Outdated(stored) || stored == ReplayMarker {
+	if stored >= r.Current || stored == ReplayMarker {
 		return ReplayStep{}, false
 	}
 	for _, step := range r.Steps {
@@ -133,7 +135,7 @@ func NewRegistry(formats ...Format) (*Registry, error) {
 				return nil, fmt.Errorf("format registry: format %q has no valid %s revision", format.ID, domain)
 			}
 			for _, step := range revision.Steps {
-				if step.FromMin > step.FromMax || step.FromMax >= revision.CompatibleSince || step.FromMin <= ReplayMarker ||
+				if step.FromMin > step.FromMax || (step.FromMax >= revision.CompatibleSince && step.Select == nil || step.FromMax >= revision.Current) || step.FromMin <= ReplayMarker ||
 					step.Class != ReplayFactsOnly && step.Class != ReplayFull {
 					return nil, fmt.Errorf("format registry: format %q has invalid %s step", format.ID, domain)
 				}
@@ -304,6 +306,9 @@ func builtinFormats() []Format {
 			Revisions: map[Domain]Revision{
 				DomainUsage: {Current: 17, CompatibleSince: 9, Steps: []ReplayStep{
 					{FromMin: 7, FromMax: 8, Class: ReplayFactsOnly},
+					{FromMin: 9, FromMax: 16, Class: ReplayFull, Select: func(row SourceRow, deps DependencySet) bool {
+						return deps.Client == sourceid.Claude && deps.Domain == DomainUsage && deps.Contains(row.Key)
+					}},
 				}},
 				DomainSession: {Current: 6, CompatibleSince: 6},
 			},
@@ -314,6 +319,7 @@ func builtinFormats() []Format {
 			// A sent record and its return can span two reads, so any change
 			// reads the file from the start.
 			ID: FormatClaudeModelCalls, Client: sourceid.Claude, Kind: sourceid.Sidecar,
+			Recognize: recognizeClaudeModelCalls, RecognizerVersion: 1,
 			Domains: []Domain{DomainUsage}, FullOnChange: true,
 			Revisions: map[Domain]Revision{DomainUsage: {Current: 1, CompatibleSince: 1}},
 			Category:  formatIssueCategory, Display: formatIssueDisplay,

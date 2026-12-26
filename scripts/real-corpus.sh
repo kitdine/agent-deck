@@ -260,6 +260,10 @@ cmd_clone() {
     /bin/cp -c -R "$s/state/.agentdeck" "$dest/home/.agentdeck"
     chflags -R nouchg "$dest/home/.agentdeck"; chmod -R u+w "$dest/home/.agentdeck"
     chmod 700 "$dest/home/.agentdeck"
+    # scan-receipts.json is a transient runtime journal bound to the original
+    # state root's state_id; carrying it into a relocated clone makes
+    # scanruntime refuse foreign-root receipts on startup.
+    rm -f "$dest/home/.agentdeck/scan-receipts.json"
     relocate_state "$s" "$dest"
   fi
   # An Antigravity summary may name its root by absolute path (cli-design

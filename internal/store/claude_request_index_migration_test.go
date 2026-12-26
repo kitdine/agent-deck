@@ -48,6 +48,7 @@ func TestClaudeRequestIndexMigrationStartsEmptyAndKeepsUsage(t *testing.T) {
 		}
 		for query, want := range map[string]int{
 			usage: 37, claudeRequestTables: 2, revision: beforeRevision,
+			`SELECT count(*) FROM pragma_table_xinfo('usage_claude_requests') WHERE name='corrections_json' AND type='TEXT' AND "notnull"=1 AND dflt_value=quote('[]')`: 1,
 			`SELECT count(*) FROM usage_claude_requests`:                                                   0,
 			`SELECT count(*) FROM usage_claude_request_sources`:                                            0,
 			`SELECT count(*) FROM usage_source_files WHERE parser_version=16`:                              1,
@@ -109,6 +110,7 @@ func TestClaudeRequestIndexSchemaRefusesDamagedAndNewerState(t *testing.T) {
 		want      error
 	}{
 		"no requests":     {`DROP TABLE usage_claude_requests`, ErrUnknownSchema},
+		"no corrections":  {`ALTER TABLE usage_claude_requests DROP COLUMN corrections_json`, ErrUnknownSchema},
 		"no sources":      {`DROP TABLE usage_claude_request_sources`, ErrUnknownSchema},
 		"newer than this": {`UPDATE schema_metadata SET version=45`, ErrSchemaAhead},
 	} {

@@ -162,3 +162,30 @@ Completion gate: VERIFIED
 - **CCU-R2-F4 — CLOSED**。`docs/topics/claude-compact-usage/tasks.md:86`、`:88` 明确已计 20 脱离后恢复陈旧 10 时仍为 20，并覆盖独立证据允许更正的分支。
 - **CCU-R2-F5 — CLOSED**。`docs/topics/claude-compact-usage/tasks.md:87`、`:103` 验证缺号双向到达、只保留先计项、独立项照计及补齐同请求或不同请求后的两种结果。
 - **CCU-R2-F6 — CLOSED**。`docs/topics/claude-compact-usage/tasks.md:93–96` 明确未知归属与发布前检查的接口责任，验收今日与历史跨批、异名归档、不可读恢复、取消和提交回滚。
+
+## Round 4 — 2026-12-24
+
+### 📋 文档评审
+
+📊 综合评分：10/10
+
+Verdict: PASS
+
+Completion gate: VERIFIED
+
+#### 🔴 严重问题（必须修复）
+
+无。
+
+#### 🟡 建议改进
+
+无。
+
+#### 📝 总结
+
+- Reviewed state：分支 `t3/claude-compact-usage-design`，HEAD `c5558d0dfe50b2e01e00af06d3d44312d9882798`，`docs/topics/claude-compact-usage/tasks.md` blob `5e6e8385664cb6b615f7bb5e1c3d645439aef7ab`。
+- 起因。同步迁移排号，只改一行。此前各轮通过的其余内容未改。
+- 评审者与方法。执笔为 Claude `claude-opus-5-6`，`low`。评审为 OpenCode `openai/gpt-6.2-sol`，`low`，独立冷会话，与执笔不同 harness。只读核对差异、同文件其余排号或顺序说法，以及 Go 与 Swift 当前的核心版本号。
+- 核对结论。主控裁定的核心迁移次序为 `versioned-client-adapters` 42、`incremental-ingest` 43、本专题请求和来源两表 44、`logical-record-pages` 45，I3 仅在需要新增 DDL 时占 46，`quota-stability` 最后装配，取 47 或 46。改动与裁定一致，也与本分支 Go 和 Swift 当前的 44 一致。没有漏改的旧排号，夹具条款里固定的 41 是历史值。
+- 证据。`git hash-object`、`python3 scripts/check-docs.py`、`bash scripts/check-topic-docs.sh claude-compact-usage`、`git diff --check` 均退出 0。未运行产品测试。
+- 范围限制。排号以最终装配时主控核定为准。

@@ -375,6 +375,7 @@ var migrations = []migration{
 			request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
 			owner TEXT NOT NULL CHECK(owner IN ('assistant','compact')),
 			event_key TEXT NOT NULL CHECK(event_key<>''),
+			corrections_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(corrections_json) AND json_type(corrections_json)='array'),
 			PRIMARY KEY(session_id,request_digest)
 		) WITHOUT ROWID`,
 		`CREATE TABLE usage_claude_request_sources (path TEXT NOT NULL PRIMARY KEY CHECK(path<>'')) WITHOUT ROWID`,

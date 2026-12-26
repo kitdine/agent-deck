@@ -535,6 +535,47 @@ func (p *preparedSource) unpairedLegacyReplayKeys(prior []replayUsageFact) map[[
 	return missing
 }
 
+// heldLegacyReplay keeps the decision of an earlier rewrite when the same
+// source is read in full again. Its bytes prove nothing new, so a record that
+// waits for a counted one missing from the source keeps waiting. Waits for
+// telemetry name no record of this source and are decided on their own.
+func (p *preparedSource) heldLegacyReplay(ctx context.Context, tx *sql.Tx, prior []replayUsageFact) (map[pendingReplayPosition][]string, error) {
+	missing := make(map[string]bool)
+	for _, fact := range prior {
+		if fact.source != p.entry.Path {
+			missing[fact.key] = true
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	for _, event := range p.events {
+		delete(missing, event.Key)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT candidate_key,range_start,old_keys FROM usage_correction_evidence
+	  WHERE client='codex' AND kind='pending' AND record_family='codex_legacy' AND source_path=?`, p.entry.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	held := make(map[pendingReplayPosition][]string)
+	for rows.Next() {
+		position := pendingReplayPosition{path: p.entry.Path, family: "codex_legacy"}
+		var raw string
+		var old []string
+		if err := rows.Scan(&position.candidate, &position.offset, &raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(raw), &old); err != nil {
+			return nil, err
+		}
+		if old = slices.DeleteFunc(old, func(key string) bool { return !missing[key] }); len(old) > 0 {
+			held[position] = old
+		}
+	}
+	return held, rows.Err()
+}
+
 // Pin possible replacements to their own turn and, when available, the
 // interval between two ordered unchanged records of the same source.
 func replayOverlapByTurn(prior []replayUsageFact, events []Event, path string) map[pendingReplayPosition][]string {

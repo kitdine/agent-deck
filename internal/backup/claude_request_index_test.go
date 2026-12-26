@@ -80,7 +80,7 @@ func requestState(t *testing.T, db *sql.DB) []string {
 	t.Helper()
 	var out []string
 	for _, query := range []string{
-		`SELECT 'request '||session_id||' '||request_digest||' '||owner||' '||event_key FROM usage_claude_requests ORDER BY 1`,
+		`SELECT 'request '||session_id||' '||request_digest||' '||owner||' '||event_key||' '||corrections_json FROM usage_claude_requests ORDER BY 1`,
 		`SELECT 'source '||path FROM usage_claude_request_sources ORDER BY 1`,
 		`SELECT 'evidence '||kind||' '||evidence_key||' '||proof_revision||' '||old_keys||' '||candidate_json||' '||thread_id||' '||source_path||' '||canonical_key
 		   FROM usage_correction_evidence ORDER BY 1`,
@@ -121,7 +121,8 @@ func TestClaudeRequestIndexBackupKeepsOwnershipAndProof(t *testing.T) {
 	}
 	execAll(t, source.core.DB, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,input_tokens,source_path,source_offset)
 	  VALUES('`+callKey+`','claude','s','rc','2026-12-20T12:00:00Z','m',100,'/calls',0);
-	  INSERT INTO usage_claude_requests VALUES('s',printf('%064d',1),'compact','`+callKey+`')`)
+	  INSERT INTO usage_claude_requests(session_id,request_digest,owner,event_key,corrections_json)
+	  VALUES('s',printf('%064d',1),'compact','`+callKey+`','[{"event_key":"`+callKey+`","from_revision":0,"to_revision":1,"delta":{"input_tokens":10}}]')`)
 	want := requestState(t, source.core.DB)
 	for query, n := range map[string]int{
 		`SELECT count(*) FROM usage_claude_requests`:        3,

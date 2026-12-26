@@ -1,7 +1,7 @@
 ---
 status: active
-version: 55
-updated: 2026-12-24
+version: 56
+updated: 2026-12-25
 created: 2026-07-14
 ---
 
@@ -349,7 +349,15 @@ Access to real state requires a shared `ownership.lock` session, with identity
 rechecked under the lock; the lock remains held through all file/database use.
 Receipt changes take the exclusive lock. Each wait is bounded at five seconds:
 state access can return `ownership_busy`, and installation handoff can return
-`owner_running`. Long-running consumers revalidate before each round, close
+`owner_running`. `ownership_busy` means that another AgentDeck program is
+upgrading or using AgentDeck data; it says nothing about whether this program is
+installed. Its message and guidance name that cause, ask for a later retry, and
+never suggest another program or omitting `--state-dir`. Only lock contention
+is `ownership_busy`. When `ownership.lock` cannot be opened or locked for any
+other reason, for example its permissions, access returns
+`ownership_lock_unavailable` instead, whose guidance is to check access to the
+lock file; it neither claims another program nor waits for one. Long-running consumers
+revalidate before each round, close
 handles on ownership loss, and return `state_ownership_refused`. Stop the App,
 watcher, telemetry listener and affected client activity before handing ownership
 to another path or installation method. The existing `state.lock` has a separate
@@ -1410,16 +1418,21 @@ check.
 
 ## Usage Collection and Attribution
 
-Usage scanning reads existing JSONL files read-only:
+Usage scanning reads existing local log files read-only:
 
 ```text
 ~/.codex/sessions/**/*.{jsonl,jsonl.zst}
 ~/.codex/archived_sessions/**/*.{jsonl,jsonl.zst}
 ~/.claude/projects/**/*.jsonl
+~/.claude/projects/<project>/<session>/subagents/model-calls/*.jsonl.record
 ```
 
-Each of these roots may itself be a symbolic link. Every reader follows it and
-stores source paths in the root's own spelling. Linked directories below a root
+Claude's model-call record files are usage sources only. Session indexing
+and search do not read them.
+
+A source root such as `~/.claude/projects` may itself be a symbolic link.
+Readers of that root follow it and
+store source paths in the root's own spelling. Linked directories below a root
 are not followed. A root link that loops or leads nowhere is a directory that
 cannot be listed, and so is a root below such a link. A source that is itself
 such a link is unreadable, and so is a known source below a directory link of
@@ -1675,8 +1688,9 @@ indexed data, and the next scan reads it in full even when its metadata still
 matches the checkpoint. Damaged failure records are discarded and rebuilt.
 
 A Codex source counts as removed only when neither its `.jsonl` nor its
-`.jsonl.zst` file exists at the time of removal. A Claude source has only its
-`.jsonl` file. A path whose parent is not a directory does not exist, and a
+`.jsonl.zst` file exists at the time of removal. A Claude source has one
+physical file, either a project `.jsonl` or a model-call `.jsonl.record`.
+A path whose parent is not a directory does not exist, and a
 directory in place of the file is no source. A source is not removed while its
 name or the nearest existing directory above it is a link that loops or leads
 nowhere. A directory that cannot be listed is reported as an unreadable source,
@@ -1772,13 +1786,42 @@ Pricing applies the documented five-minute cache-write rate to tokens with
 unknown TTL, including the positive remainder after subtracting any reported
 five-minute and one-hour buckets from the total. This default adds no warning.
 
-Claude Code's own internal auxiliary model calls — for example automatic
-session-title generation, recorded in the project JSONL only as a bare
-`"type":"ai-title"` entry — carry no `usage` object at all. These calls are
-invisible to this scanner and never appear in `agentdeck usage` output; their
-cost is visible only in Claude Code's own in-process `/status` display. This
-is a completeness gap in the upstream transcript file, not an importer
-defect, and no local parsing change can recover it.
+**Claude compact usage.** A model-call record can supply usage for a Claude
+context compaction. The scanner pairs a recorded compact send with its
+answered compact return in the same file and session. The return needs a
+request ID, a valid timestamp and valid nonzero usage, and the send supplies
+the model. The return time is the usage event's timestamp. The scanner reads the
+top-level usage totals and any reported cache-write split once. It does not
+add the `iterations` breakdown to those totals.
+
+A Claude request counts once within its session, across ordinary assistant
+messages, compact records and archived copies. A later assistant message
+can take over a verified matching request with the same usage without
+increasing totals. A disagreement leaves the already counted values in place
+unless evidence from the original record proves a correction. If the
+available evidence cannot establish that a candidate is a distinct execution,
+the scanner keeps any previously counted usage and defers the candidate.
+Unresolved overlap makes coverage partial. Independently verified calls
+still count. The scanner does not allocate group or mixed totals among
+requests, models, dates or costs, or use research sample counts to backfill
+usage or infer charges. A bare event such as `"type":"ai-title"` without
+usage still cannot supply usage.
+
+Changed compact record files are read from the start so a newly completed
+return can be paired with an earlier send. Truncation, deleted lines and
+rewrites that omit a previously counted call preserve that call. Subsequent
+scans, rebuilds and restored copies reconcile it by request without counting
+it again.
+
+The Claude request index migration starts with empty request and source
+indexes and keeps existing usage. The first usage scan after upgrade
+considers all discoverable compact record files still on disk. It rereads
+ordinary Claude logs where their history is needed to establish request
+ownership. Unrelated unchanged compatible logs keep their checkpoints.
+During scanning and rebuild, ordinary logs needed for a compact record are
+processed before it. If a required source is unavailable, the scanner keeps
+the prior usage and defers claims that need that evidence. Older compactions
+without surviving per-call evidence cannot supply new usage.
 
 Scanning is incremental per source. A stable per-file cursor and append
 verification let normal scans reuse unchanged inputs. A mutation, forced
@@ -2167,10 +2210,11 @@ version commit together per source, so an interrupted or failed scan resumes
 with the remaining sources. Requests whose source is gone keep no facts. The
 session index parser version is unchanged.
 
-When an event-owning source disappears, the usage store retains events, tool
-metadata, work signals, run bindings, and session aggregates. Existing
-duplicate sources for the affected client and session are eligible to re-home
-matching stable keys, and copies discovered later use the same stable keys. A
+Once counted, usage is retained for every client when its source disappears.
+The usage store keeps the events, tool metadata, work signals, run bindings,
+and session aggregates. Existing duplicate sources for the affected client and
+session can take ownership of matching stable keys, and copies discovered later
+use the same stable keys. A
 `usage rebuild` that could not read a source leaves pending transfers to the
 next scan. A scan ends them, and a stored source of an affected session that it
 could not see, such as one below a directory it could not list, is read in full
@@ -2185,8 +2229,8 @@ the second path can count previously skipped malformed lines again. Routine
 scans do not consolidate these registrations.
 
 Each inventory classifies paths as added, appended, mutated, or removed. Normal
-scan and watch pass only classified paths to the content scanner; an unchanged
-historical file is not opened. Processing and checkpointing use the same stable
+scan and watch skip unchanged historical files unless a parser replay or a
+known dependency requires a read. Processing and checkpointing use the same stable
 inventory. If the same source identity grows while it is being scanned, the
 scanner revalidates the bounded snapshot bytes and cursor anchor, commits that
 stable prefix, and leaves the later suffix visible to the next poll. Truncate,
@@ -2200,6 +2244,9 @@ exact-run source metadata and session aggregation in one transaction. Counted
 records it no longer contains are detached rather than deleted, as described
 under [no withdrawal](#source-identity-formats-and-retention). A missing source
 keeps its committed usage facts through routine scan and explicit rebuild.
+
+The Claude compact retention rules above also apply when a surviving source no
+longer contains a previously counted call.
 No round of `watch --domains usage` opens or creates the session database or
 its sidecars, including when a session proof might help. It uses only local
 protection. A clean rewrite missed during usage-only watch may be impossible
@@ -2220,6 +2267,8 @@ session aggregation; successful sources may still complete. Duplicate stable
 event keys use deterministic canonical-path ownership. Rebuild processes the
 same priority from highest to lowest, and a lower-priority source cannot update
 an event still owned by a higher-priority source whose transaction failed.
+Claude compact records follow the ordinary-log dependencies and request
+deduplication rules above.
 The command returns success with
 `partial: true` and a stable `usage_source_unstable` or
 `usage_source_rebuild_failed` warning, and does not advance the usage watch
@@ -2247,6 +2296,19 @@ these clients the two are equal; `ignored_non_usage` and `malformed` records
 never add to it. For Antigravity it counts each `PLANNER_RESPONSE` without a
 valid `created_at` or `step_index`, which is skipped and not counted as a call;
 Antigravity records never add to `unsupported_usage` or `ignored_non_usage`.
+
+Claude compact records use the existing JSON fields. `imported` counts a newly
+stored event key, including a new assistant key used in a takeover, so it can
+increase without a net increase in measured usage. `updated` counts changes
+to existing event keys. A checkpointed compact source adds one to `replaced`
+on a reset, parser-version change or explicit rebuild. Reading an unchanged
+prefix again to pair a new return on append does not itself add to `replaced`.
+`removed` stays zero through deduplication and source removal.
+Unsupported model-call records and newly reported unresolved overlaps add to
+`unsupported` and `unsupported_usage` together. Non-model-call records and
+returns with no usage or zero usage count toward `ignored_non_usage`, while
+unparseable complete records count toward `malformed`.
+
 `native_conflicts` counts Antigravity step evidence that
 cannot be reconciled: one for each source whose selected log disagrees with an
 admitted cross-root replica on a step's time, model, or token counts, whose
@@ -3396,7 +3458,9 @@ must reuse those same files for Swift `Codable` decoding rather than copying
 fixture values.
 
 The host's private two-domain serving publication has a directional cache
-compatibility rule. Current core schema 42 accepts only a stored schema 42
+compatibility rule. Current core schema 44 accepts only a stored schema 44
+publication. Schema 43 also requires a same-schema publication because it
+introduces coverage storage 2 in both databases. Core schema 42 accepts only a stored schema 42
 publication, because schema 42 changes usage ownership. Core schema 41 can
 recover a stored publication from schema 40 or 41. Current 40 accepts only 40. A stored schema of 39 or
 earlier cannot be reused by 41. Compatibility still requires the same state
@@ -4428,8 +4492,11 @@ A build limited to core schema 40 cannot open a schema 41 core database
 or restore an archive containing one. A build limited to schema 41 likewise
 cannot open or restore schema 42. `backup inspect` can still succeed.
 Check `data.database_schemas` before restoring.
-The separate session database retains its own schema version 1,
-which cannot protect a schema 41 state root from an older session writer.
+A build limited to schema 43 cannot open or restore schema 44. The separate
+session database retains its own schema version. Migration 43 requires
+coverage storage 2 in both databases for a serving publication. An older
+session schema number alone cannot protect a newer core state root from an
+older session writer.
 Before any new-version App, CLI, or background process first opens the state
 database, run `agentdeck backup create ./pre-upgrade.adb` with the current
 older CLI. Check the archive with
@@ -4696,7 +4763,7 @@ failure that has no more specific classification.
 | `extension_sync_incomplete` | Extension inventory committed, but its scan fingerprint update failed; diagnosis is required before retry. | 1 |
 | `extension_inventory_unreadable` | Extension inventory cannot be diagnosed from an unreadable or malformed core database. | 1 |
 | `schema_ahead` | The database schema version is newer than this binary supports. | 1 |
-| `state_ownership_refused` | The process cannot access the real state root or write real-account managed client configuration. | 1 |
+| `state_ownership_refused` | The process cannot access the real state root or write real-account managed client configuration: it is not the installed program, or, with reason `ownership_busy`, another AgentDeck program holds the lock, or, with reason `ownership_lock_unavailable`, the ownership lock file cannot be used. | 1 |
 | `install_claim_refused` | Installation ownership claim, registration or conditional cleanup was refused. | 1 |
 | `unsupported_wire_version` | A desktop request uses an unsupported wire version. | 2 |
 | `invalid_recent_limit` | A desktop request uses an invalid recent-item limit. | 2 |
@@ -4709,8 +4776,8 @@ Ownership errors use the existing failure envelope on stderr.
 `client_config` instead for a refused client-configuration write.
 `install_claim_refused` has `details: {"reason":"<reason>"}`. Reasons include
 `receipt_missing`, `receipt_invalid`, `receipt_other_executable`,
-`executable_unresolved`, `real_root_unresolved`, `state_path_unresolved` and
-`ownership_busy` for access, and `not_current_formula_keg`, `owned_by_other`,
+`executable_unresolved`, `real_root_unresolved`, `state_path_unresolved`,
+`ownership_busy` and `ownership_lock_unavailable` for access, and `not_current_formula_keg`, `owned_by_other`,
 `owner_running` for public claim. Cleanup can also report receipt
 missing/invalid. Neither error reveals the other owner's executable path.
 Successful `install.claim` data is
@@ -5450,6 +5517,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 56 | 2026-12-25 | Counts independently verified Claude compact calls once per session and request, preserves previously counted usage through source removal and compact record rewrites, and defines the first-scan history replay and existing JSON counts. The Claude request index migration preserves prior usage and requires a binary that supports the upgraded database. |
 | 55 | 2026-12-24 | Reconciles versioned-client-adapters (core schema 42): usage sources record client, kind and recognized format; formats carry their own revisions per domain; structurally unrecognized sources report `source_format_unrecognized` without losing counted facts; counted usage is never withdrawn and rewritten-away records are detached; attribution is scoped by client; per-observation JSONL/OTel replacement supersedes whole-thread retraction: per-observation settlement distinguishes independent admission, equivalent replacement, terminal suppression, and unresolved overlap, and a thread keeps its OTel marker while other OTel contributions remain; `usage rebuild` reports unrecognized sources with both the rebuild failure and the source warning; the schema 42 upgrade backfills source client from database evidence without rereading sources. |
 | 54 | 2026-12-20 | Adopts Sparkle 2 standard behavior for in-app stable updates in official release builds of the desktop app: replaces the no-update-discovery rule with consent-gated appcast/ZIP update requests, no system profiling or AgentDeck state transmission, default-off automatic download-and-install, no updater in Debug/local/test builds, no CLI `update` command, no automatic cross-schema backup or data-downgrade guarantee, tag-derived `CFBundleVersion`, per-stable-release `appcast.xml` with EdDSA ZIP signing and highest-stable-only `latest`, Cask `auto_updates true`, and distinct Homebrew `postflight` versus in-app Sparkle replacement/receipt semantics. |
 | 53 | 2026-12-17 | Records the observed WidgetKit behavior and the limits of the in-place upgrade check. |

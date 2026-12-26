@@ -81,8 +81,9 @@ type ReplayStep struct {
 	FromMin, FromMax int
 	Class            ReplayClass
 	// Select is optional. Nil replays every source of the format. Otherwise
-	// only selected sources are replayed, and an unselected source with a
-	// complete closure and no other member moves to the current revision.
+	// only selected compatible sources are replayed. For obsolete revisions,
+	// an unselected source with a complete closure and no other member moves
+	// to the current revision.
 	Select func(SourceRow, DependencySet) bool
 }
 
@@ -116,8 +117,11 @@ type ReplayInputs struct {
 	// Evidence is late evidence that changes how read records are explained.
 	Evidence bool
 	// Takeover is another representation that needs ownership decided again.
-	Takeover     bool
-	Dependencies DependencySet
+	Takeover bool
+	// SelectCompatible lets a dependency closure request a contextual
+	// replay of a source whose stored revision is otherwise usable.
+	SelectCompatible bool
+	Dependencies     DependencySet
 }
 
 // ReplayPlan is the decision for one source in one domain.
@@ -164,12 +168,14 @@ func (r *Registry) ReplayFor(row SourceRow, domain Domain, inputs ReplayInputs) 
 		add(ReasonMutation, true)
 	}
 	factsOnly := false
-	if row.Revision != ReplayMarker && revision.Outdated(row.Revision) {
-		step, stepped := revision.Step(row.Revision)
+	step, stepped := revision.Step(row.Revision)
+	obsolete := revision.Outdated(row.Revision)
+	selected := stepped && step.Select != nil && (obsolete || inputs.SelectCompatible) && step.Select(row, inputs.Dependencies)
+	if row.Revision != ReplayMarker && (obsolete || selected) {
 		switch {
 		case !stepped:
 			add(ReasonRevision, true)
-		case step.Select != nil && !step.Select(row, inputs.Dependencies) && noOtherDependency(row, inputs.Dependencies):
+		case step.Select != nil && !selected && noOtherDependency(row, inputs.Dependencies):
 			reasons[ReasonRevision] = true
 			plan.MigrateRevision = true
 		default:
