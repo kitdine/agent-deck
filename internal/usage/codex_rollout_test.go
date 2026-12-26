@@ -13,6 +13,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/telemetry"
 )
 
 const (
@@ -64,6 +67,81 @@ func treeGuardian(t *testing.T, response, turn, model string, input int64) strin
 	return treeJSON(t, treeAt, "event_msg", map[string]any{"type": "raw_response_completed", "response_id": response,
 		"guardian":    map[string]any{"parent_turn_id": turn, "model": model, "incomplete_error": true},
 		"token_usage": treeTokens(input, 10, 10)})
+}
+
+// treeRequest is one completed Codex request with every count both sides
+// record, and the times at which telemetry saw it and a rollout logged it.
+type treeRequest struct {
+	response, turn, model                   string
+	input, cached, output, write, reasoning int64
+	observed, received, logged              string
+}
+
+func (r treeRequest) usage() map[string]any {
+	return map[string]any{"input_tokens": r.input, "cached_input_tokens": r.cached, "output_tokens": r.output,
+		"cache_write_input_tokens": r.write, "reasoning_output_tokens": r.reasoning, "total_tokens": r.input + r.output}
+}
+
+// treeReviewProjection is a finished review as its parent records it. Unlike
+// treeGuardian, the response completed without an error.
+func treeReviewProjection(t *testing.T, r treeRequest) string {
+	return treeJSON(t, r.logged, "event_msg", map[string]any{"type": "raw_response_completed", "response_id": r.response,
+		"guardian":    map[string]any{"parent_turn_id": r.turn, "model": r.model, "incomplete_error": false},
+		"token_usage": r.usage()})
+}
+
+// treeReviewExecution is the same review in the rollout of the thread that ran it.
+func treeReviewExecution(t *testing.T, owner, root string, r treeRequest) []string {
+	turn := "review-" + r.response
+	return []string{treeJSON(t, r.logged, "event_msg", map[string]any{"type": "task_started", "turn_id": turn}),
+		treeJSON(t, r.logged, "turn_context", map[string]any{"turn_id": turn, "root_turn_id": r.turn, "model": r.model}),
+		treeJSON(t, r.logged, "token_usage_record", map[string]any{"thread_id": owner, "session_id": root, "turn_id": turn,
+			"root_turn_id": r.turn, "response_id": r.response, "model": r.model, "usage": r.usage()})}
+}
+
+func treeReviewMeta(t *testing.T, owner, root string) string {
+	return treeMeta(t, owner, root, map[string]any{"parent_thread_id": root, "thread_source": "guardian_review",
+		"source": map[string]any{"subagent": map[string]any{"other": "guardian"}}})
+}
+
+// treeObserve delivers the completion as Codex exports it: an OTLP request
+// without a response ID, stored through the receiver's own decoder.
+func treeObserve(t *testing.T, s *Service, thread string, r treeRequest) store.TelemetryObservation {
+	t.Helper()
+	observed, err := time.Parse(time.RFC3339Nano, r.observed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	received, err := time.Parse(time.RFC3339Nano, r.received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := func(key, value string) map[string]any {
+		return map[string]any{"key": key, "value": map[string]any{"stringValue": value}}
+	}
+	count := func(key string, value int64) map[string]any {
+		return map[string]any{"key": key, "value": map[string]any{"intValue": fmt.Sprint(value)}}
+	}
+	body, err := json.Marshal(map[string]any{"resourceLogs": []any{map[string]any{
+		"resource": map[string]any{"attributes": []any{text("service.name", "codex_exec"), text("service.version", "0.220.0")}},
+		"scopeLogs": []any{map[string]any{"logRecords": []any{map[string]any{
+			"observedTimeUnixNano": fmt.Sprint(observed.UnixNano()),
+			"attributes": []any{text("event.name", "codex.sse_event"), text("event.kind", "response.completed"),
+				text("originator", "codex_exec"), text("model", r.model), text("conversation.id", thread),
+				count("input_token_count", r.input), count("output_token_count", r.output), count("cached_token_count", r.cached),
+				count("cache_write_token_count", r.write), count("reasoning_token_count", r.reasoning)}}}}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := telemetry.Decode(body)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("records=%+v err=%v", records, err)
+	}
+	o := telemetry.Observation(records[0], "receiver", received)
+	if _, err := s.Store.ApplyTelemetryObservations(t.Context(), []store.TelemetryObservation{o}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	return o
 }
 
 func treePath(s *Service, name string) string {
@@ -2040,4 +2118,61 @@ func TestCodexRolloutAttributionEqualVectorsInTwoSessionsAreTwoRequests(t *testi
 		t.Fatalf("two sessions each made this request: %+v", got)
 	}
 	rebuildTreeLedger(t, s)
+}
+
+// The three records of one finished review: its telemetry, its own rollout and
+// the projection in its parent. The two rollout records are one request in
+// either order, and the telemetry stored beside them is not counted again.
+func TestCodexReviewRecordsOfOneRequest(t *testing.T) {
+	request := treeRequest{response: "finished-review", turn: "origin-turn", model: "gpt-5.4",
+		input: 74824, cached: 60160, output: 628, write: 512, reasoning: 96,
+		observed: "2026-11-12T03:00:09.838395Z", received: "2026-11-12T03:00:10.158599Z", logged: "2026-11-12T03:00:09.84Z"}
+	for _, parentFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent first %v", parentFirst), func(t *testing.T) {
+			s := codexTreeService(t)
+			identityExec(t, s, `INSERT INTO inventory_runs(inventory_id,epoch,captured_at,source_count,state) VALUES('later',1,'2026-11-13T00:00:00Z',0,'complete')`)
+			o := treeObserve(t, s, treeChild, request)
+			if o.State != "pending" || !o.Metered || o.ThreadID != treeChild || o.ResponseID != "" || o.RecordAt != "" ||
+				o.ObservedAt != request.observed || o.ReceivedAt != request.received || o.ProducerVersion != "0.220.0" || o.Model != request.model ||
+				*o.InputTokens != request.input || *o.CachedTokens != request.cached || *o.OutputTokens != request.output || *o.CacheWriteTokens != request.write {
+				t.Fatalf("observation %+v", o)
+			}
+			if again := treeObserve(t, s, treeChild, request); again.Key != o.Key || identityCount(t, s, `SELECT count(*) FROM telemetry_observations WHERE source='receiver' AND observation_key=?`, o.Key) != 1 {
+				t.Fatalf("a repeated delivery was stored as %+v", again)
+			}
+			parent := func() {
+				writeSource(t, treePath(s, "rollout-2026-11-12T03-00-00-"+treeParent), treeMeta(t, treeParent, treeParent, nil), treeReviewProjection(t, request))
+				scanFacts(t, s)
+			}
+			child := func() {
+				writeSource(t, treePath(s, "rollout-2026-11-12T03-00-00-"+treeChild),
+					append([]string{treeReviewMeta(t, treeChild, treeParent)}, treeReviewExecution(t, treeChild, treeParent, request)...)...)
+				scanFacts(t, s)
+			}
+			if parentFirst {
+				parent()
+				if got := treeLedger(t, s); len(got) != 1 || got[0].scope != codexGuardian || got[0].owner != treeParent || !got[0].measured || got[0].warning != "" || got[0].input != request.input {
+					t.Fatalf("projection alone: %+v", got)
+				}
+				child()
+			} else {
+				child()
+				parent()
+			}
+			check := func(step string) {
+				t.Helper()
+				got := treeLedger(t, s)
+				if len(got) != 1 || got[0].scope != codexExecution || got[0].owner != treeChild || !got[0].measured || got[0].warning != "" ||
+					got[0].input != request.input || got[0].cached != request.cached || got[0].output != request.output {
+					t.Fatalf("%s: %+v", step, got)
+				}
+			}
+			check("both rollouts")
+			if _, err := s.Store.SettleTelemetry(t.Context(), time.Date(2026, 11, 13, 1, 0, 0, 0, time.UTC), telemetry.SettleAfter); err != nil {
+				t.Fatal(err)
+			}
+			check("settled")
+			rebuildTreeLedger(t, s)
+		})
+	}
 }
