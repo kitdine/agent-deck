@@ -915,3 +915,203 @@ func TestOpenCodeSlotKeepsOneLineage(t *testing.T) {
 		wantCoverage(t, root, ContainerCovered, "", 2)
 	})
 }
+
+// A round takes back that it completed a container, before or after its
+// inventory ended. The slot answers as if the round had stopped before: with
+// the observation it had when the round captured it, or with none. What was
+// registered and counted stays, and the inventory can end in any other way.
+func TestWithdrawContainerRestoresTheObservation(t *testing.T) {
+	for _, prior := range []string{"", "covered", "missing"} {
+		for _, ended := range []string{"", "complete", "partial"} {
+			for _, client := range []sourceid.Client{sourceid.OpenCode, sourceid.Claude} {
+				t.Run(fmt.Sprintf("%s/%s/%s", prior, ended, client), func(t *testing.T) {
+					root, core, sessions := servingTestStores(t)
+					container := ingest.Container{Client: client, Slot: registrySlot}
+					read := func() ContainerCoverage {
+						t.Helper()
+						got, err := readContainerCoverageWithin(t.Context(), root, container, coverageTestBudget)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return got
+					}
+					registration := func() ContainerRegistration {
+						t.Helper()
+						got, err := core.ReadContainerRegistration(t.Context(), container)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return got
+					}
+					if prior != "" {
+						newClientRound(t, core, container, "r1", "lineage", "g1", 0, "a").commit(t, core)
+					}
+					if prior == "missing" {
+						if err := core.AcceptInventory(t.Context(), "gone", registryEpoch(t, core), nil, time.Now()); err != nil {
+							t.Fatal(err)
+						}
+						if err := core.InvalidateContainer(t.Context(), "gone", ContainerFailure{Container: container, RegistrationVersion: 1, Kind: ContainerMissing}); err != nil {
+							t.Fatal(err)
+						}
+						if err := core.FinishInventory(t.Context(), "gone", "partial"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					before, was := registration(), read()
+					for _, db := range []*Store{core, sessions} {
+						round := newClientRound(t, db, container, "r2", "lineage", "g2", before.Version, "a", "b")
+						at := time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)
+						if err := db.AcceptInventoryWithContainers(t.Context(), round.id, registryEpoch(t, db), round.sources, []InventoryContainer{round.item}, at); err != nil {
+							t.Fatal(err)
+						}
+						// Not completed yet: there is nothing to take back.
+						if err := db.WithdrawContainer(t.Context(), "r2", container, before); !errors.Is(err, ErrCoverageConflict) {
+							t.Fatalf("withdrew an open container: %v", err)
+						}
+						if err := errors.Join(round.admit(t, db, 2), round.complete(t, db)); err != nil {
+							t.Fatal(err)
+						}
+						if ended != "" {
+							if err := db.FinishInventory(t.Context(), "r2", ended); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+					if got := read(); got.State != ContainerCovered || got.Members != 2 || got.ObservedAt == was.ObservedAt {
+						t.Fatalf("completed %+v", got)
+					}
+					revision := ownershipCount(t, core.DB, `SELECT revision FROM serving_generation`)
+					for _, refused := range []struct {
+						id     string
+						before ContainerRegistration
+					}{{"r1", before}, {"r2", ContainerRegistration{CommittedRegistration: ingest.CommittedRegistration{Version: before.Version + 1}}}} {
+						for _, db := range []*Store{core, sessions} {
+							if err := db.WithdrawContainer(t.Context(), refused.id, container, refused.before); !errors.Is(err, ErrCoverageConflict) {
+								t.Fatalf("withdrew %s at version %d: %v", refused.id, refused.before.Version, err)
+							}
+						}
+					}
+					// The registration is not the one this round committed any more.
+					for change, back := range map[string]string{
+						`version=version+1`:             `version=version-1`,
+						`coverage_version=version-1`:    `coverage_version=version`,
+						`coverage_inventory_id='other'`: `coverage_inventory_id='r2'`,
+					} {
+						ownershipExec(t, core.DB, `UPDATE logical_container_registrations SET `+change)
+						if err := core.WithdrawContainer(t.Context(), "r2", container, before); !errors.Is(err, ErrCoverageConflict) {
+							t.Fatalf("withdrew after %s: %v", change, err)
+						}
+						ownershipExec(t, core.DB, `UPDATE logical_container_registrations SET `+back)
+					}
+					for _, db := range []*Store{core, sessions} {
+						if err := db.WithdrawContainer(t.Context(), "r2", container, before); err != nil {
+							t.Fatal(err)
+						}
+						if coverage, err := db.ReadSourceCoverage(t.Context()); err != nil || coverage.State == "complete" || coverage.InventoryID != "r2" {
+							t.Fatalf("inventory %+v, %v", coverage, err)
+						}
+						if err := db.FinishInventory(t.Context(), "r2", "complete"); !errors.Is(err, ErrCoverageIncomplete) {
+							t.Fatalf("finished without its container: %v", err)
+						}
+						if err := db.FinishInventory(t.Context(), "r2", "partial"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					want := was
+					want.Version, want.Lineage = before.Version+1, "lineage"
+					if prior == "" {
+						want = ContainerCoverage{State: ContainerUnconfirmed, Lineage: "lineage", Version: 1, Epoch: registryEpoch(t, core)}
+					}
+					if got := read(); got != want {
+						t.Fatalf("withdrawn to %+v, want %+v", got, want)
+					}
+					if again := registration(); again.Version != before.Version+1 || len(again.History) != 1 || ownershipCount(t, core.DB, `SELECT revision FROM serving_generation`) <= revision {
+						t.Fatalf("registration %+v", again)
+					}
+					if err := core.WithdrawContainer(t.Context(), "r2", container, before); !errors.Is(err, ErrCoverageConflict) {
+						t.Fatalf("withdrew twice: %v", err)
+					}
+					// The next round completes the slot again.
+					next := newClientRound(t, core, container, "r3", "lineage", "g3", before.Version+1, "a")
+					next.commit(t, core)
+					if got := read(); got.State != ContainerCovered || got.Members != 1 {
+						t.Fatalf("next round %+v", got)
+					}
+					// A slot that a later round holds is not the earlier one's.
+					if err := core.WithdrawContainer(t.Context(), "r2", container, before); !errors.Is(err, ErrCoverageConflict) {
+						t.Fatalf("withdrew a later round's container: %v", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestRegisteredEvidenceRespectsStartupBudget(t *testing.T) {
+	root, _, _ := servingTestStores(t)
+	reader, err := OpenServingGenerationReader(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	// Occupy the identity pool's only connection, without changing its settings.
+	conn, err := reader.core.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, limit := range []time.Duration{650 * time.Millisecond, 40 * time.Millisecond} {
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
+		start := time.Now()
+		got, err := ReadRegisteredCoverage(ctx, root)
+		elapsed := time.Since(start)
+		callerErr := ctx.Err()
+		cancel()
+		t.Logf("caller=%v elapsed=%v err=%v", limit, elapsed, err)
+		if !errors.Is(err, context.DeadlineExceeded) || got.Epoch != 0 || got.Revision != 0 || got.Slots != nil ||
+			(limit > servingIdentityBudget && (callerErr != nil || elapsed >= 500*time.Millisecond)) ||
+			(limit < servingIdentityBudget && (callerErr == nil || elapsed >= servingIdentityBudget)) {
+			t.Fatalf("waiting for identity connection: %+v, %v after %v", got, err, elapsed)
+		}
+	}
+}
+
+func TestRegisteredCoverageExclusiveWAL(t *testing.T) {
+	root, core, _ := servingTestStores(t)
+	newContainerRound(t, core, "r1", "lineage", "g1", 0, "a").commit(t, core)
+	if err := CloseReadPools(); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.Close(); err != nil {
+		t.Fatal(err)
+	}
+	blocker, err := sql.Open("sqlite", filepath.Join(root, "agentdeck.sqlite3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	conn, err := blocker.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var mode string
+	if err := conn.QueryRowContext(t.Context(), "PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
+		t.Fatalf("journal=%q err=%v", mode, err)
+	}
+	for _, statement := range []string{"PRAGMA locking_mode=EXCLUSIVE", "BEGIN EXCLUSIVE", "UPDATE serving_generation SET revision=revision WHERE singleton=1"} {
+		if _, err := conn.ExecContext(t.Context(), statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer conn.ExecContext(context.Background(), "ROLLBACK")
+	// No ordinary OpenReadOnly here: it would hit the lock before the probe.
+	start := time.Now()
+	got, err := ReadRegisteredCoverage(t.Context(), root)
+	elapsed := time.Since(start)
+	t.Logf("exclusive WAL elapsed=%v err=%v", elapsed, err)
+	if elapsed >= 200*time.Millisecond || err == nil || !strings.Contains(err.Error(), "SQLITE_BUSY") ||
+		got.Epoch != 0 || got.Revision != 0 || got.Slots != nil {
+		t.Fatalf("exclusive WAL coverage: %+v, %v after %v", got, err, elapsed)
+	}
+}

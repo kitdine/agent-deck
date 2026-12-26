@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
+	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -251,4 +253,180 @@ func TestRolloutMetricsCancellation(t *testing.T) {
 		}
 		assertIngestCounts(t, &metrics, map[string]int64{"plain_read_bytes": int64(len(first)), "read_calls": 1})
 	})
+}
+
+// expiringContext is cancelled after a number of checks, so that a test can
+// stop a copy at every point without a clock.
+type expiringContext struct {
+	context.Context
+	checks int
+}
+
+func (c *expiringContext) Err() error {
+	if c.checks--; c.checks < 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+func nativeMetricsHome(t *testing.T) (home string, summary int64) {
+	t.Helper()
+	home = t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	db := fixture.Summary(t, root, false)
+	fixture.Row(t, db, "native", "", "")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fixture.Log(t, root, "native", platform.AntigravityPrimaryLog, fixture.Planner(1, 12, ""))
+	info, err := os.Stat(filepath.Join(root, platform.AntigravitySummaryDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return home, info.Size()
+}
+
+func TestDiscoveryCountsNativeSnapshots(t *testing.T) {
+	home, summary := nativeMetricsHome(t)
+	metrics := &Metrics{}
+	sources, err := DiscoverWithMetrics(t.Context(), home, metrics)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("sources %+v, %v", sources, err)
+	}
+	assertIngestCounts(t, metrics, map[string]int64{"snapshot_read_bytes": summary, "read_bytes": 0, "log_read_bytes": 0})
+	if CaptureAntigravityDeletionWithMetrics(t.Context(), home, metrics) == nil {
+		t.Fatal("no deletion proof")
+	}
+	assertIngestCounts(t, metrics, map[string]int64{"snapshot_read_bytes": 2 * summary, "read_bytes": 0})
+}
+
+// A cancelled discovery never returns what it had found, at whatever point of
+// the native copies it stops, and a cancelled deletion proof proves nothing.
+func TestDiscoveryStopsWithItsContext(t *testing.T) {
+	home, _ := nativeMetricsHome(t)
+	want, err := Discover(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for checks := 0; ; checks++ {
+		sources, err := DiscoverWithMetrics(&expiringContext{context.Background(), checks}, home, nil)
+		if err == nil {
+			if checks < 4 || FingerprintSources(sources) != FingerprintSources(want) {
+				t.Fatalf("after %d checks: %+v", checks, sources)
+			}
+			break
+		}
+		if !errors.Is(err, context.Canceled) || sources != nil {
+			t.Fatalf("after %d checks: %+v, %v", checks, sources, err)
+		}
+	}
+	for checks := 0; CaptureAntigravityDeletionWithMetrics(&expiringContext{context.Background(), checks}, home, nil) == nil; checks++ {
+		if checks > 1000 {
+			t.Fatal("the proof never completes")
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if CaptureAntigravityDeletionWithMetrics(ctx, home, nil) != nil {
+		t.Fatal("a cancelled capture proved a deletion")
+	}
+	// The copy itself stops, not only the work after it.
+	paths, err := platform.NewAntigravityPaths(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := &Metrics{}
+	stopped := 0
+	for _, root := range paths.EnumerateRoots().Roots {
+		if _, _, err := antigravitySummaries(ctx, paths, root, paths.Roots(), metrics); err != nil {
+			stopped++
+		}
+	}
+	if stopped != 1 {
+		t.Fatalf("%d copies stopped, want the only one", stopped)
+	}
+	assertIngestCounts(t, metrics, map[string]int64{"snapshot_read_bytes": 0})
+}
+
+// A conversation with nothing but its full log is probed before it is taken.
+// The probe is a verification read that stops with its context.
+func TestFallbackProbeCountsAndStops(t *testing.T) {
+	home := t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	db := fixture.Summary(t, root, false)
+	fixture.Row(t, db, "fallback", "", "")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	log := fixture.Planner(1, 12, "")
+	fixture.Log(t, root, "fallback", platform.AntigravityFullLog, log)
+	metrics := &Metrics{}
+	sources, err := DiscoverWithMetrics(t.Context(), home, metrics)
+	if err != nil || len(sources) != 1 || sources[0].ReadError != nil {
+		t.Fatalf("sources %+v, %v", sources, err)
+	}
+	assertIngestCounts(t, metrics, map[string]int64{"verification_read_bytes": int64(len(log)), "log_read_bytes": 0, "read_bytes": 0})
+
+	paths, err := platform.NewAntigravityPaths(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for checks := range 2 {
+		// Cancelled before the probe opens the log, and before its first read.
+		stopped := &Metrics{}
+		if recognized, err := checkAntigravityFallback(&expiringContext{context.Background(), checks}, paths, sources[0].Native.observation, stopped); recognized || !errors.Is(err, context.Canceled) {
+			t.Fatalf("after %d checks: recognized %t, %v", checks, recognized, err)
+		}
+		assertIngestCounts(t, stopped, map[string]int64{"verification_read_bytes": 0})
+	}
+}
+
+// A native read counts its record stream as a log, the copied generation
+// database as a snapshot and every other pass over its prefix as verification.
+func TestNativeReadClassifiesItsStreams(t *testing.T) {
+	home, _ := nativeMetricsHome(t)
+	root := fixture.Roots(t, home)[0]
+	conversation := fixture.Conversation(t, root, "native", fixture.Generation(1, "gateway", 11, 7, 3))
+	info, err := os.Stat(conversation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := fixture.Planner(1, 12, "")
+	source := nativeSources(t, home)[0]
+	metrics := &Metrics{}
+	coordinator := NewCoordinator([]Source{source}, Options{Metrics: metrics})
+	defer coordinator.Close()
+	capture, err := coordinator.ResumeAntigravity(t.Context(), source, AntigravityCheckpoint{}, nil, func(AntigravityRecord) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := int64(len(first))
+	assertIngestCounts(t, metrics, map[string]int64{"log_read_bytes": size, "read_bytes": size, "plain_read_bytes": 0, "verification_read_bytes": 0})
+	if generations, _, _ := source.Native.loadGenerations(t.Context(), metrics); len(generations) != 1 {
+		t.Fatalf("generations %v", generations)
+	}
+	assertIngestCounts(t, metrics, map[string]int64{"snapshot_read_bytes": info.Size(), "read_bytes": size})
+
+	second := fixture.Planner(2, 13, "")
+	fixture.Append(t, source.Path, second)
+	source = nativeSources(t, home)[0]
+	checkpoint := AntigravityCheckpoint{Identity: source.Identity, Cursor: capture.Cursor, Prefix: capture.Prefix}
+	if capture, err = coordinator.ResumeAntigravity(t.Context(), source, checkpoint, func() {}, func(AntigravityRecord) {}); err != nil || !capture.Append {
+		t.Fatalf("append %+v, %v", capture, err)
+	}
+	size += int64(len(second))
+	// The prefix is read twice: once for its proof, once to find the step that
+	// precedes the append.
+	assertIngestCounts(t, metrics, map[string]int64{"log_read_bytes": size, "read_bytes": size, "verification_read_bytes": 2 * int64(len(first))})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	stopped := &Metrics{}
+	checkpoint = AntigravityCheckpoint{Identity: source.Identity, Cursor: capture.Cursor, Prefix: capture.Prefix}
+	coordinator = NewCoordinator([]Source{source}, Options{Metrics: stopped})
+	defer coordinator.Close()
+	if _, err := coordinator.ResumeAntigravity(ctx, source, checkpoint, nil, func(AntigravityRecord) {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled read: %v", err)
+	}
+	assertIngestCounts(t, stopped, map[string]int64{"verification_read_bytes": 0, "log_read_bytes": 0})
 }

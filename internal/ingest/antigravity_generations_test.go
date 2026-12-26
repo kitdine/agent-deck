@@ -120,7 +120,7 @@ func TestAntigravityGenerationDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, status, _ := antigravityGenerations(t.Context(), paths, root, id)
+	got, status, _ := antigravityGenerations(t.Context(), paths, root, id, nil)
 	if len(got) != 2 || !got[2].disputed || got[3] != (antigravityGeneration{"claude-gateway", 11, 7, 3, false}) || status.retry() {
 		t.Fatalf("generations = %v retry=%t, want disputed step 2 and usable step 3", got, status.retry())
 	}
@@ -171,7 +171,7 @@ func TestAntigravityGenerationDatabase(t *testing.T) {
 					}
 				}
 			}
-			got, status, validate := antigravityGenerations(t.Context(), paths, root, bad)
+			got, status, validate := antigravityGenerations(t.Context(), paths, root, bad, nil)
 			if len(got) != 0 || status.retry() || validate != nil || (status == antigravityGenerationMissing) != (bad == "missing") {
 				t.Fatalf("%s: got %v status=%d validator=%t, want a permanent miss", bad, got, status, validate != nil)
 			}
@@ -211,7 +211,7 @@ func TestAntigravityGenerationCommittedWAL(t *testing.T) {
 		}
 		before[suffix] = data
 	}
-	got, status, _ := antigravityGenerations(t.Context(), paths, root, "wal")
+	got, status, _ := antigravityGenerations(t.Context(), paths, root, "wal", nil)
 	if len(got) != 1 || got[1] != (antigravityGeneration{"gemini-gateway", 11, 7, 3, false}) || status.retry() {
 		t.Fatalf("committed WAL generations = %v retry=%t", got, status.retry())
 	}
@@ -230,7 +230,7 @@ func TestAntigravityGenerationSnapshot(t *testing.T) {
 			path := fixture.Conversation(t, root, "snapshot", fixture.Generation(1, "gemini-gateway", 11, 7, 3))
 			if mode == "journal present" {
 				generationWrite(t, path+"-journal", nil)
-				got, status, validate := antigravityGenerations(t.Context(), paths, root, "snapshot")
+				got, status, validate := antigravityGenerations(t.Context(), paths, root, "snapshot", nil)
 				if len(got) != 0 || !status.retry() || validate != nil {
 					t.Fatalf("with rollback journal: %v retry=%t validator=%t, want transient miss", got, status.retry(), validate != nil)
 				}
@@ -270,13 +270,13 @@ func TestAntigravityGenerationSnapshot(t *testing.T) {
 				}
 			case "cancelled":
 				cancel()
-				if got, status, _ := antigravityGenerations(ctx, paths, root, "snapshot"); len(got) != 0 || !status.retry() {
+				if got, status, _ := antigravityGenerations(ctx, paths, root, "snapshot", nil); len(got) != 0 || !status.retry() {
 					t.Fatalf("cancelled snapshot: %v retry=%t", got, status.retry())
 				}
 			case "copy error":
 				generationWrite(t, target, nil)
 			}
-			if err := copyAntigravityConversationSnapshot(ctx, paths, path, target, before); err == nil {
+			if err := copyAntigravityConversationSnapshot(ctx, paths, path, target, before, nil); err == nil {
 				t.Fatalf("copied an unproven snapshot after %s", mode)
 			}
 		})
@@ -872,7 +872,7 @@ func TestAntigravityRound10SQLiteMetadataCannotBeShadowed(t *testing.T) {
 			if _, err := db.Exec("INSERT INTO "+tc.destination+" VALUES (?)", fixture.Generation(1, generationName, 11, 7, 3)); err != nil {
 				t.Fatal(err)
 			}
-			got, status, _ := antigravityGenerations(t.Context(), paths, root, id)
+			got, status, _ := antigravityGenerations(t.Context(), paths, root, id, nil)
 			if len(got) != tc.want || status.retry() {
 				t.Fatalf("got %v retry=%t, want %d generations", got, status.retry(), tc.want)
 			}

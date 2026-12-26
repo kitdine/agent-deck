@@ -161,10 +161,11 @@ type LogicalHistoryProgress struct {
 
 // LogicalHistoryMember is a session's committed range. Its After, Upper and
 // ResumeDigest continue it in the slot's sweep. A Reusable range of the slot's
-// sweep may confirm the member in the next one if Head is still its head.
+// sweep may confirm the member in the next one if Head is still its head and
+// that one reads the same Object, which is kept in hexadecimal.
 type LogicalHistoryMember struct {
-	Sweep, ResumeDigest, After, Upper, Head string
-	Done, Reusable                          bool
+	Sweep, ResumeDigest, After, Upper, Head, Object string
+	Done, Reusable                                  bool
 }
 
 // HistoryProgress reads what a page or confirmation continues from, in one
@@ -182,7 +183,7 @@ func (l *LogicalUsage) HistoryProgress(ctx context.Context, container ingest.Con
 		return LogicalHistoryProgress{}, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT source_key,history_sweep_id,history_resume_digest,history_after,history_upper,history_done,
-	  coalesce(json_extract(head_evidence,'$.history.head'),''),coalesce(json_extract(head_evidence,'$.history.state')='reusable',0)
+	  coalesce(json_extract(head_evidence,'$.history.head'),''),coalesce(json_extract(head_evidence,'$.history.object'),''),coalesce(json_extract(head_evidence,'$.history.state')='reusable',0)
 	  FROM opencode_session_state WHERE container_slot=? AND history_sweep_id<>''`, container.Slot)
 	if err != nil {
 		return LogicalHistoryProgress{}, err
@@ -191,7 +192,7 @@ func (l *LogicalUsage) HistoryProgress(ctx context.Context, container ingest.Con
 	for rows.Next() {
 		var key string
 		var member LogicalHistoryMember
-		if err := rows.Scan(&key, &member.Sweep, &member.ResumeDigest, &member.After, &member.Upper, &member.Done, &member.Head, &member.Reusable); err != nil {
+		if err := rows.Scan(&key, &member.Sweep, &member.ResumeDigest, &member.After, &member.Upper, &member.Done, &member.Head, &member.Object, &member.Reusable); err != nil {
 			return LogicalHistoryProgress{}, err
 		}
 		progress.Members[key] = member

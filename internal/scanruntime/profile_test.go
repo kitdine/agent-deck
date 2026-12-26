@@ -157,6 +157,17 @@ func TestIngestionCountersMeasureActualRereads(t *testing.T) {
 			t.Fatalf("%s markers = %d, want 1 for a single-source append", stage, got)
 		}
 	}
+	// The classified reads and the driver transactions belong to the same
+	// marker. The anchors that prove the append are no body reads.
+	if counts["plain_read_bytes"] != counts["read_bytes"] || counts["verification_read_bytes"] <= 0 || counts["snapshot_read_bytes"] != 0 || counts["log_read_bytes"] != 0 {
+		t.Fatalf("append reads are not classified: %v", counts)
+	}
+	if counts["body_batches"] != 1 || counts["priority_body_batches"] != 0 || counts["confirmation_batches"] != 0 {
+		t.Fatalf("an ordinary append is not one body batch: %v", counts)
+	}
+	if got := int64(len(txStages(records))); counts["transactions"] < got || got == 0 {
+		t.Fatalf("scan.end reports %d transactions, the trace %d", counts["transactions"], got)
+	}
 	// One reduce and one publishing write per domain. Coverage and removal
 	// reconciliation also go through the guarded writers, which trace them as
 	// writes with no rows: here one for usage and one for sessions.
@@ -278,10 +289,11 @@ func TestServingRoundRecordsEveryBatch(t *testing.T) {
 	if got := len(stageRecords(records, string(perftrace.UsageOrphanCleanup))); got != 0 {
 		t.Fatalf("usage.orphan_cleanup markers = %d without a removal", got)
 	}
-	// Two batches, each with its own usage, session and publication, then the
-	// final reconciliation, session pass and full publication.
-	for stage, want := range map[perftrace.Stage]int{perftrace.ScanUsage: 3, perftrace.ScanSession: 3, perftrace.ScanDerive: 3,
-		perftrace.PublicationCommit: 3, perftrace.IngestRead: 1, perftrace.ProjectionDone: 1} {
+	// Two batches, each with its own usage and session, then the final
+	// reconciliation and session pass. Today is published after its batch and
+	// everything at the end; the history batch adds nothing to today.
+	for stage, want := range map[perftrace.Stage]int{perftrace.ScanUsage: 3, perftrace.ScanSession: 3, perftrace.ScanDerive: 2,
+		perftrace.PublicationAttempt: 2, perftrace.PublicationCommit: 2, perftrace.IngestRead: 1, perftrace.ProjectionDone: 1} {
 		if got := len(stageRecords(records, string(stage))); got != want {
 			t.Fatalf("%s markers = %d, want %d", stage, got, want)
 		}

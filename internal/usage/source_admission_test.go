@@ -611,7 +611,7 @@ func TestUsageScanMeasuresItsReads(t *testing.T) {
 		if _, err := s.ScanInventory(t.Context(), inventory); err != nil {
 			t.Fatal(err)
 		}
-		if got := ingestCounts(s.Metrics); got["read_bytes"] != size(s) || got["plain_read_bytes"] != 0 {
+		if got := ingestCounts(s.Metrics); got["read_bytes"] != size(s) || got["plain_read_bytes"] != size(s) {
 			t.Fatalf("a shared body of %d bytes measured as %v", size(s), got)
 		}
 	})
