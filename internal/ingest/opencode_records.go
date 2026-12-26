@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"math"
 	"regexp"
 	"strconv"
@@ -255,6 +257,7 @@ func decodeOpenCodeMessage(row map[string]any, fork openCodeForkProof) (OpenCode
 
 type openCodeForkProof struct {
 	forked, known, before bool
+	parentPresent         bool
 	boundary, copied      int64
 }
 
@@ -345,4 +348,34 @@ func (f openCodeForkProof) classify(id string, seq OpenCodeCount) OpenCodeMessag
 		return ""
 	}
 	return OpenCodeUnresolvedFork
+}
+
+// readForkProof reads only the named boundary and its actual predecessor.
+// No matching row is unresolved evidence. SQL failure invalidates the read.
+func readForkProof(ctx context.Context, tx *sql.Tx, session map[string]any, capture ContainerCapture) (openCodeForkProof, error) {
+	proof, err := openCodeFork(ctx, capture, session, nil)
+	if err != nil || !proof.forked {
+		return proof, err
+	}
+	parent, boundary, kind := openCodeText(session, "fork_session_id"), openCodeText(session, "fork_boundary_id"), openCodeText(session, "fork_boundary_type")
+	if parent == "" || parent == openCodeText(session, "id") || boundary == "" || (kind != "before" && kind != "through") {
+		return proof, nil
+	}
+	if _, err := OpenCodeSessionKey(capture.Lineage, parent); err != nil {
+		return proof, nil
+	}
+	var seq sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT m.seq,CASE WHEN ?3='before' THEN coalesce((SELECT max(seq) FROM session_message
+ WHERE session_id=m.session_id AND typeof(seq)='integer' AND seq>=0 AND seq<m.seq),-1) ELSE -1 END
+ FROM session_v2 s LEFT JOIN session_message m ON m.session_id=s.id AND m.id=?2 AND typeof(m.seq)='integer' AND m.seq>=0
+ WHERE s.id=?1`, parent, boundary, kind).Scan(&seq, &proof.copied)
+	if errors.Is(err, sql.ErrNoRows) {
+		return proof, nil
+	}
+	if err != nil {
+		return proof, err
+	}
+	proof.parentPresent = true
+	proof.known, proof.boundary, proof.before = seq.Valid, seq.Int64, kind == "before"
+	return proof, nil
 }

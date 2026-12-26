@@ -1,17 +1,23 @@
 package scanruntime
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kitdine/agent-deck/internal/sourceid"
+	sqlite3 "modernc.org/sqlite/lib"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1932,5 +1938,1052 @@ func TestOpenCodeScanNeverWaitsWithOpenView(t *testing.T) {
 			f.wantResult(f.scan("complete"), want)
 			f.wantLedger(want.Members, want.Members)
 		})
+	}
+}
+
+// Pinned-view task 3 harness. Never linked into the production page writer.
+const (
+	openCodeBatchMembers = 64
+
+	openCodeCaptureAttempts = 3
+	openCodeCaptureDelay    = 100 * time.Millisecond
+
+	openCodeWriterTimeout = 5 * time.Second
+)
+
+// errOpenCodeWriterBusy ends a round because another program was writing to the
+// core database. A round holds a source view, so it never waits for that.
+var errOpenCodeWriterBusy = errors.New("core database is being written")
+
+// openCodeFact is one attributed native message. Undated facts have a zero
+// Message.At: they count in reconciliation, never in a dated total.
+type openCodeFact struct {
+	Key      string
+	Revision openCodeRevision
+	Message  ingest.OpenCodeMessage
+}
+
+// openCodeRevision is one version of a counted message.
+type openCodeRevision struct {
+	// At is when OpenCode wrote this version, in milliseconds, or zero if the
+	// row does not tell. It orders versions and never dates usage.
+	At int64
+	// Digest identifies everything counted from the message.
+	Digest string
+}
+
+func (r openCodeRevision) String() string { return strconv.FormatInt(r.At, 10) + ":" + r.Digest }
+
+func parseOpenCodeRevision(stored string) (openCodeRevision, error) {
+	at, digest, found := strings.Cut(stored, ":")
+	millis, err := strconv.ParseInt(at, 10, 64)
+	if !found || err != nil || digest == "" {
+		return openCodeRevision{}, fmt.Errorf("invalid OpenCode revision %q", stored)
+	}
+	return openCodeRevision{At: millis, Digest: digest}, nil
+}
+
+// openCodeNewer reports whether a version replaces what is counted. Without
+// both times nothing proves it, and equal times do not order two versions: a
+// restored backup must not undo a correction or a move.
+func openCodeNewer(at, counted int64) bool { return counted > 0 && at > counted }
+
+// openCodeOwner is the project that the counted usage of a session belongs to.
+// A session has one, whatever project its database shows now.
+type openCodeOwner struct {
+	ProjectID, ProjectLabel string
+	// At is the session's own update time that decided it.
+	At int64
+}
+
+// openCodeMemberWrite is one session's change, committed with its coverage.
+type openCodeMemberWrite struct {
+	Mark           ingest.LogicalMark
+	FormatID       string
+	FormatRevision int
+	// Cursor is opaque to the ledger and at most 64 KiB.
+	Cursor string
+	// Records holds the session, its project and its cumulative columns.
+	// Records.Messages also has rows that must not be counted.
+	Records ingest.OpenCodeSessionRecords
+	// Facts are the new and corrected facts only. A corrected fact replaces the
+	// contribution of its key, also when another session held it. A fact that
+	// is not listed keeps what it counted.
+	Facts []openCodeFact
+	// Confirmed are counted facts whose same value was seen in a later version.
+	// Only their revision's time moves. That is neither usage nor a correction.
+	Confirmed []openCodeFact
+	// Owner replaces the owner of everything the session counted, before and
+	// with this write. Nil keeps it.
+	Owner *openCodeOwner
+}
+
+type openCodeCommittedMember struct {
+	Cursor string
+	Absent bool
+}
+
+// openCodeLedger is the usage domain's write entry for database sources. The
+// usage writers own its tables, so this file only decides what to write.
+type openCodeLedger interface {
+	// Members returns every committed source of a lineage by stored key,
+	// including the ones marked absent.
+	Members(ctx context.Context, lineage string) (map[string]openCodeCommittedMember, error)
+	// FactRevision returns the revision a record key counts, empty for a key
+	// never counted.
+	FactRevision(ctx context.Context, tx *sql.Tx, key string) (string, error)
+	// SessionOwner returns the owner of a session's counted usage. The zero
+	// value means that none was recorded.
+	SessionOwner(ctx context.Context, tx *sql.Tx, key string) (openCodeOwner, error)
+	// WriteMember stores the change and makes an absent source visible.
+	WriteMember(ctx context.Context, tx *sql.Tx, write openCodeMemberWrite) error
+	// MarkAbsent only changes visibility. It keeps facts and cursors.
+	MarkAbsent(ctx context.Context, tx *sql.Tx, keys []string) error
+}
+
+// openCodeResult counts the work of one round.
+type openCodeResult struct {
+	// Failure is set when the round could not observe the container.
+	Failure store.ContainerFailureKind
+	Reason  error
+	// Pending asks for another round: the database moved past this capture, or
+	// the capture was given up. Batches committed before that stay.
+	Pending bool
+
+	Members, Unchanged, Written int
+	New, Corrected              int
+	// Kept counts values that differ from the counted ones without being
+	// provably newer, as in a restored backup. The counted ones stay.
+	Kept int
+	// KeptOwner counts sessions shown in another project than the one that
+	// owns their counted usage, again without newer evidence.
+	KeptOwner int
+	Absent    int
+}
+
+// openCodeScanner captures the OpenCode database of one home. It serves one
+// round at a time, under the scan lock of its state root.
+type openCodeScanner struct {
+	core *store.Store
+	// writer is a second handle on the core database that fails at once while
+	// another program writes. Everything written with the source view open goes
+	// through it: waiting would spend the view's time and pin OpenCode's WAL.
+	writer   *store.Store
+	ledger   openCodeLedger
+	home     string
+	root     string
+	registry *ingest.Registry
+	// replay compares every member again, whatever its cursor proves.
+	replay bool
+}
+
+// newOpenCodeScanner serves the core store of a state root.
+func newOpenCodeScanner(core *store.Store, ledger openCodeLedger, root, home string) (*openCodeScanner, error) {
+	registry, err := ingest.RegisterOpenCodeFormat(ingest.DefaultRegistry())
+	if err != nil {
+		return nil, err
+	}
+	return &openCodeScanner{core: core, ledger: ledger, root: root, home: home, registry: registry}, nil
+}
+
+func (s *openCodeScanner) Close() {
+	if s.writer != nil {
+		_ = s.writer.Close()
+		s.writer = nil
+	}
+}
+
+// openWriter opens the handle that never waits, before any source view.
+func (s *openCodeScanner) openWriter(ctx context.Context) error {
+	for attempt := 1; s.writer == nil; attempt++ {
+		bounded, cancel := context.WithTimeout(ctx, openCodeWriterTimeout)
+		writer, err := store.OpenExistingCurrent(bounded, s.root)
+		cancel()
+		if err == nil {
+			s.writer = writer
+			break
+		}
+		if !errors.Is(err, store.ErrStateBusy) || attempt == openCodeCaptureAttempts {
+			return err
+		}
+		if err := openCodePause(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func openCodePause(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(openCodeCaptureDelay):
+		return nil
+	}
+}
+
+// openCodeRound is one capture between inventory acceptance and commit.
+type openCodeRound struct {
+	scanner *openCodeScanner
+	slot    ingest.Container
+	version uint64
+	// failure and reason describe a container that could not be observed. A
+	// round with neither a failure nor a snapshot found no source at all.
+	failure store.ContainerFailureKind
+	reason  error
+
+	snapshot  ingest.LogicalSnapshot
+	container store.InventoryContainer
+	marks     []ingest.LogicalMark
+	committed map[string]openCodeCommittedMember
+	absent    []string
+}
+
+// prepare captures and enumerates the database before the round's inventory is
+// accepted. A container that cannot be observed is a round with a failure;
+// an error means that nothing about the source was decided.
+//
+// The round keeps the source view open, and the adapter ends every view after
+// 15 seconds. Call prepare last before accept, and commit first after it, ahead
+// of the files of the round. Whatever may wait for a lock, such as accepting
+// the session domain's inventory, comes before prepare or after commit.
+func (s *openCodeScanner) prepare(ctx context.Context) (*openCodeRound, error) {
+	adapter, slot, found, discoverErr := ingest.DiscoverOpenCode(s.home, s.registry)
+	registration, err := s.core.ReadContainerRegistration(ctx, slot)
+	if err != nil {
+		return nil, err
+	}
+	round := &openCodeRound{scanner: s, slot: slot, version: registration.Version}
+	switch {
+	case discoverErr != nil:
+		return round.fail(ctx, discoverErr)
+	case !found && registration.Version == 0:
+		return round, nil
+	case !found:
+		return round.fail(ctx, ingest.ErrOpenCodeMissing)
+	}
+	// A registration that contradicts its lineage history is damaged. It is
+	// never read as a database that was not counted before.
+	if registered := slices.ContainsFunc(registration.History, func(item store.ContainerLineage) bool {
+		return item.Lineage == registration.Lineage
+	}); registered != (registration.Lineage != "") || !registered && len(registration.History) > 0 {
+		return round.fail(ctx, ingest.ErrOpenCodeRegistration)
+	}
+	if err := s.openWriter(ctx); err != nil {
+		return nil, err
+	}
+	committed := ingest.CommittedRegistration{Version: registration.Version, Lineage: registration.Lineage}
+	round.snapshot, round.container.Capture, err = s.capture(ctx, adapter, slot, committed)
+	if err != nil {
+		return round.fail(ctx, err)
+	}
+	if lineage := round.container.Capture.Lineage; lineage != "" {
+		if round.committed, err = s.ledger.Members(ctx, lineage); err != nil {
+			round.Close()
+			return nil, err
+		}
+	}
+	if err := round.load(ctx); err != nil {
+		round.Close()
+		return round.fail(ctx, err)
+	}
+	return round, nil
+}
+
+// capture retries a source that moved while it was opened, as when OpenCode
+// starts or exits.
+func (s *openCodeScanner) capture(ctx context.Context, adapter *ingest.OpenCodeAdapter, slot ingest.Container, committed ingest.CommittedRegistration) (ingest.LogicalSnapshot, ingest.ContainerCapture, error) {
+	for attempt := 1; ; attempt++ {
+		snapshot, capture, err := adapter.Capture(ctx, slot, committed)
+		if err == nil {
+			return snapshot, capture, nil
+		}
+		transient := errors.Is(err, ingest.ErrSourceChanged) || errors.Is(err, ingest.ErrOpenCodeUnavailable)
+		if !transient || attempt == openCodeCaptureAttempts {
+			return nil, ingest.ContainerCapture{}, err
+		}
+		if err := openCodePause(ctx); err != nil {
+			return nil, ingest.ContainerCapture{}, err
+		}
+	}
+}
+
+// fail classifies why the container could not be observed. Cancellation is no
+// evidence about the source.
+func (r *openCodeRound) fail(ctx context.Context, err error) (*openCodeRound, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	r.reason = err
+	r.failure = store.ContainerUnreadable
+	if errors.Is(err, ingest.ErrOpenCodeMissing) {
+		r.failure = store.ContainerMissing
+	}
+	return r, nil
+}
+
+// load enumerates the captured sessions and finds the committed ones that are
+// gone.
+func (r *openCodeRound) load(ctx context.Context) error {
+	live := map[string]bool{}
+	var err error
+	r.container.Manifest, err = r.snapshot.Enumerate(ctx, ingest.DomainUsage, func(mark ingest.LogicalMark) error {
+		r.marks = append(r.marks, mark)
+		live[mark.Key.Stored] = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for key, member := range r.committed {
+		if !live[key] && !member.Absent {
+			r.absent = append(r.absent, key)
+		}
+	}
+	slices.Sort(r.absent)
+	return nil
+}
+
+func (r *openCodeRound) read(ctx context.Context, mark ingest.LogicalMark) (ingest.Prepared, ingest.OpenCodeSessionRecords, error) {
+	prepared, err := r.snapshot.Read(ctx, mark, ingest.Cursor{})
+	if err != nil {
+		return ingest.Prepared{}, ingest.OpenCodeSessionRecords{}, err
+	}
+	records, err := ingest.DecodeOpenCodeRecords(ctx, r.container.Capture, prepared, func(ctx context.Context, key sourceid.Key) (ingest.Prepared, bool, error) {
+		// Marks are enumerated in stored key order.
+		i, found := slices.BinarySearchFunc(r.marks, key.Stored, func(mark ingest.LogicalMark, stored string) int {
+			return cmp.Compare(mark.Key.Stored, stored)
+		})
+		if !found {
+			return ingest.Prepared{}, false, nil
+		}
+		parent, err := r.snapshot.Read(ctx, r.marks[i], ingest.Cursor{})
+		return parent, err == nil, err
+	})
+	return prepared, records, err
+}
+
+// inventory is this source's part of the usage inventory. The session domain
+// gets none: OpenCode has no members, containers or cursors there.
+func (r *openCodeRound) inventory() ([]store.InventorySource, []store.InventoryContainer) {
+	if r.snapshot == nil {
+		return nil, nil
+	}
+	sources := make([]store.InventorySource, 0, len(r.marks))
+	for _, mark := range r.marks {
+		sources = append(sources, store.InventorySource{Path: mark.Key.Stored, Identity: mark.Lineage, Token: mark.CapturedToken,
+			Client: mark.Key.Client, Container: r.slot.Slot})
+	}
+	return sources, []store.InventoryContainer{r.container}
+}
+
+// core returns the handle to write with: one that waits for other writers only
+// when no source view is open.
+func (r *openCodeRound) core() *store.Store {
+	if r.snapshot != nil {
+		return r.scanner.writer
+	}
+	return r.scanner.core
+}
+
+// accept freezes the usage inventory of the round: this source and the files.
+// An error ends the round and releases its view; openCodeCaptureLost tells
+// whether a new one can continue. Rows staged until then belong to no accepted
+// inventory, and the next scan abandons them.
+func (r *openCodeRound) accept(ctx context.Context, inventoryID string, epoch int64, files []store.InventorySource, at time.Time) error {
+	sources, containers := r.inventory()
+	err := openCodeWriteError(r.core().AcceptInventoryWithContainers(ctx, inventoryID, epoch, append(sources, files...), containers, at))
+	if err != nil {
+		r.Close()
+	}
+	return err
+}
+
+// Close releases the source view of this round.
+func (r *openCodeRound) Close() {
+	if r.snapshot != nil {
+		_ = r.snapshot.Close()
+		r.snapshot = nil
+	}
+}
+
+// commit writes the accepted round: members in batches, the first together
+// with the container's admission, then the container's completion. The caller
+// finishes the inventory, after an error always as partial: a failure that
+// could not be recorded leaves nothing in the inventory that says so. The
+// batches committed before stay, and the next round continues from their
+// cursors. No source view is open after an error.
+func (r *openCodeRound) commit(ctx context.Context, inventoryID string) (openCodeResult, error) {
+	result, err := r.write(ctx, inventoryID)
+	if err != nil {
+		result.Pending = openCodeCaptureLost(ctx, err)
+	}
+	r.Close()
+	return result, err
+}
+
+func (r *openCodeRound) write(ctx context.Context, inventoryID string) (openCodeResult, error) {
+	result := openCodeResult{Failure: r.failure, Reason: r.reason}
+	if r.failure != "" {
+		return result, openCodeWriteError(r.core().InvalidateContainer(ctx, inventoryID, store.ContainerFailure{Container: r.slot, RegistrationVersion: r.version, Kind: r.failure}))
+	}
+	if r.snapshot == nil {
+		return result, nil
+	}
+	for start := 0; start < len(r.marks); start += openCodeBatchMembers {
+		if err := r.commitBatch(ctx, inventoryID, start == 0, r.marks[start:min(start+openCodeBatchMembers, len(r.marks))], &result); err != nil {
+			return result, err
+		}
+	}
+	if err := r.transaction(ctx, func(tx *sql.Tx) error {
+		if len(r.absent) > 0 {
+			if err := r.scanner.ledger.MarkAbsent(ctx, tx, r.absent); err != nil {
+				return err
+			}
+		}
+		// Last: it records the revision this transaction becomes visible in.
+		return r.scanner.core.CompleteContainer(ctx, tx, inventoryID, r.container, r.snapshot)
+	}); err != nil {
+		return result, err
+	}
+	result.Members, result.Absent = len(r.marks), len(r.absent)
+	pending, err := ingest.OpenCodePending(ctx, r.snapshot)
+	// The round is committed. Without an answer, look again.
+	result.Pending = pending || err != nil
+	return result, nil
+}
+
+// openCodeCaptureLost reports a view that was replaced, reached its time limit
+// or was given up for another writer, so that only a new capture can continue.
+func openCodeCaptureLost(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && (errors.Is(err, errOpenCodeWriterBusy) || errors.Is(err, ingest.ErrSourceChanged) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+}
+
+func openCodeWriteError(err error) error {
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) && coded.Code()&0xff == sqlite3.SQLITE_BUSY {
+		return errors.Join(errOpenCodeWriterBusy, err)
+	}
+	return err
+}
+
+// transaction runs with the source view open, so it tries for the writer lock
+// once and never waits.
+func (r *openCodeRound) transaction(ctx context.Context, run func(*sql.Tx) error) error {
+	tx, err := r.scanner.writer.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return openCodeWriteError(err)
+	}
+	defer tx.Rollback()
+	// Take the writer lock before the first read, which a concurrent commit
+	// would otherwise make too old to write from.
+	if _, err := tx.ExecContext(ctx, `UPDATE inventory_runs SET state=state WHERE 0`); err != nil {
+		return openCodeWriteError(err)
+	}
+	if err := run(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type openCodePlannedMember struct {
+	mark      ingest.LogicalMark
+	prepared  ingest.Prepared
+	records   ingest.OpenCodeSessionRecords
+	cursor    openCodeCursor
+	facts     []openCodeFact
+	owner     openCodeOwner
+	unchanged bool
+}
+
+func (r *openCodeRound) commitBatch(ctx context.Context, inventoryID string, first bool, marks []ingest.LogicalMark, result *openCodeResult) error {
+	planned := make([]openCodePlannedMember, 0, len(marks))
+	for _, mark := range marks {
+		member, err := r.plan(ctx, mark)
+		if err != nil {
+			return err
+		}
+		planned = append(planned, member)
+	}
+	counted := *result
+	if err := r.transaction(ctx, func(tx *sql.Tx) error {
+		if first {
+			if err := r.scanner.core.AdmitContainer(ctx, tx, inventoryID, r.container, r.snapshot); err != nil {
+				return err
+			}
+		}
+		for i := range planned {
+			if err := r.commitMember(ctx, tx, inventoryID, &planned[i], &counted); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	*result = counted
+	return nil
+}
+
+func (r *openCodeRound) plan(ctx context.Context, mark ingest.LogicalMark) (openCodePlannedMember, error) {
+	member := openCodePlannedMember{mark: mark}
+	previous, found := r.committed[mark.Key.Stored]
+	if found {
+		// An unreadable cursor proves nothing; compare the member again.
+		if json.Unmarshal([]byte(previous.Cursor), &member.cursor) != nil {
+			member.cursor = openCodeCursor{}
+		}
+	}
+	var err error
+	if member.prepared, member.records, err = r.read(ctx, mark); err != nil {
+		return member, err
+	}
+	member.unchanged = found && !previous.Absent && !r.scanner.replay &&
+		member.cursor.FormatRevision == r.container.Capture.FormatRevision && bytes.Equal(member.cursor.Adapter, member.prepared.Next.State)
+	if member.unchanged {
+		return member, nil
+	}
+	member.cursor.Adapter, member.cursor.FormatRevision = member.prepared.Next.State, r.container.Capture.FormatRevision
+	sessionAt, messageAt := ingest.OpenCodeUpdated(member.prepared)
+	member.owner = openCodeOwner{ProjectID: member.records.ProjectID, ProjectLabel: member.records.ProjectLabel, At: sessionAt}
+	for _, message := range member.records.Messages {
+		if message.State != ingest.OpenCodeAttributed {
+			continue
+		}
+		key, err := ingest.OpenCodeRecordKey(mark.Lineage, message.ID)
+		if err != nil {
+			return member, err
+		}
+		member.facts = append(member.facts, openCodeFact{Key: key, Message: message,
+			Revision: openCodeRevision{At: messageAt[message.ID], Digest: openCodeFactDigest(member.records.SessionID, message)}})
+	}
+	return member, nil
+}
+
+func (r *openCodeRound) commitMember(ctx context.Context, tx *sql.Tx, inventoryID string, member *openCodePlannedMember, result *openCodeResult) error {
+	if member.unchanged {
+		result.Unchanged++
+	} else {
+		write := openCodeMemberWrite{Mark: member.mark, FormatID: r.container.Capture.FormatID, FormatRevision: r.container.Capture.FormatRevision, Records: member.records}
+		for _, fact := range member.facts {
+			// Read in the transaction that replaces it. The key decides, not
+			// the session: a correction may have moved it to another one.
+			stored, err := r.scanner.ledger.FactRevision(ctx, tx, fact.Key)
+			if err != nil {
+				return err
+			}
+			if stored == "" {
+				result.New++
+				write.Facts = append(write.Facts, fact)
+				continue
+			}
+			counted, err := parseOpenCodeRevision(stored)
+			switch {
+			case err != nil:
+				return err
+			case counted.Digest == fact.Revision.Digest:
+				if fact.Revision.At > counted.At {
+					write.Confirmed = append(write.Confirmed, fact)
+				}
+			case openCodeNewer(fact.Revision.At, counted.At):
+				result.Corrected++
+				write.Facts = append(write.Facts, fact)
+			default:
+				result.Kept++
+			}
+		}
+		if err := r.own(ctx, tx, member, &write, result); err != nil {
+			return err
+		}
+		cursor, err := json.Marshal(member.cursor)
+		if err != nil {
+			return err
+		}
+		write.Cursor = string(cursor)
+		if err := r.scanner.ledger.WriteMember(ctx, tx, write); err != nil {
+			return err
+		}
+		result.Written++
+	}
+	if err := r.snapshot.Revalidate(ctx, member.mark, member.prepared); err != nil {
+		return err
+	}
+	return r.scanner.core.CommitLogicalCoverage(ctx, tx, inventoryID, r.slot.Slot, member.mark, member.prepared.VerifiedToken)
+}
+
+// own decides which project the session's counted usage belongs to. A session
+// without a proven project says nothing about it.
+func (r *openCodeRound) own(ctx context.Context, tx *sql.Tx, member *openCodePlannedMember, write *openCodeMemberWrite, result *openCodeResult) error {
+	if member.owner.ProjectID == "" {
+		return nil
+	}
+	owner, err := r.scanner.ledger.SessionOwner(ctx, tx, member.mark.Key.Stored)
+	switch {
+	case err != nil:
+		return err
+	case owner == member.owner:
+	case owner.ProjectID == "", openCodeNewer(member.owner.At, owner.At),
+		// Seeing the same project later still counts: a backup from in between
+		// must not move the usage away.
+		owner.ProjectID == member.owner.ProjectID && member.owner.At >= owner.At:
+		write.Owner = &member.owner
+	case owner.ProjectID != member.owner.ProjectID:
+		result.KeptOwner++
+	}
+	return nil
+}
+
+// openCodeCursor is the committed position of one session.
+type openCodeCursor struct {
+	FormatRevision int             `json:"format_revision"`
+	Adapter        json.RawMessage `json:"adapter"`
+}
+
+// openCodeFactDigest leaves the project out: it belongs to the session.
+
+// This fixture creates no task 3 double, tables or auxiliary writer.
+func productionOpenCode(t *testing.T) *openCodeScanFixture {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires Darwin birth time")
+	}
+	f := &openCodeScanFixture{t: t, home: t.TempDir(), root: filepath.Join(t.TempDir(), "core"), clock: 10000}
+	t.Setenv("HOME", f.home)
+	t.Setenv("TMPDIR", t.TempDir())
+	f.openProduction()
+	t.Cleanup(func() { f.core.Close() })
+	return f
+}
+func (f *openCodeScanFixture) openProduction() {
+	core, err := store.Open(f.t.Context(), f.root)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.core = core
+}
+
+func TestOpenCodeScanProductionLedger(t *testing.T) {
+	f := productionOpenCode(t)
+	db := f.create(true)
+	f.session(db, "s", 1)
+	f.message(db, "s", "a", 1, 2, 10)
+	f.exec(db, `UPDATE session_message SET data=json_set(data,'$.tokens.reasoning',3,'$.tokens.cache.read',4,'$.tokens.cache.write',5)`)
+	driver := &openCodePages{core: f.core, stateRoot: f.root, home: f.home, pageSize: 1}
+	scan := func(replay string, restored bool) {
+		t.Helper()
+		f.rounds++
+		id := fmt.Sprintf("probe-%d", f.rounds)
+		if err := driver.scan(t.Context(), id, replay, restored); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		if got := f.query("SELECT state FROM inventory_runs WHERE inventory_id=?", id); got != "complete" {
+			t.Fatalf("%s: %s", id, got)
+		}
+	}
+	scan("", false)
+	lineage := f.query("SELECT lineage FROM logical_container_registrations WHERE container_slot='local-db'")
+	if len(lineage) != 32 {
+		t.Fatalf("lineage %q", lineage)
+	}
+	key := func(id string) string {
+		return "opencode:" + lineage + ":" + base64.RawURLEncoding.EncodeToString([]byte(id))
+	}
+	expect := func(expected map[string]string) {
+		t.Helper()
+		if f.query("SELECT count(*) FROM usage_events") != strconv.Itoa(len(expected)) || f.query("SELECT count(*) FROM usage_request_facts") != strconv.Itoa(len(expected)) {
+			t.Fatalf("unexpected key set for %v", expected)
+		}
+		for id, want := range expected {
+			got := f.query(`SELECT json_array(json_extract(facts_json,'$.opencode.input'),json_extract(facts_json,'$.opencode.output'),
+ json_extract(facts_json,'$.opencode.reasoning'),json_extract(facts_json,'$.opencode.cache_read'),json_extract(facts_json,'$.opencode.cache_write'))
+ FROM usage_request_facts JOIN usage_events USING(event_key) WHERE event_key=?`, key(id))
+			if got != want {
+				t.Fatalf("%s: %s want %s", key(id), got, want)
+			}
+		}
+	}
+	current := func(id, want string) {
+		t.Helper()
+		got := f.query(`SELECT json_array(tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write)
+ FROM opencode_record_state r JOIN opencode_session_state s USING(source_key)
+ WHERE r.generation=s.current_generation AND s.current_status='finalized' AND record_kind='current' AND record_key=?`, key(id))
+		if got != want {
+			t.Fatalf("current %s: %s want %s", id, got, want)
+		}
+	}
+	version := func() string {
+		return f.query(`SELECT json_extract(facts_json,'$.opencode.revision_at') FROM usage_request_facts WHERE event_key=?`, key("a"))
+	}
+	expected := map[string]string{"a": "[10,2,3,4,5]"}
+	expect(expected)
+	current("a", expected["a"])
+	contribution := func(want string) {
+		t.Helper()
+		got := f.query("SELECT json_array(input_tokens,output_tokens,cache_read_tokens,cache_write_tokens) FROM usage_events WHERE event_key=?", key("a"))
+		if got != want {
+			t.Fatalf("event contribution %s want %s", got, want)
+		}
+	}
+	contribution("[10,5,4,5]")
+	first := version()
+	generation := func() string { return f.query("SELECT current_generation FROM opencode_session_state") }
+	before := generation()
+	scan("", false)
+	if generation() != before {
+		t.Fatal("unchanged current rewritten")
+	}
+	scan("force", false)
+	expect(expected)
+	if generation() == before || version() != first {
+		t.Fatal("replay did not reread exactly once")
+	}
+	saved := f.setAside(db, "original")
+	db = f.create(false)
+	f.session(db, "s", 1)
+	f.message(db, "s", "a", 1, 1, 1)
+	f.message(db, "s", "b", 2, 5, 20)
+	scan("", false)
+	expected["b"] = "[20,2,0,0,0]"
+	expect(expected)
+	current("a", "[1,2,0,0,0]")
+	f.setAside(db, "other")
+	f.move(saved, f.path())
+	db = f.connect(true)
+	scan("", false)
+	expect(expected)
+	current("a", expected["a"])
+	f.exec(db, `UPDATE session_message SET time_updated=20,data=json_set(data,'$.tokens.cache.write',9) WHERE id='a'`)
+	scan("", false)
+	expected["a"] = "[10,2,3,4,9]"
+	expect(expected)
+	current("a", expected["a"])
+	if version() <= first {
+		t.Fatal("revision did not advance")
+	}
+	contribution("[10,5,4,9]")
+	corrected := version()
+	f.exec(db, `UPDATE session_message SET time_updated=10,data=json_set(data,'$.tokens.input',7)`)
+	scan("", false)
+	expect(expected)
+	current("a", "[7,2,3,4,9]")
+	contribution("[10,5,4,9]")
+	if version() != corrected {
+		t.Fatal("older revision won")
+	}
+	f.exec(db, `UPDATE session_message SET time_updated=21,data=json_remove(data,'$.time.completed')`)
+	scan("", false)
+	expect(expected)
+	if f.query(`SELECT count(*) FROM opencode_record_state WHERE record_key=? AND record_kind='retained'`, key("a")) != "0" {
+		t.Fatal("present pending key was retained")
+	}
+	f.exec(db, "DELETE FROM session_v2")
+	scan("", false)
+	expect(expected)
+	if f.query("SELECT current_status FROM opencode_session_state") != "absent" || f.query("SELECT count(*) FROM opencode_record_state WHERE generation=0 AND record_kind='retained'") != "2" {
+		t.Fatal("empty roster failed to freeze both facts")
+	}
+	f.session(db, "s", 25)
+	f.message(db, "s", "c", 1, 26, 30)
+	scan("", false)
+	expected["c"] = "[30,2,0,0,0]"
+	expect(expected)
+	current("c", expected["c"])
+	before = generation()
+	f.message(db, "s", "d", 2, 27, 40)
+	f.message(db, "s", "e", 3, 28, 50)
+	f.exec(f.core.DB, `CREATE TRIGGER abort_tail BEFORE UPDATE OF history_after ON opencode_session_state WHEN NEW.history_after='3' BEGIN SELECT RAISE(ABORT,'tail rollback'); END`)
+	if err := driver.scan(t.Context(), "broken", "", false); err == nil || !strings.Contains(err.Error(), "tail rollback") {
+		t.Fatalf("fault: %v", err)
+	}
+	expected["d"] = "[40,2,0,0,0]"
+	expect(expected)
+	if generation() != before || f.query("SELECT history_after||':'||history_done FROM opencode_session_state") != "2:0" || f.query("SELECT count(*) FROM source_domain_checkpoints WHERE inventory_id='broken' AND committed_token=captured_token") != "0" {
+		t.Fatal("failed page leaked progress or current")
+	}
+	sweep := f.query("SELECT history_sweep_id FROM opencode_session_state")
+	f.exec(f.core.DB, "DROP TRIGGER abort_tail")
+	if err := f.core.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.openProduction()
+	driver = &openCodePages{core: f.core, stateRoot: f.root, home: f.home, pageSize: 1}
+	scan("", false)
+	expected["e"] = "[50,2,0,0,0]"
+	expect(expected)
+	current("e", expected["e"])
+	if f.query("SELECT history_sweep_id FROM opencode_session_state") != sweep || f.query("SELECT history_done FROM opencode_session_state") != "1" {
+		t.Fatal("restart lost sweep")
+	}
+	before = generation()
+	scan("", true)
+	expect(expected)
+	if generation() == before {
+		t.Fatal("restored object reused current")
+	}
+}
+
+// Older probes check the history outcome only.
+func (s *openCodePages) scan(ctx context.Context, id, replay string, restored bool) error {
+	return s.scanAxes(ctx, id, replay, restored).History
+}
+
+func TestOpenCodeScanMissingRevision(t *testing.T) {
+	f := productionOpenCode(t)
+	db := f.create(true)
+	f.session(db, "s", 1)
+	for i, id := range []string{"x", "healthy", "undated"} {
+		f.message(db, "s", id, i, 5, 3)
+	}
+	f.exec(db, `UPDATE session_message SET time_updated=NULL WHERE id='x';
+ UPDATE session_message SET time_updated=0,type='compaction',data=json_set(data,'$.status','completed') WHERE id='undated'`)
+	driver := openCodePages{core: f.core, stateRoot: f.root, home: f.home}
+	step := func(id string, updated any, value, want int, partial bool) {
+		t.Helper()
+		f.exec(db, "UPDATE session_message SET time_updated=?,data=json_set(data,'$.tokens.input',?) WHERE id='x'", updated, value)
+		out := driver.scanAxes(t.Context(), id, "", false)
+		if out.History != nil || len(out.Current) != 0 || out.Partial != partial {
+			t.Fatalf("%s %+v", id, out)
+		}
+		if f.query("SELECT count(*) FROM usage_events") != "2" || f.query("SELECT input_tokens FROM usage_events WHERE event_id='x'") != strconv.Itoa(want) ||
+			f.query("SELECT count(*) FROM opencode_record_state WHERE record_kind='undated_history' AND revision_at IS NULL") != "1" {
+			t.Fatalf("lost or misordered facts: %s", id)
+		}
+		if f.query("SELECT count(*) FROM usage_correction_evidence WHERE kind='pending' AND client='opencode'") != map[bool]string{true: "1", false: "0"}[partial] {
+			t.Fatal("missing diagnosis", id)
+		}
+	}
+	step("first", nil, 3, 3, false)
+	step("unproven", 7, 9, 3, true)
+	step("confirm", 8, 3, 3, false)
+	step("zero", 0, 9, 3, true)
+	step("older", 6, 9, 3, false)
+	step("later", 9, 9, 9, false)
+}
+
+func TestOpenCodeScanSegmentedConflict(t *testing.T) {
+	f := productionOpenCode(t)
+	db := f.create(true)
+	for _, id := range []string{"a", "b"} {
+		f.session(db, id, 1)
+		f.message(db, id, id, 1, 2, 3)
+	}
+	// Simulate losing a stage before a batch. The other member must publish.
+	f.exec(f.core.DB, `CREATE TRIGGER lose_stage AFTER UPDATE OF head_evidence ON opencode_session_state
+ WHEN json_extract(NEW.head_evidence,'$.stage') IS NOT NULL AND NEW.source_key=(SELECT path FROM usage_source_files WHERE session_id='a')
+ BEGIN UPDATE opencode_session_state SET head_evidence=json_remove(head_evidence,'$.stage') WHERE source_key=NEW.source_key; END`)
+	driver := openCodePages{core: f.core, stateRoot: f.root, home: f.home}
+	if err := driver.scan(t.Context(), "conflict", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if f.query("SELECT count(*) FROM usage_events") != "2" || f.query("SELECT count(*) FROM opencode_session_state WHERE current_status='finalized'") != "1" || f.query("SELECT count(*) FROM opencode_session_state WHERE current_reason='deferred'") != "1" {
+		t.Fatal("stage conflict escaped or lost healthy member")
+	}
+	f.exec(f.core.DB, "DROP TRIGGER lose_stage")
+	if err := driver.scan(t.Context(), "again", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if f.query("SELECT count(*) FROM opencode_session_state WHERE current_status='finalized'") != "2" {
+		t.Fatal("retry did not finalize")
+	}
+}
+
+func TestOpenCodeScanSegmentedKinds(t *testing.T) {
+	f := productionOpenCode(t)
+	db := f.create(true)
+	driver := openCodePages{core: f.core, stateRoot: f.root, home: f.home}
+	if err := driver.scan(t.Context(), "empty", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if f.query("SELECT lineage FROM logical_container_registrations") != "" {
+		t.Fatal("empty slot acquired lineage")
+	}
+	f.session(db, "s", 1)
+	for i, id := range []string{"a", "b", "c", "d"} {
+		f.message(db, "s", id, i, 5, 9)
+	}
+	f.exec(db, `UPDATE session_message SET type='compaction',data=json_set(data,'$.status','completed') WHERE id='a';
+ UPDATE session_message SET type='user' WHERE id='b';
+ UPDATE session_message SET data=json_remove(data,'$.tokens.output') WHERE id='c';
+ UPDATE session_message SET data=json_set(data,'$.tokens.cache.read',NULL) WHERE id='d'`)
+	if err := driver.scan(t.Context(), "kinds", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if f.query("SELECT count(*) FROM usage_events") != "0" || f.query("SELECT count(*) FROM opencode_record_state WHERE record_kind='undated_history'") != "1" ||
+		f.query("SELECT count(*) FROM opencode_record_state WHERE record_kind='current'") != "4" ||
+		f.query("SELECT count(*) FROM opencode_record_state WHERE record_kind='current' AND tokens_output IS NULL AND tokens_input=9") != "1" ||
+		f.query("SELECT count(*) FROM opencode_record_state WHERE record_kind='current' AND tokens_cache_read IS NULL AND tokens_input=9") != "1" {
+		t.Fatal("undated, absent or null was conflated with zero")
+	}
+}
+
+func TestOpenCodeScanTailLoss(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			f := productionOpenCode(t)
+			db := f.create(true)
+			f.session(db, "s", 1)
+			f.message(db, "s", "a", 1, 2, 10)
+			driver := openCodePages{core: f.core, stateRoot: f.root, home: f.home}
+			driver.afterPage = func() {
+				if replace {
+					f.setAside(db, "old")
+					db = f.create(false)
+					f.session(db, "s", 1)
+					f.message(db, "s", "a", 1, 2, 11)
+					return
+				}
+				f.exec(db, "DELETE FROM session_v2")
+			}
+			out := driver.scanAxes(t.Context(), "loss", "", false)
+			if !out.Partial || f.query("SELECT state FROM inventory_runs WHERE inventory_id='loss'") != "partial" {
+				t.Fatalf("loss completed %+v", out)
+			}
+			if replace {
+				if !errors.Is(out.History, ingest.ErrSourceChanged) || f.query("SELECT count(*) FROM usage_events") != "0" {
+					t.Fatalf("stale object %+v", out)
+				}
+				return
+			}
+			if out.History != nil || len(out.Current) != 1 || f.query("SELECT input_tokens FROM usage_events") != "10" ||
+				f.query("SELECT json_extract(head_evidence,'$.history.state') FROM opencode_session_state") != "sweep" ||
+				f.query("SELECT current_status FROM opencode_session_state") != "pending" ||
+				f.query("SELECT state FROM source_domain_checkpoints WHERE inventory_id='loss'") != "failed" {
+				t.Fatalf("lost page or false absence %+v", out)
+			}
+			driver.afterPage = nil
+			out = driver.scanAxes(t.Context(), "empty", "", false)
+			if out.History != nil || out.Partial || f.query("SELECT current_status FROM opencode_session_state") != "absent" || f.query("SELECT input_tokens FROM usage_events") != "10" {
+				t.Fatalf("next roster %+v", out)
+			}
+		})
+	}
+}
+
+func TestOpenCodeScanIndependentAxes(t *testing.T) {
+	f := productionOpenCode(t)
+	db := f.create(true)
+	for _, id := range []string{"a", "b"} {
+		f.session(db, id, 1)
+		f.message(db, id, id, 1, 2, 3)
+	}
+	driver := openCodePages{core: f.core, stateRoot: f.root, home: f.home}
+	if err := driver.scan(t.Context(), "first", "", false); err != nil {
+		t.Fatal(err)
+	}
+	a := f.query("SELECT path FROM usage_source_files WHERE session_id='a'")
+	gen := f.query("SELECT current_generation FROM opencode_session_state WHERE source_key=?", a)
+	for _, id := range []string{"a", "b"} {
+		f.message(db, id, id+"2", 2, 4, 7)
+	}
+	f.exec(f.core.DB, `CREATE TRIGGER fail_one BEFORE UPDATE OF current_generation ON opencode_session_state
+ WHEN OLD.source_key=(SELECT path FROM usage_source_files WHERE session_id='a')
+ BEGIN SELECT RAISE(ABORT,'projection failed'); END`)
+	out := driver.scanAxes(t.Context(), "isolated", "", false)
+	if out.History != nil || out.Partial || len(out.Current) != 1 || out.Current[a] == nil || !strings.Contains(out.Current[a].Error(), "projection failed") ||
+		f.query("SELECT count(*) FROM usage_events") != "4" || f.query("SELECT state FROM inventory_runs WHERE inventory_id='isolated'") != "complete" {
+		t.Fatalf("axis coupling %+v", out)
+	}
+	if f.query("SELECT current_status||':'||current_generation FROM opencode_session_state WHERE source_key=?", a) != "pending:"+gen ||
+		f.query("SELECT count(*) FROM opencode_record_state r JOIN opencode_session_state s USING(source_key) WHERE r.source_key<>? AND r.generation=s.current_generation AND r.record_kind='current'", a) != "2" {
+		t.Fatal("failed member fresh or healthy member stale")
+	}
+	f.exec(f.core.DB, "DROP TRIGGER fail_one")
+	out = driver.scanAxes(t.Context(), "retry", "", false)
+	if out.History != nil || len(out.Current) != 0 || f.query("SELECT count(*) FROM opencode_session_state WHERE current_status='finalized'") != "2" || f.query("SELECT count(*) FROM usage_events") != "4" {
+		t.Fatalf("retry %+v", out)
+	}
+}
+
+func TestOpenCodeScanLostRoundDuringFinalize(t *testing.T) {
+	f := productionOpenCode(t)
+	db := f.create(true)
+	for _, id := range []string{"a", "b"} {
+		f.session(db, id, 1)
+		f.message(db, id, id, 1, 2, 3)
+	}
+	driver := openCodePages{core: f.core, stateRoot: f.root, home: f.home}
+	if err := driver.scan(t.Context(), "seed", "", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a", "b"} {
+		f.message(db, id, id+"2", 2, 4, 7)
+	}
+	// The first member's history transaction commits, but its inventory is
+	// no longer the coverage head when the current projection starts.
+	f.exec(f.core.DB, `CREATE TRIGGER take_over AFTER UPDATE OF committed_token ON source_domain_checkpoints
+ WHEN NEW.inventory_id='old' AND NEW.source_path=(SELECT path FROM usage_source_files WHERE session_id='a')
+ BEGIN
+ INSERT INTO inventory_runs(inventory_id,epoch,captured_at,source_count,state)
+ SELECT 'next',epoch,captured_at,0,'pending' FROM inventory_runs WHERE inventory_id='old';
+ UPDATE domain_coverage_heads SET inventory_id='next' WHERE singleton=1;
+ END`)
+	pages := 0
+	driver.afterPage = func() { pages++ }
+	out := driver.scanAxes(t.Context(), "old", "", false)
+	if pages != 1 || !out.Partial || !errors.Is(out.History, store.ErrCoverageConflict) || errors.Is(out.History, store.ErrCurrentConflict) ||
+		f.query("SELECT count(*) FROM usage_events") != "3" {
+		t.Fatalf("read %d pages after takeover: %+v", pages, out)
+	}
+}
+
+func TestOpenCodeScanFailureRecordedOnce(t *testing.T) {
+	f := productionOpenCode(t)
+	db := f.create(true)
+	for _, id := range []string{"a", "b"} {
+		f.session(db, id, 1)
+		f.message(db, id, id, 1, 2, 3)
+	}
+	// Lose the stage twice. Only the deferred write fails. A second fallback
+	// with a different reason would succeed and overwrite current_reason.
+	f.exec(f.core.DB, `CREATE TRIGGER lose_stage AFTER UPDATE OF head_evidence ON opencode_session_state
+ WHEN json_extract(NEW.head_evidence,'$.stage') IS NOT NULL AND NEW.source_key=(SELECT path FROM usage_source_files WHERE session_id='a')
+ BEGIN UPDATE opencode_session_state SET head_evidence=json_remove(head_evidence,'$.stage') WHERE source_key=NEW.source_key; END;
+ CREATE TRIGGER fail_deferred BEFORE UPDATE OF current_reason ON opencode_session_state
+ WHEN NEW.current_reason='deferred' BEGIN SELECT RAISE(ABORT,'deferred write failed'); END`)
+	driver := openCodePages{core: f.core, stateRoot: f.root, home: f.home}
+	out := driver.scanAxes(t.Context(), "round", "", false)
+	a := f.query("SELECT path FROM usage_source_files WHERE session_id='a'")
+	cause := out.Current[a]
+	if out.History != nil || out.Partial || len(out.Current) != 1 || !errors.Is(cause, store.ErrCurrentConflict) || !strings.Contains(cause.Error(), "deferred write failed") {
+		t.Fatalf("lost original or secondary error: %+v", out)
+	}
+	if f.query("SELECT current_reason FROM opencode_session_state WHERE source_key=?", a) == "current_read_failed" ||
+		f.query("SELECT count(*) FROM opencode_session_state WHERE current_status='finalized'") != "1" || f.query("SELECT count(*) FROM usage_events") != "2" {
+		t.Fatal("repeated fallback or stopped healthy member")
+	}
+}
+
+func TestOpenCodeScanGoneBeforeHistory(t *testing.T) {
+	f := productionOpenCode(t)
+	db := f.create(true)
+	for _, id := range []string{"a", "b"} {
+		f.session(db, id, 1)
+		f.message(db, id, id, 1, 2, 3)
+	}
+	driver := openCodePages{core: f.core, stateRoot: f.root, home: f.home}
+	if err := driver.scan(t.Context(), "seed", "", false); err != nil {
+		t.Fatal(err)
+	}
+	b := f.query("SELECT path FROM usage_source_files WHERE session_id='b'")
+	before := f.query("SELECT current_generation FROM opencode_session_state WHERE source_key=?", b)
+	f.session(db, "c", 1)
+	f.message(db, "c", "c", 1, 2, 7)
+	f.message(db, "a", "a2", 2, 3, 5)
+	pages := 0
+	driver.afterPage = func() {
+		pages++
+		if pages == 1 {
+			f.exec(db, "DELETE FROM session_v2 WHERE id='b'")
+		}
+	}
+	out := driver.scanAxes(t.Context(), "gone", "", false)
+	if !out.Partial || !errors.Is(out.History, ingest.ErrOpenCodeMemberGone) || !errors.Is(out.Current[b], ingest.ErrOpenCodeMemberGone) || pages != 2 {
+		t.Fatalf("pages=%d outcome=%+v", pages, out)
+	}
+	if f.query("SELECT current_status||':'||current_generation FROM opencode_session_state WHERE source_key=?", b) != "pending:"+before ||
+		f.query("SELECT group_concat(event_id,',' ORDER BY event_id) FROM usage_events") != "a,a2,b,c" ||
+		f.query("SELECT count(*) FROM opencode_session_state s JOIN usage_source_files f ON s.source_key=f.path WHERE f.session_id IN ('a','c') AND s.history_done=1 AND s.current_status='finalized'") != "2" {
+		t.Fatal("lost prior facts, inferred absence or skipped healthy members")
 	}
 }

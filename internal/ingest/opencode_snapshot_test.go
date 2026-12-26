@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"modernc.org/libc"
@@ -237,7 +238,7 @@ func TestOpenCodeSnapshotDiscoveryAndRegistration(t *testing.T) {
 	adapter, slot = openCodeTestAdapter(t, home, true)
 	s, capture := openCodeTestCapture(t, context.Background(), adapter, slot, openCodeNoHistory(t))
 	if capture.State != FirstAdmission || capture.Client != sourceid.OpenCode || capture.FormatID != format.ID ||
-		capture.FormatRevision != 1 || capture.ContainerKey != slot.Slot || !openCodeHex(capture.Lineage, 16) {
+		capture.FormatRevision != openCodeRevision || capture.ContainerKey != slot.Slot || !openCodeHex(capture.Lineage, 16) {
 		t.Fatalf("first admission: %+v", capture)
 	}
 	marks, manifest := openCodeTestEnumerate(t, s, 1)
@@ -1762,5 +1763,295 @@ func TestOpenCodeSnapshotUnattendedRejectsRestore(t *testing.T) {
 	}
 	if err := s.RevalidateContainer(ctx, c, manifest); !errors.Is(err, ErrSourceChanged) {
 		t.Fatalf("accepted a main file rewritten in place: %v", err)
+	}
+}
+
+func segmentedFixture(t *testing.T, home string) (*OpenCodeSegments, []LogicalMark) {
+	t.Helper()
+	a, _ := openCodeTestAdapter(t, home, true)
+	state := t.TempDir()
+	if err := os.Chmod(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := a.Segments(t.Context(), CommittedRegistration{}, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	var marks []LogicalMark
+	_, err = s.Enumerate(t.Context(), DomainUsage, func(m LogicalMark) error { marks = append(marks, m); return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, marks
+}
+
+func TestOpenCodeSegments(t *testing.T) {
+	home := openCodeTestHome(t)
+	db := openCodeTestDB(t, openCodeTestPath(home), openCodeFixtureSchema, true)
+	openCodePutSession(t, db, "p", 1, 3)
+	openCodePutSession(t, db, "child", 1, 4)
+	openCodePutMessage(t, db, "p", "boundary", 10, 2, 10)
+	openCodePutMessage(t, db, "p", "earlier", 3, 2, 1)
+	openCodeExec(t, db, `UPDATE session_v2 SET fork_session_id='p', fork_boundary='{"type":"before","messageID":"boundary"}' WHERE id='child'`)
+	for i, seq := range []int{0, 5, 10} {
+		openCodePutMessage(t, db, "child", fmt.Sprintf("msg_123456abcdef1234567890123%d", i), seq, 3, seq+1)
+	}
+	s, marks := segmentedFixture(t, home)
+	var m LogicalMark
+	for _, mark := range marks {
+		if s.ids[mark] == "child" {
+			m = mark
+		}
+	}
+	ctx := t.Context()
+	if _, err := s.Read(ctx, m, Cursor{}); !errors.Is(err, ErrPlanMismatch) {
+		t.Fatal("generic read admitted")
+	}
+	wrong := m
+	wrong.CapturedToken = "stale"
+	if _, err := s.Head(ctx, wrong, ""); !errors.Is(err, ErrPlanMismatch) {
+		t.Fatal("wrong token admitted")
+	}
+	p, err := s.Page(ctx, m, "", -1, -1, 1)
+	if err != nil || p.Upper != 10 || p.Through != 0 || p.Done || p.Count != 3 || p.Entries[0].Message.State != OpenCodeInherited || p.fork.copied != 3 {
+		t.Fatalf("first %+v %v", p, err)
+	}
+	head, err := s.Head(ctx, m, "")
+	if err != nil || head.Digest == "" || head.Digest != p.Digest || head.Count != 3 || head.Upper != 10 {
+		t.Fatalf("head %+v %v", head, err)
+	}
+	openCodePutMessage(t, db, "child", "later", 11, 3, 11)
+	q, err := s.Page(ctx, m, "", p.Through, p.Upper, 1000)
+	if err != nil || !q.Done || q.Through != 10 || len(q.Entries) != 2 || q.Entries[0].Message.State != OpenCodeAttributed || q.Entries[1].Message.State != OpenCodeAttributed {
+		t.Fatalf("tail %+v %v", q, err)
+	}
+	view, err := s.Current(ctx, m, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if view.Count != 4 || view.Digest == p.Digest || view.Resume != p.Resume {
+		t.Fatal("head or fork proof")
+	}
+	if _, err := os.Stat(view.file.Name()); !os.IsNotExist(err) {
+		t.Fatal("named projection")
+	}
+	info, err := view.file.Stat()
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("unsafe projection")
+	}
+	raw := make([]byte, info.Size())
+	if _, err := view.file.ReadAt(raw, 0); err != nil || bytes.Contains(raw, []byte("private")) {
+		t.Fatal("private payload escaped")
+	}
+	openCodeExec(t, db, "DELETE FROM session_message WHERE id='boundary' OR session_id='child' AND seq>0")
+	for _, seq := range []int64{0, 5, 10, 11} {
+		e, err := view.Next()
+		if err != nil || e.Seq != seq {
+			t.Fatalf("mixed view %+v %v", e, err)
+		}
+	}
+	tail, err := s.Page(ctx, m, "", 0, 10, 1)
+	if err != nil || !tail.Done || tail.Through != 10 || len(tail.Entries) != 0 || tail.Resume == p.Resume || tail.fork.known {
+		t.Fatalf("deleted tail %+v %v", tail, err)
+	}
+	openCodeExec(t, db, "UPDATE session_message SET data=printf('%.*c',1048577,'x') WHERE session_id='child'")
+	oversized, err := s.Page(ctx, m, "", -1, -1, 1)
+	if err != nil || !oversized.Done || oversized.Entries[0].Message.State != OpenCodeUnsupportedMessage {
+		t.Fatalf("oversize %+v %v", oversized, err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.Current(cancelled, m, ""); !errors.Is(err, context.Canceled) {
+		t.Fatal("cancel")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(openCodeTestPath(home), openCodeTestPath(home)+".old"); err != nil {
+		t.Fatal(err)
+	}
+	replacement := openCodeTestDB(t, openCodeTestPath(home), openCodeFixtureSchema, false)
+	openCodePutSession(t, replacement, "child", 1, 4)
+	if _, err := s.Head(ctx, m, ""); !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("replacement %v", err)
+	}
+}
+
+func openCodeScaleFixture(t *testing.T, sessions, each int) (*OpenCodeSegments, []LogicalMark) {
+	home := openCodeTestHome(t)
+	db := openCodeTestDB(t, openCodeTestPath(home), openCodeFixtureSchema, true)
+	openCodeExec(t, db, "INSERT INTO project VALUES ('p','Project','unused')")
+	openCodeExec(t, db, `WITH RECURSIVE numbers(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM numbers WHERE i<?)
+ INSERT INTO session_v2(id,project_id,time_created,time_updated,tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write)
+ SELECT 's'||i,'p',1,2,?,2*?,3*?,4*?,5*? FROM numbers`, sessions, each, each, each, each, each)
+	openCodeExec(t, db, `WITH RECURSIVE numbers(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM numbers WHERE i<?)
+ INSERT INTO session_message(id,session_id,time_created,time_updated,seq,type,data)
+ SELECT id||'-'||i,id,i,i,i,'assistant','{"time":{"completed":42},"model":{"providerID":"provider","id":"model"},"tokens":{"input":1,"output":2,"reasoning":3,"cache":{"read":4,"write":5}}}' FROM session_v2 CROSS JOIN numbers`, each)
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM session_message").Scan(&n); err != nil || n != sessions*each {
+		t.Fatalf("size %d %v", n, err)
+	}
+	return segmentedFixture(t, home)
+}
+
+// Run separately under the exclusive timing wrapper. This measures the
+// source view only, not scheduling, durable staging or publication.
+func TestOpenCodeProjectionProbe(t *testing.T) {
+	if os.Getenv("AGENTDECK_OC_PROBE") != "1" {
+		t.Skip("exclusive scale probe")
+	}
+	for _, size := range [][2]int{{1, 60000}, {2100, 100}, {20000, 1}} {
+		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
+			s, marks := openCodeScaleFixture(t, size[0], size[1])
+			if len(marks) != size[0] {
+				t.Fatal("roster")
+			}
+			start := time.Now()
+			view, err := s.Current(t.Context(), marks[0], "")
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer view.Close()
+			info, err := view.file.Stat()
+			if err != nil || view.Count != int64(size[1]) {
+				t.Fatal("projection size")
+			}
+			var mem runtime.MemStats
+			runtime.ReadMemStats(&mem)
+			t.Logf("rows=%d view=%v spool=%d heapAfter=%d GOMAXPROCS=%d", size[0]*size[1], elapsed, info.Size(), mem.HeapAlloc, runtime.GOMAXPROCS(0))
+			for i := 1; i <= size[1]; i++ {
+				e, err := view.Next()
+				if err != nil || e.Seq != int64(i) || e.Message.Tokens.CacheWrite.Value != 5 {
+					t.Fatalf("row %d %+v %v", i, e, err)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenCodeSegmentsBudget(t *testing.T) {
+	home := openCodeTestHome(t)
+	db := openCodeTestDB(t, openCodeTestPath(home), openCodeFixtureSchema, false)
+	openCodePutSession(t, db, "s", 1, 2)
+	openCodeExec(t, db, `WITH RECURSIVE n(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<17)
+ INSERT INTO session_message(id,session_id,time_created,time_updated,seq,type,data)
+ SELECT 'm'||i,'s',1,1,i,'user',printf('%.*c',1048576,'x') FROM n`)
+	s, marks := segmentedFixture(t, home)
+	if _, err := s.Page(t.Context(), marks[0], "", -1, -1, 1001); !errors.Is(err, ErrPlanMismatch) {
+		t.Fatal("row limit")
+	}
+	p, err := s.Page(t.Context(), marks[0], "", -1, -1, 1000)
+	if err != nil || p.Through != 16 || p.Done || len(p.Entries) != 16 {
+		t.Fatalf("bytes: %d %d %v", p.Through, len(p.Entries), err)
+	}
+}
+
+func TestOpenCodeSegmentsWorkRoot(t *testing.T) {
+	state, ambient := t.TempDir(), t.TempDir()
+	t.Setenv("TMPDIR", ambient)
+	if err := os.Chmod(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	shell := filepath.Join(state, openCodeWorkPrefix+openCodeNonce())
+	other := filepath.Join(state, openCodeWorkPrefix+openCodeNonce())
+	unrelated := filepath.Join(state, "unrelated")
+	for name, data := range map[string]string{shell: "", other: "keep", unrelated: ""} {
+		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrongMode := filepath.Join(state, openCodeWorkPrefix+openCodeNonce())
+	if err := os.WriteFile(wrongMode, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wrongMode, 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(state, openCodeWorkPrefix+openCodeNonce())
+	if err := os.Symlink(filepath.Base(unrelated), link); err != nil {
+		t.Fatal(err)
+	}
+	root, err := openCodeWorkRoot(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if _, err := os.Stat(shell); !os.IsNotExist(err) {
+		t.Fatal("empty shell survived")
+	}
+	if target, err := os.Readlink(link); err != nil || target != filepath.Base(unrelated) {
+		t.Fatalf("changed link: %q %v", target, err)
+	}
+	if info, err := os.Stat(wrongMode); err != nil || info.Mode().Perm() != 0644 {
+		t.Fatalf("changed wrong-mode file: %v", err)
+	}
+	for _, name := range []string{other, unrelated} {
+		if _, err := os.Stat(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := privateOpenCodeFile(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if filepath.Dir(f.Name()) != root.Name() {
+		t.Fatalf("wrong root %q vs %q", f.Name(), root.Name())
+	}
+	if _, err := os.Stat(f.Name()); !os.IsNotExist(err) {
+		t.Fatal("spool has name")
+	}
+	if info, err := f.Stat(); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("file permission")
+	}
+	if err := os.Chmod(state, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if bad, err := openCodeWorkRoot(state); err == nil {
+		bad.Close()
+		t.Fatal("public directory accepted")
+	}
+}
+
+func TestOpenCodeSegmentsForkEvidence(t *testing.T) {
+	home := openCodeTestHome(t)
+	db := openCodeTestDB(t, openCodeTestPath(home), openCodeFixtureSchema, true)
+	openCodePutSession(t, db, "p", 1, 2)
+	openCodePutSession(t, db, "s", 1, 2)
+	openCodePutMessage(t, db, "p", "edge", 3, 2, 3)
+	openCodePutMessage(t, db, "s", "m", 4, 3, 4)
+	openCodeExec(t, db, `UPDATE session_v2 SET fork_session_id='p',fork_boundary='{"type":"through","messageID":"edge"}' WHERE id='s'`)
+	s, marks := segmentedFixture(t, home)
+	var m LogicalMark
+	for _, mark := range marks {
+		if s.ids[mark] == "s" {
+			m = mark
+		}
+	}
+	proof := func() OpenCodeHead {
+		h, err := s.RangeProof(t.Context(), m, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	first := proof()
+	openCodePutMessage(t, db, "p", "previous", 1, 2, 3)
+	if !first.fork.known || proof().Resume != first.Resume {
+		t.Fatal("through depends on predecessor")
+	}
+	openCodeExec(t, db, "DELETE FROM session_message WHERE id='edge'")
+	edge := proof()
+	openCodeExec(t, db, "DELETE FROM session_v2 WHERE id='p'")
+	parent := proof()
+	if !edge.fork.parentPresent || parent.fork.parentPresent || edge.fork.known || parent.fork.known || edge.Resume == parent.Resume {
+		t.Fatal("missing evidence conflated")
+	}
+	openCodeExec(t, db, "DELETE FROM session_v2")
+	if _, err := s.RangeProof(t.Context(), m, ""); !errors.Is(err, ErrOpenCodeMemberGone) {
+		t.Fatalf("member disappearance: %v", err)
 	}
 }

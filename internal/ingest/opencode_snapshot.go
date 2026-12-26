@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -8,11 +9,13 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"hash"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -39,13 +42,12 @@ const (
 	FormatOpenCodeSQLite = "opencode-sqlite/v1"
 	OpenCodeDatabaseSlot = "local-db"
 
-	openCodeRevision     = 1
-	openCodeViewTimeout  = 15 * time.Second
-	openCodeMaxRows      = 200_000
-	openCodeMaxProjected = 64 << 20
+	openCodeRevision    = 2
+	openCodeViewTimeout = 15 * time.Second
 )
 
 var (
+	ErrOpenCodeMemberGone        = errors.New("OpenCode member no longer listed")
 	ErrOpenCodeMissing           = errors.New("OpenCode database not found")
 	ErrOpenCodeUnavailable       = errors.New("OpenCode database unavailable")
 	ErrOpenCodeUnsupportedSchema = errors.New("opencode_unsupported_schema")
@@ -150,7 +152,7 @@ func (a *OpenCodeAdapter) Capture(ctx context.Context, slot Container, registrat
 	if registration.Lineage != "" && (registration.Version == 0 || !openCodeHex(registration.Lineage, 16)) {
 		return nil, ContainerCapture{}, ErrOpenCodeRegistration
 	}
-	view, err := a.open(ctx)
+	view, err := a.open(ctx, false)
 	if err != nil {
 		return nil, ContainerCapture{}, err
 	}
@@ -209,10 +211,11 @@ type openCodeView struct {
 	beforePin      func() // test seam: after the index sample, before the pin
 	index          openCodeIndex
 	unattended     bool // pinned with sidecars left behind, but no writer
+	segmented      bool
 	projection     openCodeProjection
 }
 
-func (a *OpenCodeAdapter) open(ctx context.Context) (*openCodeView, error) {
+func (a *OpenCodeAdapter) open(ctx context.Context, segmented bool) (*openCodeView, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -231,7 +234,7 @@ func (a *OpenCodeAdapter) open(ctx context.Context) (*openCodeView, error) {
 	if err != nil {
 		return nil, err
 	}
-	view := &openCodeView{path: a.path, resolved: resolved, object: object, info: info}
+	view := &openCodeView{segmented: segmented, path: a.path, resolved: resolved, object: object, info: info}
 	view.ctx, view.cancel = context.WithTimeout(ctx, openCodeViewTimeout)
 	ok := false
 	defer func() {
@@ -347,7 +350,9 @@ func (v *openCodeView) openAndPin() error {
 	if err := validateOpenCodeSchema(v.ctx, v.tx); err != nil {
 		return err
 	}
-	v.projection, err = readOpenCodeProjection(v.ctx, v.tx)
+	if !v.segmented {
+		v.projection, err = readOpenCodeProjection(v.ctx, v.tx)
+	}
 	if err != nil {
 		return err
 	}
@@ -872,8 +877,9 @@ type openCodeRow struct {
 func (r openCodeRow) get(index int) string { return r.fields[index].value }
 
 type openCodeProjection struct {
-	digest                       string
-	projects, sessions, messages []openCodeRow
+	digest             string
+	projects, sessions []openCodeRow
+	revisions          map[string]string
 }
 
 const (
@@ -912,8 +918,7 @@ func openCodeColumnSQL(name string) string {
 	return "typeof(" + name + "), CASE WHEN length(CAST(" + name + " AS BLOB)) <= 512 THEN " + name + " END"
 }
 
-func readOpenCodeProjection(ctx context.Context, tx *sql.Tx) (openCodeProjection, error) {
-	var p openCodeProjection
+func openCodeColumns() ([]string, []string, []string) {
 	project := []string{openCodeColumnSQL("id"), openCodeColumnSQL("name")}
 	session := []string{openCodeColumnSQL("id"), openCodeColumnSQL("project_id"), openCodeColumnSQL("time_created"), openCodeColumnSQL("fork_session_id"),
 		openCodeJSON("fork_boundary", "$.type", "text"), openCodeJSON("fork_boundary", "$.messageID", "text")}
@@ -928,20 +933,22 @@ func readOpenCodeProjection(ctx context.Context, tx *sql.Tx) (openCodeProjection
 		message = append(message, openCodeJSON("data", "$.tokens."+path, "integer"))
 	}
 	message = append(message, openCodeColumnSQL("time_updated"))
-	budget := openCodeMaxProjected
-	for i, selectList := range [][]string{project, session, message} {
-		rows, err := readOpenCodeRows(ctx, tx, openCodeTables[i].name, selectList, &budget)
-		if err != nil {
-			return p, err
-		}
-		switch i {
-		case 0:
-			p.projects = rows
-		case 1:
-			p.sessions = rows
-		case 2:
-			p.messages = rows
-		}
+	return project, session, message
+}
+
+// The pinned LogicalSnapshot contract still supports one-member reads.
+// Keep only revisions between reads, never the database's message payloads.
+func readOpenCodeProjection(ctx context.Context, tx *sql.Tx) (openCodeProjection, error) {
+	var p openCodeProjection
+	project, session, message := openCodeColumns()
+	var err error
+	p.projects, err = readOpenCodeRows(ctx, tx, "project ORDER BY id", project)
+	if err != nil {
+		return p, err
+	}
+	p.sessions, err = readOpenCodeRows(ctx, tx, "session_v2 ORDER BY id", session)
+	if err != nil {
+		return p, err
 	}
 	for _, project := range p.projects {
 		label := &project.fields[1]
@@ -953,58 +960,70 @@ func readOpenCodeProjection(ctx context.Context, tx *sql.Tx) (openCodeProjection
 	digest := sha256.New()
 	writeOpenCodeTable(digest, "project", p.projects)
 	writeOpenCodeTable(digest, "session_v2", p.sessions)
-	writeOpenCodeTable(digest, "session_message", p.messages)
-	p.digest = hex.EncodeToString(digest.Sum(nil))
-	const placeholderLineage = "00000000000000000000000000000000"
-	for _, row := range p.messages {
-		if _, err := OpenCodeRecordKey(placeholderLineage, row.get(ocMessageID)); err != nil {
-			return p, ErrOpenCodeUnavailable
-		}
-	}
+	p.revisions = map[string]string{}
 	for _, row := range p.sessions {
-		if _, err := OpenCodeSessionKey(placeholderLineage, row.get(ocSessionID)); err != nil {
+		id := row.get(0)
+		if _, err := OpenCodeSessionKey("00000000000000000000000000000000", id); err != nil {
 			return p, ErrOpenCodeUnavailable
 		}
+		h := sha256.New()
+		err := streamOpenCodeRows(ctx, tx, "session_message WHERE session_id=? ORDER BY id", message, func(r openCodeRow) error {
+			if _, err := OpenCodeRecordKey("00000000000000000000000000000000", r.get(0)); err != nil {
+				return ErrOpenCodeUnavailable
+			}
+			writeOpenCodeTable(h, "message", []openCodeRow{r})
+			return nil
+		}, id)
+		if err != nil {
+			return p, err
+		}
+		p.revisions[id] = hex.EncodeToString(h.Sum(nil))
+		writeOpenCodeFields(digest, id, p.revisions[id])
 	}
+	p.digest = hex.EncodeToString(digest.Sum(nil))
 	return p, nil
 }
 
-func readOpenCodeRows(ctx context.Context, tx *sql.Tx, table string, columns []string, budget *int) ([]openCodeRow, error) {
-	query := "SELECT " + strings.Join(columns, ", ") + " FROM main." + table + " ORDER BY id COLLATE BINARY LIMIT ?"
-	rows, err := tx.QueryContext(ctx, query, openCodeMaxRows+1)
+func readOpenCodeRows(ctx context.Context, tx *sql.Tx, table string, columns []string, params ...any) ([]openCodeRow, error) {
+	var result []openCodeRow
+	err := streamOpenCodeRows(ctx, tx, table, columns, func(row openCodeRow) error { result = append(result, row); return nil }, params...)
+	return result, err
+}
+func streamOpenCodeRows(ctx context.Context, tx *sql.Tx, table string, columns []string, yield func(openCodeRow) error, params ...any) error {
+	rows, err := tx.QueryContext(ctx, "SELECT "+strings.Join(columns, ", ")+" FROM main."+table, params...)
 	if err != nil {
-		return nil, ErrOpenCodeUnavailable
+		return ErrOpenCodeUnavailable
 	}
 	defer rows.Close()
 	kinds, values, args := make([]string, len(columns)), make([]any, len(columns)), make([]any, len(columns)*2)
 	for i := range columns {
 		args[2*i], args[2*i+1] = &kinds[i], &values[i]
 	}
-	var result []openCodeRow
+
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		if len(result) == openCodeMaxRows || rows.Scan(args...) != nil {
-			return nil, ErrOpenCodeUnavailable
+		if rows.Scan(args...) != nil {
+			return ErrOpenCodeUnavailable
 		}
 		row := openCodeRow{fields: make([]openCodeField, len(columns))}
 		for i, kind := range kinds {
 			row.fields[i] = openCodeScalar(kind, values[i])
-			*budget -= 48 + len(row.get(i))
+
 		}
-		if *budget < 0 {
-			return nil, ErrOpenCodeUnavailable
-		}
+
 		if row.fields[0].kind != "text" || row.get(0) == "" {
-			return nil, ErrOpenCodeUnavailable
+			return ErrOpenCodeUnavailable
 		}
-		result = append(result, row)
+		if err := yield(row); err != nil {
+			return err
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, ErrOpenCodeUnavailable
+		return ErrOpenCodeUnavailable
 	}
-	return result, nil
+	return nil
 }
 
 func openCodeScalar(kind string, value any) openCodeField {
@@ -1054,7 +1073,6 @@ type openCodeMember struct {
 	mark    LogicalMark
 	session openCodeRow
 	project openCodeRow
-	data    []openCodeRow
 }
 
 type openCodeSnapshot struct {
@@ -1072,20 +1090,17 @@ func newOpenCodeSnapshot(view *openCodeView, capture ContainerCapture) (*openCod
 	s := &openCodeSnapshot{view: view, capture: capture, members: map[string]openCodeMember{}}
 	p := view.projection
 	projects, sessions := map[string]openCodeRow{}, map[string]openCodeRow{}
-	messages := map[string][]openCodeRow{}
+
 	for _, row := range p.projects {
 		projects[row.get(0)] = row
 	}
 	for _, row := range p.sessions {
 		sessions[row.get(ocSessionID)] = row
 	}
-	for _, row := range p.messages {
-		messages[row.get(ocMessageSessionID)] = append(messages[row.get(ocMessageSessionID)], row)
-	}
 	digests := map[string]string{}
 	for _, row := range p.sessions {
 		id := row.get(ocSessionID)
-		digests[id] = openCodeMemberDigest(row, projects[row.get(ocProjectID)], messages[id])
+		digests[id] = openCodeDigest(openCodeMemberDigest(row, projects[row.get(ocProjectID)], nil), p.revisions[id])
 	}
 	for _, row := range p.sessions {
 		if err := view.ctx.Err(); err != nil {
@@ -1115,7 +1130,7 @@ func newOpenCodeSnapshot(view *openCodeView, capture ContainerCapture) (*openCod
 		mark.CapturedToken = "v1:" + openCodeDigest(string(key.Client), capture.Lineage, capture.Generation, string(mark.Domain),
 			key.Stored, capture.FormatID, strconv.Itoa(capture.FormatRevision), revision, digests[id])
 		s.marks = append(s.marks, mark)
-		s.members[key.Stored] = openCodeMember{mark: mark, session: row, project: projects[row.get(ocProjectID)], data: messages[id]}
+		s.members[key.Stored] = openCodeMember{mark: mark, session: row, project: projects[row.get(ocProjectID)]}
 	}
 	slices.SortFunc(s.marks, func(a, b LogicalMark) int { return strings.Compare(a.Key.Stored, b.Key.Stored) })
 	s.manifest = NewDomainManifest(DomainUsage, s.marks)
@@ -1221,7 +1236,12 @@ func (s *openCodeSnapshot) Read(ctx context.Context, mark LogicalMark, _ Cursor)
 	prepared.Records = append(prepared.Records, openCodeRecord("session", member.session,
 		[]string{"id", "project_id", "time_created", "fork_session_id", "fork_boundary_type", "fork_boundary_id",
 			"input", "output", "reasoning", "cache_read", "cache_write", "time_updated"}))
-	for _, row := range member.data {
+	_, _, columns := openCodeColumns()
+	data, err := readOpenCodeRows(s.view.ctx, s.view.tx, "session_message WHERE session_id=? ORDER BY id", columns, member.session.get(0))
+	if err != nil {
+		return Prepared{}, s.reject(err)
+	}
+	for _, row := range data {
 		if err := s.active(ctx); err != nil {
 			return Prepared{}, err
 		}
@@ -1314,4 +1334,475 @@ func cloneOpenCodeCapture(capture ContainerCapture) ContainerCapture {
 	capture.ObjectProof = bytes.Clone(capture.ObjectProof)
 	capture.AdapterProof = bytes.Clone(capture.AdapterProof)
 	return capture
+}
+
+// OpenCodeSegments binds a roster to an object, without retaining a SQLite
+// transaction. Its marks authorize page reads only.
+type OpenCodeSegments struct {
+	work               *os.Root
+	adapter            *OpenCodeAdapter
+	identity           *openCodeView
+	capture            ContainerCapture
+	manifest           DomainManifest
+	marks              []LogicalMark
+	ids                map[LogicalMark]string
+	enumerated, closed bool
+}
+
+const openCodeWorkPrefix = ".agentdeck-oc-"
+
+// The single slot writer reclaims only empty shells left before unlink.
+// Holding the directory descriptor also binds later views to this root.
+func openCodeWorkRoot(stateRoot string) (*os.Root, error) {
+	if !filepath.IsAbs(stateRoot) {
+		return nil, ErrPlanMismatch
+	}
+	path, err := platform.GuardStateRoot(stateRoot)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			root.Close()
+		}
+	}()
+	info, err := root.Stat(".")
+	if err != nil || info.Mode().Perm() != platform.DirectoryMode {
+		return nil, ErrOpenCodeUnavailable
+	}
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		suffix, match := strings.CutPrefix(name, openCodeWorkPrefix)
+		if !match || !openCodeHex(suffix, 16) {
+			continue
+		}
+		info, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode().IsRegular() && info.Size() == 0 && info.Mode().Perm() == 0600 {
+			if err = root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+		}
+	}
+	ok = true
+	return root, nil
+}
+
+func privateOpenCodeFile(root *os.Root) (*os.File, error) {
+	name := openCodeWorkPrefix + openCodeNonce()
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	// The supported platform permits unlinking the open descriptor. A crash
+	// therefore cannot leave a named projection behind.
+	if err = root.Remove(name); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func (a *OpenCodeAdapter) Segments(ctx context.Context, reg CommittedRegistration, stateRoot string) (*OpenCodeSegments, ContainerCapture, error) {
+	if reg.Lineage != "" && (reg.Version == 0 || !openCodeHex(reg.Lineage, 16)) {
+		return nil, ContainerCapture{}, ErrOpenCodeRegistration
+	}
+	work, err := openCodeWorkRoot(stateRoot)
+	if err != nil {
+		return nil, ContainerCapture{}, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			work.Close()
+		}
+	}()
+	v, err := a.open(ctx, true)
+	if err != nil {
+		return nil, ContainerCapture{}, err
+	}
+	defer v.Close()
+	file, err := privateOpenCodeFile(work)
+	if err != nil {
+		return nil, ContainerCapture{}, err
+	}
+	defer file.Close()
+	out := bufio.NewWriter(file)
+	enc := gob.NewEncoder(out)
+	h := sha256.New()
+	n := 0
+	err = streamOpenCodeRows(v.ctx, v.tx, "session_v2 ORDER BY id COLLATE BINARY", []string{openCodeColumnSQL("id")}, func(row openCodeRow) error {
+		id := row.get(0)
+		writeOpenCodeFields(h, id)
+		n++
+		return enc.Encode(id)
+	})
+	if err == nil {
+		err = out.Flush()
+	}
+	if err == nil {
+		err = v.validate(ctx)
+	}
+	if err == nil {
+		err = v.Close()
+	}
+	if err != nil {
+		return nil, ContainerCapture{}, err
+	}
+	if _, err = file.Seek(0, 0); err != nil {
+		return nil, ContainerCapture{}, err
+	}
+	obj, _ := json.Marshal(v.object)
+	c := ContainerCapture{Client: sourceid.OpenCode, ContainerKey: OpenCodeDatabaseSlot, FormatID: FormatOpenCodeSQLite, FormatRevision: openCodeRevision, Generation: openCodeDigest(openCodeNonce()), ProjectionDigest: hex.EncodeToString(h.Sum(nil)), ObjectProof: obj, RegistrationVersion: reg.Version, State: KnownLineage, Lineage: reg.Lineage}
+	if c.Lineage == "" {
+		c.State = ObservedEmpty
+		if n > 0 {
+			c.State, c.Lineage = FirstAdmission, openCodeNonce()
+		}
+	}
+	s := &OpenCodeSegments{work: work, adapter: a, identity: v, capture: c, ids: make(map[LogicalMark]string, n)}
+	dec := gob.NewDecoder(bufio.NewReader(file))
+	for range n {
+		if err = ctx.Err(); err != nil {
+			return nil, ContainerCapture{}, err
+		}
+		var id string
+		if err = dec.Decode(&id); err != nil {
+			return nil, ContainerCapture{}, err
+		}
+		key, err := OpenCodeSessionKey(c.Lineage, id)
+		if err != nil {
+			return nil, ContainerCapture{}, err
+		}
+		mark := LogicalMark{Key: key, Lineage: c.Lineage, Domain: DomainUsage, Generation: c.Generation, Revision: openCodeDigest(id, c.Generation), CapturedToken: "v1:" + openCodeDigest(c.Generation, key.Stored, c.ProjectionDigest)}
+		s.ids[mark] = id
+		s.marks = append(s.marks, mark)
+	}
+	slices.SortFunc(s.marks, func(a, b LogicalMark) int { return strings.Compare(a.Key.Stored, b.Key.Stored) })
+	s.manifest = NewDomainManifest(DomainUsage, s.marks)
+	keep = true
+	return s, cloneOpenCodeCapture(c), nil
+}
+
+func (s *OpenCodeSegments) Enumerate(ctx context.Context, d Domain, yield func(LogicalMark) error) (DomainManifest, error) {
+	if s.closed || d != DomainUsage {
+		return DomainManifest{}, ErrPlanMismatch
+	}
+	for _, m := range s.marks {
+		if err := ctx.Err(); err != nil {
+			return DomainManifest{}, err
+		}
+		if err := yield(m); err != nil {
+			s.Close()
+			return DomainManifest{}, err
+		}
+	}
+	s.enumerated = true
+	return s.manifest, ctx.Err()
+}
+func (s *OpenCodeSegments) Read(context.Context, LogicalMark, Cursor) (Prepared, error) {
+	return Prepared{}, ErrPlanMismatch
+}
+func (s *OpenCodeSegments) Revalidate(context.Context, LogicalMark, Prepared) error {
+	return ErrPlanMismatch
+}
+func (s *OpenCodeSegments) RevalidateContainer(ctx context.Context, c ContainerCapture, m DomainManifest) error {
+	if s.closed || !s.enumerated || !reflect.DeepEqual(c, s.capture) || m != s.manifest {
+		return ErrPlanMismatch
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.identity.checkObject()
+}
+func (s *OpenCodeSegments) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	return s.work.Close()
+}
+
+type OpenCodeHead struct {
+	Session          OpenCodeSessionRecords
+	Started, Updated time.Time
+	Digest, Resume   string
+	Count, Upper     int64
+	fork             openCodeForkProof
+}
+type OpenCodeEntry struct {
+	Message    OpenCodeMessage
+	Updated    time.Time
+	Seq, Bytes int64
+}
+type OpenCodePage struct {
+	OpenCodeHead
+	Entries []OpenCodeEntry
+	Through int64
+	Done    bool
+}
+
+func openCodeTime(value string) time.Time {
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n <= 0 || n > 253402300799999 {
+		return time.Time{}
+	}
+	return time.UnixMilli(n).UTC()
+}
+
+func (s *OpenCodeSegments) read(ctx context.Context, m LogicalMark, replay string, full bool, run func(*openCodeView, OpenCodeHead) error) error {
+	id, ok := s.ids[m]
+	if !ok || s.closed || !s.enumerated {
+		return ErrPlanMismatch
+	}
+	v, err := s.adapter.open(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	if v.object != s.identity.object || v.resolved != s.identity.resolved {
+		return ErrSourceChanged
+	}
+	head, err := s.head(v, id, replay, full)
+	if err == nil {
+		err = run(v, head)
+	}
+	if v.ctx.Err() != nil {
+		return v.ctx.Err()
+	}
+	if verify := v.validate(ctx); verify != nil {
+		return verify
+	}
+	if err != nil {
+		return err
+	}
+	return v.Close()
+}
+
+func (s *OpenCodeSegments) head(v *openCodeView, id, replay string, full bool) (OpenCodeHead, error) {
+	var h OpenCodeHead
+	project, session, _ := openCodeColumns()
+	rows, err := readOpenCodeRows(v.ctx, v.tx, "session_v2 WHERE id=?", session, id)
+	if err != nil {
+		return h, err
+	}
+	if len(rows) == 0 {
+		return h, ErrOpenCodeMemberGone
+	}
+	if len(rows) != 1 || rows[0].get(0) != id {
+		return h, ErrSourceChanged
+	}
+	r := rows[0]
+	h.Started, h.Updated = openCodeTime(r.get(2)), openCodeTime(r.get(11))
+	data := openCodeRecord("session", r, []string{"id", "project_id", "time_created", "fork_session_id", "fork_boundary_type", "fork_boundary_id", "input", "output", "reasoning", "cache_read", "cache_write", "time_updated"}).Value
+	h.Session = OpenCodeSessionRecords{SessionID: id, Cumulative: decodeOpenCodeTokens(data)}
+	projects, err := readOpenCodeRows(v.ctx, v.tx, "project WHERE id=?", project, r.get(1))
+	if err != nil {
+		return h, err
+	}
+	if len(projects) == 1 && projects[0].get(0) == r.get(1) {
+		label := projects[0].get(1)
+		if len(label) > 256 || strings.ContainsAny(label, "/\\") || strings.IndexFunc(label, unicode.IsControl) >= 0 || strings.TrimSpace(label) == "" {
+			label = r.get(1)
+		}
+		h.Session.ProjectID, h.Session.ProjectLabel = r.get(1), label
+	}
+	h.fork, err = readForkProof(v.ctx, v.tx, data, s.capture)
+	if err != nil {
+		return h, err
+	}
+	proof := sha256.New()
+	writeOpenCodeFields(proof, FormatOpenCodeSQLite, strconv.Itoa(openCodeRevision), replay)
+	for _, f := range r.fields[3:6] {
+		writeOpenCodeFields(proof, f.kind, f.value)
+	}
+	writeOpenCodeFields(proof, strconv.FormatBool(h.fork.parentPresent), strconv.FormatBool(h.fork.known), strconv.FormatInt(h.fork.boundary, 10), strconv.FormatInt(h.fork.copied, 10))
+	h.Resume = hex.EncodeToString(proof.Sum(nil))
+	if !full {
+		return h, nil
+	}
+	digest := sha256.New()
+	writeOpenCodeFields(digest, h.Resume, h.Session.ProjectLabel)
+	writeOpenCodeTable(digest, "session", rows)
+	h.Upper = -1
+	var columns []string
+	for _, col := range []string{"id", "seq", "type", "time_created", "time_updated", "octet_length(data)"} {
+		columns = append(columns, openCodeColumnSQL(col))
+	}
+	err = streamOpenCodeRows(v.ctx, v.tx, "session_message WHERE session_id=? ORDER BY seq", columns, func(row openCodeRow) error {
+		seq, e := strconv.ParseInt(row.get(1), 10, 64)
+		if e != nil || seq <= h.Upper {
+			return ErrOpenCodeUnsupportedSchema
+		}
+		h.Upper = seq
+		h.Count++
+		writeOpenCodeTable(digest, "message", []openCodeRow{row})
+		return nil
+	}, id)
+	if err == nil {
+		h.Digest = hex.EncodeToString(digest.Sum(nil))
+	}
+	return h, err
+}
+
+func (s *OpenCodeSegments) Head(ctx context.Context, m LogicalMark, replay string) (head OpenCodeHead, err error) {
+	err = s.read(ctx, m, replay, true, func(_ *openCodeView, h OpenCodeHead) error { head = h; return nil })
+	if err != nil {
+		return OpenCodeHead{}, err
+	}
+	return head, nil
+}
+
+func streamOpenCodeEntries(v *openCodeView, h OpenCodeHead, after, upper, limit int64, yield func(OpenCodeEntry) error) error {
+	_, _, cols := openCodeColumns()
+	cols = append(cols, openCodeColumnSQL("coalesce(octet_length(data),0)"))
+	return streamOpenCodeRows(v.ctx, v.tx, "session_message WHERE session_id=? AND seq>? AND seq<=? ORDER BY seq LIMIT ?", cols, func(row openCodeRow) error {
+		data := openCodeRecord("message", row, []string{"id", "session_id", "time_created", "seq", "type", "native_time_created", "time_completed", "status", "finish", "error_type", "provider_id", "model_id", "input", "output", "reasoning", "cache_read", "cache_write", "time_updated", "bytes"}).Value
+		seq, size := openCodeCount(data, "seq"), openCodeCount(data, "bytes")
+		if seq.State != OpenCodeCountKnown || seq.Value <= after || size.State != OpenCodeCountKnown || row.get(1) != h.Session.SessionID {
+			return ErrOpenCodeUnsupportedSchema
+		}
+		after = seq.Value
+		msg, include := decodeOpenCodeMessage(data, h.fork)
+		if !include || size.Value > 1<<20 {
+			msg = OpenCodeMessage{ID: row.get(0), State: OpenCodeUnsupportedMessage}
+		}
+		return yield(OpenCodeEntry{Message: msg, Updated: openCodeTime(row.get(17)), Seq: seq.Value, Bytes: size.Value})
+	}, h.Session.SessionID, after, upper, limit)
+}
+
+// RangeProof rechecks the dependencies of a position without scanning a
+// potentially very long message head. It never returns a reusable receipt.
+func (s *OpenCodeSegments) RangeProof(ctx context.Context, m LogicalMark, replay string) (head OpenCodeHead, err error) {
+	err = s.read(ctx, m, replay, false, func(_ *openCodeView, h OpenCodeHead) error { head = h; return nil })
+	return head, err
+}
+
+// Page freezes the upper bound with the first body read. A deleted tail
+// completes the original range even if no rows remain.
+func (s *OpenCodeSegments) Page(ctx context.Context, m LogicalMark, replay string, after, upper int64, limit int) (OpenCodePage, error) {
+	if limit < 1 || limit > 1000 || after < -1 || after >= 0 && upper <= after {
+		return OpenCodePage{}, ErrPlanMismatch
+	}
+	var page OpenCodePage
+	read := func(v *openCodeView, h OpenCodeHead) error {
+		if after < 0 && h.Digest == "" {
+			// A slow head cannot prevent a bounded range from making progress.
+			// Without it this range can never grant a reusable receipt.
+			if err := v.tx.QueryRowContext(v.ctx, "SELECT coalesce(max(seq),-1) FROM session_message WHERE session_id=?", h.Session.SessionID).Scan(&h.Upper); err != nil {
+				return err
+			}
+		}
+		if after >= 0 {
+			h.Upper = upper
+		}
+		page.OpenCodeHead = h
+		var used int64
+		stop := errors.New("page full")
+		err := streamOpenCodeEntries(v, h, after, h.Upper, int64(limit), func(e OpenCodeEntry) error {
+			if used+e.Bytes > 16<<20 && len(page.Entries) > 0 {
+				return stop
+			}
+			used += e.Bytes
+			page.Through = e.Seq
+			page.Entries = append(page.Entries, e)
+			return nil
+		})
+		if err == stop {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		page.Done = len(page.Entries) < limit || page.Through == h.Upper
+		if page.Done {
+			page.Through = h.Upper
+		}
+		return nil
+	}
+	err := s.read(ctx, m, replay, after < 0, read)
+	if after < 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		page = OpenCodePage{}
+		err = s.read(ctx, m, replay, false, read)
+	}
+	if err != nil {
+		return OpenCodePage{}, err
+	}
+	return page, nil
+}
+
+// OpenCodeProjection owns an anonymous file containing only classified rows.
+type OpenCodeProjection struct {
+	OpenCodeHead
+	file      *os.File
+	decoder   *gob.Decoder
+	remaining int64
+}
+
+func (p *OpenCodeProjection) Close() error { return p.file.Close() }
+func (p *OpenCodeProjection) Next() (OpenCodeEntry, error) {
+	var e OpenCodeEntry
+	if p.remaining == 0 {
+		return e, io.EOF
+	}
+	err := p.decoder.Decode(&e)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	if err == nil {
+		p.remaining--
+	}
+	return e, err
+}
+func (s *OpenCodeSegments) Current(ctx context.Context, m LogicalMark, replay string) (*OpenCodeProjection, error) {
+	if s.closed {
+		return nil, ErrPlanMismatch
+	}
+	file, err := privateOpenCodeFile(s.work)
+	if err != nil {
+		return nil, err
+	}
+	p := &OpenCodeProjection{file: file}
+	keep := false
+	defer func() {
+		if !keep {
+			file.Close()
+		}
+	}()
+	out := bufio.NewWriterSize(file, 128<<10)
+	enc := gob.NewEncoder(out)
+	err = s.read(ctx, m, replay, true, func(v *openCodeView, h OpenCodeHead) error {
+		p.OpenCodeHead = h
+		err := streamOpenCodeEntries(v, h, -1, h.Upper, -1, func(e OpenCodeEntry) error { p.remaining++; return enc.Encode(e) })
+		if err != nil {
+			return err
+		}
+		if p.remaining != h.Count {
+			return ErrSourceChanged
+		}
+		return out.Flush()
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err = file.Seek(0, 0); err != nil {
+		return nil, err
+	}
+	p.decoder = gob.NewDecoder(bufio.NewReaderSize(file, 128<<10))
+	keep = true
+	return p, nil
 }
