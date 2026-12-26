@@ -659,3 +659,10 @@ func TestI3DeferredUnpublishedBeforeReservation(t *testing.T) {
 		checkI3Events(t, base, "")
 	}
 }
+
+// The A6 measurement of settlement and of the second writer's wait. Skipped
+// unless I3_MEASURE=1; i3_measure_test.go describes the inputs and the gates.
+func TestI3MeasureSettlement(t *testing.T) { i3mMeasureSettlement(t) }
+
+// The A6 measurement of migration, space and source row writes.
+func TestI3MeasureMigration(t *testing.T) { i3mMeasureMigration(t) }
