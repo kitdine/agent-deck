@@ -63,11 +63,14 @@ func ownershipCommandProcess() (bool, int) {
 	}
 	usage.PriceHTTPClient = func() *http.Client {
 		return &http.Client{Transport: contractRoundTrip(func(r *http.Request) (*http.Response, error) {
-			body := `{"gpt":{"litellm_provider":"openai","input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0.0000002}}`
-			if strings.Contains(r.URL.Path, "/commits/") {
-				body = `{"sha":"abcdefabcdefabcdefabcdefabcdefabcdefabcd"}`
+			if r.URL.String() != usage.ModelsDevURL {
+				return nil, fmt.Errorf("unexpected URL %s", r.URL)
 			}
-			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			body, err := buildModelsDevFixture(`{"openai":{"models":{"gpt":{"cost":{"input":2,"output":10,"cache_read":0.2}}}}}`)
+			if err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
 		})}
 	}
 	if os.Getenv("AGENTDECK_OWNERSHIP_RUNTIME") != "1" {
