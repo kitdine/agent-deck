@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import OSLog
 
 public struct AppGroupDesktopSnapshotV1: Codable, Equatable, Sendable {
 	public static let schemaVersion = 1
@@ -40,6 +41,12 @@ public struct AppGroupDesktopSnapshotV1: Codable, Equatable, Sendable {
 	func forPublication(at publicationTime: Date) -> Self {
 		var copy = self
 		copy.subscription.removeExpiredIdentityPlans(at: publicationTime)
+		return copy
+	}
+
+	func replacingSubscription(_ subscription: AppGroupSubscriptionV1) -> Self {
+		var copy = self
+		copy.subscription = subscription
 		return copy
 	}
 
@@ -475,6 +482,7 @@ public enum AppGroupSnapshotCommitError: Error, Equatable, Sendable {
 public struct AppGroupSnapshotStore: Sendable {
 	typealias AtomicReplace = @Sendable (_ temporaryURL: URL, _ destinationURL: URL) throws -> Void
 	typealias DurabilitySync = @Sendable (_ directoryURL: URL, _ snapshotURL: URL) throws -> Void
+	typealias BeforeQuotaOperation = @Sendable (AppGroupQuotaOperation) throws -> Void
 
 	public static var appGroupIdentifier: String {
 		guard let identifier = Bundle.main.object(
@@ -494,6 +502,41 @@ public struct AppGroupSnapshotStore: Sendable {
 	let usesSystemContainer: Bool
 	private let atomicReplace: AtomicReplace
 	private let durabilitySync: DurabilitySync
+	/// Called before each quota file operation. An isolated run throws from it
+	/// to fail that operation, or stops in it to end the process there.
+	private let beforeQuotaOperation: BeforeQuotaOperation
+	private var writer: WriterLease?
+
+	/// Separate from the reader lock. Never unlink this file. The kernel drops
+	/// ownership on close or process exit, including a crash during staging.
+	private final class WriterLease: Sendable {
+		let fd: Int32
+		init(_ directory: AppGroupQuotaDirectory) throws {
+			let file = openat(directory.descriptor, "quota-writer-v1.lock", O_CREAT | O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+			guard file >= 0 else { throw AppGroupSnapshotStoreError.insecureFile }
+			var status = stat()
+			guard fstat(file, &status) == 0, AppGroupQuotaDirectory.isPrivate(status, S_IFREG), status.st_nlink == 1 else {
+				close(file)
+				throw AppGroupSnapshotStoreError.insecureFile
+			}
+			guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
+				close(file)
+				throw AppGroupSnapshotByteReadError.unreadable
+			}
+			fd = file
+		}
+		deinit { close(fd) }
+	}
+
+	func acquiringWriter() throws -> Self {
+		if writer != nil { return self }
+		if (try? Self.fileMode(at: directoryURL, fileManager: .default)) != 0o700 {
+			try Self.ensurePrivateDirectory(directoryURL, fileManager: .default)
+		}
+		var result = self
+		result.writer = try WriterLease(AppGroupQuotaDirectory(directoryURL))
+		return result
+	}
 
 	public init(directoryURL: URL) {
 		self.init(
@@ -507,12 +550,14 @@ public struct AppGroupSnapshotStore: Sendable {
 		directoryURL: URL,
 		atomicReplace: @escaping AtomicReplace,
 		durabilitySync: @escaping DurabilitySync = Self.synchronizeDurably,
-		usesSystemContainer: Bool = false
+		usesSystemContainer: Bool = false,
+		beforeQuotaOperation: @escaping BeforeQuotaOperation = { _ in }
 	) {
 		self.directoryURL = directoryURL
 		self.atomicReplace = atomicReplace
 		self.durabilitySync = durabilitySync
 		self.usesSystemContainer = usesSystemContainer
+		self.beforeQuotaOperation = beforeQuotaOperation
 	}
 
 	public init?(appGroupIdentifier: String = Self.appGroupIdentifier) {
@@ -539,6 +584,8 @@ public struct AppGroupSnapshotStore: Sendable {
 		}
 	}
 
+	/// The snapshot with the quota authorized beside it, as the Widget reads
+	/// both. The v1 quota slot counts only while nothing was ever authorized.
 	public func readExisting() -> AppGroupSnapshotExisting {
 		do {
 			let snapshot = try JSONDecoder().decode(
@@ -548,7 +595,7 @@ public struct AppGroupSnapshotStore: Sendable {
 			guard snapshot.schemaVersion == AppGroupDesktopSnapshotV1.schemaVersion else {
 				return .unknown(.unsupportedVersion)
 			}
-			return .known(snapshot)
+			return .known(authorizedQuota().map { snapshot.replacingSubscription($0.subscription) } ?? snapshot)
 		} catch let error as AppGroupSnapshotByteReadError {
 			switch error {
 			case .missing: return .unknown(.missing)
@@ -585,7 +632,8 @@ public struct AppGroupSnapshotStore: Sendable {
 
 		let encoder = JSONEncoder()
 		encoder.outputFormatting = [.sortedKeys]
-		let data = try encoder.encode(snapshot.forPublication(at: publicationTime))
+		let published = snapshot.forPublication(at: publicationTime)
+		let data = try encoder.encode(published.replacingSubscription(published.subscription.v1Slot))
 		guard data.count <= AppGroupSnapshotBytes.maximumBytes else {
 			throw AppGroupSnapshotStoreError.oversizedSnapshot
 		}
@@ -744,6 +792,383 @@ public struct AppGroupSnapshotStore: Sendable {
 		guard descriptor >= 0 else { throw currentPOSIXError() }
 		defer { close(descriptor) }
 		guard fsync(descriptor) == 0 else { throw currentPOSIXError() }
+	}
+}
+
+enum AppGroupQuotaOperation: Equatable, Sendable {
+	enum Change: Equatable, Sendable { case withdrawal, approval }
+	case writeDraft(client: String)
+	case removeDraft(client: String)
+	case writeReceipts(Change)
+	/// The receipts are already replaced; only the App's own check follows.
+	case readBackReceipts(Change)
+	case writeFaultSlot(client: String)
+}
+
+struct AppGroupQuotaWithdrawalOrder: Codable, Equatable, Sendable {
+	let reason: DesktopQuotaWithdrawalV1.Reason
+	var position = AppGroupQuotaReceipts.Position()
+	var generation, sequence, rejectedThrough: Int64?
+	var permanent = false
+	var expected: AppGroupQuotaReceipts.Entry?
+
+	/// Made to let newer figures in, not because the client was withdrawn:
+	/// nothing is left of it once they are shown.
+	var onlyReplaces: Bool { position.root != nil && reason == .contextChanged && !permanent && sequence == nil }
+}
+
+/// The writer's half of the authorized quota publication. Only
+/// `WidgetSnapshotPublisher` calls it; see `AppGroupQuotaFile` for the files.
+extension AppGroupSnapshotStore {
+	enum QuotaWithdrawalOutcome: Equatable, Sendable {
+		/// The refusal is written and was read back.
+		case refused
+		/// It could not be written, but the draft it was about is gone.
+		case unmatched
+		/// No decision was made. Re-read and try the same evidence again.
+		case retry
+		/// A newer business position already replaced this operation.
+		case superseded
+		/// The draft may still be readable.
+		case failed
+	}
+
+	func authorizedQuota() -> AppGroupAuthorizedQuota? { AppGroupQuotaReader(directoryURL: directoryURL).read() }
+
+	/// The receipts and fault slots as they are on disk. Missing or unusable
+	/// receipts allow nothing and are rebuilt by the next change.
+	func quotaState() throws -> (receipts: AppGroupQuotaReceipts, faults: AppGroupQuotaFaults) {
+		try quotaState(in: AppGroupQuotaDirectory(directoryURL))
+	}
+
+	private func quotaReceipts(in directory: AppGroupQuotaDirectory) throws -> AppGroupQuotaReceipts {
+		do { return AppGroupQuotaReceipts.decode(try directory.read(AppGroupQuotaFile.receipts)) ?? .init() }
+		catch AppGroupSnapshotByteReadError.missing { return .init() }
+	}
+
+	private func quotaState(in directory: AppGroupQuotaDirectory) throws -> (receipts: AppGroupQuotaReceipts, faults: AppGroupQuotaFaults) {
+		let faults = (try? directory.read(AppGroupQuotaFile.faults)).flatMap(AppGroupQuotaFaults.init)
+		return (try quotaReceipts(in: directory), faults ?? .init())
+	}
+
+	/// The writer lease covers allocation, staging, receipt switch and cleanup.
+	/// Readers need only the shorter authorization lock at the switch.
+	func publishQuota(
+		_ drafts: [(client: AppGroupQuotaClient, entry: AppGroupQuotaReceipts.Entry)], settings: AppGroupQuotaSettings?,
+		expected: AppGroupQuotaReceipts? = nil
+	) throws -> Set<String> {
+		if writer == nil { return try acquiringWriter().publishQuota(drafts, settings: settings, expected: expected) }
+		let directory = try AppGroupQuotaDirectory(directoryURL)
+		let (receipts, faults) = try quotaState(in: directory)
+		let names = try FileManager.default.contentsOfDirectory(atPath: directoryURL.path)
+		let used = receipts.clients.values.map(\.publicationID) + faults.slots.values.map(\.publicationID)
+		let publicationID = try Self.increment((used + names.compactMap(AppGroupQuotaFile.publicationID)).max() ?? 0)
+		let baseline = expected ?? receipts
+		defer {
+			// On either side of rename, only the current receipt can decide.
+			try? directory.locked(exclusive: true) {
+				removeUnusedQuotaDrafts(try quotaReceipts(in: directory), in: directory)
+			}
+		}
+		var written = [String: AppGroupQuotaReceipts.Entry]()
+		var bytes = [String: Data]()
+		for (client, entry) in drafts {
+			var entry = entry
+			(entry.publicationID, entry.allowed, entry.reason) = (publicationID, true, nil)
+			let draft = AppGroupQuotaDraft(publicationID: publicationID, withdrawalSequence: entry.withdrawalSequence, client: client)
+			if let data = try? writeQuotaDraft(draft) {
+				written[client.client] = entry
+				bytes[client.client] = data
+			}
+		}
+		return try approveQuota(written, settings: settings, expected: baseline, bytes: bytes)
+	}
+
+	private static func increment(_ number: UInt64) throws -> UInt64 {
+		guard number < .max else { throw AppGroupSnapshotStoreError.oversizedSnapshot }
+		return number + 1
+	}
+
+	private func writeQuotaDraft(_ draft: AppGroupQuotaDraft) throws -> Data {
+		let client = draft.client.client
+		try beforeQuotaOperation(.writeDraft(client: client))
+		let encoder = JSONEncoder()
+		encoder.outputFormatting = [.sortedKeys]
+		let bytes = try encoder.encode(draft)
+		let name = AppGroupQuotaFile.draft(client, draft.publicationID)
+		try Self.writePrivateFile(bytes, to: directoryURL.appendingPathComponent(name, isDirectory: false))
+		guard try AppGroupQuotaDirectory(directoryURL).read(name) == bytes else { throw AppGroupSnapshotStoreError.unreadableSnapshot }
+		return bytes
+	}
+
+	/// A draft prepared before a withdrawal, or numbered at or below what was
+	/// already decided for its client, is refused.
+	func approveQuota(
+		_ entries: [String: AppGroupQuotaReceipts.Entry], settings: AppGroupQuotaSettings?,
+		expected: AppGroupQuotaReceipts, bytes: [String: Data]
+	) throws -> Set<String> {
+		if writer == nil { return try acquiringWriter().approveQuota(entries, settings: settings, expected: expected, bytes: bytes) }
+		var approved = Set<String>()
+		try changeQuotaReceipts(.approval) { receipts, directory in
+			guard let faults = AppGroupQuotaFaults(try directory.read(AppGroupQuotaFile.faults)) else {
+				throw AppGroupSnapshotStoreError.unreadableSnapshot
+			}
+			if let settings, expected == receipts {
+				(receipts.reading, receipts.selectedClients) = (settings.reading, settings.selectedClients)
+			}
+			for (client, entry) in entries {
+				let current = receipts.clients[client] ?? .init()
+				guard !faults.marks(.expired, client, current), !faults.marks(.withdrawalFailing, client, current),
+					try pendingOrder(client, in: directory) == nil,
+					entry.publicationID > current.publicationID, entry.withdrawalSequence == current.withdrawalSequence,
+					expected.clients[client] == receipts.clients[client], current.accepts(entry.position),
+					!entry.position.changesContext(from: current.position),
+					entry.retiredRoots == current.retiredRoots,
+					entry.generation >= current.generation,
+					entry.generation > current.generation || (entry.rejectedThrough ?? -1) >= (current.rejectedThrough ?? -1),
+					entry.generation > current.generation || entry.sequence >= current.sequence,
+					entry.generation > current.generation || entry.sequence > (current.rejectedThrough ?? -1),
+					entry.sequence > (entry.rejectedThrough ?? -1),
+					let data = bytes[client], (try? directory.read(AppGroupQuotaFile.draft(client, entry.publicationID))) == data,
+					AppGroupQuotaDraft.decode(data, client: client, entry: entry) != nil else { continue }
+				receipts.clients[client] = entry
+				approved.insert(client)
+			}
+		}
+		return approved
+	}
+
+	/// A deletion stops today's display but must not erase the evidence needed
+	/// to reject a replay tomorrow. Only the writer consumes this journal.
+	private func pendingName(_ client: String) -> String { "quota-pending-v1." + client }
+
+	private func pendingOrder(_ client: String, in directory: AppGroupQuotaDirectory) throws -> AppGroupQuotaWithdrawalOrder? {
+		do { return try JSONDecoder().decode(AppGroupQuotaWithdrawalOrder.self, from: directory.read(pendingName(client))) }
+		catch AppGroupSnapshotByteReadError.missing { return nil }
+	}
+
+	func pendingWithdrawals() -> [String: AppGroupQuotaWithdrawalOrder] {
+		guard let directory = try? AppGroupQuotaDirectory(directoryURL) else { return [:] }
+		var result = [String: AppGroupQuotaWithdrawalOrder]()
+		for client in DesktopSubscriptionClientV1.supportedClients {
+			result[client] = try? pendingOrder(client, in: directory)
+			// If allocation of a journal failed, a missing authorized draft
+			// still fences that observation. Never infer deletion from EACCES.
+			if result[client] == nil, let entry = try? quotaReceipts(in: directory).clients[client], entry.allowed {
+				do { _ = try directory.read(AppGroupQuotaFile.draft(client, entry.publicationID)) }
+				catch AppGroupSnapshotByteReadError.missing {
+					result[client] = .init(reason: .unrecognized, permanent: true, expected: entry)
+				} catch {}
+			}
+		}
+		return result
+	}
+
+	private func journal(_ order: AppGroupQuotaWithdrawalOrder, for client: String, in directory: AppGroupQuotaDirectory) throws {
+		if try pendingOrder(client, in: directory) == order { return }
+		let name = pendingName(client)
+		let temp = name + ".tmp"
+		unlinkat(directory.descriptor, temp, 0)
+		let bytes = try JSONEncoder().encode(order)
+		try Self.writePrivateFile(bytes, to: directoryURL.appendingPathComponent(temp))
+		guard renameat(directory.descriptor, temp, directory.descriptor, name) == 0,
+			fsync(directory.descriptor) == 0, try directory.read(name) == bytes else { throw AppGroupSnapshotStoreError.unreadableSnapshot }
+	}
+
+	/// Refuses what these clients show. If the refusal cannot be written the
+	/// draft itself is removed, which leaves the old receipt matching nothing.
+	func withdrawQuota(
+		_ orders: [String: AppGroupQuotaWithdrawalOrder], settings: AppGroupQuotaSettings?
+	) -> [String: QuotaWithdrawalOutcome] {
+		if writer == nil {
+			guard let owner = try? acquiringWriter() else { return orders.mapValues { _ in .retry } }
+			return owner.withdrawQuota(orders, settings: settings)
+		}
+		var outcomes = orders.mapValues { _ in QuotaWithdrawalOutcome.retry }
+		var targets = [String: AppGroupQuotaReceipts.Entry]()
+		do {
+			try changeQuotaReceipts(.withdrawal) { receipts, _ in
+				for (client, order) in orders {
+					var entry = receipts.clients[client] ?? .init()
+					guard entry.accepts(order.position) else { outcomes[client] = .superseded; continue }
+					// An order with a position is judged by it alone, whoever wrote
+					// last. One without can only mean the account it was made for.
+					if let expected = order.expected, expected != entry, order.position.root == nil {
+						if !entry.allowed && entry.reason == order.reason && entry.withdrawalSequence > expected.withdrawalSequence {
+							outcomes[client] = .refused
+						} else if !entry.continues(expected) {
+							outcomes[client] = .superseded
+						}
+						continue
+					}
+					// Another writer already moved to what this order asked for.
+					if order.onlyReplaces, !order.position.changesContext(from: entry.position),
+						(order.generation ?? 0) <= entry.generation, (order.rejectedThrough ?? -1) < entry.sequence {
+						outcomes[client] = entry.allowed ? .superseded : .refused
+						continue
+					}
+					targets[client] = entry
+					entry.advance(to: order.position)
+					let generation = order.generation ?? entry.generation
+					guard generation >= entry.generation else { outcomes[client] = .superseded; continue }
+					if generation > entry.generation {
+						entry.generation = generation
+						entry.sequence = 0
+						entry.rejectedThrough = nil
+						entry.permanent = false
+					}
+					if let sequence = order.sequence, sequence < entry.sequence, sequence != 0,
+						(order.rejectedThrough ?? -1) < entry.sequence { outcomes[client] = .superseded; continue }
+					if entry.allowed { entry.withdrawalSequence = try Self.increment(entry.withdrawalSequence) }
+					(entry.allowed, entry.reason) = (false, order.reason)
+					entry.sequence = max(entry.sequence, order.sequence ?? 0)
+					entry.reject(through: order.rejectedThrough)
+					if order.permanent {
+						entry.permanent = true
+						entry.reject(through: entry.sequence)
+					}
+					receipts.clients[client] = entry
+					outcomes[client] = .refused
+				}
+				if outcomes.values.allSatisfy({ $0 == .refused }), let settings {
+					(receipts.reading, receipts.selectedClients) = (settings.reading, settings.selectedClients)
+				}
+			}
+			if let directory = try? AppGroupQuotaDirectory(directoryURL) {
+				for (client, result) in outcomes where result == .refused || result == .superseded {
+					unlinkat(directory.descriptor, pendingName(client), 0)
+				}
+			}
+		} catch {
+			for (client, order) in orders where outcomes[client] != .superseded {
+				guard let target = targets[client] else { outcomes[client] = .failed; continue }
+				outcomes[client] = removeShownQuotaDraft(client, expected: target, order: order)
+			}
+		}
+		return outcomes
+	}
+
+	private func removeShownQuotaDraft(_ client: String, expected: AppGroupQuotaReceipts.Entry,
+		order: AppGroupQuotaWithdrawalOrder) -> QuotaWithdrawalOutcome {
+		do {
+			let directory = try AppGroupQuotaDirectory(directoryURL)
+			return try directory.locked(exclusive: true) {
+				let entry = try quotaReceipts(in: directory).clients[client] ?? .init()
+				guard entry == expected else { return .retry }
+				try? journal(order, for: client, in: directory)
+				guard entry.allowed else { return .unmatched }
+				try beforeQuotaOperation(.removeDraft(client: client))
+				let name = AppGroupQuotaFile.draft(client, entry.publicationID)
+				guard unlinkat(directory.descriptor, name, 0) == 0 || errno == ENOENT else { return .failed }
+				do { _ = try directory.read(name) } catch AppGroupSnapshotByteReadError.missing { return .unmatched }
+				return .failed
+			}
+		} catch { return .failed }
+	}
+
+	/// One receipt replacement under the exclusive lock, read back before the
+	/// lock is released. Bytes that would not change are not written.
+	private func changeQuotaReceipts(
+		_ change: AppGroupQuotaOperation.Change,
+		_ edit: (inout AppGroupQuotaReceipts, AppGroupQuotaDirectory) throws -> Void
+	) throws {
+		let directory = try AppGroupQuotaDirectory(directoryURL)
+		try directory.locked(exclusive: true) {
+			if change == .approval { try ensureQuotaFaultFile(in: directory) }
+			let before = try quotaReceipts(in: directory)
+			var receipts = before
+			try edit(&receipts, directory)
+			if receipts != before {
+				try beforeQuotaOperation(.writeReceipts(change))
+				try replaceQuotaReceipts(receipts, in: directory)
+				try beforeQuotaOperation(.readBackReceipts(change))
+				guard try AppGroupQuotaReceipts.decode(directory.read(AppGroupQuotaFile.receipts)) == receipts else {
+					throw AppGroupSnapshotStoreError.unreadableSnapshot
+				}
+			}
+			// A mark is cleared only once the receipts no longer show its draft.
+			if change == .withdrawal {
+				do { try ensureQuotaFaultFile(in: directory) }
+				catch { Self.faultLog.error("quota_fault_slot_unavailable") }
+			}
+			let faults = (try? directory.read(AppGroupQuotaFile.faults)).flatMap(AppGroupQuotaFaults.init)
+			for (client, slot) in faults?.slots ?? [:] where change == .withdrawal && slot.state != .normal {
+				guard let entry = receipts.clients[client], !entry.allowed, entry.withdrawalSequence >= slot.withdrawalSequence else { continue }
+				try? writeQuotaFaultSlot(.init(publicationID: entry.publicationID, withdrawalSequence: entry.withdrawalSequence), for: client, in: directory)
+			}
+			if change == .withdrawal { removeUnusedQuotaDrafts(receipts, in: directory) }
+		}
+	}
+
+	private func replaceQuotaReceipts(_ receipts: AppGroupQuotaReceipts, in directory: AppGroupQuotaDirectory) throws {
+		let encoder = JSONEncoder()
+		encoder.outputFormatting = [.sortedKeys]
+		let temporary = ".\(AppGroupQuotaFile.receipts).tmp"
+		unlinkat(directory.descriptor, temporary, 0)
+		try Self.writePrivateFile(encoder.encode(receipts), to: directoryURL.appendingPathComponent(temporary, isDirectory: false))
+		guard renameat(directory.descriptor, temporary, directory.descriptor, AppGroupQuotaFile.receipts) == 0,
+			fsync(directory.descriptor) == 0 else { throw Self.currentPOSIXError() }
+	}
+
+	private func removeUnusedQuotaDrafts(_ receipts: AppGroupQuotaReceipts, in directory: AppGroupQuotaDirectory) {
+		let used = Set(receipts.clients.filter(\.value.allowed).map { AppGroupQuotaFile.draft($0.key, $0.value.publicationID) })
+		let names = (try? FileManager.default.contentsOfDirectory(atPath: directoryURL.path)) ?? []
+		for name in names where !used.contains(name) && AppGroupQuotaFile.publicationID(ofDraft: name) != nil {
+			unlinkat(directory.descriptor, name, 0)
+		}
+	}
+
+	private static let faultLog = Logger(subsystem: "com.kitdine.agentdeck", category: "quota-storage")
+
+	/// Exists before anything is allowed, so that signalling a failed
+	/// withdrawal never needs a new file.
+	private func ensureQuotaFaultFile(in directory: AppGroupQuotaDirectory) throws {
+		do {
+			if AppGroupQuotaFaults(try directory.read(AppGroupQuotaFile.faults)) != nil { return }
+		} catch AppGroupSnapshotByteReadError.unsafeFile {
+			Self.faultLog.error("quota_fault_slot_unsafe")
+			// Repair permissions only on our own singly-linked regular file.
+			let file = openat(directory.descriptor, AppGroupQuotaFile.faults, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+			guard file >= 0 else { throw AppGroupSnapshotStoreError.insecureFile }
+			defer { close(file) }
+			var status = stat()
+			guard fstat(file, &status) == 0, status.st_uid == geteuid(), status.st_nlink == 1,
+				status.st_mode & S_IFMT == S_IFREG, fchmod(file, 0o600) == 0 else { throw AppGroupSnapshotStoreError.insecureFile }
+			if AppGroupQuotaFaults(try AppGroupQuotaDirectory.contents(of: file)) != nil { return }
+		} catch AppGroupSnapshotByteReadError.missing {}
+		unlinkat(directory.descriptor, AppGroupQuotaFile.faults, 0)
+		try Self.writePrivateFile(AppGroupQuotaFaults.empty, to: directoryURL.appendingPathComponent(AppGroupQuotaFile.faults, isDirectory: false))
+	}
+
+	/// Marks the draft `client` still shows and reads the mark back. False when
+	/// nothing was marked: the client shows no draft, or not the expected one.
+	func markQuotaFault(_ state: AppGroupQuotaFaults.State, for client: String, expected: AppGroupQuotaReceipts.Entry? = nil) throws -> Bool {
+		if writer == nil { return try acquiringWriter().markQuotaFault(state, for: client, expected: expected) }
+		let directory = try AppGroupQuotaDirectory(directoryURL)
+		return try directory.locked(exclusive: true) {
+			guard let entry = try quotaReceipts(in: directory).clients[client], entry.allowed else { return false }
+			guard expected == nil || expected == entry else { return false }
+			if let faults = AppGroupQuotaFaults(try directory.read(AppGroupQuotaFile.faults)),
+				faults.marks(.expired, client, entry) { return true }
+			try writeQuotaFaultSlot(.init(state: state, publicationID: entry.publicationID, withdrawalSequence: try Self.increment(entry.withdrawalSequence)), for: client, in: directory)
+			return true
+		}
+	}
+
+	/// Overwrites one fixed slot in place. The caller holds the exclusive lock.
+	private func writeQuotaFaultSlot(_ slot: AppGroupQuotaFaults.Slot, for client: String, in directory: AppGroupQuotaDirectory) throws {
+		guard let offset = AppGroupQuotaFaults.offset(of: client) else { return }
+		try beforeQuotaOperation(.writeFaultSlot(client: client))
+		let file = openat(directory.descriptor, AppGroupQuotaFile.faults, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+		guard file >= 0 else { throw Self.currentPOSIXError() }
+		defer { close(file) }
+		guard AppGroupQuotaFaults(try AppGroupQuotaDirectory.contents(of: file)) != nil else { throw AppGroupSnapshotStoreError.insecureFile }
+		let line = AppGroupQuotaFaults.line(client, slot)
+		let written = line.withUnsafeBytes { pwrite(file, $0.baseAddress, $0.count, off_t(offset)) }
+		guard written == line.count, fsync(file) == 0 else { throw Self.currentPOSIXError() }
+		guard AppGroupQuotaFaults(try AppGroupQuotaDirectory.contents(of: file))?.slots[client] == slot else {
+			throw AppGroupSnapshotStoreError.unreadableSnapshot
+		}
 	}
 }
 

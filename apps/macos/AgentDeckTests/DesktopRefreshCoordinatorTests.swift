@@ -146,9 +146,13 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 	}
 
 	func testReleaseDuringRunningFullOnlyPublishesChangedSection() async throws {
+		for disabled in [true, false] { try await checkReleaseDuringRunningFullOnlyPublishesChangedSection(disabled: disabled) }
+	}
+
+	private func checkReleaseDuringRunningFullOnlyPublishesChangedSection(disabled: Bool) async throws {
 		let first = try servingCoordinatorFixture(id: "first", full: false)
 		let full = try servingCoordinatorFixture(id: "held", full: true)
-		let newer = try newerQuota(than: full.payload, available: false)
+		let newer = try newerQuota(than: full.payload, available: disabled, reading: !disabled)
 		let held = DesktopServingSnapshotV2(header: full.header, payload: full.payload.replacingSubscription(newer))
 		let host = ControlledServingRefresher(restore: nil, partial: first, final: full)
 		let reader = ScriptedWidgetBatchReader([.failure(.timedOut)])
@@ -160,6 +164,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		let deadline = ContinuousClock.now.advanced(by: .seconds(3))
 		while (try? store.read()) == nil, ContinuousClock.now < deadline { await Task.yield() }
 		XCTAssertTrue(try store.read().subscription.available)
+		let prior = try WidgetQuotaBaseline(store)
 		c.holdPublications()
 		host.publish(held)
 		// The publication callback queues its installation on MainActor.
@@ -167,8 +172,12 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		XCTAssertEqual(c.servingHeader?.publicationID, "first")
 		c.releasePublications()
 		let written = ContinuousClock.now.advanced(by: .seconds(3))
-		while (try? store.read().subscription.available) != false, ContinuousClock.now < written { await Task.yield() }
-		XCTAssertFalse(try store.read().subscription.available)
+		while c.latestSnapshot?.data.subscription != newer || (disabled && (try? store.read().subscription.reading) != false) {
+			if ContinuousClock.now >= written { break }
+			await Task.yield()
+		}
+		XCTAssertEqual(c.latestSnapshot?.data.subscription, newer)
+		try prior.check(store, disabled: disabled)
 		let asks = await reader.deliveryAsks
 		XCTAssertTrue(asks.isEmpty, "held release before full success must not recollect session scope")
 		host.resume()
@@ -248,10 +257,14 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 	}
 
 	func testLateBootstrapQuotaMergePublishesTheFinalWidgetSnapshot() async throws {
+		for disabled in [true, false] { try await checkLateBootstrapQuotaMergePublishesTheFinalWidgetSnapshot(disabled: disabled) }
+	}
+
+	private func checkLateBootstrapQuotaMergePublishesTheFinalWidgetSnapshot(disabled: Bool) async throws {
 		let partial = try servingCoordinatorFixture(id: "quota-partial", full: false)
 		let final = try servingCoordinatorFixture(id: "quota-full", full: true)
 		let host = ControlledServingRefresher(restore: nil, partial: partial, final: final)
-		let subscription = try newerQuota(than: final.payload, available: !final.payload.data.subscription.available)
+		let subscription = try newerQuota(than: final.payload, available: disabled, reading: !disabled)
 		let quota = SuspendingQuotaRefresher(alerts: [], subscription: subscription)
 		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 		defer { try? FileManager.default.removeItem(at: directory) }
@@ -270,13 +283,14 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 			try await Task.sleep(for: .milliseconds(10))
 		}
 		let fullPublishedBeforeQuota = (try? store.read()) == baseline
+		let prior = try WidgetQuotaBaseline(store)
 		await quota.resume()
 		await initial.value
 		XCTAssertTrue(fullPublishedBeforeQuota, "the fixture must finish full publication before quota")
 		let updated = final.payload.replacingSubscription(subscription)
 		XCTAssertNotEqual(updated, final.payload)
 		XCTAssertEqual(coordinator.latestSnapshot, updated)
-		XCTAssertTrue(try store.read() == AppGroupDesktopSnapshotV1(envelope: updated, sessionScopeSummary: noSummary), "Widget snapshot must contain the final quota merge without changing the full snapshot")
+		try prior.check(store, disabled: disabled)
 		if case .succeeded = coordinator.widgetPublication {} else { XCTFail("merged widget publication did not succeed") }
 	}
 
@@ -1950,9 +1964,56 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 	}
 }
 
-private func newerQuota(than envelope: DesktopWireEnvelopeV1, available: Bool) throws -> DesktopSubscriptionSnapshotV1 {
+private struct WidgetQuotaBaseline {
+	let snapshot: AppGroupDesktopSnapshotV1
+	let receipts: AppGroupQuotaReceipts
+	let candidate: AppGroupQuotaCandidate
+
+	init(_ store: AppGroupSnapshotStore) throws {
+		snapshot = try store.read()
+		receipts = try store.quotaState().receipts
+		let reader = AppGroupQuotaReader(directoryURL: store.directoryURL)
+		candidate = try XCTUnwrap(reader.candidate())
+		let before = try XCTUnwrap(reader.seal(candidate) { $0 })
+		XCTAssertEqual(Set(before.publications.keys), ["codex", "claude"])
+		for client in ["codex", "claude"] {
+			XCTAssertEqual(receipts.clients[client]?.allowed, true)
+			XCTAssertFalse(try XCTUnwrap(before.subscription.clients.first { $0.client == client }).windows.compactMap(\.usedPercent).isEmpty)
+		}
+	}
+
+	func check(_ store: AppGroupSnapshotStore, disabled: Bool) throws {
+		let after = try store.read()
+		let current = try store.quotaState().receipts
+		let reader = AppGroupQuotaReader(directoryURL: store.directoryURL)
+		let sealed = try XCTUnwrap(reader.seal(candidate) { $0 })
+		let legacy = try Data(contentsOf: store.directoryURL.appendingPathComponent(AppGroupSnapshotStore.fileName))
+		let slot = try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: legacy)
+		XCTAssertEqual(slot.subscription.clients, [])
+		XCTAssertEqual(after.replacingSubscription(snapshot.subscription), snapshot)
+		if disabled {
+			XCTAssertFalse(current.reading)
+			XCTAssertFalse(after.subscription.reading)
+			XCTAssertTrue(sealed.publications.isEmpty)
+			for client in ["codex", "claude"] {
+				let entry = try XCTUnwrap(current.clients[client])
+				XCTAssertFalse(entry.allowed)
+				XCTAssertEqual(entry.reason, .probeDisabled)
+				XCTAssertGreaterThan(entry.withdrawalSequence, try XCTUnwrap(receipts.clients[client]).withdrawalSequence)
+				XCTAssertEqual(after.subscription.quotaAccess(for: client), .notRead)
+			}
+			XCTAssertTrue(sealed.subscription.clients.allSatisfy { $0.windows.isEmpty && $0.identity.value == nil })
+		} else {
+			XCTAssertEqual(current, receipts)
+			XCTAssertEqual(after.subscription, snapshot.subscription)
+			XCTAssertEqual(sealed.subscription, snapshot.subscription)
+		}
+	}
+}
+
+private func newerQuota(than envelope: DesktopWireEnvelopeV1, available: Bool, reading: Bool = true) throws -> DesktopSubscriptionSnapshotV1 {
 	let p = try XCTUnwrap(envelope.data.subscription.projection.value)
-	return .init(available: available, clients: [], projection: .value(.init(coreEpoch: p.coreEpoch, revision: p.revision, boot: p.boot, mono: p.mono + 1)))
+	return .init(available: available, reading: reading, clients: [], projection: .value(.init(coreEpoch: p.coreEpoch, revision: p.revision, boot: p.boot, mono: p.mono + 1)))
 }
 
 func servingCoordinatorFixture(id: String, full: Bool, generationChanges: [String: Any] = [:],

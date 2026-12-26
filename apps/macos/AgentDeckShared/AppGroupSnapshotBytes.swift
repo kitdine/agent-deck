@@ -7,15 +7,26 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 	let available, reading: Bool
 	let selectedClients: [String]?
 	private(set) var clients: [AppGroupQuotaClient]
+	let origin: AppGroupQuotaOrigin
 
 	static let unavailable = Self(DesktopSubscriptionSnapshotV1.unavailable)
 
 	init(_ source: DesktopSubscriptionSnapshotV1, publicationTime: Date = Date()) {
+		let origin = AppGroupQuotaOrigin(source)
+		self.origin = origin
 		available = source.available
 		reading = source.reading
 		selectedClients = source.selectedClients.map(Self.allowedSelection)
-		clients = source.clients.map { AppGroupQuotaClient($0, publicationTime: publicationTime) }
+		clients = source.clients.map {
+			AppGroupQuotaClient($0, publicationTime: publicationTime, delivered: origin.facts != nil)
+		}
 		removeUnreadIdentityPlans()
+	}
+
+	/// What the authorized publication says, read back from its own files.
+	init(authorized clients: [AppGroupQuotaClient], reading: Bool, selectedClients: [String]?) {
+		self.init(available: true, reading: reading, selectedClients: selectedClients.map(Self.allowedSelection),
+			clients: clients, origin: AppGroupQuotaOrigin(kind: .authorized))
 	}
 
 	private mutating func removeUnreadIdentityPlans() {
@@ -27,7 +38,11 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 
 	mutating func removeExpiredIdentityPlans(at publicationTime: Date) {
 		for index in clients.indices {
-			clients[index].removeExpiredIdentityPlan(at: publicationTime)
+			switch origin.kind {
+			case .legacy: clients[index].removeExpiredIdentityPlan(at: publicationTime)
+			case .delivered: clients[index].removeUnprovenSignIn(at: publicationTime)
+			case .authorized: break
+			}
 		}
 	}
 	/// Old snapshots establish access only through an actual same-client record.
@@ -40,7 +55,7 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 		return .record(record)
 	}
 
-	private static func allowedSelection(_ clients: [String]) -> [String] {
+	fileprivate static func allowedSelection(_ clients: [String]) -> [String] {
 		DesktopSubscriptionClientV1.supportedClients.filter(clients.contains)
 	}
 
@@ -51,7 +66,86 @@ public struct AppGroupSubscriptionV1: Codable, Equatable, Sendable {
 		reading = try c.decodeIfPresent(Bool.self, forKey: .reading) ?? true
 		selectedClients = try c.decodeIfPresent([String].self, forKey: .selectedClients).map(Self.allowedSelection)
 		clients = try c.decode([AppGroupQuotaClient].self, forKey: .clients)
+		origin = AppGroupQuotaOrigin(kind: .legacy)
 		removeUnreadIdentityPlans()
+	}
+
+	/// What `desktop-snapshot-v1.json` may hold. An extension that reads only
+	/// that file cannot see a withdrawal, so figures that can be withdrawn are
+	/// never written into it. Reading off discloses nothing and stays readable.
+	var v1Slot: Self {
+		if case .legacy = origin.kind { return self }
+		let unread = reading ? [] : clients.map { AppGroupQuotaClient(withheld: $0.client, reason: .probeDisabled) }
+		return Self(available: !reading, reading: reading, selectedClients: selectedClients, clients: unread, origin: origin)
+	}
+
+	private init(available: Bool, reading: Bool, selectedClients: [String]?, clients: [AppGroupQuotaClient], origin: AppGroupQuotaOrigin) {
+		(self.available, self.reading, self.selectedClients, self.clients, self.origin) = (available, reading, selectedClients, clients, origin)
+	}
+}
+
+/// Where a quota section came from, which decides how it may be stored. It is
+/// not part of what the section says, so it takes no part in equality.
+struct AppGroupQuotaOrigin: Equatable, Sendable {
+	enum Kind: Sendable {
+		/// Figures without delivery facts, from before they could be
+		/// withdrawn. The App takes none of these from a helper.
+		case legacy
+		/// Read back from the authorized publication.
+		case authorized
+		case delivered(AppGroupQuotaFacts)
+	}
+
+	let kind: Kind
+	var facts: AppGroupQuotaFacts? { if case let .delivered(facts) = kind { facts } else { nil } }
+
+	init(kind: Kind) { self.kind = kind }
+
+	init(_ source: DesktopSubscriptionSnapshotV1) {
+		// A failure and reading off mean the same whichever producer says so.
+		kind = source.delivery == nil && source.available && source.reading ? .legacy : .delivered(AppGroupQuotaFacts(source))
+	}
+
+	static func == (_: Self, _: Self) -> Bool { true }
+}
+
+struct AppGroupQuotaSettings: Equatable, Sendable {
+	let reading: Bool
+	let selectedClients: [String]?
+}
+
+/// What the publisher decides by. Held by the App only and never encoded.
+struct AppGroupQuotaFacts: Sendable {
+	enum Return: Equatable, Sendable {
+		case snapshot(generation: Int64, sequence: Int64, rejectedThrough: Int64?)
+		case withdrawal(DesktopQuotaWithdrawalV1)
+		/// Not evidence of anything: the published figures stay.
+		case failure
+	}
+
+	/// Nil when the section itself could not be read.
+	let settings: AppGroupQuotaSettings?
+	let root: String?
+	let transaction: DesktopQuotaTransactionV1?
+	let returns: [String: Return]
+
+	init(_ source: DesktopSubscriptionSnapshotV1) {
+		settings = source.available ? .init(reading: source.reading,
+			selectedClients: source.selectedClients.map(AppGroupSubscriptionV1.allowedSelection)) : nil
+		root = source.delivery?.root
+		transaction = source.delivery?.transaction ?? source.projection.value.map {
+			.init(coreEpoch: $0.coreEpoch, revision: $0.revision, boot: $0.boot, mono: $0.mono)
+		}
+		returns = Dictionary(uniqueKeysWithValues: DesktopSubscriptionClientV1.supportedClients.map { client in
+			switch source.quotaReturn(for: client) {
+			case let .snapshot(record):
+				(client, .snapshot(generation: record.delivery?.generation ?? 0, sequence: record.delivery?.sequence ?? 0,
+					rejectedThrough: record.delivery?.rejectedThrough))
+			case let .withdrawal(withdrawal):
+				(client, .withdrawal(withdrawal))
+			case .transportFailure: (client, .failure)
+			}
+		})
 	}
 }
 
@@ -73,6 +167,8 @@ struct AppGroupQuotaWindow: Codable, Equatable, Sendable {
 	let observedAt: String?
 	let source: DesktopQuotaSourceV1?
 	let shared: Bool?
+	/// The producer's own marks and plan for this window. Nil in a legacy file.
+	let display: DesktopQuotaWindowDisplayV1?
 
 	init(_ window: DesktopSubscriptionWindowV1, client: String) {
 		key = window.key
@@ -85,6 +181,7 @@ struct AppGroupQuotaWindow: Codable, Equatable, Sendable {
 		observedAt = window.observedAt
 		source = window.source
 		shared = window.shared ?? DesktopSubscriptionWindowV1.legacyShared(key: key, client: client)
+		display = window.display
 	}
 
 	func isShared(for client: String) -> Bool {
@@ -92,7 +189,7 @@ struct AppGroupQuotaWindow: Codable, Equatable, Sendable {
 	}
 
 	enum CodingKeys: String, CodingKey {
-		case key, label, source, shared
+		case key, label, source, shared, display
 		case windowMinutes = "window_minutes", windowMinutesReason = "window_minutes_reason"
 		case usedPercent = "used_percent", resetsAt = "resets_at", resetsAtReason = "resets_at_reason", observedAt = "observed_at"
 	}
@@ -109,6 +206,7 @@ struct AppGroupQuotaWindow: Codable, Equatable, Sendable {
 		observedAt = try decodeQuotaTimestamp(c, .observedAt)
 		source = try c.decodeIfPresent(DesktopQuotaSourceV1.self, forKey: .source)
 		shared = try c.decodeIfPresent(Bool.self, forKey: .shared)
+		display = try c.decodeIfPresent(DesktopQuotaWindowDisplayV1.self, forKey: .display)
 	}
 
 	func encode(to encoder: Encoder) throws {
@@ -123,6 +221,7 @@ struct AppGroupQuotaWindow: Codable, Equatable, Sendable {
 		try c.encodeIfPresent(observedAt, forKey: .observedAt)
 		try c.encodeIfPresent(source, forKey: .source)
 		try c.encodeIfPresent(shared, forKey: .shared)
+		try c.encodeIfPresent(display, forKey: .display)
 	}
 }
 
@@ -132,14 +231,15 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 	let applicableReason: DesktopQuotaReasonV1?
 	let source: DesktopQuotaSourceV1?
 	let observedAt: String?
-	let stale, attributionConfirmed: Bool
-	let plan: String?
+	let stale: Bool
+	private(set) var attributionConfirmed: Bool
+	private(set) var plan: String?
 	let planReason: DesktopQuotaReasonV1?
 	let windows: [AppGroupQuotaWindow]
 	let tightestWindowKey: String?
 	let observedResetAt: String?
 	let failure: DesktopQuotaReasonV1?
-	let planDisplay: WireField<Plan>
+	private(set) var planDisplay: WireField<Plan>
 	let quotaContext: WireField<Context>
 	private(set) var identity: WireField<Identity>
 
@@ -154,8 +254,8 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 	struct Identity: Codable, Equatable, Sendable {
 		let state: DesktopQuotaIdentityV1.State
 		let freshness: DesktopQuotaIdentityV1.Freshness
-		let currentUntil, emailMasked: WireField<String>
-		let quotaAssociation: WireField<DesktopQuotaIdentityV1.Association>
+		fileprivate(set) var currentUntil, emailMasked: WireField<String>
+		fileprivate(set) var quotaAssociation: WireField<DesktopQuotaIdentityV1.Association>
 		/// The signed-in plan, kept only where a Widget may show it: a single
 		/// displayable value of a confirmed, current sign-in whose quota has a window.
 		/// Older Widgets ignore it.
@@ -186,7 +286,7 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		}
 	}
 
-	init(_ source: DesktopSubscriptionClientV1, publicationTime: Date) {
+	init(_ source: DesktopSubscriptionClientV1, publicationTime: Date, delivered: Bool = false) {
 		client = source.client
 		applicable = source.applicable
 		applicableReason = source.applicableReason
@@ -210,7 +310,28 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 				.safeForStorage()
 		}
 		removeIneligibleIdentityPlan()
-		removeExpiredIdentityPlan(at: publicationTime)
+		if delivered { removeUnprovenSignIn(at: publicationTime) } else { removeExpiredIdentityPlan(at: publicationTime) }
+	}
+
+	/// A client whose figures were withdrawn: the reason and nothing else.
+	init(withheld client: String, reason: DesktopQuotaWithdrawalV1.Reason) {
+		self.client = client
+		let discarded: DesktopQuotaContextV1.Reason?
+		(applicable, applicableReason, discarded, failure) = switch reason {
+		case .contextChanged: (true, nil, .contextChanged, nil)
+		case .signedOut: (true, nil, .signedOut, nil)
+		case .identityKeyReset: (true, nil, .identityKeyReset, nil)
+		case .unrecognized: (true, nil, .unrecognized, nil)
+		case .nonSubscription: (false, .nonSubscription, nil, nil)
+		case .notOfficial: (false, .notOfficial, nil, nil)
+		case .routeConflict: (false, .routeConflict, nil, nil)
+		case .routeUnknown: (false, .routeUnknown, nil, nil)
+		case .probeDisabled, .notSelected: (true, nil, nil, .probeDisabled)
+		}
+		quotaContext = discarded.map { .value(Context(reason: $0)) } ?? .null
+		(source, observedAt, plan, planReason, tightestWindowKey, observedResetAt) = (nil, nil, nil, nil, nil, nil)
+		(stale, attributionConfirmed, windows) = (false, false, [])
+		(planDisplay, identity) = (.null, .null)
 	}
 
 	/// The sign-in's plan where it may stand in for the quota side's, for the
@@ -259,6 +380,31 @@ struct AppGroupQuotaClient: Codable, Equatable, Sendable {
 		guard var value = identity.value, value.plan != .absent else { return }
 		value.plan = .absent
 		identity = .value(value)
+	}
+
+	/// A card is signed as a whole. Unless the sign-in is current now and every
+	/// window was read under it, the login, the plans and the confirmation all
+	/// go and the figures stay. A current sign-in without windows may stand alone.
+	mutating func removeUnprovenSignIn(at publicationTime: Date) {
+		if let value = identity.value, value.state == .identified, value.freshness == .current,
+			let until = value.currentUntil.value.flatMap(Self.timestamp), publicationTime < until,
+			windows.allSatisfy({ $0.display?.attributed == true }) { return }
+		(plan, attributionConfirmed) = (nil, false)
+		if planDisplay.value != nil { planDisplay = .null }
+		guard var value = identity.value else { return }
+		(value.emailMasked, value.plan) = (.null, .absent)
+		if value.quotaAssociation.value == .confirmed { value.quotaAssociation = .value(.unconfirmed) }
+		identity = .value(value)
+	}
+
+	/// As the Widget may keep it. The Widget shows what was published for as
+	/// long as it stands, so it is given no deadline to withdraw the login at.
+	var published: Self {
+		guard var value = identity.value else { return self }
+		value.currentUntil = .absent
+		var copy = self
+		copy.identity = .value(value)
+		return copy
 	}
 
 	mutating func removeExpiredIdentityPlan(at publicationTime: Date) {
@@ -449,5 +595,371 @@ public enum AppGroupSnapshotBytes {
 
 	private static func isRegular(_ status: stat) -> Bool {
 		(status.st_mode & S_IFMT) == S_IFREG
+	}
+}
+
+// MARK: Authorized quota publication
+
+/// The files beside `desktop-snapshot-v1.json` that carry quota. The App alone
+/// writes them, under the exclusive lock; the lock file is never replaced.
+///
+/// - One draft per client and publication. A draft shows nothing by itself.
+/// - The receipts name, per client, the one draft that may be shown. Replacing
+///   them is the single step that shows a new draft or withdraws an old one.
+/// - The fault slots are written in place, so a withdrawal can still be
+///   signalled when no file in the directory can be replaced.
+enum AppGroupQuotaFile {
+	static let receipts = "quota-visibility-v1.json"
+	static let faults = "quota-delivery-fault-v1"
+	static let lock = "quota-authorization-v1.lock"
+	static let draftPrefix = "quota-snapshot-v1."
+	static let maximumBytes = 1024 * 1024
+	static let lockWait: TimeInterval = 0.5
+
+	static func draft(_ client: String, _ publicationID: UInt64) -> String { "\(draftPrefix)\(client).\(publicationID).json" }
+
+	static func publicationID(ofDraft name: String) -> UInt64? {
+		let parts = name.split(separator: ".", omittingEmptySubsequences: false)
+		guard name.hasPrefix(draftPrefix), parts.count == 4, parts[3] == "json" else { return nil }
+		return UInt64(parts[2])
+	}
+}
+
+struct AppGroupQuotaReceipts: Codable, Equatable, Sendable {
+	/// Only digests of the producer's root and boot identifiers leave the App.
+	struct Position: Codable, Equatable, Sendable {
+		var root: String?
+		var epoch, revision: Int64?
+		var boot: String?
+		var mono: Int64?
+
+		func changesContext(from old: Self) -> Bool {
+			if let root, let previous = old.root, root != previous { return true }
+			return epoch != nil && old.epoch != nil && epoch != old.epoch
+		}
+	}
+
+	struct Entry: Codable, Equatable, Sendable {
+		var publicationID: UInt64 = 0
+		/// Grows with every withdrawal and never goes back.
+		var withdrawalSequence: UInt64 = 0
+		var allowed = false
+		/// Why the client shows nothing. Nil while a draft is allowed.
+		var reason: DesktopQuotaWithdrawalV1.Reason?
+		var position = Position()
+		struct PreviousRoot: Codable, Equatable, Sendable {
+			let position: Position
+			let generation, sequence: Int64
+			let rejectedThrough: Int64?
+		}
+		var retiredRoots: [String: PreviousRoot] = [:]
+		var permanent = false
+		var generation: Int64 = 0
+		var sequence: Int64 = 0
+		var rejectedThrough: Int64?
+
+		func accepts(_ next: Position) -> Bool {
+			if let root = next.root, root != position.root {
+				guard let old = retiredRoots[root]?.position else { return true }
+				guard let epoch = next.epoch else { return false }
+				if let prior = old.epoch, prior != epoch { return epoch > prior }
+				guard let revision = next.revision, revision > (old.revision ?? -1) else { return false }
+				if next.boot == position.boot, let last = position.mono, let mono = next.mono { return mono > last }
+				return true
+			}
+			if let epoch = next.epoch, let old = position.epoch, epoch != old { return epoch > old }
+			if let revision = next.revision, let old = position.revision, revision != old { return revision > old }
+			if next.boot == position.boot, let mono = next.mono, let old = position.mono { return mono >= old }
+			return true
+		}
+
+		mutating func advance(to next: Position) {
+			if next.changesContext(from: position) {
+				let previous = next.root.flatMap { retiredRoots.removeValue(forKey: $0) }
+				if let old = position.root, old != next.root {
+					retiredRoots[old] = .init(position: position, generation: generation, sequence: sequence, rejectedThrough: rejectedThrough)
+				}
+				position = next
+				generation = 0
+				sequence = 0
+				rejectedThrough = nil
+				permanent = false
+				if let previous, previous.position.epoch == next.epoch {
+					generation = previous.generation
+					sequence = previous.sequence
+					rejectedThrough = previous.rejectedThrough
+				}
+			} else {
+				position.root = next.root ?? position.root
+				position.epoch = next.epoch ?? position.epoch
+				position.revision = next.revision ?? position.revision
+				if let boot = next.boot {
+					position.boot = boot
+					position.mono = next.mono
+				}
+			}
+		}
+
+		mutating func reject(through value: Int64?) {
+			if let value { rejectedThrough = max(rejectedThrough ?? value, value) }
+		}
+
+		/// Whether what is shown is still what `old` showed: ordinary updates
+		/// or refusals since, but no figures approved after a refusal.
+		func continues(_ old: Self) -> Bool {
+			!position.changesContext(from: old.position) && generation == old.generation
+				&& (!allowed || old.allowed && withdrawalSequence == old.withdrawalSequence)
+		}
+
+		enum CodingKeys: String, CodingKey {
+			case allowed, reason, position, retiredRoots, permanent, generation, sequence
+			case publicationID = "publication_id", withdrawalSequence = "withdrawal_sequence", rejectedThrough = "rejected_through"
+		}
+	}
+
+	static let currentVersion = 1
+	var formatVersion = Self.currentVersion
+	var reading = true
+	var selectedClients: [String]?
+	var clients: [String: Entry] = [:]
+
+	enum CodingKeys: String, CodingKey {
+		case reading, clients, formatVersion = "format_version", selectedClients = "selected_clients"
+	}
+
+	/// Nil for bytes that are not a version this reader knows.
+	static func decode(_ bytes: Data) -> Self? {
+		guard let value = try? JSONDecoder().decode(Self.self, from: bytes), value.formatVersion == currentVersion else { return nil }
+		return value
+	}
+}
+
+struct AppGroupQuotaDraft: Codable, Equatable, Sendable {
+	static let currentVersion = 1
+	var formatVersion = Self.currentVersion
+	let publicationID, withdrawalSequence: UInt64
+	let client: AppGroupQuotaClient
+
+	enum CodingKeys: String, CodingKey {
+		case client, formatVersion = "format_version", publicationID = "publication_id", withdrawalSequence = "withdrawal_sequence"
+	}
+
+	/// Nil unless the bytes are the very draft `entry` names.
+	static func decode(_ bytes: Data, client: String, entry: AppGroupQuotaReceipts.Entry) -> Self? {
+		guard let value = try? JSONDecoder().decode(Self.self, from: bytes), value.formatVersion == currentVersion,
+			value.client.client == client, value.publicationID == entry.publicationID,
+			value.withdrawalSequence == entry.withdrawalSequence else { return nil }
+		return value
+	}
+}
+
+/// One fixed-width line per client, in `supportedClients` order:
+/// client, state, publication ID, withdrawal sequence.
+struct AppGroupQuotaFaults: Equatable, Sendable {
+	enum State: Int, Sendable { case normal, withdrawalFailing, expired }
+	struct Slot: Equatable, Sendable {
+		var state = State.normal
+		var publicationID: UInt64 = 0
+		var withdrawalSequence: UInt64 = 0
+	}
+
+	static let slotBytes = 57
+	static var fileBytes: Int { slotBytes * DesktopSubscriptionClientV1.supportedClients.count }
+	private(set) var slots: [String: Slot] = [:]
+
+	init() {}
+
+	/// Nil for a file of another size. A line that cannot be read carries no
+	/// signal: only an explicit mark withholds a publication.
+	init?(_ bytes: Data) {
+		guard bytes.count == Self.fileBytes else { return nil }
+		for (index, client) in DesktopSubscriptionClientV1.supportedClients.enumerated() {
+			let start = bytes.startIndex + index * Self.slotBytes
+			let fields = String(decoding: bytes[start ..< start + Self.slotBytes], as: UTF8.self)
+				.split(whereSeparator: \.isWhitespace)
+			guard fields.count == 4, fields[0] == client, let state = Int(fields[1]).flatMap(State.init(rawValue:)),
+				let publicationID = UInt64(fields[2]), let sequence = UInt64(fields[3]) else { continue }
+			slots[client] = Slot(state: state, publicationID: publicationID, withdrawalSequence: sequence)
+		}
+	}
+
+	static func offset(of client: String) -> Int? {
+		DesktopSubscriptionClientV1.supportedClients.firstIndex(of: client).map { $0 * slotBytes }
+	}
+
+	static func line(_ client: String, _ slot: Slot) -> Data {
+		func number(_ value: UInt64) -> String {
+			let digits = String(value)
+			return String(repeating: "0", count: 20 - digits.count) + digits
+		}
+		let name = client.padding(toLength: 12, withPad: " ", startingAt: 0)
+		return Data("\(name) \(slot.state.rawValue) \(number(slot.publicationID)) \(number(slot.withdrawalSequence))\n".utf8)
+	}
+
+	static var empty: Data { DesktopSubscriptionClientV1.supportedClients.reduce(Data()) { $0 + line($1, Slot()) } }
+
+	func marks(_ state: State, _ client: String, _ entry: AppGroupQuotaReceipts.Entry) -> Bool {
+		let (next, overflow) = entry.withdrawalSequence.addingReportingOverflow(1)
+		return !overflow && slots[client].map {
+			$0.state == state && $0.publicationID == entry.publicationID && $0.withdrawalSequence == next
+		} == true
+	}
+}
+
+/// A verified private directory. Files are opened relative to it and checked
+/// on the opened descriptor, so a concurrent replacement yields one complete
+/// version instead of an error.
+final class AppGroupQuotaDirectory {
+	let descriptor: Int32
+
+	init(_ url: URL) throws {
+		descriptor = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+		guard descriptor >= 0 else { throw errno == ENOENT ? AppGroupSnapshotByteReadError.missing : .unreadable }
+		var status = stat()
+		guard fstat(descriptor, &status) == 0 else { throw AppGroupSnapshotByteReadError.unreadable }
+		guard Self.isPrivate(status, S_IFDIR) else { throw AppGroupSnapshotByteReadError.unsafeFile }
+	}
+
+	deinit { if descriptor >= 0 { close(descriptor) } }
+
+	func read(_ name: String) throws -> Data {
+		let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+		guard file >= 0 else {
+			switch errno {
+			case ENOENT: throw AppGroupSnapshotByteReadError.missing
+			case ELOOP: throw AppGroupSnapshotByteReadError.unsafeFile
+			default: throw AppGroupSnapshotByteReadError.unreadable
+			}
+		}
+		defer { close(file) }
+		return try Self.contents(of: file)
+	}
+
+	static func contents(of file: Int32) throws -> Data {
+		var status = stat()
+		guard fstat(file, &status) == 0 else { throw AppGroupSnapshotByteReadError.unreadable }
+		// A file replaced after it was opened has no link left.
+		guard isPrivate(status, S_IFREG), status.st_nlink <= 1 else { throw AppGroupSnapshotByteReadError.unsafeFile }
+		guard status.st_size <= off_t(AppGroupQuotaFile.maximumBytes) else { throw AppGroupSnapshotByteReadError.oversized }
+		var bytes = Data(count: Int(status.st_size))
+		var filled = 0
+		while filled < bytes.count {
+			let count = bytes.withUnsafeMutableBytes {
+				pread(file, $0.baseAddress!.advanced(by: filled), $0.count - filled, off_t(filled))
+			}
+			guard count > 0 else { throw AppGroupSnapshotByteReadError.unreadable }
+			filled += count
+		}
+		return bytes
+	}
+
+	static func isPrivate(_ status: stat, _ type: mode_t) -> Bool {
+		(status.st_mode & S_IFMT) == type && status.st_uid == geteuid() && status.st_mode & 0o077 == 0
+	}
+
+	/// Runs `body` under the authorization lock, or throws when it stays taken.
+	/// Only the App creates the lock file; without one nothing was authorized.
+	func locked<T>(exclusive: Bool, _ body: () throws -> T) throws -> T {
+		let flags = O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (exclusive ? O_RDWR | O_CREAT : O_RDONLY)
+		let file = openat(descriptor, AppGroupQuotaFile.lock, flags, mode_t(0o600))
+		guard file >= 0 else { throw errno == ENOENT ? AppGroupSnapshotByteReadError.missing : .unreadable }
+		defer { close(file) }
+		var status = stat()
+		guard fstat(file, &status) == 0, Self.isPrivate(status, S_IFREG) else { throw AppGroupSnapshotByteReadError.unsafeFile }
+		let deadline = DispatchTime.now().advanced(by: .milliseconds(Int(AppGroupQuotaFile.lockWait * 1000)))
+		while flock(file, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0 {
+			guard [EWOULDBLOCK, EINTR].contains(errno), DispatchTime.now() < deadline else {
+				throw AppGroupSnapshotByteReadError.unreadable
+			}
+			usleep(2000)
+		}
+		return try body()
+	}
+}
+
+/// Quota read before the final check. It may not be shown until it is sealed.
+struct AppGroupQuotaCandidate: Sendable {
+	fileprivate struct Draft: Sendable {
+		let entry: AppGroupQuotaReceipts.Entry
+		let bytes: Data
+		let client: AppGroupQuotaClient
+	}
+	fileprivate let drafts: [String: Draft]
+}
+
+struct AppGroupAuthorizedQuota: Equatable, Sendable {
+	struct Publication: Equatable, Sendable { let id, withdrawalSequence: UInt64 }
+	/// Shown clients carry their draft; withdrawn ones carry only the reason.
+	let subscription: AppGroupSubscriptionV1
+	/// The draft each shown client came from.
+	let publications: [String: Publication]
+	/// False when a client moved on after the candidate was read. It is left
+	/// out here; a new candidate reads what replaced it.
+	let isCurrent: Bool
+}
+
+/// The only way quota reaches the Widget. It never consults the v1 slot.
+struct AppGroupQuotaReader: Sendable {
+	let directoryURL: URL
+
+	/// Reads the allowed drafts without the lock. Nil when nothing usable was
+	/// ever authorized.
+	func candidate() -> AppGroupQuotaCandidate? {
+		guard let directory = try? AppGroupQuotaDirectory(directoryURL),
+			let receipts = (try? directory.read(AppGroupQuotaFile.receipts)).flatMap(AppGroupQuotaReceipts.decode) else { return nil }
+		var drafts = [String: AppGroupQuotaCandidate.Draft]()
+		for client in DesktopSubscriptionClientV1.supportedClients {
+			guard let entry = receipts.clients[client], entry.allowed,
+				let bytes = try? directory.read(AppGroupQuotaFile.draft(client, entry.publicationID)),
+				let draft = AppGroupQuotaDraft.decode(bytes, client: client, entry: entry) else { continue }
+			drafts[client] = .init(entry: entry, bytes: bytes, client: draft.client)
+		}
+		return AppGroupQuotaCandidate(drafts: drafts)
+	}
+
+	/// Checks the candidate against the receipts, the drafts and the fault
+	/// slots under the shared lock, and builds the result before releasing it.
+	/// `body` must not wait. Nil when the lock or the receipts cannot be had.
+	func seal<T>(_ candidate: AppGroupQuotaCandidate, _ body: (AppGroupAuthorizedQuota) -> T) -> T? {
+		guard let directory = try? AppGroupQuotaDirectory(directoryURL) else { return nil }
+		return try? directory.locked(exclusive: false) {
+			guard let receipts = AppGroupQuotaReceipts.decode(try directory.read(AppGroupQuotaFile.receipts)) else {
+				throw AppGroupSnapshotByteReadError.unreadable
+			}
+			let faults = (try? directory.read(AppGroupQuotaFile.faults)).flatMap(AppGroupQuotaFaults.init)
+			var clients = [AppGroupQuotaClient](), publications = [String: AppGroupAuthorizedQuota.Publication](), isCurrent = true
+			for client in DesktopSubscriptionClientV1.supportedClients {
+				guard let entry = receipts.clients[client] else { continue }
+				guard entry.allowed, faults?.marks(.expired, client, entry) != true else {
+					// The selection says it for a client that is not selected.
+					if entry.allowed || entry.reason != .notSelected {
+						clients.append(AppGroupQuotaClient(withheld: client, reason: entry.reason ?? .unrecognized))
+					}
+					continue
+				}
+				let name = AppGroupQuotaFile.draft(client, entry.publicationID)
+				if let draft = candidate.drafts[client], draft.entry == entry, draft.bytes == (try? directory.read(name)) {
+					clients.append(draft.client)
+					publications[client] = .init(id: entry.publicationID, withdrawalSequence: entry.withdrawalSequence)
+				} else if (try? directory.read(name)) != nil {
+					isCurrent = false
+				}
+			}
+			return body(AppGroupAuthorizedQuota(
+				subscription: AppGroupSubscriptionV1(authorized: clients, reading: receipts.reading, selectedClients: receipts.selectedClients),
+				publications: publications, isCurrent: isCurrent
+			))
+		}
+	}
+
+	/// The current authorized quota, re-read while the App is publishing.
+	func read() -> AppGroupAuthorizedQuota? {
+		var latest: AppGroupAuthorizedQuota?
+		for _ in 0 ..< 3 {
+			guard let candidate = candidate() else { return nil }
+			latest = seal(candidate) { $0 }
+			if latest?.isCurrent != false { break }
+		}
+		return latest
 	}
 }
