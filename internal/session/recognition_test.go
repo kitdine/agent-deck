@@ -461,6 +461,32 @@ func TestSessionAntigravityBlankPrefixIsNotRecognized(t *testing.T) {
 	}
 }
 
+func TestSessionAntigravityUnknownPrefixColdParity(t *testing.T) {
+	ctx, home := t.Context(), t.TempDir()
+	root := fixture.Roots(t, home)[0]
+	fixture.Row(t, fixture.Summary(t, root, false), "proof", "", "")
+	fixture.Log(t, root, "proof", platform.AntigravityPrimaryLog, "{}\n{")
+
+	grown := openRolloutIndex(t)
+	if _, err := Scan(ctx, grown.DB, home); err != nil {
+		t.Fatal("initial scan:", err)
+	}
+	fixture.Log(t, root, "proof", platform.AntigravityPrimaryLog, "{}\n \n")
+
+	for _, stage := range []struct {
+		name  string
+		index *store.Store
+	}{
+		{"incremental", grown},
+		{"cold", openRolloutIndex(t)},
+	} {
+		_, err := Scan(ctx, stage.index.DB, home)
+		if issues := ingest.SourceIssues(err, home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceFormatUnrecognized {
+			t.Errorf("%s issues = %v, want unrecognized format (scan error: %v)", stage.name, issues, err)
+		}
+	}
+}
+
 func TestSessionUndecidedAntigravityRewriteKeepsPublishedIndex(t *testing.T) {
 	f := newSessionProofFixture(t, platform.AntigravityPrimaryLog)
 	next := proofStep(2, "Beta")

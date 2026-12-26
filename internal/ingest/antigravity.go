@@ -1240,11 +1240,14 @@ func readAntigravityLog(ctx context.Context, paths platform.AntigravityPaths, sr
 		}
 	}
 	if appendOnly && !recognized {
-		// A matching digest proves only which bytes were read before. They can
-		// be blank, so look for the record that recognized them.
-		if recognized, err = antigravityRecognizedBefore(readset.At(f, readset.Domain(ctx), src.Path, "recognized_prefix"), start); err != nil {
+		// The digest verifies the bytes. Keep any complete unknown records
+		// from the prefix as format evidence, even if the suffix is blank.
+		var prefixUnknown bool
+		recognized, prefixUnknown, err = antigravityPrefixRecognition(readset.At(f, readset.Domain(ctx), src.Path, "recognized_prefix"), start)
+		if err != nil {
 			return AntigravityCapture{}, err
 		}
+		unknownRecord = unknownRecord || prefixUnknown
 	}
 	// A full read with torn lines and no recognized record is not a transcript.
 	if (fallback || torn > 0) && !recognized {
@@ -1333,19 +1336,24 @@ func antigravityPrefixTail(f io.ReaderAt, offset int64) (last int64, torn []int6
 	}
 }
 
-// antigravityRecognizedBefore stops at the first native record before offset.
-func antigravityRecognizedBefore(f io.ReaderAt, offset int64) (bool, error) {
+// antigravityPrefixRecognition collects complete-record evidence before offset.
+// The first native record is enough to recognize the format.
+func antigravityPrefixRecognition(f io.ReaderAt, offset int64) (bool, bool, error) {
 	reader := bufio.NewReaderSize(io.NewSectionReader(f, 0, offset), 64<<10)
+	var unknown bool
 	for {
 		line, err := readAntigravityLine(reader)
 		if err != nil && !errors.Is(err, io.EOF) {
-			return false, err
+			return false, false, err
 		}
-		if len(line) > 0 && line[len(line)-1] == '\n' && antigravityRecord(line, 0).Kind != "" {
-			return true, nil
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			if antigravityRecord(line, 0).Kind != "" {
+				return true, unknown, nil
+			}
+			unknown = unknown || json.Valid(line)
 		}
 		if err != nil {
-			return false, nil
+			return false, unknown, nil
 		}
 	}
 }
