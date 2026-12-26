@@ -28,9 +28,9 @@ const (
 )
 
 // usageWriter publishes reduced sources in inventory order. Consecutive small
-// sources share a transaction while their results are already reduced; each
-// source runs under its own savepoint so a failing source rolls back alone and
-// everything before it stays committed, as in the serial loop.
+// sources share a transaction while their results are already reduced; a
+// failing source rolls back alone and everything before it stays committed, as
+// in the serial loop. See protect for how.
 type usageWriter struct {
 	s        *Service
 	ctx      context.Context
@@ -39,6 +39,7 @@ type usageWriter struct {
 	guard    *store.AntigravityPublication
 	rows     int
 	started  time.Time
+	scoped   bool // the savepoint usage_source is open
 	finish   func(...perftrace.Count)
 	pending  []usagePublication
 	applied  func(usagePublication)
@@ -173,6 +174,7 @@ func (w *usageWriter) end(rows int, cause error) {
 	w.finish(perftrace.Count{Key: "rows", Value: int64(rows)})
 	pending, deferred := w.pending, w.deferred
 	w.tx, w.guard, w.release, w.finish, w.pending, w.deferred = nil, nil, nil, nil, nil, nil
+	w.scoped = false
 	for _, result := range pending {
 		if cause != nil {
 			w.failedPublication(result.entry, cause)
@@ -235,6 +237,22 @@ func (w *usageWriter) savepoint(statement string) error {
 	return err
 }
 
+// protect makes the writes of p that follow revocable on their own. A savepoint
+// is needed only when the transaction holds something else to keep. SQLite
+// keeps the original of every page changed under it in memory, and walks that
+// whole list as each later statement ends, so a large source would pay for its
+// size once per row. The first source of a transaction rolls all of it back.
+func (w *usageWriter) protect(p *preparedSource) error {
+	if len(w.pending) == 0 && !p.touchesAntigravity() {
+		return nil
+	}
+	if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
+		return err
+	}
+	w.scoped = true
+	return nil
+}
+
 // write publishes p and closes it. A candidate must be checked outside all
 // local transactions. Reprepare at most once, as for a stale local checkpoint.
 func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
@@ -251,7 +269,7 @@ func (w *usageWriter) write(p *preparedSource, nextReady bool) (bool, error) {
 		// Native sources revalidate at commit. Keep that rollback scoped
 		// to a single source, including when no peer proof is involved.
 		isolate := exclusive || p.entry.native != nil
-		if isolate {
+		if isolate || p.rows() >= writeTxRows {
 			if err := w.commit(); err != nil {
 				return false, err
 			}
@@ -357,21 +375,26 @@ func (w *usageWriter) writeCurrent(p *preparedSource, nextReady bool) (committed
 			w.failedPublication(p.entry, err)
 		}
 	}()
-	if err := w.savepoint("SAVEPOINT usage_source"); err != nil {
+	if err := w.protect(p); err != nil {
 		return false, err
 	}
 	err = w.publish(p)
-	if err != nil && w.tx != nil {
+	if err != nil && !w.scoped {
+		w.abort()
+		return false, err
+	}
+	if err != nil {
 		if rollbackErr := w.savepoint("ROLLBACK TO usage_source"); rollbackErr != nil {
 			w.abort()
 			return false, rollbackErr
 		}
 	}
-	if w.tx != nil {
+	if w.scoped {
 		if releaseErr := w.savepoint("RELEASE usage_source"); releaseErr != nil {
 			w.abort()
 			return false, releaseErr
 		}
+		w.scoped = false
 	}
 	if err != nil {
 		return false, err
@@ -460,12 +483,12 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 				w.abort()
 				return err
 			}
-			if whole {
-				return nil // The caller ends the savepoint.
-			}
 			if err := w.savepoint("RELEASE usage_source"); err != nil {
 				w.abort()
 				return err
+			}
+			if whole {
+				return w.protect(p)
 			}
 			checked = true
 		}
@@ -478,7 +501,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			if batch.HasObservations() {
 				// A takeover publishes its verified source row and new owner
 				// together. Unrelated imports can still commit prefix blocks.
-				return w.savepoint("SAVEPOINT usage_source")
+				return w.protect(p)
 			}
 		}
 		if p.entry.Client == "codex" {
@@ -494,11 +517,11 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 			}
 			for _, state := range booked {
 				if state == replayAlias {
-					return w.savepoint("SAVEPOINT usage_source")
+					return w.protect(p)
 				}
 			}
 			if len(missing) != 0 {
-				return w.savepoint("SAVEPOINT usage_source")
+				return w.protect(p)
 			}
 		}
 		if _, err := publishFacts(w.ctx, w.tx, p.entry.Path, true, events, tools, p.r, p); err != nil {
@@ -526,7 +549,7 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 		w.abort()
 		return err
 	}
-	return w.savepoint("SAVEPOINT usage_source")
+	return w.protect(p)
 }
 
 // validatePrefix avoids rereading the entire captured source for every block

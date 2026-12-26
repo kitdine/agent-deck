@@ -10,8 +10,8 @@ import (
 	"github.com/kitdine/agent-deck/internal/activity"
 )
 
-// publishColdSource is valid only for an unregistered source whose event and
-// activity keys are absent inside the publication transaction. Existing keys
+// publishColdSource is valid only for events and activity of one source whose
+// keys are absent inside the publication transaction. Existing keys
 // fall back before any write so duplicate-source ownership stays with upsertTx.
 // Reduction removes intermediate SQL statements, not the source transaction:
 // rows, classifications, file links and the checkpoint still commit together.

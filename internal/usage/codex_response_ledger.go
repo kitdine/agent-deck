@@ -420,6 +420,19 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 		}
 	}
 	var fresh []Event
+	var freshAliases []codexLedgerAlias
+	booked, err := bookedLegacyKeys(ctx, tx, legacyClaims)
+	if err != nil {
+		return err
+	}
+	var bound, boundKnown bool
+	// Nothing outside this loop can add pending evidence before it ends, and
+	// what the loop itself adds is in held.
+	var pendingEvidence bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_correction_evidence
+	  WHERE client='codex' AND kind='pending' AND record_family='codex_response')`).Scan(&pendingEvidence); err != nil {
+		return err
+	}
 	peers := make(codexPeerSources)
 	for _, digest := range digests {
 		existing, pending := groups[digest], responses[digest]
@@ -471,7 +484,7 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 		admitted := settled[:0]
 		var dualWrites []codexLedgerAlias
 		for _, event := range settled {
-			alias, hold, err := p.matchCommittedDualWrite(ctx, tx, event, legacyClaims)
+			alias, hold, err := p.matchCommittedDualWrite(ctx, tx, event, legacyClaims, booked)
 			if err != nil {
 				return err
 			}
@@ -523,11 +536,34 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 		if p.reset && p.replayComplete() {
 			completeSource = p.entry.Path
 		}
-		if err := plan.clearResolved(ctx, tx, digest, completeSource, p.coverageInventoryID, settled); err != nil {
-			return err
+		if pendingEvidence = pendingEvidence || len(plan.held) != 0; pendingEvidence {
+			if err := plan.clearResolved(ctx, tx, digest, completeSource, p.coverageInventoryID, settled); err != nil {
+				return err
+			}
 		}
-		if !p.found && len(groups[digest]) == 0 && len(dualWrites) == 0 {
+		// A response no row holds yet, with nothing booked under its legacy
+		// key, is only inserted. Its rows and aliases go in one batch below,
+		// unless the source has run ranges, which bind each execution as it is
+		// stored. A new source without double writes is always a batch.
+		batch := len(groups[digest]) == 0 &&
+			!slices.ContainsFunc(dualWrites, func(alias codexLedgerAlias) bool { return alias.recorded })
+		if batch && (p.found || len(dualWrites) != 0) {
+			if !boundKnown {
+				if bound, err = sourceHasRunRanges(ctx, tx, p.entry.Path); err != nil {
+					return err
+				}
+				boundKnown = true
+			}
+			batch = !bound
+		}
+		if batch {
 			fresh = append(fresh, settled...)
+			for _, alias := range dualWrites {
+				// A response held back for review records no alias yet.
+				if slices.ContainsFunc(settled, func(e Event) bool { return e.Key == alias.next }) {
+					freshAliases = append(freshAliases, alias)
+				}
+			}
 			continue
 		}
 		if err := plan.keepHistory(ctx, tx, affected); err != nil {
@@ -553,7 +589,10 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 			return err
 		}
 		if !handled {
-			return publishCodexLedger(ctx, tx, nil, fresh, affected, p.r)
+			if err := publishCodexLedger(ctx, tx, nil, fresh, affected, p.r); err != nil {
+				return err
+			}
+			return publishFreshAliases(ctx, tx, freshAliases)
 		}
 		p.r["imported"] += imported
 		p.r["updated"] += updated
@@ -562,7 +601,44 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 			affected["codex\x00"+e.SessionID] = [2]string{"codex", e.SessionID}
 		}
 	}
-	return nil
+	return publishFreshAliases(ctx, tx, freshAliases)
+}
+
+// sourceHasRunRanges looks path up under each run. The ranges are keyed by run
+// first, so a search by path alone would read those of every source.
+func sourceHasRunRanges(ctx context.Context, tx *sql.Tx, path string) (found bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_runs r
+	  CROSS JOIN usage_run_sources s ON s.run_id=r.id AND s.path=?)`, path).Scan(&found)
+	return found, err
+}
+
+// bookedLegacyKeys reports for each claimed legacy key whether the ledger holds
+// it. Publishing responses can remove such a row but never adds one.
+func bookedLegacyKeys(ctx context.Context, tx *sql.Tx, claims map[string]int) (map[string]bool, error) {
+	if len(claims) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(slices.Collect(maps.Keys(claims)))
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT e.event_key FROM json_each(?) j CROSS JOIN usage_events e ON e.event_key=j.value`, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	booked := make(map[string]bool, len(claims))
+	for key := range claims {
+		booked[key] = false
+	}
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		booked[key] = true
+	}
+	return booked, rows.Err()
 }
 
 // Once discovery confirms a missing source, use a surviving representation
