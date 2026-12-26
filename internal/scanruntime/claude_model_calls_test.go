@@ -173,6 +173,14 @@ func TestClaudeCompactUpgradeServingCrossesTodayAndHistory(t *testing.T) {
 				if index != 1 {
 					return
 				}
+				if fault == "unreadable" {
+					if r.publication != nil {
+						t.Errorf("unreadable prerequisite batch published prematurely: %+v", r.publication.Header)
+					}
+					if snap, err := r.desktopService(root).ReadServingSnapshot(t.Context()); err == nil {
+						t.Errorf("unreadable prerequisite batch wrote a serving snapshot prematurely: %+v", snap.Header)
+					}
+				}
 				if r.publication != nil && r.publication.Header.UsageCoverage.State == "complete" {
 					t.Error("the first publication was complete before the companion's batch")
 				}

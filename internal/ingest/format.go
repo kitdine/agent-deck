@@ -59,7 +59,8 @@ func (r Revision) Outdated(stored int) bool {
 	return stored < r.CompatibleSince || stored > r.Current
 }
 
-// Step returns the upgrade step covering an outdated stored revision.
+// Step returns the upgrade step covering an outdated stored revision, or a
+// compatible selective-replay step for a stored revision below Current.
 func (r Revision) Step(stored int) (ReplayStep, bool) {
 	if stored >= r.Current || stored == ReplayMarker {
 		return ReplayStep{}, false

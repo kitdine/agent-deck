@@ -344,3 +344,88 @@ func TestClaudeCompactUpgradeKeepsAnUnrelatedLegacyAppendIncremental(t *testing.
 	}
 	assertCounts(t, s, map[string]int{claudeUsageTotal: 57, claudePendingTotal: 0})
 }
+
+// A listed ordinary transcript that only appends an unrelated session in this
+// round still belongs to its prior target session. Mutating it on disk before
+// the companion batch commits must hold the companion rather than admit it.
+func TestClaudeCompactUpgradeObserveAppendInheritsPriorSessions(t *testing.T) {
+	s := identityService(t)
+	transcript := claudeProjectPath(s, "mixed.jsonl")
+	record := claudeRecordPath(s, "s")
+	writeSource(t, transcript, claudeLine{"s", "m1", "r1", 5, 1}.String())
+	scanFacts(t, s)
+	if n := identityCount(t, s, `SELECT count(*) FROM usage_claude_request_sources WHERE path=?`, transcript); n != 1 {
+		t.Fatal("ordinary transcript was not listed after initial full scan")
+	}
+
+	// Append only an unrelated session so the transcript is read incrementally
+	// (full == false), while a new companion arrives for the prior session "s".
+	appendSource(t, transcript, claudeLine{"other", "m2", "r2", 3, 2}.String())
+	call := claudeCall{session: "s", request: "rX", output: 7}
+	writeSource(t, record, call.String())
+
+	plan, err := s.PlanSources(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RegisterClaudeHistory(t.Context(), plan.Inventory); err != nil {
+		t.Fatal(err)
+	}
+
+	batch1, err := plan.Batch([]string{transcript}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.CoverageBatch = true
+	if changes, err := s.ScanInventory(t.Context(), batch1); err != nil || changes["imported"] != 1 {
+		t.Fatalf("incremental transcript batch = %v, %v", changes, err)
+	}
+	if bytes := plan.Inventory.ClaudeDependencyBodyBytes(); bytes != 0 {
+		t.Fatalf("listed incremental append caused %d targeted full-read bytes", bytes)
+	}
+
+	// Mutate the transcript on disk before the companion batch commits.
+	appendSource(t, transcript, claudeLine{"s", "m3", "rX", 7, 3}.String())
+
+	batch2, err := plan.Batch([]string{record}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes, err := s.ScanInventory(t.Context(), batch2)
+	if err != nil {
+		t.Fatalf("companion batch failed: %v", err)
+	}
+	if changes["imported"] != 0 {
+		t.Fatalf("companion admitted despite disk mutation of prior-session transcript: %v", changes)
+	}
+	if claudeEventCount(t, s, call.key(t)) != 0 {
+		t.Fatal("companion call was counted after its prior-session transcript mutated on disk")
+	}
+	if !slices.Contains(s.HeldSources(), record) {
+		t.Fatalf("held sources = %v, want %q", s.HeldSources(), record)
+	}
+	if ready, err := s.CheckClaudeHistory(t.Context(), plan.Inventory); err != nil || ready {
+		t.Fatalf("CheckClaudeHistory = %v, %v; want false after prior-session transcript mutated", ready, err)
+	}
+	if n := identityCount(t, s, `SELECT count(*) FROM usage_replay_pending WHERE target_kind='source' AND target_key=?`, record); n != 1 {
+		t.Fatalf("companion replay obligation = %d, want 1", n)
+	}
+	if n := identityCount(t, s, `SELECT count(*) FROM usage_source_files WHERE path=?`, record); n != 0 {
+		t.Fatalf("held companion unexpectedly committed a checkpoint (%d)", n)
+	}
+
+	// The next round sees the mutated transcript and settles the request under
+	// the ordinary assistant message without duplicating usage.
+	s.CoverageBatch = false
+	s.held = nil
+	scanFacts(t, s)
+	assertCounts(t, s, map[string]int{
+		`SELECT count(*) FROM usage_events`:                                      3,
+		`SELECT count(*) FROM usage_events WHERE event_key='claude:s:m3'`:        1,
+		`SELECT count(*) FROM usage_events WHERE event_key GLOB 'claude-call:*'`: 0,
+		`SELECT count(*) FROM usage_replay_pending WHERE client='claude'`:        0,
+		claudePendingTotal: 0,
+		`SELECT count(*) FROM usage_claude_requests WHERE session_id='s' AND owner='assistant'`: 2,
+	})
+	assertClaudeStable(t, s)
+}
