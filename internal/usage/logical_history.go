@@ -34,6 +34,8 @@ import (
 
 // LogicalSourceRevision is a history record's source revision.
 type LogicalSourceRevision struct {
+	// Zero means unknown. It permits first admission but cannot order
+	// different values. A later observation of identical values can supply it.
 	UpdatedAt time.Time
 	Digest    string
 }
@@ -258,7 +260,7 @@ func (p *LogicalHistoryPage) validate(round LogicalHistoryRound) error {
 			return ErrLogicalForeignKey
 		case seen[record.Key] || native[record.NativeID]:
 			return ErrLogicalDuplicateKey
-		case record.Revision != "" || record.Corrects != "" || record.Source.Digest == "" || record.Source.UpdatedAt.IsZero():
+		case record.Revision != "" || record.Corrects != "" || record.Source.Digest == "":
 			return fmt.Errorf("%w: a history record needs its source revision", ErrLogicalWrite)
 		}
 		seen[record.Key], native[record.NativeID] = true, true
@@ -581,10 +583,17 @@ func (w *historyWriter) saveSource() error {
 		w.result.New, w.result.Corrected, started, started, started, w.path, w.client, sourceid.DBSession, w.Mark.Lineage))
 }
 
+func (r LogicalSourceRevision) comparisonTime() string {
+	if r.UpdatedAt.IsZero() {
+		return ""
+	}
+	return historyTime(r.UpdatedAt)
+}
+
 func (w *historyWriter) event(record LogicalHistoryRecord) Event {
 	event := w.logicalWriter.event(record.LogicalRecord)
 	event.Facts.logicalRevision = record.Source.Digest
-	event.Facts.openCode = &openCodeFacts{RevisionAt: historyTime(record.Source.UpdatedAt), Digest: record.Source.Digest, Provider: record.Provider, NativeTokens: record.Native}
+	event.Facts.openCode = &openCodeFacts{RevisionAt: record.Source.comparisonTime(), Digest: record.Source.Digest, Provider: record.Provider, NativeTokens: record.Native}
 	return event
 }
 
@@ -624,7 +633,7 @@ func (w *historyWriter) dated(record LogicalHistoryRecord, result *LogicalHistor
 			return err
 		}
 	}
-	compared, known := time.Time{}, facts.openCode != nil
+	compared, known := time.Time{}, facts.openCode != nil && facts.openCode.RevisionAt != ""
 	if known {
 		if compared, err = time.Parse(historyTimeLayout, facts.openCode.RevisionAt); err != nil {
 			return err
@@ -633,7 +642,7 @@ func (w *historyWriter) dated(record LogicalHistoryRecord, result *LogicalHistor
 	at := record.Source.UpdatedAt
 	switch digest := record.Source.Digest; {
 	case digest == facts.logicalRevision:
-		if known && !at.After(compared) {
+		if at.IsZero() || known && !at.After(compared) {
 			break
 		}
 		// The same values, compared later: only the comparison advances.
@@ -646,7 +655,9 @@ func (w *historyWriter) dated(record LogicalHistoryRecord, result *LogicalHistor
 			return err
 		}
 		result.Compared++
-	case !known && slices.Contains(facts.logicalSuperseded, digest), known && at.Before(compared):
+	case at.IsZero():
+		return w.hold(event)
+	case facts.openCode == nil && slices.Contains(facts.logicalSuperseded, digest), known && at.Before(compared):
 		// A revision known to be older. Between compared revisions only time
 		// decides: a digest names values, and a later revision may return to
 		// values that an earlier one had.
@@ -695,17 +706,25 @@ func (w *historyWriter) undated(record LogicalHistoryRecord, result *LogicalHist
 		return err
 	}
 	w.result.Undated++
-	at, native := historyTime(record.Source.UpdatedAt), record.Native
+	at, native := record.Source.comparisonTime(), record.Native
 	// The same values in the same session, compared later, publish nothing.
-	var older, same bool
-	err := w.tx.QueryRowContext(w.ctx, `SELECT revision_at>=?,(source_key,revision_digest)=(?,?) FROM opencode_record_state
-	  WHERE record_kind='undated_history' AND record_key=?`, at, w.path, record.Source.Digest, record.Key).Scan(&older, &same)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) || older {
+	var prior string
+	var same bool
+	err := w.tx.QueryRowContext(w.ctx, `SELECT coalesce(revision_at,''),(source_key,revision_digest)=(?,?) FROM opencode_record_state
+      WHERE record_kind='undated_history' AND record_key=?`, w.path, record.Source.Digest, record.Key).Scan(&prior, &same)
+	if err == nil {
+		if !same && (at == "" || prior == "") {
+			return w.hold(w.event(record))
+		}
+		if prior >= at {
+			return nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if _, err := w.tx.ExecContext(w.ctx, `INSERT INTO opencode_record_state(source_key,generation,record_key,record_kind,revision_at,revision_digest,provider_id,model_id,
 	    tokens_input,tokens_output,tokens_reasoning,tokens_cache_read,tokens_cache_write)
-	  VALUES(?,0,?,'undated_history',?,?,nullif(?,''),?,?,?,?,?,?)
+	  VALUES(?,0,?,'undated_history',nullif(?,''),?,nullif(?,''),?,?,?,?,?,?)
 	  ON CONFLICT(record_key) WHERE record_kind='undated_history' DO UPDATE SET source_key=excluded.source_key,revision_at=excluded.revision_at,
 	    revision_digest=excluded.revision_digest,provider_id=excluded.provider_id,model_id=excluded.model_id,tokens_input=excluded.tokens_input,
 	    tokens_output=excluded.tokens_output,tokens_reasoning=excluded.tokens_reasoning,tokens_cache_read=excluded.tokens_cache_read,
