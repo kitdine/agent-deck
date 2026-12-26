@@ -188,13 +188,15 @@ func (r Recognition) Finish(src Source, prefix bool, tail []byte) (string, error
 	return "", &SourceReadError{Path: src.Path, Client: src.Client, Reason: ReasonSourceFormatUnrecognized, Remembered: true, Err: formatFailure{r.domain}}
 }
 
-// FinishAppend checks the whole source only when an ambiguous suffix would
-// condemn a legacy checkpoint. A blank generation also has no format ID, so
-// a nonzero cursor alone cannot establish a recognized prefix. Re-probing
+// FinishAppend checks the whole source when a suffix that ends the source
+// says nothing of its own and the prefix has no format ID. That prefix can be
+// blank, unknown, or recognized by an older checkpoint, so neither accepting
+// nor refusing the suffix alone gives the verdict of a whole read. Re-probing
 // structural evidence must never feed the old records into either reducer.
 func (r Recognition) FinishAppend(ctx context.Context, src Source, prior int64, formatID string, tail []byte) (string, error) {
 	id, err := r.Finish(src, prior > 0 && formatID != "", tail)
-	if err == nil || prior <= 0 {
+	pending := len(bytes.Trim(tail, " \t\r\n")) != 0
+	if prior <= 0 || err == nil && (id != "" || formatID != "" || pending) {
 		return id, err
 	}
 	full := NewRecognition(src.Client, r.domain)

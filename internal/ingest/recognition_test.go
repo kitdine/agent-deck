@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -85,6 +87,44 @@ func TestRecognitionUnknownBeforePartial(t *testing.T) {
 		if _, err := r.Finish(src, false, []byte(" \r\t")); err == nil {
 			t.Fatal("missing final refusal")
 		}
+	}
+}
+
+// A suffix without a verdict of its own takes the one of the whole source,
+// unless its prefix is recognized or its last record is unfinished.
+func TestRecognitionFinishAppendRereadsUndecidedPrefix(t *testing.T) {
+	const unknown, known = `{"type":"future"}` + "\n", `{"type":"session_meta","payload":{"id":"x"}}` + "\n"
+	for _, tc := range []struct {
+		name, prefix, suffix, tail, prior, want string
+		refused                                 bool
+	}{
+		{name: "damaged line", prefix: unknown, suffix: "{\"ty\n", refused: true},
+		{name: "blank line", prefix: unknown, suffix: " \n", refused: true},
+		{name: "blank tail", prefix: unknown, suffix: "  ", tail: "  ", refused: true},
+		{name: "nothing", prefix: unknown, refused: true},
+		{name: "unfinished", prefix: unknown, suffix: `{"ty`, tail: `{"ty`},
+		// A source still being written is not read again as a whole.
+		{name: "unfinished after a recognized record", prefix: known, suffix: `{"ty`, tail: `{"ty`},
+		{name: "blank source", prefix: "\n", suffix: "\n"},
+		{name: "recognized before formats were kept", prefix: known, suffix: "\n", want: FormatCodexRollout},
+		{name: "recognized", prefix: known, suffix: "{\"ty\n", prior: FormatCodexRollout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "x.jsonl")
+			if err := os.WriteFile(path, []byte(tc.prefix+tc.suffix), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, domain := range []Domain{DomainUsage, DomainSession} {
+				id, err := NewRecognition("codex", domain).FinishAppend(t.Context(), ObserveSource("codex", path, 0, info), int64(len(tc.prefix)), tc.prior, []byte(tc.tail))
+				if refused := err != nil; refused != tc.refused || id != tc.want {
+					t.Errorf("%s: format %q, %v", domain, id, err)
+				}
+			}
+		})
 	}
 }
 

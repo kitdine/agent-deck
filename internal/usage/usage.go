@@ -985,6 +985,16 @@ func (s *Service) Inventory(ctx context.Context) (Inventory, error) {
 	if err = rows.Err(); err != nil {
 		return Inventory{}, err
 	}
+	// A requested replay is work that no file change announces. Generations
+	// are never reused, so a request made again also changes the fingerprint.
+	var replays string
+	if err := s.Store.DB.QueryRowContext(ctx, `SELECT COALESCE(group_concat(generation),'') FROM
+		(SELECT generation FROM usage_replay_pending WHERE domain='usage' ORDER BY generation)`).Scan(&replays); err != nil {
+		return Inventory{}, err
+	}
+	if replays != "" {
+		inventory.Fingerprint = hash([]byte(inventory.Fingerprint + "\nreplay\x00" + replays))
+	}
 	parserVersionRereads := 0
 	unreadable := map[string]bool{}
 	for i, entry := range inventory.Entries {
@@ -1315,6 +1325,7 @@ type preparedSource struct {
 	provedPrefix                int64
 	codexLegacyTimes            map[string]string
 	unprovedLegacy              map[string]string
+	codexSessions               map[string]bool
 	undecided                   bool
 	recognizedUsagePrefix       bool
 	emptyPlainGeneration        bool
@@ -1637,13 +1648,11 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			return err
 		}
 		events, p.codexResponses = codex.reduce()
-		if found {
-			p.codexLegacyTimes = make(map[string]string, len(codex.legacy))
-			for _, old := range codex.legacy {
-				p.codexLegacyTimes[old.event.Key] = old.event.EventAt
-			}
+		p.codexLegacyTimes = make(map[string]string, len(codex.legacy))
+		for _, old := range codex.legacy {
+			p.codexLegacyTimes[old.event.Key] = old.event.EventAt
 		}
-		p.legacyExecutionStarts = codex.legacyExecutionStarts
+		p.legacyExecutionStarts, p.codexSessions = codex.legacyExecutionStarts, codex.sessions
 		if pair := codex.tailPair; pair != nil {
 			var held bool
 			err := s.Store.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_correction_evidence
@@ -2158,6 +2167,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	}
 	if client == "codex" && (reset || !found) {
 		if err := p.includeMissingLegacyCopies(ctx, tx, &missingLegacy); err != nil {
+			return err
+		}
+		if _, err := p.holdRelocatedLegacy(ctx, tx); err != nil {
 			return err
 		}
 	}
@@ -3232,6 +3244,12 @@ func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory)
 	for _, source := range confirmed {
 		if err := clearReplayEvidence(ctx, tx, source.client, s.CoverageInventoryID, "source_path=?", []any{source.path},
 			func(pendingReplayPosition) bool { return false }); err != nil {
+			return err
+		}
+		// Requests for any other reason wait for the source to return.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM usage_replay_pending WHERE client=? AND domain='usage'
+		  AND target_kind='source' AND target_key=? AND reasons=? AND evidence_digest=?`,
+			source.client, source.path, `["`+string(ingest.ReasonEvidence)+`"]`, renamedKeyEvidence); err != nil {
 			return err
 		}
 	}

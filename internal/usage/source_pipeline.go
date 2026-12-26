@@ -441,7 +441,12 @@ func (w *usageWriter) publishPrefix(p *preparedSource) error {
 					return w.savepoint("SAVEPOINT usage_source")
 				}
 			}
-			if len(missing) != 0 {
+			held, err := p.holdRelocatedLegacy(w.ctx, w.tx)
+			if err != nil {
+				w.abort()
+				return err
+			}
+			if held || len(missing) != 0 {
 				return w.savepoint("SAVEPOINT usage_source")
 			}
 		}

@@ -1,11 +1,17 @@
 package usage
 
 import (
+	"context"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/sourceid"
+	"github.com/kitdine/agent-deck/internal/watch"
 )
 
 // An older Codex parser revision charged a fork or subagent child's own
@@ -571,6 +577,277 @@ func TestCodexParserRevisionNeedsOneFreeKey(t *testing.T) {
 			if prior, err = p.renameRederivedLegacy(t.Context(), tx, prior, map[string][2]string{}); err != nil || len(prior) != 1 || prior[0].key != want {
 				t.Fatalf("got %v, %v, want %s", prior, err, want)
 			}
+		})
+	}
+}
+
+// net checks what the whole index counts, over every key.
+func (f *rekeyFixture) net(t *testing.T, stage string, want int, keys ...string) {
+	t.Helper()
+	if n := identityCount(t, f.s, "SELECT coalesce(sum(input_tokens),0) FROM usage_events"); n != want {
+		t.Errorf("%s: whole index counts %d input tokens, want %d (%v)", stage, n, want, f.keys(t))
+	}
+	if got := f.keys(t); len(keys) != 0 && !slices.Equal(got, keys) {
+		t.Errorf("%s: counted %v, want %v", stage, got, keys)
+	}
+}
+
+func (f *rekeyFixture) rebuild(t *testing.T) {
+	t.Helper()
+	if _, _, err := f.s.Rebuild(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An exact copy yields the same new key as the source that holds the old one.
+// Whichever is published first, the whole index counts the record once and
+// both sources end up settled.
+func TestCodexParserRevisionCopyOrderCountsOnce(t *testing.T) {
+	for _, name := range []string{"a-copy", "z-copy"} {
+		for state, known := range map[string]bool{"new copy": false, "copy known before": true} {
+			t.Run(name+"/"+state, func(t *testing.T) {
+				eachRekeyForm(t, func(t *testing.T, f *rekeyFixture) {
+					copied := treePath(f.s, name)
+					if known {
+						writeSource(t, copied, f.lines...)
+						scanFacts(t, f.s)
+					}
+					f.seed(t, f.old, 4000)
+					if known {
+						identityExec(t, f.s, "UPDATE usage_source_files SET parser_version=10 WHERE path=?", copied)
+					} else {
+						writeSource(t, copied, f.lines...)
+					}
+					scanFacts(t, f.s)
+					f.net(t, "upgrade", 4000, f.current)
+					for _, stage := range []string{"second scan", "third scan"} {
+						scanFacts(t, f.s)
+						f.net(t, stage, 4000, f.current)
+						if got := f.pending(t); len(got) != 0 {
+							t.Errorf("%s left %v waiting", stage, got)
+						}
+					}
+					if !f.aliased(t, f.old) || f.replays(t) != 0 {
+						t.Error("the old key is not settled")
+					}
+					f.rebuild(t)
+					f.net(t, "rebuild", 4000, f.current)
+				})
+			})
+		}
+	}
+}
+
+// Codex archives a rollout by renaming it. Between the last scan of the old
+// release and the upgrade that leaves the old key without its source, and the
+// archived file yields the new one.
+func TestCodexParserRevisionArchivedRolloutCountsOnce(t *testing.T) {
+	eachRekeyForm(t, func(t *testing.T, f *rekeyFixture) {
+		f.seed(t, f.old, 4000)
+		archived := filepath.Join(f.s.Home, ".codex", "archived_sessions", "child.jsonl")
+		if err := os.MkdirAll(filepath.Dir(archived), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		move := func(from, to string) {
+			t.Helper()
+			if err := os.Rename(from, to); err != nil {
+				t.Fatal(err)
+			}
+		}
+		move(f.path, archived)
+		for _, stage := range []string{"upgrade", "second scan", "rebuild"} {
+			if stage == "rebuild" {
+				f.rebuild(t)
+			} else {
+				scanFacts(t, f.s)
+			}
+			f.net(t, stage, 4000, f.old)
+			if got := f.pending(t); !slices.Equal(got, []string{f.current}) {
+				t.Errorf("%s: pending %v, want %s", stage, got, f.current)
+			}
+		}
+		// Later work in the archived file is not held back.
+		appendSource(t, archived, treeJSON(t, "2026-11-12T04:00:00Z", "event_msg", map[string]any{"type": "task_started", "turn_id": "next-turn"}),
+			treeContext(t, "next-turn", "next-turn", "gpt-5.4"),
+			treeLegacyAt(t, "2026-11-12T04:00:05Z", treeTokens(300, 0, 5), treeTokens(4300, 2000, 45)))
+		scanFacts(t, f.s)
+		f.net(t, "later work", 4300)
+		// Back at its old path the file proves the rename.
+		move(archived, f.path)
+		scanFacts(t, f.s)
+		f.net(t, "restored", 4300)
+		if keys := f.keys(t); slices.Contains(keys, f.old) || !slices.Contains(keys, f.current) || !f.aliased(t, f.old) {
+			t.Errorf("restored: counted %v, want %s", keys, f.current)
+		}
+		scanFacts(t, f.s)
+		f.net(t, "after restore", 4300)
+		if n := f.replays(t); n != 0 || len(f.pending(t)) != 0 {
+			t.Errorf("the archived path keeps %d requests, waiting %v", n, f.pending(t))
+		}
+	})
+}
+
+// A record that waits in its own source waits in every copy of it too.
+func TestCodexParserRevisionCopyOfWaitingRecordWaits(t *testing.T) {
+	for _, name := range []string{"a-copy", "z-copy"} {
+		t.Run(name, func(t *testing.T) {
+			eachRekeyForm(t, func(t *testing.T, f *rekeyFixture) {
+				f.seed(t, f.old, 4000)
+				f.lines[0] = strings.Replace(f.lines[0], "0.220.0", "0.221.0", 1)
+				writeSource(t, f.path, f.lines...)
+				scanFacts(t, f.s)
+				f.net(t, "upgrade", 4000, f.old)
+				writeSource(t, treePath(f.s, name), f.lines...)
+				scanFacts(t, f.s)
+				f.net(t, "copy", 4000, f.old)
+				f.rebuild(t)
+				f.net(t, "rebuild", 4000, f.old)
+			})
+		})
+	}
+}
+
+// The same tokens in another turn, or at another time, are other work.
+func TestCodexParserRevisionOtherSourceKeepsIndependentWork(t *testing.T) {
+	for name, change := range map[string]string{
+		"another turn":    "UPDATE usage_events SET event_id='other-turn'",
+		"another time":    "UPDATE usage_events SET event_at='" + treeLater + "'",
+		"another model":   "UPDATE usage_events SET model='gpt-5'",
+		"another count":   "UPDATE usage_events SET output_tokens=41",
+		"another session": "UPDATE usage_events SET session_id='unrelated'",
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachRekeyForm(t, func(t *testing.T, f *rekeyFixture) {
+				f.seed(t, f.old, 4000)
+				identityExec(t, f.s, change)
+				if err := os.Rename(f.path, treePath(f.s, "moved")); err != nil {
+					t.Fatal(err)
+				}
+				scanFacts(t, f.s)
+				f.net(t, "upgrade", 8000)
+				if got := f.pending(t); len(got) != 0 {
+					t.Errorf("independent work waits: %v", got)
+				}
+			})
+		})
+	}
+}
+
+// A large new source is otherwise published in blocks ahead of its last one.
+func TestCodexParserRevisionLargeMovedRolloutCountsOnce(t *testing.T) {
+	f := newRekeyFixture(t, false)
+	f.seed(t, f.old, 4000)
+	const more = writeTxRows + 8
+	at, err := time.Parse(time.RFC3339, treeLater)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := slices.Clone(f.lines)
+	for i := range int64(more) {
+		lines = append(lines, treeLegacyAt(t, at.Add(time.Duration(i+1)*time.Minute).Format(time.RFC3339), treeTokens(10, 0, 1), treeTokens(4000+10*(i+1), 2000, 40+i+1)))
+	}
+	if err := os.Remove(f.path); err != nil {
+		t.Fatal(err)
+	}
+	writeSource(t, treePath(f.s, "moved"), lines...)
+	scanFacts(t, f.s)
+	f.net(t, "upgrade", 4000+10*more)
+	if keys, pending := f.keys(t), f.pending(t); len(keys) != more+1 || !slices.Contains(keys, f.old) || !slices.Equal(pending, []string{f.current}) {
+		t.Errorf("counted %d events, pending %v", len(keys), pending)
+	}
+}
+
+func (f *rekeyFixture) replays(t *testing.T) int {
+	t.Helper()
+	return identityCount(t, f.s, "SELECT count(*) FROM usage_replay_pending")
+}
+
+// The scan that renames the key also schedules the reread of the copy that
+// waited for it. An idle watcher has to notice that work with no file changed.
+func TestCodexParserRevisionWatchFinishesWaitingCopy(t *testing.T) {
+	eachRekeyForm(t, func(t *testing.T, f *rekeyFixture) {
+		f.seed(t, f.old, 4000)
+		writeSource(t, treePath(f.s, "a-copy"), f.lines...)
+		var inventory Inventory
+		watcher := func(known map[string]string) *watch.Service {
+			return &watch.Service{
+				InitialFingerprints: known,
+				Lock:                func(context.Context) (func() error, error) { return func() error { return nil }, nil },
+				Sources: []watch.Source{{Domain: "usage", Snapshot: func(ctx context.Context) (_ string, err error) {
+					inventory, err = f.s.Inventory(ctx)
+					return inventory.Fingerprint, err
+				}, Scan: func(ctx context.Context) (int, error) {
+					_, err := f.s.ScanInventory(ctx, inventory)
+					return 0, err
+				}}},
+			}
+		}
+		poll := func(w *watch.Service) int {
+			t.Helper()
+			events, err := w.Poll(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(events)
+		}
+		running := watcher(nil)
+		if poll(running) != 1 || len(f.pending(t)) != 1 || f.replays(t) != 1 {
+			t.Fatalf("the copy does not wait: %v, %d requests", f.pending(t), f.replays(t))
+		}
+		// A watcher started now compares with the stored fingerprint.
+		stored, found, err := f.s.Store.Setting(t.Context(), "watch.fingerprint.usage")
+		if err != nil || !found {
+			t.Fatal("no stored fingerprint", err)
+		}
+		if next, err := f.s.Inventory(t.Context()); err != nil || next.Fingerprint == stored {
+			t.Errorf("the stored fingerprint hides the waiting reread: %v", err)
+		}
+		if poll(running) != 1 || len(f.pending(t)) != 0 || f.replays(t) != 0 {
+			t.Errorf("idle watcher left %v waiting, %d requests", f.pending(t), f.replays(t))
+		}
+		f.net(t, "watched", 4000, f.current)
+		poll(running)
+		if n := poll(running); n != 0 {
+			t.Errorf("settled watcher still scans: %d", n)
+		}
+	})
+}
+
+// A waiting copy that is deleted takes its own request along. A request for
+// another reason stays for the return of the source.
+func TestCodexParserRevisionDeletedCopyLeavesNoRequest(t *testing.T) {
+	for name, want := range map[string]int{"alone": 0, "with a recovery": 1} {
+		t.Run(name, func(t *testing.T) {
+			eachRekeyForm(t, func(t *testing.T, f *rekeyFixture) {
+				f.seed(t, f.old, 4000)
+				copied := treePath(f.s, "a-copy")
+				writeSource(t, copied, f.lines...)
+				scanFacts(t, f.s)
+				if f.replays(t) != 1 {
+					t.Fatal("the copy was not scheduled")
+				}
+				if want != 0 {
+					tx, err := f.s.Store.DB.BeginTx(t.Context(), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer tx.Rollback()
+					if err := ingest.MarkReplay(t.Context(), tx, sourceid.PathKey(sourceid.Codex, sourceid.Transcript, copied), ingest.DomainUsage, ingest.ReasonRecovery); err != nil {
+						t.Fatal(err)
+					}
+					if err := tx.Commit(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.Remove(copied); err != nil {
+					t.Fatal(err)
+				}
+				scanFacts(t, f.s)
+				f.net(t, "deleted", 4000, f.current)
+				if n := f.replays(t); n != want || len(f.pending(t)) != 0 {
+					t.Errorf("%d requests, want %d, waiting %v", n, want, f.pending(t))
+				}
+			})
 		})
 	}
 }

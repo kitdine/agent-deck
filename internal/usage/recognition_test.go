@@ -569,3 +569,92 @@ func TestRecognitionCompressedToBlankPlain(t *testing.T) {
 		t.Fatalf("append cursor %d, format %q", c.cursor, c.formatID)
 	}
 }
+
+// The same stable bytes get the same verdict from an increment and from a new
+// index. A complete unknown prefix stays unknown when the unfinished record
+// behind it ends without telling more: a client that reopens the file only
+// adds the missing newline, which leaves a damaged line.
+func TestRecognitionUsageUnknownPrefixIsNotSwallowed(t *testing.T) {
+	const prefix, half = `{"type":"future_v2"}` + "\n", `{"type":"half`
+	for client, tc := range map[string]struct{ path, record, format string }{
+		"claude": {".claude/projects/p/x.jsonl", claudeUsageLine, ingest.FormatClaudeProjectJSONL},
+		"codex":  {".codex/sessions/x.jsonl", rolloutMeta(childThread) + rolloutUsage(childThread, 1, 10, "prompt"), ingest.FormatCodexRollout},
+	} {
+		for change, tail := range map[string]string{
+			"newline appended": half + "\n", "blank line appended": half + "\n\n", "tail became blank": strings.Repeat(" ", len(half)) + "\n", "tail removed": "",
+		} {
+			t.Run(client+"/"+change, func(t *testing.T) {
+				ctx := t.Context()
+				unknown := func(s *Service, stage string) {
+					t.Helper()
+					_, err := s.Scan(ctx)
+					if issues := ingest.SourceIssues(err, s.Home); len(issues) != 1 || issues[0].Reason != ingest.ReasonSourceFormatUnrecognized {
+						t.Errorf("%s accepted unknown content: %v", stage, err)
+					}
+				}
+				s := identityService(t)
+				path := filepath.Join(s.Home, tc.path)
+				writeRolloutBytes(t, path, []byte(prefix+half))
+				scanFacts(t, s)
+				seed, err := loadUsageCheckpoint(ctx, s.Store.DB, path)
+				if err != nil || seed.cursor != int64(len(prefix)) || seed.formatID != "" {
+					t.Fatal("seed", seed.cursor, seed.formatID, err)
+				}
+				if added, ok := strings.CutPrefix(tail, half); ok {
+					appendRawOnly(t, path, added)
+				} else {
+					writeRolloutBytes(t, path, []byte(prefix+tail))
+				}
+				unknown(s, "increment")
+				if after, err := loadUsageCheckpoint(ctx, s.Store.DB, path); err != nil || after != seed {
+					t.Errorf("refused content moved the checkpoint to %d, %v", after.cursor, err)
+				}
+				unknown(s, "second increment")
+				cold := identityService(t)
+				writeRolloutBytes(t, filepath.Join(cold.Home, tc.path), []byte(prefix+tail))
+				unknown(cold, "new index")
+				// A record that names the format settles both alike.
+				for _, s := range []*Service{s, cold} {
+					path := filepath.Join(s.Home, tc.path)
+					appendRawOnly(t, path, tc.record)
+					scanFacts(t, s)
+					c, err := loadUsageCheckpoint(ctx, s.Store.DB, path)
+					if err != nil || c.formatID != tc.format || c.cursor != int64(len(prefix+tail+tc.record)) ||
+						identityCount(t, s, "SELECT coalesce(sum(input_tokens),0) FROM usage_events") != 10 {
+						t.Errorf("recognized append: cursor %d, format %q, %v", c.cursor, c.formatID, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A checkpoint from before formats were recorded learns its format from the
+// prefix when the append itself says nothing.
+func TestRecognitionUsageLegacyCheckpointBlankAppend(t *testing.T) {
+	s := identityService(t)
+	path := filepath.Join(s.Home, ".claude/projects/p/x.jsonl")
+	writeRolloutBytes(t, path, []byte(claudeUsageLine))
+	scanFacts(t, s)
+	identityExec(t, s, "UPDATE usage_source_files SET format_id=''")
+	appendRawOnly(t, path, "\n")
+	scanFacts(t, s)
+	if n := identityCount(t, s, "SELECT count(*) FROM usage_source_files WHERE cursor=size AND format_id=?", ingest.FormatClaudeProjectJSONL); n != 1 {
+		t.Fatal("the recognized prefix was not kept")
+	}
+	if n := identityCount(t, s, "SELECT sum(input_tokens) FROM usage_events"); n != 10 {
+		t.Fatalf("counted %d", n)
+	}
+}
+
+func appendRawOnly(t *testing.T, path, text string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, werr := f.WriteString(text)
+	if err := f.Close(); err != nil || werr != nil {
+		t.Fatal(werr, err)
+	}
+}
