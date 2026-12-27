@@ -72,7 +72,7 @@ func OpenSessions(ctx context.Context, stateRoot string) (*Store, error) {
 	if err := preparePrivateSQLiteFiles(path); err != nil {
 		return nil, err
 	}
-	db, err := openWritableSQL(sqliteFileURI(path, "mode=rw&"+writablePragmas), "session")
+	db, err := openScanOrWritableSQL(ctx, sqliteFileURI(path, "mode=rw&"+writablePragmas), "session")
 	if err != nil {
 		return nil, err
 	}
@@ -829,7 +829,7 @@ func openAtExistingRootBefore(ctx context.Context, stateRoot string, acquire loc
 		pragmas = strings.Replace(pragmas, "busy_timeout(5000)", fmt.Sprintf("busy_timeout(%d)", min(waitBefore(deadline).Milliseconds(), 5000)), 1)
 	}
 	databasePath := sqliteFileURI(path, "mode=rw&"+pragmas)
-	db, err := openWritableSQL(databasePath, "core")
+	db, err := openScanOrWritableSQL(ctx, databasePath, "core")
 	if err != nil {
 		return nil, err
 	}
@@ -1094,6 +1094,16 @@ func MigrateState(ctx context.Context, stateRoot string) error {
 	return MigrateStateBefore(ctx, stateRoot, time.Time{})
 }
 
+type scanMigrationElectionKey struct{}
+type scanMigrationElection func(context.Context, string, time.Duration) (*Lock, error)
+
+// WithScanMigrationElection makes a scan-triggered upgrade use the scanner's
+// maintenance-aware election. Only the scan lock step changes: the installation
+// guard still obtains and revalidates exclusive ownership before this runs.
+func WithScanMigrationElection(ctx context.Context, elect func(context.Context, string, time.Duration) (*Lock, error)) context.Context {
+	return context.WithValue(ctx, scanMigrationElectionKey{}, scanMigrationElection(elect))
+}
+
 // MigrateStateBefore is MigrateState with a deadline for the wait for the scan
 // lock and the state lock; see OpenBefore.
 func MigrateStateBefore(ctx context.Context, stateRoot string, deadline time.Time) (err error) {
@@ -1107,11 +1117,24 @@ func MigrateStateBefore(ctx context.Context, stateRoot string, deadline time.Tim
 	if err := platform.EnsureStateRoot(stateRoot); err != nil {
 		return err
 	}
-	lock, err := AcquireScanLock(ctx, stateRoot, waitBefore(deadline))
+	elect, _ := ctx.Value(scanMigrationElectionKey{}).(scanMigrationElection)
+	var lock *Lock
+	if elect != nil {
+		lock, err = elect(ctx, stateRoot, waitBefore(deadline))
+	} else {
+		lock, err = AcquireScanLock(ctx, stateRoot, waitBefore(deadline))
+	}
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, lock.Release()) }()
+	if elect != nil {
+		// An election can change how we wait, never waive the scan lock.
+		entry, _, readErr := readLockFile(filepath.Join(stateRoot, "scan.lock"))
+		if lock == nil || readErr != nil || !entry.owned || entry.token != lock.token {
+			return ErrLockLost
+		}
+	}
 	return migrateStateLocked(ctx, stateRoot, deadline)
 }
 

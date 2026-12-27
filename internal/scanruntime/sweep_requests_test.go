@@ -1170,7 +1170,11 @@ func TestSweepWorkerHelper(t *testing.T) {
 	keep := syncReceiptDirectory
 	syncReceiptDirectory = func(path string) error {
 		step(filepath.Join(path, receiptJournalFilename), "after")
-		return keep(path)
+		err := keep(path)
+		if err == nil && moved && !ended && (point == "durable move" || point == "move only") {
+			os.Exit(3)
+		}
+		return err
 	}
 	if err := w.server.recoverReceipts(); err != nil {
 		t.Fatal(err)
@@ -1183,11 +1187,11 @@ func TestSweepWorkerHelper(t *testing.T) {
 // goes on with the same list for the requests that were bound to it, recovers
 // each round once and in order, and counts nothing twice.
 func TestSweepHandOverSurvivesACrash(t *testing.T) {
-	for _, point := range []string{"before bind", "after bind", "page", "before move", "after move", "before end", "after end"} {
+	for _, point := range []string{"before bind", "after bind", "page", "before move", "after move", "durable move", "move only", "before end", "after end"} {
 		t.Run(point, func(t *testing.T) {
 			t.Parallel()
 			home := t.TempDir()
-			seedSweepRound(t, home)
+			seedSweepRound(t, home, point)
 			command := exec.Command(os.Args[0], "-test.run=^TestSweepWorkerHelper$")
 			command.Env = append(os.Environ(), sweepHelperEnv+"="+home+"|"+point)
 			if out, err := command.CombinedOutput(); command.ProcessState.ExitCode() != 3 {
@@ -1202,7 +1206,7 @@ func TestSweepHandOverSurvivesACrash(t *testing.T) {
 	}
 }
 
-func seedSweepRound(t *testing.T, home string) {
+func seedSweepRound(t *testing.T, home, point string) {
 	t.Helper()
 	root, _, err := prepareStateRoot(filepath.Join(home, ".agentdeck"))
 	if err != nil {
@@ -1212,8 +1216,11 @@ func seedSweepRound(t *testing.T, home string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id, scope := range map[string]Scope{"usage": ScopeUsage, "session": ScopeSession} {
-		if err := journal.accept(scanReceipt{ID: id, StateID: "state", Home: home, Scope: scope, RoundID: "seeded", Observation: 1}); err != nil {
+	// The earlier acceptance moves to the later Observation. Ordering
+	// recovery by AcceptedAt would incorrectly run its successor first.
+	for _, id := range []string{"usage", "session"} {
+		scope := map[string]Scope{"usage": ScopeUsage, "session": ScopeSession}[id]
+		if err := journal.accept(scanReceipt{ID: id, StateID: "state", Home: home, Scope: scope, RoundID: "seeded", Observation: 1, AppOwned: point == "move only" && id == "session"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1235,8 +1242,14 @@ func TestSweepRecoveryHelper(t *testing.T) {
 		receipts[receipt.ID] = receipt
 	}
 	moved := receipts["usage"].RoundID != "seeded"
-	if wantBound, wantMoved := point != "before bind", slices.Contains([]string{"after move", "before end", "after end"}, point); (receipts["usage"].Sweep != "") != wantBound || moved != wantMoved {
+	if wantBound, wantMoved := point != "before bind", slices.Contains([]string{"after move", "durable move", "move only", "before end", "after end"}, point); (receipts["usage"].Sweep != "") != wantBound || moved != wantMoved {
 		t.Fatalf("receipts %+v", receipts)
+	}
+	if moved && point != "after end" {
+		u, session := receipts["usage"], receipts["session"]
+		if !u.AcceptedAt.Before(session.AcceptedAt) || session.Observation >= u.Observation || session.RoundID != "seeded" {
+			t.Fatalf("incorrect transfer window: %+v", receipts)
+		}
 	}
 	var executed []string
 	w.on(func(_ context.Context, at, _ string) error {
@@ -1250,18 +1263,31 @@ func TestSweepRecoveryHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	held.wait()
-	usageRequest, sessionRequest := w.send("usage", ScopeUsage), w.send("session", ScopeSession)
+	usageRequest, sessionRequest := w.send("usage", ScopeUsage), w.send("session", ScopeSession, func(req *wireRequest) { req.AppOwned = point == "move only" })
 	held.open()
 	usageResult, sessionResult := usageRequest.result(), sessionRequest.result()
 	w.idle()
-	if sessionResult.RoundID != "seeded" || sessionResult.Session.State != "completed" || usageResult.Usage.State != "completed" {
+	if sessionResult.RoundID != "seeded" || (sessionResult.Session.State == "completed") == (point == "move only") || usageResult.Usage.State != "completed" {
 		t.Fatalf("results %+v and %+v", usageResult, sessionResult)
 	}
 	wantFirst := "seeded"
-	if point == "after end" {
+	if point == "after end" || point == "move only" {
 		wantFirst = receipts["usage"].RoundID
+		if slices.Contains(executed, "seeded") {
+			t.Fatalf("reopened abandoned original: %v", executed)
+		}
 	}
-	if unique := slices.Compact(slices.Clone(executed)); executed[0] != wantFirst || len(unique) != len(executed) {
+	if moved && (len(executed) == 0 || !slices.Contains(executed, receipts["usage"].RoundID)) {
+		t.Fatalf("missed transferred request: %v", executed)
+	}
+	seen := map[string]bool{}
+	for _, id := range executed {
+		if seen[id] {
+			t.Fatalf("repeated round %s in %v", id, executed)
+		}
+		seen[id] = true
+	}
+	if len(executed) == 0 || executed[0] != wantFirst {
 		t.Fatalf("rounds %v, want %s first and each once", executed, wantFirst)
 	}
 	path, saves := w.path("usage")
@@ -2018,8 +2044,6 @@ func TestMaintenanceAtGrowthSuccessorBarrier(t *testing.T) {
 			var successor *round
 			w := newSweepWorker(t)
 			w.d.sessions["a"] = values(3, 1)
-			maintenance := false
-			w.server.maintenance = func() bool { return maintenance }
 			reached, release := make(chan struct{}), make(chan struct{})
 			open := sync.OnceFunc(func() { close(release) })
 			t.Cleanup(open)
@@ -2061,12 +2085,10 @@ func TestMaintenanceAtGrowthSuccessorBarrier(t *testing.T) {
 					t.Fatalf("claim: %+v", answer)
 				}
 			}
-			w.server.mu.Lock()
-			maintenance = true
-			w.server.mu.Unlock()
+			waitForMaintenanceIntent(t, w.root)
 			refused := w.send("during-maintenance", ScopeSession)
 			if answer := refused.answer(); answer.Type != "rejected" {
-				t.Fatalf("maintenance seam did not observe the maintenance: %+v", answer)
+				t.Fatalf("worker missed the maintenance intent: %+v", answer)
 			}
 			open()
 			first.result()

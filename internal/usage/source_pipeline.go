@@ -304,6 +304,10 @@ func (w *usageWriter) commit() error {
 			}
 		}
 	}
+	if err := w.ctx.Err(); err != nil {
+		w.rollback(err)
+		return err
+	}
 	finishCommit := perftrace.Span(perftrace.UsageCommit)
 	var err error
 	if w.guard != nil {
@@ -749,6 +753,7 @@ func (s *Service) scanSources(ctx context.Context, entries []InventoryEntry, fai
 		options.Abort = func() { s.Coordinator.ConsumerDone(ingest.ConsumerUsage) }
 	}
 	writer := &usageWriter{s: s, ctx: ctx, failures: failures}
+	defer writer.abort()
 	var sourceErrors error
 	writer.applied = func(result usagePublication) {
 		stats(result.stats)

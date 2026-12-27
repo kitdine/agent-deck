@@ -127,6 +127,9 @@ func openReceiptJournal(stateRoot string) (*receiptJournal, error) {
 		if receipt.ID == "" || receipt.StateID == "" || receipt.RoundID == "" || !receipt.Scope.valid() {
 			return nil, errors.New("invalid scan receipt journal entry")
 		}
+		if receipt.Sweep != "" && (document.Version != boundReceiptJournalVersion || !receipt.awaitsSweep()) {
+			return nil, errors.New("invalid scan receipt sweep binding")
+		}
 		if _, exists := journal.entries[receipt.ID]; exists {
 			return nil, errors.New("duplicate scan receipt journal entry")
 		}
@@ -213,7 +216,7 @@ func (j *receiptJournal) terminalReceipt(id string, result Result) error {
 		return errors.New("scan receipt belongs to another round")
 	}
 	if receipt.State == receiptTerminal {
-		return nil
+		return j.confirm()
 	}
 	if receipt.State != receiptAccepted {
 		return errors.New("scan receipt cannot become terminal")

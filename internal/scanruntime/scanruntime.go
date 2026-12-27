@@ -39,12 +39,13 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/telemetry"
 	"github.com/kitdine/agent-deck/internal/usage"
+	"golang.org/x/sys/unix"
 )
 
 const (
 	// ProtocolVersion prevents a client from treating an incompatible worker as
 	// an accepted scan.  It is intentionally small and private to this runtime.
-	ProtocolVersion = 3
+	ProtocolVersion = 4
 
 	defaultStartupTimeout = 5 * time.Second
 	defaultIdleTimeout    = time.Second
@@ -346,6 +347,11 @@ func (c Client) connectOrLaunch(ctx context.Context, endpoint, stateRoot string)
 	if conn, err := dial(endpoint); err == nil {
 		return conn, nil
 	}
+	intent, err := tryIntent(stateRoot, unix.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	_ = intent.Close()
 	if c.Launch != nil {
 		if err := c.Launch(ctx, stateRoot); err != nil {
 			return nil, err
@@ -480,6 +486,10 @@ func decodeServingResponse(ctx context.Context, conn net.Conn, reader *bufio.Rea
 // Serve runs the hidden detached worker.  It holds the scan lock for its whole
 // lifetime, which makes socket cleanup and election authority inseparable.
 func Serve(ctx context.Context, stateRoot string) error {
+	return serve(ctx, stateRoot, nil)
+}
+
+func serve(ctx context.Context, stateRoot string, registry *ingest.Registry) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if os.Getenv(workerBackgroundEnv) == "1" {
@@ -489,7 +499,7 @@ func Serve(ctx context.Context, stateRoot string) error {
 	if err != nil {
 		return err
 	}
-	lock, err := store.AcquireScanLock(ctx, stateRoot, 0)
+	lock, err := electScanner(ctx, stateRoot, 0)
 	if err != nil {
 		return err
 	}
@@ -523,6 +533,7 @@ func Serve(ctx context.Context, stateRoot string) error {
 		return err
 	}
 	worker := &server{
+		registry:     registry,
 		ctx:          ctx,
 		stateRoot:    stateRoot,
 		stateID:      stateID,
@@ -533,16 +544,33 @@ func Serve(ctx context.Context, stateRoot string) error {
 		startedAt:    time.Now(),
 		lastActivity: time.Now(),
 	}
+	// A ready subscriber may still be writing its terminal frame when
+	// maintenance skips the idle second. Give it a bounded drain, then
+	// close blocked connections before releasing the election lock.
+	var handlers sync.WaitGroup
 	defer func() {
-		cancel()
 		_ = listener.Close()
+		worker.mu.Lock()
+		graceful := worker.closing
+		worker.closing = true
+		worker.mu.Unlock()
+		if graceful {
+			stop := time.AfterFunc(75*time.Millisecond, cancel)
+			handlers.Wait()
+			stop.Stop()
+		}
+		cancel()
 		worker.waitForLaunchedRounds()
+		handlers.Wait()
 	}()
 	if err = worker.recoverReceipts(); err != nil {
 		return err
 	}
 	for {
-		if err = listener.SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		if ctx.Err() != nil || worker.idle() {
+			return nil
+		}
+		if err = listener.SetDeadline(time.Now().Add(75 * time.Millisecond)); err != nil {
 			return err
 		}
 		if err := platform.RevalidateOwnership(stateRoot); err != nil {
@@ -554,17 +582,17 @@ func Serve(ctx context.Context, stateRoot string) error {
 				return nil
 			}
 			if netErr, ok := acceptErr.(net.Error); ok && netErr.Timeout() {
-				if ctx.Err() != nil {
-					return nil
-				}
-				if worker.idle() {
-					return nil
-				}
 				continue
 			}
 			return acceptErr
 		}
-		go worker.handle(conn)
+		handlers.Add(1)
+		go func() {
+			defer handlers.Done()
+			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			defer stop()
+			worker.handle(conn)
+		}()
 	}
 }
 
@@ -590,8 +618,8 @@ type server struct {
 	databases map[string][]*databaseSource
 	// registry is given to every round; nil is the default one.
 	registry *ingest.Registry
-	// maintenance reports a process that waits for the scan lock. Then no
-	// round is added and no request handed over. Nothing announces one yet.
+	closing  bool
+	// Tests may announce maintenance at an exact execution boundary.
 	maintenance func() bool
 }
 
@@ -604,6 +632,7 @@ var clientDatabases = func(home string) []*databaseSource { return nil }
 // Only launched work must finish before Serve releases its resources.
 func (s *server) waitForLaunchedRounds() {
 	s.mu.Lock()
+	s.closing = true
 	pending := make([]*round, 0, len(s.rounds))
 	for _, round := range s.rounds {
 		if round.launched {
@@ -657,9 +686,19 @@ func (s *server) handle(conn *net.UnixConn) {
 	}()
 	round, result, err := s.await(subscriberCtx, round, request, encoder.Encode)
 	if err != nil {
-		return
+		// An uncertain transfer must disconnect. For a failed terminal
+		// save return an explicit error, without exposing filesystem paths.
+		round.mu.RLock()
+		terminalFailed := round.terminalErr != nil
+		round.mu.RUnlock()
+		if !terminalFailed || errors.Is(err, errHandOverUncertain) {
+			return
+		}
+	} else {
+		err = s.terminalReceipt(request.Request, result)
 	}
-	if err = s.terminalReceipt(request.Request, result); err != nil {
+	if err != nil {
+		_ = encoder.Encode(wireResponse{Type: "rejected", WorkerID: s.nonce, Error: "scan worker could not persist the terminal receipt"})
 		return
 	}
 	_ = encoder.Encode(wireResponse{Type: "terminal", WorkerID: s.nonce, RoundID: round.id, Result: &result})
@@ -832,9 +871,11 @@ func (q roundRequests) handOver(duty sweepDuty) (unmet []string) {
 			}
 		}
 	}()
-	if s.maintenance != nil && s.maintenance() {
+	release, err := s.admitLocked()
+	if err != nil {
 		return
 	}
+	defer release()
 	moves := func(receipt scanReceipt) bool { return stays(receipt) && duty.keeps(receipt) }
 	waits := false
 	if s.journal != nil {
@@ -927,13 +968,16 @@ var errMaintenance = errors.New("scan worker is waiting for maintenance")
 func (s *server) startOrJoin(home string) (*round, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.maintenance != nil && s.maintenance() {
-		return nil, errMaintenance
+	release, err := s.admitLocked()
+	if err != nil {
+		return nil, err
 	}
+	defer release()
 	round, start, err := s.selectRoundLocked(home, ScopeBoth)
 	if err != nil {
 		return nil, err
 	}
+	round.unclaimed = false
 	if start {
 		s.launchRoundLocked(round)
 	}
@@ -951,12 +995,21 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closing {
+		return nil, nil, errMaintenance
+	}
 	if s.journal != nil {
+		if err := s.journal.prune(time.Now().UTC()); err != nil {
+			return nil, nil, err
+		}
 		if receipt, found := s.journal.get(request.Request); found {
 			if receipt.StateID != request.StateID || receipt.Home != request.Home || receipt.Scope != request.Scope || receipt.AppOwned != request.AppOwned {
 				return nil, nil, errors.New("scan request id conflicts with a different requirement")
 			}
 			if receipt.State == receiptTerminal && receipt.Result != nil {
+				if err := s.journal.confirm(); err != nil {
+					return nil, nil, err
+				}
 				result := *receipt.Result
 				return newRoundWithID(receipt.Home, receipt.RoundID, receipt.Observation), &result, nil
 			}
@@ -964,15 +1017,24 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 				return nil, nil, errors.New("scan request receipt expired; re-evaluate required")
 			}
 			if round := s.rounds[receipt.RoundID]; round != nil {
+				// A recovered binding belongs to freeze: failure there
+				// terminates the obligation with an issue, not a rejected retry.
+				if receipt.Sweep == "" {
+					if err := s.journal.confirm(); err != nil {
+						return nil, nil, err
+					}
+				}
 				round.registerOwner(request.Request, request.AppOwned)
 				return round, nil, nil
 			}
 			return nil, nil, errors.New("accepted scan request has no recoverable round")
 		}
 	}
-	if s.maintenance != nil && s.maintenance() {
-		return nil, nil, errMaintenance
+	release, err := s.admitLocked()
+	if err != nil {
+		return nil, nil, err
 	}
+	defer release()
 	round, start, err := s.selectRoundLocked(request.Home, request.Scope, request.Serving)
 	if err != nil {
 		return nil, nil, err
@@ -1005,6 +1067,11 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 				round.registerOwner(request.Request, request.AppOwned)
 				if start {
 					s.launchRoundLocked(round)
+				}
+				if request.AppOwned {
+					// Installation failed after rename. No acknowledged
+					// subscription will release this App owner.
+					round.releaseAppOwner(request.Request)
 				}
 				s.lastActivity = time.Now()
 			} else {
@@ -1113,7 +1180,7 @@ func (s *server) launchRoundLocked(round *round) {
 			// Admission can claim automatic work while its predecessor publishes.
 			// Close admission atomically with cancelling an unclaimed successor.
 			s.mu.Lock()
-			if round.unclaimed && s.maintenance != nil && s.maintenance() {
+			if round.unclaimed && s.maintenanceLocked() {
 				round.mu.Lock()
 				round.pausing = true
 				round.mu.Unlock()
@@ -1150,8 +1217,10 @@ func (s *server) completeRound(round *round, result Result) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var journalErr error
-	if s.journal != nil && platform.RevalidateOwnership(s.stateRoot) == nil {
-		journalErr = s.journal.terminalResults(round.id, func(id string) Result { return round.receiptResult(id, result) })
+	if s.journal != nil {
+		if journalErr = platform.RevalidateOwnership(s.stateRoot); journalErr == nil {
+			journalErr = s.journal.terminalResults(round.id, func(id string) Result { return round.receiptResult(id, result) })
+		}
 	}
 	delete(s.rounds, round.id)
 	if s.round == round && s.pending != nil {
@@ -1173,6 +1242,12 @@ func (s *server) terminalReceipt(id string, result Result) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closing {
+		if receipt, ok := s.journal.get(id); ok && receipt.RoundID == result.RoundID && receipt.State == receiptTerminal && !s.journal.unconfirmed {
+			return nil
+		}
+		return errMaintenance
+	}
 	return s.journal.terminalReceipt(id, result)
 }
 
@@ -1240,13 +1315,48 @@ func (s *server) recoverReceipts() error {
 	return nil
 }
 
+// The listener polls independently of the scanner. Also check at each
+// batch boundary, so even a short automatic successor yields promptly.
+// A maintenance waiter cannot displace an owner or a durable CLI request.
+func (r *round) batchBoundary(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if q, ok := r.requests.(roundRequests); ok {
+		s := q.server
+		s.mu.Lock()
+		if s.maintenance == nil && s.maintenanceLocked() && r.unclaimed {
+			r.mu.Lock()
+			r.pauseIfUnowned()
+			r.mu.Unlock()
+		}
+		s.mu.Unlock()
+	}
+	return ctx.Err()
+}
+
 func (s *server) idle() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	maintenance := s.maintenanceLocked()
 	if (s.round != nil && !s.round.completed()) || s.pending != nil {
+		if maintenance && s.round != nil && s.round.unclaimed {
+			s.round.mu.Lock()
+			s.round.pauseIfUnowned()
+			s.round.mu.Unlock()
+		}
 		return false
 	}
-	return time.Since(s.lastActivity) >= defaultIdleTimeout
+	// Paused App work has already consumed its cancellation budget. Do
+	// not spend another idle second before giving the scan lock back.
+	paused := false
+	if s.round != nil {
+		s.round.mu.RLock()
+		paused = s.round.pausing
+		s.round.mu.RUnlock()
+	}
+	s.closing = maintenance || paused || time.Since(s.lastActivity) >= defaultIdleTimeout
+	return s.closing
 }
 
 type round struct {
@@ -1420,6 +1530,10 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 }
 
 func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string, lockHeld bool, releaseLock *func() error) {
+	ctx = store.WithScanWrites(ctx)
+	cancelledAt := sync.OnceValue(time.Now)
+	stop := context.AfterFunc(ctx, func() { cancelledAt() })
+	defer stop()
 	started := time.Now().UTC()
 	r.setResult(Result{
 		RoundID: r.id, StartedAt: started,
@@ -1433,7 +1547,7 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 		return
 	}
 	if !lockHeld {
-		lock, err := store.AcquireScanLock(ctx, stateRoot, 5*time.Second)
+		lock, err := electScanner(ctx, stateRoot, 5*time.Second)
 		if err != nil {
 			r.recordFailure("usage,session", withStage("scan_lock", err))
 			r.setUsage(failedUsage(err, 0))
@@ -1495,6 +1609,11 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 	if sessionsErr == nil {
 		defer sessions.Close()
 	}
+	defer func() {
+		if ctx.Err() != nil && r.inventoryID != "" {
+			pauseCancelledInventories(cancelledAt(), r.inventoryID, core, sessions)
+		}
+	}()
 	sessionsErr = withStage("open_sessions", sessionsErr)
 	if coreErr == nil {
 		r.sessionFailures, coreErr = core.LoadSourceFailures(ctx, ingest.ConsumerSession)
@@ -1658,6 +1777,11 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	if r.beforeImport != nil && !cleanup.superseded {
 		r.beforeImport()
 	}
+	if err := r.batchBoundary(ctx); err != nil {
+		r.failUsage(err, 0)
+		r.failSession(err, 0)
+		return
+	}
 	removals := &usage.Inventory{}
 	if plan.usage != nil {
 		removals = &plan.usage.Inventory
@@ -1688,8 +1812,12 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 			return scanErr, nativeErr != nil
 		}
 		send <- nativeErr
-		peerErr := <-receive
-		return errors.Join(scanErr, peerErr), nativeErr != nil || peerErr != nil
+		select {
+		case <-ctx.Done():
+			return ctx.Err(), true
+		case peerErr := <-receive:
+			return errors.Join(scanErr, peerErr), nativeErr != nil || peerErr != nil
+		}
 	}
 	// Databases follow the file work of both domains, and the session
 	// inventory ends after they have committed.
@@ -1717,13 +1845,13 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 			duration := time.Since(started).Milliseconds()
 			issues, nativePartial := coverageIssues(scanErr, usageNative, sessionNative)
 			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
-				finishDomainInventory(core, r.inventoryID, scanErr)
+				finishFailedInventory(ctx, core, r.inventoryID, scanErr)
 				r.failUsage(withStage("scan_usage", scanErr), duration)
 				return
 			}
 			nativePartial = nativePartial || len(usageService.HeldSources()) > 0
 			if err := usageService.FinalizeInventory(ctx, plan.usage.Inventory, errors.Join(scanErr, queue.withheldFailure())); err != nil {
-				finishDomainInventory(core, r.inventoryID, err)
+				finishFailedInventory(ctx, core, r.inventoryID, err)
 				r.failUsage(withStage("finalize_usage", err), duration)
 				return
 			}
@@ -1736,13 +1864,18 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				return
 			}
 			if !databases.empty() {
-				<-filesIndexed
+				select {
+				case <-ctx.Done():
+					r.failUsage(ctx.Err(), duration)
+					return
+				case <-filesIndexed:
+				}
 				if len(plan.bodies())+len(plan.usage.Inventory.Removed) > 0 {
 					// The files' results are not held back by a time slice.
 					r.publishFinalServing(ctx, stateRoot)
 				}
 				if err := databases.scan(ctx, core, planSessions, false); err != nil {
-					finishDomainInventory(core, r.inventoryID, err)
+					finishFailedInventory(ctx, core, r.inventoryID, err)
 					r.failUsage(withStage("scan_databases", err), duration)
 					return
 				}
@@ -1753,7 +1886,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				return
 			}
 			if _, err := core.SettleTelemetry(ctx, time.Now(), telemetry.SettleAfter); err != nil {
-				finishDomainInventory(core, r.inventoryID, err)
+				finishFailedInventory(ctx, core, r.inventoryID, err)
 				r.failUsage(withStage("settle_telemetry", err), duration)
 				return
 			}
@@ -1769,7 +1902,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		r.mu.Lock()
 		usageResult := r.result.Usage
 		r.mu.Unlock()
-		if usageResult.State != "completed" {
+		if ctx.Err() != nil || usageResult.State != "completed" {
 			return
 		}
 		// Cache publication is best effort and remains independent from the
@@ -1803,12 +1936,17 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 			catchup.sessionFinished()
 			issues, nativePartial := coverageIssues(scanErr, sessionNative, usageNative)
 			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
-				finishDomainInventory(sessions, r.inventoryID, scanErr)
+				finishFailedInventory(ctx, sessions, r.inventoryID, scanErr)
 				r.failSession(withStage("scan_session", scanErr), time.Since(started).Milliseconds())
 				return
 			}
 			finishFiles()
-			<-databasesDone
+			select {
+			case <-ctx.Done():
+				r.failSession(ctx.Err(), time.Since(started).Milliseconds())
+				return
+			case <-databasesDone:
+			}
 			if err := sessions.MarkInventorySourceFailures(ctx, r.inventoryID, issues); err != nil {
 				r.failSession(withStage("mark_session_failures", err), time.Since(started).Milliseconds())
 				return
@@ -1827,7 +1965,12 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				// through deferred transactions that read before writing, so a
 				// concurrent checkpoint commit fails them with SQLITE_BUSY_SNAPSHOT
 				// instead of waiting.
-				<-r.usageDone
+				select {
+				case <-ctx.Done():
+					r.failSession(ctx.Err(), time.Since(started).Milliseconds())
+					return
+				case <-r.usageDone:
+				}
 				if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, r.sessionFailures, sources); err != nil {
 					r.failSession(withStage("save_session_failures", err), time.Since(started).Milliseconds())
 					return
@@ -1864,6 +2007,9 @@ func (r *round) scanReleasedUsage(ctx context.Context, core *store.Store, queue 
 		return issues
 	}
 	for issues == nil || ingest.IsSourceReadError(issues) {
+		if err := r.batchBoundary(ctx); err != nil {
+			return err
+		}
 		if err := r.planCompanions(ctx, queue.plan, core); err != nil {
 			return err
 		}
@@ -2400,6 +2546,129 @@ func bindScanPublications(ctx context.Context, root string, access store.Antigra
 	return nil, usageErr, sessionErr
 }
 
+// The intent file stays in place. Each attempt owns a fresh descriptor, so
+// closing it (including on process death) releases only that attempt's flock.
+const maintenanceFile = "scan-maintenance.lock"
+
+func tryIntent(root string, mode int) (*os.File, error) {
+	path := filepath.Join(root, maintenanceFile)
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	var st unix.Stat_t
+	if err = unix.Fstat(fd, &st); err == nil && (st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0777 != 0600 || st.Nlink != 1 || int(st.Uid) != os.Geteuid()) {
+		err = errors.New("invalid scan maintenance lock")
+	}
+	if err == nil {
+		err = unix.Flock(fd, mode|unix.LOCK_NB)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			err = errMaintenance
+		}
+	}
+	if err == nil {
+		var current unix.Stat_t
+		if err = unix.Lstat(path, &current); err == nil && (current.Dev != st.Dev || current.Ino != st.Ino) {
+			err = store.ErrLockLost
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// Hold shared intent through admission (including durable installation), never
+// while waiting behind another scanner. Called with the admission mutex held.
+func (s *server) admitLocked() (func(), error) {
+	if s.closing || s.maintenance != nil && s.maintenance() {
+		return nil, errMaintenance
+	}
+	if s.stateRoot == "" {
+		return func() {}, nil
+	}
+	f, err := tryIntent(s.stateRoot, unix.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = f.Close() }, nil
+}
+
+func (s *server) maintenanceLocked() bool {
+	release, err := s.admitLocked()
+	if err != nil {
+		return true
+	}
+	release()
+	return false
+}
+
+func electScanner(ctx context.Context, root string, timeout time.Duration) (*store.Lock, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		intent, err := tryIntent(root, unix.LOCK_SH)
+		if err != nil {
+			return nil, err
+		}
+		lock, err := store.AcquireScanLock(ctx, root, 0)
+		_ = intent.Close()
+		if !errors.Is(err, store.ErrStateBusy) || time.Until(deadline) <= 0 {
+			return lock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(min(25*time.Millisecond, time.Until(deadline))):
+		}
+	}
+}
+
+func acquireMaintenance(ctx context.Context, root string, timeout time.Duration, migrate bool) (func() error, error) {
+	deadline := time.Now().Add(timeout)
+	held := platform.StateOwnershipHeld()
+	root, _, err := prepareStateRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		intent, err := tryIntent(root, unix.LOCK_EX)
+		if errors.Is(err, errMaintenance) {
+			if time.Until(deadline) <= 0 {
+				return nil, store.ErrStateBusy
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(min(10*time.Millisecond, time.Until(deadline))):
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if migrate {
+			if err := installation.FinishStateMigrationBefore(ctx, root, held, deadline); err != nil {
+				_ = intent.Close()
+				return nil, err
+			}
+		}
+		lock, err := store.AcquireScanLock(ctx, root, max(0, time.Until(deadline)))
+		if err != nil {
+			_ = intent.Close()
+			return nil, err
+		}
+		return func() error { return errors.Join(lock.Release(), intent.Close()) }, nil
+	}
+}
+
 // WithMaintenance waits behind the same worker election lock before a rebuild
 // or watcher mutation.  It deliberately does not join a running round because
 // maintenance has different source semantics; it only prevents a second live
@@ -2418,30 +2687,14 @@ func WithMaintenance(ctx context.Context, stateRoot string, timeout time.Duratio
 // scan.lock can finish rather than deadlocking behind a waiting maintenance
 // command that already owns state.lock.
 func AcquireMaintenance(ctx context.Context, stateRoot string, timeout time.Duration) (func() error, error) {
-	stateRoot, _, err := admitStateRoot(ctx, stateRoot)
-	if err != nil {
-		return nil, err
-	}
-	lock, err := store.AcquireScanLock(ctx, stateRoot, timeout)
-	if err != nil {
-		return nil, err
-	}
-	return lock.Release, nil
+	return acquireMaintenance(ctx, stateRoot, timeout, true)
 }
 
 // AcquireCoreMaintenance is AcquireMaintenance for a watcher without the
 // session domain. It has upgraded older state before its first round, and none
 // of its rounds opens the session database, not even to look at its version.
 func AcquireCoreMaintenance(ctx context.Context, stateRoot string, timeout time.Duration) (func() error, error) {
-	stateRoot, _, err := prepareStateRoot(stateRoot)
-	if err != nil {
-		return nil, err
-	}
-	lock, err := store.AcquireScanLock(ctx, stateRoot, timeout)
-	if err != nil {
-		return nil, err
-	}
-	return lock.Release, nil
+	return acquireMaintenance(ctx, stateRoot, timeout, false)
 }
 
 var localRounds = struct {
@@ -2456,6 +2709,11 @@ var localRounds = struct {
 }
 
 func selectLocalRoundLocked(stateRoot, home string, scope Scope, now func() time.Time, serving bool) (*round, bool, error) {
+	intent, err := tryIntent(stateRoot, unix.LOCK_SH)
+	if err != nil {
+		return nil, false, err
+	}
+	defer intent.Close()
 	current := localRounds.byState[stateRoot]
 	if current == nil {
 		r := newRound(home)
@@ -2590,11 +2848,18 @@ func finishPendingMigration(ctx context.Context, stateRoot string) error {
 	return store.MigrateStateLocked(ctx, stateRoot)
 }
 
-// admitStateRoot is where every scan and maintenance writer upgrades an older
-// state root, before it opens a handle or takes the scan lock.
+// WithScanMigration applies the worker's maintenance-aware election to
+// migrations performed before a scan, including the CLI's earlier preflight.
+// It takes no lock itself, so current roots can still reconnect or replay.
+func WithScanMigration(ctx context.Context) context.Context {
+	return store.WithScanMigrationElection(ctx, electScanner)
+}
+
+// Only an actual upgrade needs election here. A current root must still
+// allow reconnecting to an accepted request while maintenance waits.
 func admitStateRoot(ctx context.Context, stateRoot string) (string, string, error) {
 	if stateRoot != "" {
-		if err := installation.EnsureStateMigrated(ctx, stateRoot); err != nil {
+		if err := installation.EnsureStateMigrated(WithScanMigration(ctx), stateRoot); err != nil {
 			return "", "", err
 		}
 	}

@@ -34,7 +34,7 @@ updated: 2026-12-26
 | 7. `session-coverage` | [x] | [x] |
 | 8. `serving-batches` | [x] | [x] |
 | 9. `serving-publication` | [x] | [x] |
-| 10. `round-recovery` | [ ] | [ ] |
+| 10. `round-recovery` | [x] | [x] |
 | 11. `settlement-integration` | [ ] | [ ] |
 | 12. `upgrade-parity` | [ ] | [ ] |
 | 13. `scan-acceptance` | [ ] | [ ] |
@@ -303,20 +303,33 @@ scripts/run-go-test.sh ./internal/usage ./internal/store
 
 ### 10. `round-recovery` · L3
 
+新增验证文件为 `internal/scanruntime/round_recovery_test.go` 与 `internal/store/scan_write_test.go`，分别覆盖有限 worker 的维护与恢复、双库持续占锁下的写入取消。解析版本的补充范围见第 5 项。
+
 依赖 9。范围 scanruntime/scanruntime.go、scanruntime/receipts.go、scanruntime/serving.go、store/store.go、store/source_coverage.go、store/source_failures.go、store/perf_tx.go、ingest/rollout.go、ingest/pipeline.go、usage/source_pipeline.go、session/source_pipeline.go。按架构 T4 五项约定完成有限 worker 交接，常驻托管仍归 T4。
 
 1. 实测空闲释放、连续后继与维护意向、维护超时及持有者崩溃，无第二写者。
+   在 `cmd/agentdeck/main.go` 和 `cmd/agentdeck/desktop.go` 核对有限扫描的迁移准入，包括触发扫描的用量报告预检和新根回退。`internal/scanruntime/state_migration_test.go` 与 `cmd/agentdeck/scan_migration_test.go` 对照包级请求、公开扫描和至少一个 worker 或桌面入口，验证维护持独占意向时旧库及半迁移库不变，释放后可续迁且原计量保留。`--no-scan`、显式迁移、独立维护与其他非扫描入口维持各自语义。
 2. 覆盖回执参数冲突、重复、容量和过期，重启仅恢复 CLI 义务、纯 App 取消。
 3. 批间、单源、压缩、通道阻塞及每类 SQLite 写入分别取消。双库持续占锁，分别打开和关闭 trace，核对暂存、切头、废弃、回收、失败保存和暂停均分片等待。两库共用取消后 2 秒，1.5 秒后不再写 paused，检查未完成项下轮回收、连接设置恢复及至释放锁的总时长。
 4. 逐事件核对三种 Scope 的覆盖、结算、发布、终态回执、回复和释放顺序，含写回执失败。
 5. 验证协议与回执版本拒绝、快照格式与内容版本、解析修订及核心版本双向矩阵。复用任务 2 跨端证据，变化由 11 收口。
+   私有接单协议从 3 升到 4，验证异版不接单、旧进程释放后同一请求重连。分别核对按绑定选择的回执格式 1 和 2，保持公开 wire 不变。
+   解析修订的读取校验与回归仅涉及 `internal/desktop/serving_cache.go` 和 `internal/desktop/serving_schema_test.go`。使用校验和有效的快照，分别核对当前修订命中、较旧和较新修订均拒收，并验证有限命令按原规则重建。与 T4 汇合时再核对只读命中和回退。
 6. OpenCode 历史代跨轮、跨进程恢复时，用有效收据确认本轮的新库存令牌。跨历史代先核对当前头部，再签发新收据。旧写者和旧轮令牌不能收尾。使用任务 9 的交接结果，在目标代绑定安装前后和第一次转移写入前退出；另注入第一次写入已安装、第二次整轮终态尚未安装时退出。令较早接受的用量请求已转到后继、原轮仍有较晚接受的会话请求，验证按轮 `Observation` 先恢复原轮再接续后继，原会话请求不移动且转移请求只恢复一次。原轮若无剩余 CLI 义务则不重开，已落盘的单域结果仍可重放。后来的代不能改写绑定；同 RequestID 重连、纯 App 取消和维护排空至多一个已排后继按原规则验证。
+
+单独验证命令行迁移准入，逐项核对四个测试及其子用例的执行结果。报告触发扫描时，新根回退在未获准前不得建库，获准后应可初始化。
+
+`scripts/run-go-test.sh -v -run '^(TestScanCommandMigrationAdmission|TestScanPreflightKeepsOwnershipBoundary|TestExplicitStateMigrationKeepsItsOwnAdmission|TestUsageReportScanNewRoot)$' ./cmd/agentdeck`
+
+任务复评通过后执行五包验证。
 
 `scripts/run-go-test.sh ./internal/scanruntime ./internal/store ./internal/ingest ./internal/usage ./internal/session`
 
 ### 11. `settlement-integration` · L3
 
-依赖 10。先在 T2 头验证结算，随后在隔离组合候选上依次接入 T8 两表迁移、任务 6a 的迁移与 I3 索引判定结果，复核组合头；任务 6b 无额外迁移号；I3 仅在需要新增 DDL 时占 46。T7 最后装配，`QuotaRetentionSchemaVersion` 在 I3 有新增 DDL 时取 47，否则取 46，以主控核定为准。只依赖下游迁移候选，不要求整个下游专题先合入主线。范围 scanruntime/scanruntime.go、scanruntime/serving.go、telemetry/projection.go、scanruntime/serving_telemetry_coverage_test.go、scanruntime/source_identity_test.go、store/checkpoint_upgrade_test.go、telemetry/projection_test.go 和任务 2 的 schema 联动集合。接入轮内唯一结算与独立投影，普通轮 ScopeUsage 返回前已结算，会话失败仍结算，正常双域与分批均只结算一次。覆盖用量失败、投影失败、迟到重试和独立遥测入口。注入普通轮 finishUsageInventory 身份待定，断言唯一结算提交已证 OTel 更正、保留未证贡献、会话投影及分类仍执行、两域均传播待定且 watch.fingerprint.session 不前进。逐项确认 TestUsagePublicationSurvivesSessionFailure、TestIdentityPendingStillClassifiesReadableSessions、TestIdentityIncompleteInventoryCannotReportCompleted 执行。核对 I3 同规模首次与重复竞争、迁移空间及增删改报告，重复零新增。T2 核定组合头，分别核对核心库与会话库的版本，暂占号在此按实际装配顺序统一。按任务 2 命令验证最终 Go/Swift 核心与会话双上限、混版拒绝、旧库、升级后重建、备份、金标及原生接受与拒绝，并复跑任务 6a 的定向命令，整轮基线交 T4。I3 查询实现不在本项。
+基线交接：`5be12192` 已合入 T8 的真实请求索引迁移 44，任务 6a 的逻辑页迁移为 45，I3 采用无新增 DDL 的实现。复用该组合的迁移验证，记录任务 10 交付后的实际组合头，按变更影响复核 Go 与 Swift 的版本矩阵和同负载整轮结算。与 T4 汇合时复测严格读取、显式未命中及有限入口的一次只读回退。
+
+依赖 10。先在任务 10 交付头验证结算，再在隔离组合候选上核对 T8、任务 6a 及 I3 的实际依赖，不重新套用已合入的迁移。任务 6b 无额外迁移号。按当前组合，T7 的 `QuotaRetentionSchemaVersion` 拟接在 45 后取 46，后续新增迁移仍由版本契约统一核定。只依赖下游迁移候选，不要求整个下游专题先合入主线。范围 scanruntime/scanruntime.go、scanruntime/serving.go、telemetry/projection.go、scanruntime/serving_telemetry_coverage_test.go、scanruntime/source_identity_test.go、store/checkpoint_upgrade_test.go、telemetry/projection_test.go 和任务 2 的 schema 联动集合。接入轮内唯一结算与独立投影，普通轮 ScopeUsage 返回前已结算，会话失败仍结算，正常双域与分批均只结算一次。覆盖用量失败、投影失败、迟到重试和独立遥测入口。注入普通轮 finishUsageInventory 身份待定，断言唯一结算提交已证 OTel 更正、保留未证贡献、会话投影及分类仍执行、两域均传播待定且 watch.fingerprint.session 不前进。逐项确认 TestUsagePublicationSurvivesSessionFailure、TestIdentityPendingStillClassifiesReadableSessions、TestIdentityIncompleteInventoryCannotReportCompleted 执行。核对 I3 同规模首次与重复竞争、迁移空间及增删改报告，重复零新增。T2 核定组合头，分别核对核心库与会话库的版本，暂占号在此按实际装配顺序统一。按任务 2 命令验证最终 Go/Swift 核心与会话双上限、混版拒绝、旧库、升级后重建、备份、金标及原生接受与拒绝，并复跑任务 6a 的定向命令，整轮基线交 T4。I3 查询实现不在本项。
 
 `scripts/run-go-test.sh ./internal/scanruntime ./internal/store ./internal/telemetry`
 

@@ -251,3 +251,76 @@ func TestRolloutLongRecordAndDecodedBudget(t *testing.T) {
 		"decompressed_bytes": decodedLimit + 1, "plain_read_bytes": 0, "verification_read_bytes": 0,
 	})
 }
+
+func TestRolloutCancellationStopsBufferedRecords(t *testing.T) {
+	for _, compressed := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "source.jsonl")
+		body := bytes.Repeat([]byte("{\"type\":\"synthetic\"}\n"), 300)
+		if compressed {
+			encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body = encoder.EncodeAll(body, nil)
+			encoder.Close()
+			path += ".zst"
+		}
+		if err := os.WriteFile(path, body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := ObserveSource("codex", path, 0, info)
+		ctx, cancel := context.WithCancel(t.Context())
+		n := 0
+		_, err = ReadRollout(ctx, src, func(path string) (io.ReadCloser, error) { return os.Open(path) }, 0, nil, nil, func(Record) { n++; cancel() })
+		cancel()
+		if !errors.Is(err, context.Canceled) || n != 1 {
+			t.Fatalf("compressed=%t consumed=%d err=%v", compressed, n, err)
+		}
+	}
+}
+
+type cancelCompressedRead struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (r *cancelCompressedRead) Read(b []byte) (int, error) {
+	r.reads++
+	n, err := r.ReadCloser.Read(b)
+	r.cancel()
+	return n, err
+}
+
+func TestRolloutCancellationAtCompressedInput(t *testing.T) {
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	frame := encoder.EncodeAll([]byte("{\"type\":\"synthetic\"}\n"), nil)
+	path := filepath.Join(t.TempDir(), "compressed.jsonl.zst")
+	if err = os.WriteFile(path, bytes.Repeat(frame, 4096), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	input := &cancelCompressedRead{cancel: cancel}
+	src := ObserveSource("codex", path, 0, info)
+	_, err = ReadRollout(ctx, src, func(path string) (io.ReadCloser, error) {
+		f, err := os.Open(path)
+		input.ReadCloser = f
+		return input, err
+	}, 0, nil, nil, func(Record) { t.Error("decoded a record after input cancellation") })
+	if !errors.Is(err, context.Canceled) || input.reads != 1 {
+		t.Fatalf("reads=%d err=%v", input.reads, err)
+	}
+}

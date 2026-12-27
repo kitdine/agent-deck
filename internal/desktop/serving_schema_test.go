@@ -1,12 +1,17 @@
 package desktop
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/store/storetest"
+	"github.com/kitdine/agent-deck/internal/usage"
 )
 
 func TestServingCoreSchemaCompatibility(t *testing.T) {
@@ -155,5 +160,68 @@ func TestServingIncrementalIngestSchemaRequiresSameVersionPublication(t *testing
 			t.Fatalf("bootstrap masked %s: %v", ahead.newer, err)
 		}
 		projectionSQL(t, ahead.db, ahead.restored)
+	}
+}
+
+func TestServingPublicationVersions(t *testing.T) {
+	s, core, _ := newServingFixture(t)
+	seedServingUsage(t, s, core)
+	request := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
+	good, err := s.PublishServingSnapshot(t.Context(), request, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ReadServingSnapshot(t.Context()); err != nil || got.Header.PublicationID != good.Header.PublicationID || got.Header.UsageParserVersion != usage.ParserVersion {
+		t.Fatalf("current snapshot: %+v %v", got.Header, err)
+	}
+	counted := func() [2]int64 {
+		t.Helper()
+		var totals [2]int64
+		if err := core.DB.QueryRow("SELECT count(*),coalesce(sum(input_tokens),0) FROM usage_events").Scan(&totals[0], &totals[1]); err != nil || totals[0] == 0 {
+			t.Fatalf("usage %v: %v", totals, err)
+		}
+		return totals
+	}
+	before := counted()
+	for _, field := range []string{"format", "content", "parser"} {
+		for _, delta := range []int{-1, 1} {
+			t.Run(field+map[int]string{-1: "Older", 1: "Newer"}[delta], func(t *testing.T) {
+				snapshot := good
+				if field == "parser" {
+					snapshot.Header.UsageParserVersion = usage.ParserVersion + delta
+				}
+				// Encode the changed body first, including its valid checksum.
+				data, err := encodeServingSnapshot(snapshot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var doc servingDocument
+				if err = json.Unmarshal(data, &doc); err != nil {
+					t.Fatal(err)
+				}
+				if field == "format" {
+					doc.FormatVersion += delta
+				}
+				if field == "content" {
+					doc.ContentVersion += delta
+				}
+				if data, err = json.Marshal(doc); err != nil {
+					t.Fatal(err)
+				}
+				if err = writeServingSnapshot(s.StateRoot, data); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := s.ReadServingSnapshot(t.Context()); !errors.Is(err, ErrServingInvalid) {
+					t.Fatalf("accepted %+v err=%v", got.Header, err)
+				}
+				rebuilt, err := s.ReadOrBootstrapServingSnapshot(t.Context(), request)
+				if err != nil || rebuilt.Header.PublicationID == good.Header.PublicationID || rebuilt.Header.UsageParserVersion != usage.ParserVersion || rebuilt.Header.Generation != good.Header.Generation {
+					t.Fatalf("fallback %+v %v", rebuilt.Header, err)
+				}
+				if after, err := os.ReadFile(filepath.Join(s.StateRoot, servingFilename)); err != nil || !bytes.Equal(after, data) || counted() != before {
+					t.Fatalf("fallback modified file or usage: %v", err)
+				}
+			})
+		}
 	}
 }

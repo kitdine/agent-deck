@@ -514,6 +514,7 @@ func (s Service) readServingSnapshot(ctx context.Context, expected *store.Servin
 	header := snapshot.Header
 	old := header.Generation
 	if header.FormatVersion != servingFormatVersion || header.WireVersion != ServingWireVersion || header.ProjectionVersion != servingProjectionVersion || header.PublicationID == "" ||
+		header.UsageParserVersion != usage.ParserVersion ||
 		old.StateIdentity != identity.StateIdentity || old.CoreEpoch != identity.CoreEpoch || old.SessionEpoch != identity.SessionEpoch || !compatibleServingGeneration(old, identity) ||
 		snapshot.Payload.SchemaVersion != 1 || snapshot.Payload.Command != "desktop.snapshot" || snapshot.Payload.Data.WireVersion != WireVersion || snapshot.Payload.Data.GeneratedAt != header.GeneratedAt {
 		return ServingSnapshot{}, servingRejected, ErrServingInvalid

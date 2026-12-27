@@ -70,8 +70,39 @@ func (r *round) formats() *ingest.Registry {
 	return ingest.DefaultRegistry()
 }
 
+// A canceled round pauses both domains only after its readers and writers
+// have joined. One absolute deadline leaves 500 ms for receipts and release.
+func pauseCancelledInventories(cancelledAt time.Time, id string, stores ...*store.Store) {
+	deadline := cancelledAt.Add(1500 * time.Millisecond)
+	if !time.Now().Before(deadline) {
+		return
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, db := range stores {
+		if db == nil {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// A contested head is reclaimed under the next scan lock.
+			_ = db.FinishInventory(ctx, id, "paused")
+		}()
+	}
+	wg.Wait()
+}
+
 func finishDomainInventory(db *store.Store, id string, cause error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	finishFailedInventory(context.Background(), db, id, cause)
+}
+
+func finishFailedInventory(parent context.Context, db *store.Store, id string, cause error) {
+	if parent.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	state := "failed"
 	if errors.Is(cause, store.ErrTelemetrySourceIdentityPending) || ingest.IsSourceReadError(cause) {
@@ -785,8 +816,8 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		r.setSession(failedSession(err, time.Since(started).Milliseconds()))
 	}
 	abort := func(err error) {
-		finishDomainInventory(core, r.inventoryID, err)
-		finishDomainInventory(sessions, r.inventoryID, err)
+		finishFailedInventory(ctx, core, r.inventoryID, err)
+		finishFailedInventory(ctx, sessions, r.inventoryID, err)
 		fail(err)
 	}
 	accepted := false
@@ -877,7 +908,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		if r.beforeServingBatch != nil && (len(step.body) > 0 && index != 0 || index == 0 && !nativeBoundary && !cleanup.superseded) {
 			r.beforeServingBatch(index)
 		}
-		if err = withStage(stage("start"), ctx.Err()); err != nil {
+		if err = withStage(stage("start"), r.batchBoundary(ctx)); err != nil {
 			break
 		}
 		shown := scan.usageChanges()
@@ -1058,6 +1089,9 @@ func (r *round) publishServing(ctx context.Context, stateRoot string, todayOnly 
 	}
 	err := error(nil)
 	for range servingPublishAttempts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var publication desktop.ServingSnapshot
 		publication, err = publish(ctx, stateRoot)
 		if errors.Is(err, desktop.ErrServingChanged) {
@@ -1150,7 +1184,12 @@ func (r *round) releaseAppOwner(id string) {
 	} else {
 		delete(r.appOwners, id)
 	}
-	if len(r.appOwners) == 0 && !r.cliObligation && r.cancelWork != nil {
+	r.pauseIfUnowned()
+}
+
+// Called with r.mu held, under the admission mutex.
+func (r *round) pauseIfUnowned() {
+	if len(r.appOwners) == 0 && !r.cliObligation && r.cancelWork != nil && !r.completed() {
 		r.pausing = true
 		r.cancelWork()
 	}
@@ -2233,7 +2272,7 @@ func (s *pagedScan) run(ctx context.Context, single bool) (databaseOutcome, erro
 	started := s.schedule.clock()
 	yielded := ""
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := s.batchBoundary(ctx); err != nil {
 			return databaseOutcome{}, err
 		}
 		if len(s.history) == 0 && !s.database.swept {
