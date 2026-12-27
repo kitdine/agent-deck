@@ -290,7 +290,7 @@ func (r *rolloutInput) Read(p []byte) (int, error) {
 		}
 		return 0, r.note(err)
 	}
-	n, err := r.src.Read(p[:min(int64(len(p)), r.left)])
+	n, err := r.src.Read(p[:min(int64(len(p)), r.left, 64<<10)])
 	r.left -= int64(n)
 	return n, r.note(err)
 }
@@ -412,6 +412,9 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 	offset := prior - int64(len(partial))
 	for {
 		line, err := readRecordLine(reader)
+		if canceled := ctx.Err(); canceled != nil {
+			return RolloutCapture{}, canceled
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return RolloutCapture{}, physical.failure(src, err)
 		}
@@ -423,8 +426,14 @@ func readRollout(ctx context.Context, src Source, open func(string) (io.ReadClos
 			}
 			end := offset + int64(len(line))
 			if consume != nil {
+				if err := ctx.Err(); err != nil {
+					return RolloutCapture{}, err
+				}
 				var value map[string]any
 				malformed := json.Unmarshal(line[:len(line)-1], &value) != nil
+				if err := ctx.Err(); err != nil {
+					return RolloutCapture{}, err
+				}
 				consume(Record{Offset: offset, End: end, Kind: classify(value), Value: value, Malformed: malformed})
 			}
 			offset = end

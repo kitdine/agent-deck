@@ -39,6 +39,7 @@ type UsageEvidenceVector struct {
 	Session, Model, EventAt                    string
 	Input, CachedInput, Output, Read, Creation int64
 	Write5m, Write1h, Write                    int64
+	ClaudeCacheSplit                           uint8 `json:"claude_cache_split,omitempty"`
 }
 
 // pendingUsageKey is independent of the old keys and source generation.

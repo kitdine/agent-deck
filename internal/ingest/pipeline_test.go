@@ -354,12 +354,17 @@ func TestOrderedDiscardsResultWhoseReservationFails(t *testing.T) {
 	defer cancel()
 	coordinator := NewCoordinator(nil, Options{Budget: 10})
 	owned := newOwnership()
+	// All three results must already be in flight. Cancellation now
+	// prevents admission of a reduction that hasn't started.
+	var reducing sync.WaitGroup
+	reducing.Add(3)
 	headWriting := make(chan struct{})
 	err := Ordered(ctx, 4, OrderedOptions{Workers: 4, Window: 4, Budget: coordinator},
 		func(index int) Reduced[int] {
 			if index > 0 {
 				// Reserve only behind the head's reservation, which an empty
 				// budget would otherwise not require.
+				reducing.Done()
 				<-headWriting
 			}
 			return owned.result(index, 25)
@@ -369,6 +374,7 @@ func TestOrderedDiscardsResultWhoseReservationFails(t *testing.T) {
 			if index == 0 {
 				// While this uncommitted head holds the budget, no other
 				// result is admitted; cancelling fails every reservation.
+				reducing.Wait()
 				close(headWriting)
 				cancel()
 				deadline := time.Now().Add(10 * time.Second)
@@ -423,5 +429,29 @@ func TestOrderedAbortEndsReductionsWaitingOnFailedInput(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Ordered waited for reductions blocked on the failed domain's input")
+	}
+}
+
+// A blocked head may need Abort to detach the consumer before it can exit.
+// Cancellation must wake the writer, stop admission and join that reduction.
+func TestOrderedCancellationReleasesBlockedHead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	detach := make(chan struct{})
+	var reduced, discarded atomic.Int32
+	err := Ordered(ctx, 4, OrderedOptions{Workers: 1, Window: 1, Abort: func() { close(detach) }},
+		func(i int) Reduced[int] {
+			reduced.Add(1)
+			cancel()
+			select {
+			case <-detach:
+			case <-time.After(time.Second):
+				t.Error("cancellation failed to detach blocked reader")
+			}
+			return Reduced[int]{Value: i, Discard: func() { discarded.Add(1) }}
+		}, func(int, int, bool) (bool, error) { t.Error("wrote after cancellation"); return false, nil },
+		func() error { t.Error("committed after cancellation"); return nil })
+	if !errors.Is(err, context.Canceled) || reduced.Load() != 1 || discarded.Load() != 1 {
+		t.Fatalf("err=%v reduced=%d discarded=%d", err, reduced.Load(), discarded.Load())
 	}
 }

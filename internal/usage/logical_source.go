@@ -400,7 +400,7 @@ func (w *logicalWriter) settleOwn() error {
 		case present && f.source == w.detached:
 			err = w.attach(f.key)
 		case !present && f.source == w.path:
-			err = detachUsageFact(w.ctx, w.tx, w.client, f.key, w.path, f.session, w.family(f.key), 0)
+			err = detachUsageFact(w.ctx, w.tx, w.client, f.key, w.path, f.session, w.family(f.key), 0, 0)
 			w.result.Detached++
 		}
 		if err != nil {

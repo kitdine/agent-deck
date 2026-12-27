@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 
@@ -345,4 +346,36 @@ func antigravityWidgetFixture(
 	subscription["clients"] = clients
 	object["subscription"] = subscription
 	return try JSONDecoder().decode(WidgetDesktopSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+}
+
+/// The App Group file the v0.10.0 host writes, byte for byte. Its sources at tag
+/// v0.10.0 (DesktopWire, AppGroupSnapshotStore, AppGroupSnapshotBytes and
+/// WidgetSessionScopeBatch) were compiled together with this program and given
+/// that tag's synthetic desktop/fixtures/v1/snapshot-complete.json:
+///
+///     let published = ISO8601DateFormatter().date(from: "2026-08-13T10:00:05Z")!
+///     let summaries = AppGroupSessionScopeSummarySetV1(stale: false, reason: nil, items: [
+///         .init(scope: .work, count: 4, unknownCount: 1, client: "all", period: "today",
+///               publicationID: "v0.10.0-fixture", generatedAt: "2026-08-13T10:00:02Z"),
+///         .init(scope: .work, count: 3, unknownCount: nil, client: "codex", period: "7d",
+///               publicationID: "v0.10.0-fixture", generatedAt: "2026-08-13T10:00:02Z"),
+///     ])
+///     try AppGroupSnapshotStore(directoryURL: directory).write(
+///         AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(input),
+///                                   sessionScopeSummary: summaries, publicationTime: published),
+///         publicationTime: published)
+///
+/// It stands for data already on a user's Mac, so it is never regenerated from
+/// newer code: a reader that cannot take it is the defect. The digest says so.
+func v0100PublishedSnapshotFile() throws -> Data {
+	let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+		.appendingPathComponent("Fixtures/desktop-snapshot-v0.10.0.json")
+	// The repository ends every text file with a newline; the store wrote none.
+	let data = try Data(contentsOf: url).dropLast()
+	XCTAssertEqual(
+		SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
+		"038cd2be037e733fbff67f99a0b4c62dc42e032a00c304d8e4d9e61361141041",
+		"the v0.10.0 snapshot must stay exactly as v0.10.0 wrote it"
+	)
+	return Data(data)
 }

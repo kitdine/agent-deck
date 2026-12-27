@@ -164,6 +164,9 @@ enum AgentDeckFoundationVerifier {
 			&& DesktopServingGenerationV2.compatibleCoreSchema(stored: 43, current: 43)
 			&& (31...42).allSatisfy { !DesktopServingGenerationV2.compatibleCoreSchema(stored: $0, current: 43) }
 			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 44, current: 43)
+			&& DesktopServingGenerationV2.compatibleCoreSchema(stored: 44, current: 44)
+			&& (31...43).allSatisfy { !DesktopServingGenerationV2.compatibleCoreSchema(stored: $0, current: 44) }
+			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 45, current: 44)
 			&& DesktopServingGenerationV2.compatibleCoreSchema(stored: 45, current: 45)
 			&& (31...44).allSatisfy { !DesktopServingGenerationV2.compatibleCoreSchema(stored: $0, current: 45) }
 			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 45)

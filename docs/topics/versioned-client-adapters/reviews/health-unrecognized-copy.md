@@ -36,3 +36,21 @@ Beads `ad-versioned-client-adapters-health-unrecognized-copy`。任务 8 为健�
 
 Verdict: PASS
 Completion gate: VERIFIED
+
+## Round 2 — 2026-12-25
+
+### 评审信息
+
+- 结论：PASS。范围只有 Round 1 留到 T5 装配后的整页脚比对与三条 CSS 清理。
+- 评审者：Codex `gpt-6.2-sol` high，独立冷会话，只读；作者为 Claude Opus 5.5。与 [contract-reconciliation](contract-reconciliation.md) 同一候选、同一组评审，评分见该记录。
+- 候选：并入 `main` `886d2d2e16f5998d8a69c36fe6eeb6baacb0e7d5` 后的 `t3/versioned-client-adapters`，原型样式表内容标识 `83d9abcf06f3e1f0472a80f81e79b697d181d5e2`。
+
+### 结果
+
+- 三条只为 T1 场景预览旧结构的 CSS 已删除。合并后的原型里它们不再匹配任何元素，删除前后 12 个标本检查都通过。
+- 12 张来源健康标本因 T5 页脚重新登记：分隔线下移 1 pt，健康图标与警告点随之下移，卡片与文案不变。用合并前的原型重渲，12 张与旧登记值逐字节一致，所以差异来自 T5 页脚而不是渲染漂移。T5 独立标本 7 项通过。
+- 原生 12 个用例：同一主题内页脚像素一致，页脚只有靠右的健康入口、可选警告点和顶部横线，没有摘要，也没有竖线。
+- `MenuBarViewModelTests` 的日期更新用例在作者那次运行中因测试窗口没有成为前台而失败，评审者隔离单独复跑通过。
+
+Verdict: PASS
+Completion gate: VERIFIED

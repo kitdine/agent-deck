@@ -1044,7 +1044,7 @@ extension EmbeddedHelperRunnerTests {
 		addTeardownBlock { try? FileManager.default.removeItem(at: home) }
 		XCTAssertTrue(FileManager.default.createFile(atPath: stateRoot.appendingPathComponent("agentdeck.sqlite3").path, contents: Data()))
 		let bundle = try makeEmbeddedHelperBundle(in: home.appendingPathComponent("bundle"))
-		let pairs = [(45, 1), (43, 1), (45, 3), (46, 2), (45, 0)]
+		let pairs = [(45, 1), (44, 1), (43, 1), (45, 3), (46, 2), (45, 0)]
 		let process = RecordingHelperProcess(behaviors: try (pairs + [(45, 2)]).map { core, session in
 			.output(HelperProcessOutput(exitStatus: 0, stdout: try sparseHealthServingLine(checks: [Any](), coreSchema: core, sessionSchema: session)))
 		})
@@ -1452,7 +1452,8 @@ extension EmbeddedHelperRunnerTests {
 				stdout = usageRoundStream(scan: scan, session: "failed", partial: true, failure: "unknown_schema")
 				stderr = usageRoundFailure(scan: scan)
 			}
-			let snapshot = try servingCoordinatorFixture(id: "retry", full: true, generationChanges: ["core_schema": 42])
+			let snapshot = try servingCoordinatorFixture(id: "retry", full: true,
+				generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema])
 			let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 			let prefix = scan ? Data() : try usageRoundPublication(snapshot)
 			let retry = prefix + usageRoundStream(scan: scan, count: "0", round: "retry")

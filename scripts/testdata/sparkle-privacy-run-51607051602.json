@@ -1,0 +1,95 @@
+{
+  "run": "51607051602",
+  "source": "aggregated counts, no packet PID",
+  "entries": [
+    {
+      "process": "networkservicepr",
+      "target": "17.248.192.44:443",
+      "queries": "",
+      "count": 3
+    },
+    {
+      "process": "mDNSResponder",
+      "target": "192.168.64.1:53",
+      "queries": "lb._dns-sd._udp.0.64.168.192.in-addr.arpa.",
+      "count": 1
+    },
+    {
+      "process": "mDNSResponder",
+      "target": "192.168.64.1:53",
+      "queries": "mask.apple-dns.net.",
+      "count": 2
+    },
+    {
+      "process": "mDNSResponder",
+      "target": "17.248.245.4:443",
+      "queries": "",
+      "count": 10
+    },
+    {
+      "process": "nsurlsessiond",
+      "target": "17.248.192.3:443",
+      "queries": "",
+      "count": 31
+    },
+    {
+      "process": "nsurlsessiond",
+      "target": "17.248.225.65:443",
+      "queries": "",
+      "count": 52
+    },
+    {
+      "process": "nsurlsessiond",
+      "target": "17.248.225.14:443",
+      "queries": "",
+      "count": 16
+    },
+    {
+      "process": "mDNSResponder",
+      "target": "192.168.64.1:53",
+      "queries": "configuration.g.aaplimg.com.",
+      "count": 2
+    },
+    {
+      "process": "mDNSResponder",
+      "target": "192.168.64.1:53",
+      "queries": "updates.g.aaplimg.com.",
+      "count": 2
+    },
+    {
+      "process": "nsurlsessiond",
+      "target": "17.253.5.131:443",
+      "queries": "",
+      "count": 30
+    },
+    {
+      "process": "nsurlsessiond",
+      "target": "17.253.5.134:443",
+      "queries": "",
+      "count": 425
+    },
+    {
+      "process": "mDNSResponder",
+      "target": "192.168.64.1:53",
+      "queries": "valid.apple.com.",
+      "count": 2
+    },
+    {
+      "process": "mDNSResponder",
+      "target": "192.168.64.1:53",
+      "queries": "valid-apple.g.aaplimg.com.",
+      "count": 1
+    },
+    {
+      "process": "nsurlsessiond",
+      "target": "17.253.5.151:443",
+      "queries": "",
+      "count": 348
+    }
+  ],
+  "later_snapshot_paths": {
+    "networkservicepr": "/usr/libexec/networkserviceproxy",
+    "mDNSResponder": "/usr/sbin/mDNSResponder",
+    "nsurlsessiond": "/usr/libexec/nsurlsessiond"
+  }
+}

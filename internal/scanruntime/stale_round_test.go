@@ -1178,6 +1178,7 @@ func TestServerDoesNotJoinPausedPendingRound(t *testing.T) {
 
 	r1Started := make(chan struct{})
 	releaseR1 := make(chan struct{})
+	releaseR3 := make(chan struct{})
 	var mu sync.Mutex
 	calls := 0
 	var executed []string
@@ -1196,6 +1197,11 @@ func TestServerDoesNotJoinPausedPendingRound(t *testing.T) {
 			if call == 1 {
 				close(r1Started)
 				<-releaseR1
+			} else if call == 3 {
+				select {
+				case <-releaseR3:
+				case <-ctx.Done():
+				}
 			}
 			return Result{
 				RoundID: roundID,
@@ -1294,26 +1300,50 @@ func TestServerDoesNotJoinPausedPendingRound(t *testing.T) {
 	srv.mu.Lock()
 	pendingLeft := srv.pending
 	roundsLeft := len(srv.rounds)
-	srv.lastActivity = time.Now().Add(-2 * defaultIdleTimeout)
 	srv.mu.Unlock()
 	if pendingLeft != nil || roundsLeft != 0 {
 		t.Fatalf("server retained rounds after completion: pending=%v rounds=%d", pendingLeft, roundsLeft)
 	}
-	if !srv.idle() {
-		t.Fatal("server did not become idle after paused pending replacement completed")
-	}
 
+	// Admission wins first. Even if the idle interval elapses while cli-3
+	// is running, the listener must keep serving the accepted round.
 	r3, terminal, err := srv.accept(wireRequest{
 		Protocol: ProtocolVersion, Request: "cli-3", StateID: "state", Home: "home", Scope: ScopeBoth,
 	})
-	if err != nil || terminal != nil || r3 == p2 {
+	if err != nil || terminal != nil || r3 == nil || r3 == r1 || r3 == p1 || r3 == p2 {
 		t.Fatalf("accept cli-3: round=%v terminal=%v err=%v", r3, terminal, err)
+	}
+	srv.mu.Lock()
+	srv.lastActivity = time.Now().Add(-2 * defaultIdleTimeout)
+	srv.mu.Unlock()
+	closing := srv.idle()
+	close(releaseR3)
+	if closing {
+		t.Fatal("idle check closed a worker with an accepted round")
 	}
 	select {
 	case <-r3.done:
 	case <-ctx.Done():
 		t.Fatal("r3 did not complete")
 	}
+
+	// Once idle commits to shutdown, a late handler cannot revive this worker.
+	srv.mu.Lock()
+	srv.lastActivity = time.Now().Add(-2 * defaultIdleTimeout)
+	srv.mu.Unlock()
+	if !srv.idle() {
+		t.Fatal("server did not become idle after paused pending replacement completed")
+	}
+	late, terminal, err := srv.accept(wireRequest{
+		Protocol: ProtocolVersion, Request: "cli-4", StateID: "state", Home: "home", Scope: ScopeBoth,
+	})
+	if err == nil || late != nil || terminal != nil {
+		t.Fatalf("closing worker accepted cli-4: round=%v terminal=%v err=%v", late, terminal, err)
+	}
+	if _, found := journal.get("cli-4"); found {
+		t.Fatal("closing worker persisted a late request")
+	}
+
 	mu.Lock()
 	finalCalls := calls
 	mu.Unlock()

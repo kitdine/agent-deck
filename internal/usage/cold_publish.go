@@ -10,8 +10,8 @@ import (
 	"github.com/kitdine/agent-deck/internal/activity"
 )
 
-// publishColdSource is valid only for an unregistered source whose event and
-// activity keys are absent inside the publication transaction. Existing keys
+// publishColdSource is valid only for events and activity of one source whose
+// keys are absent inside the publication transaction. Existing keys
 // fall back before any write so duplicate-source ownership stays with upsertTx.
 // Reduction removes intermediate SQL statements, not the source transaction:
 // rows, classifications, file links and the checkpoint still commit together.
@@ -37,6 +37,9 @@ func publishColdSource(ctx context.Context, tx *sql.Tx, path string, events []Ev
 		if checkErr != nil || !absent {
 			return false, 0, 0, checkErr
 		}
+	}
+	if overlap, err := claudeRequestsOverlap(ctx, tx, events); err != nil || overlap {
+		return false, 0, 0, err
 	}
 
 	// Keep first-insertion order and the reference's logical-change counts even
@@ -116,6 +119,18 @@ func publishColdSource(ctx context.Context, tx *sql.Tx, path string, events []Ev
 	for _, row := range finalEvents {
 		if row.facts.Valid {
 			if err = batch.add(ctx, row.Key, row.facts.String); err != nil {
+				return true, 0, 0, err
+			}
+		}
+	}
+	if err = batch.flush(ctx); err != nil {
+		return true, 0, 0, err
+	}
+	requestPrefix, requestSuffix, _ := strings.Cut(registerClaudeRequestSQL, "VALUES(?,?,?,?)")
+	batch = coldSQLBatch{tx: tx, columns: 4, prefix: requestPrefix + "VALUES", suffix: requestSuffix}
+	for _, row := range finalEvents {
+		if row.Client == "claude" && row.RequestID != "" {
+			if err = batch.add(ctx, claudeRequestValues(row.Event)...); err != nil {
 				return true, 0, 0, err
 			}
 		}

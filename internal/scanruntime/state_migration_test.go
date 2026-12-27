@@ -4,13 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/installation"
+	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/store/storetest"
+	"golang.org/x/sys/unix"
 )
 
 // migrationFixture leaves a state root whose databases have the given coverage
@@ -228,4 +234,300 @@ func TestCoreMaintenanceNeverTouchesTheSessionDatabase(t *testing.T) {
 			}
 		})
 	}
+}
+
+func checkMigrationState(t *testing.T, root string, want [2]int) {
+	t.Helper()
+	if got, tokens := storageVersions(t, root); got != want || tokens != 37 {
+		t.Fatalf("storage=%v old tokens=%d, want %v and 37", got, tokens, want)
+	}
+}
+
+// Maintenance already owns intent but has not yet taken scan.lock. No new
+// scanner can use that interval to upgrade either database, even on restart.
+func TestScanMigrationHonorsMaintenanceIntent(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		pair [2]int
+	}{
+		{"client", [2]int{1, 1}},
+		{"local", [2]int{1, 1}},
+		{"worker", [2]int{1, 1}},
+		{"client", [2]int{2, 1}},
+		{"worker", [2]int{1, 2}},
+	} {
+		t.Run(fmt.Sprintf("%s/%d-%d", tc.path, tc.pair[0], tc.pair[1]), func(t *testing.T) {
+			home, root := migrationFixture(t, tc.pair[0], tc.pair[1])
+			checkMigrationState(t, root, tc.pair)
+			launched := errors.New("detached launch reached")
+			client := Client{StateRoot: root, Home: home, ForceLocal: tc.path == "local", RequestID: "migration", Launch: func(context.Context, string) error { return launched }}
+			intent, err := tryIntent(root, unix.LOCK_EX)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeIntent := sync.OnceFunc(func() {
+				if err := intent.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			defer closeIntent()
+			if tc.path == "worker" {
+				p := startRecoveryProcess(t, root, "idle")
+				select {
+				case <-p.done:
+					if p.err == nil || !strings.Contains(p.out.String(), errMaintenance.Error()) {
+						t.Fatalf("worker %v: %s", p.err, p.out.String())
+					}
+				case <-time.After(30 * time.Second):
+					t.Fatal("worker blocked waiting for maintenance")
+				}
+			} else if _, err = client.Request(t.Context(), ScopeBoth); !errors.Is(err, errMaintenance) {
+				t.Fatalf("scanner bypassed maintenance: %v", err)
+			}
+			checkMigrationState(t, root, tc.pair)
+			for _, name := range []string{"scan.lock", receiptJournalFilename} {
+				if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("unexpected %s: %v", name, err)
+				}
+			}
+			closeIntent()
+			switch tc.path {
+			case "worker":
+				startRecoveryProcess(t, root, "idle").finish(t)
+			case "local":
+				got, err := client.Request(t.Context(), ScopeBoth)
+				if err != nil || got.ErrorFor(ScopeBoth) != nil {
+					t.Fatalf("local result %+v err=%v", got, err)
+				}
+			default:
+				if _, err = client.Request(t.Context(), ScopeBoth); !errors.Is(err, launched) {
+					t.Fatalf("launch: %v", err)
+				}
+			}
+			checkMigrationState(t, root, [2]int{2, 2})
+		})
+	}
+}
+
+// Stop the first contended election at its cancellable wait, after the
+// nonblocking attempt. No timing guess is needed to insert maintenance.
+type migrationWait struct {
+	context.Context
+	once            sync.Once
+	waiting, resume chan struct{}
+}
+
+func (c *migrationWait) Done() <-chan struct{} {
+	c.once.Do(func() {
+		close(c.waiting)
+		select {
+		case <-c.resume:
+		case <-c.Context.Done():
+		}
+	})
+	return c.Context.Done()
+}
+
+func TestScanMigrationReleasesIntentWhileContended(t *testing.T) {
+	for _, action := range []string{"maintenance", "cancel", "timeout"} {
+		t.Run(action, func(t *testing.T) {
+			_, root := migrationFixture(t, 2, 1)
+			lock, err := store.AcquireScanLock(t.Context(), root, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			unlock := sync.OnceFunc(func() {
+				if err := lock.Release(); err != nil {
+					t.Error(err)
+				}
+			})
+			defer unlock()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			wait := &migrationWait{Context: ctx, waiting: make(chan struct{}), resume: make(chan struct{})}
+			election := func(_ context.Context, root string, budget time.Duration) (*store.Lock, error) {
+				return electScanner(wait, root, budget)
+			}
+			migration := store.WithScanMigrationElection(ctx, election)
+			done := make(chan error, 1)
+			go func() {
+				if action == "timeout" {
+					done <- store.MigrateStateBefore(migration, root, time.Now().Add(150*time.Millisecond))
+					return
+				}
+				done <- installation.EnsureStateMigrated(migration, root)
+			}()
+			select {
+			case <-wait.waiting:
+			case err := <-done:
+				t.Fatalf("migration skipped election: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("no wait after contention")
+			}
+			intent, err := tryIntent(root, unix.LOCK_EX)
+			if err != nil {
+				t.Fatalf("waiter retained intent: %v", err)
+			}
+			want := errMaintenance
+			switch action {
+			case "maintenance":
+				defer intent.Close()
+				unlock()
+			case "timeout":
+				intent.Close()
+				want = store.ErrStateBusy
+			case "cancel":
+				intent.Close()
+				cancel()
+				want = context.Canceled
+			}
+			close(wait.resume)
+			if err := <-done; !errors.Is(err, want) {
+				t.Fatalf("got %v want %v", err, want)
+			}
+			checkMigrationState(t, root, [2]int{2, 1})
+		})
+	}
+}
+
+// TestMain supplies a synthetic account. Move a closed old pair beneath
+// its protected root before installing the synthetic ownership resolver.
+func TestProtectedScanMigrationElection(t *testing.T) {
+	account, err := platform.AccountHome()
+	if err != nil || account == "" || account != os.Getenv("AGENTDECK_ACCEPTANCE_ACCOUNT_HOME") {
+		t.Fatalf("missing isolated account: %v", err)
+	}
+	home, fixture := migrationFixture(t, 1, 1)
+	closeSession := func() {
+		t.Helper()
+		if err := store.CloseReadPools(); err != nil {
+			t.Fatal(err)
+		}
+		if err := platform.ReleaseStateOwnership(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	closeSession()
+	resolver := &admissionOwnershipResolver{account: account, reason: "receipt_other_executable"}
+	platform.SetInstallationResolver(resolver)
+	t.Cleanup(func() {
+		defer platform.SetInstallationResolver(isolatedStateTestResolver{account: account})
+		closeSession()
+	})
+	root := filepath.Join(account, ".agentdeck", "migration-"+newID())
+	if err = os.MkdirAll(filepath.Dir(root), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(fixture, root); err != nil {
+		t.Fatal(err)
+	}
+	root, err = platform.GuardStateRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launched := errors.New("launch reached")
+	c := Client{StateRoot: root, Home: home, Launch: func(context.Context, string) error { return launched }}
+	if _, err := c.Request(t.Context(), ScopeBoth); !errors.Is(err, store.ErrMigrationRequired) || !platform.StateOwnershipHeld() {
+		t.Fatalf("borrowed or dropped caller's shared session: %v", err)
+	}
+	closeSession()
+
+	// The installation must still own the exclusive migration session at
+	// election. Losing the installation before the lock attempt must fail.
+	checked := false
+	ctx := store.WithScanMigrationElection(t.Context(), func(ctx context.Context, physical string, timeout time.Duration) (*store.Lock, error) {
+		if physical != root || !platform.StateOwnershipHeld() || !platform.StateMigrationAdmitted(root) {
+			t.Fatal("election preceded exclusive ownership")
+		}
+		checked = true
+		resolver.revoked.Store(true)
+		return electScanner(ctx, physical, timeout)
+	})
+	err = installation.EnsureStateMigrated(ctx, root)
+	resolver.revoked.Store(false)
+	var refused *platform.ErrStateOwnershipRefused
+	if !checked || !errors.As(err, &refused) || platform.StateOwnershipHeld() {
+		t.Fatalf("revoked election checked=%t err=%v", checked, err)
+	}
+	checkMigrationState(t, root, [2]int{1, 1})
+	closeSession()
+
+	intent, err := tryIntent(root, unix.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Request(t.Context(), ScopeBoth)
+	if closeErr := intent.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if !errors.Is(err, errMaintenance) || platform.StateOwnershipHeld() {
+		t.Fatalf("maintenance rejection: %v", err)
+	}
+	checkMigrationState(t, root, [2]int{1, 1})
+	closeSession()
+	if _, err = c.Request(t.Context(), ScopeBoth); !errors.Is(err, launched) {
+		t.Fatalf("upgrade after release: %v", err)
+	}
+	checkMigrationState(t, root, [2]int{2, 2})
+}
+
+// A current root may serve an existing receipt while maintenance waits.
+// Only a new obligation should be refused, even through the real Client.
+func TestScanIntentAllowsTerminalReplay(t *testing.T) {
+	home, root := migrationFixture(t, 2, 2)
+	_, id, err := prepareStateRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := openReceiptJournal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.accept(scanReceipt{ID: "known", Home: home, StateID: id, Scope: ScopeBoth, RoundID: "old", Observation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.terminal("old", Result{RoundID: "old", Usage: UsageResult{State: "completed"}, Session: SessionResult{State: "completed"}}); err != nil {
+		t.Fatal(err)
+	}
+	endpoint, err := socketPath(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := startRecoveryProcess(t, root, "growth")
+	p.waitUntil(t, func() bool { _, err := os.Stat(endpoint); return err == nil })
+	ack, read := recoveryWire(t, endpoint, wireRequest{Protocol: ProtocolVersion, StateID: id, Home: home, Request: "drain", Scope: ScopeBoth})
+	if ack.Type != "accepted" {
+		t.Fatal(ack)
+	}
+	p.waitUntil(t, func() bool { _, err := os.Stat(filepath.Join(root, "captured")); return err == nil })
+	intent, err := tryIntent(root, unix.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer intent.Close()
+	client := Client{StateRoot: root, Home: home, RequestID: "known", Launch: func(context.Context, string) error { return errors.New("unwanted launch") }}
+	if result, err := client.Request(t.Context(), ScopeBoth); err != nil || result.RoundID != "old" {
+		t.Fatalf("terminal replay %+v %v", result, err)
+	}
+	client.RequestID = "new"
+	if _, err = client.Request(t.Context(), ScopeBoth); err == nil || err.Error() != errMaintenance.Error() {
+		t.Fatalf("new request: %v", err)
+	}
+	signalRecovery(t, root, "continue")
+	var reply wireResponse
+	if err = read.Decode(&reply); err != nil || reply.Type != "terminal" || reply.RoundID != ack.RoundID {
+		t.Fatalf("draining: %+v %v", reply, err)
+	}
+	p.finish(t)
+}
+
+func TestScanMigrationStillRequiresPhysicalLock(t *testing.T) {
+	_, root := migrationFixture(t, 1, 1)
+	ctx := store.WithScanMigrationElection(t.Context(), func(context.Context, string, time.Duration) (*store.Lock, error) {
+		return nil, nil
+	})
+	if err := installation.EnsureStateMigrated(ctx, root); !errors.Is(err, store.ErrLockLost) {
+		t.Fatalf("election without ownership: %v", err)
+	}
+	checkMigrationState(t, root, [2]int{1, 1})
 }

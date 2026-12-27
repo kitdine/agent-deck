@@ -137,6 +137,7 @@ grep -F 'version "1.2.3"' "$stable_cask" >/dev/null
 grep -F "sha256 \"$dmg_sha\"" "$stable_cask" >/dev/null
 grep -F 'releases/download/v1.2.3/' "$stable_cask" >/dev/null
 grep -F 'AgentDeck_v1.2.3_universal.dmg' "$stable_cask" >/dev/null
+grep -Fx '  auto_updates true' "$stable_cask" >/dev/null
 grep -F 'depends_on macos: :tahoe' "$stable_cask" >/dev/null
 grep -F 'conflicts_with cask: ["agentdeck-app-rc"]' "$stable_cask" >/dev/null
 # Homebrew accepts only casks in conflicts_with, so the formula exclusion is a
@@ -181,6 +182,7 @@ bash "$root/scripts/render-homebrew-cask.sh" "$cask_template" v1.2.3-rc.1 "$rc_c
 ruby -c "$rc_cask" >/dev/null
 grep -F 'cask "agentdeck-app-rc" do' "$rc_cask" >/dev/null
 grep -F 'version "1.2.3-rc.1"' "$rc_cask" >/dev/null
+grep -Fx '  auto_updates true' "$rc_cask" >/dev/null
 grep -F 'conflicts_with cask: ["agentdeck-app"]' "$rc_cask" >/dev/null
 grep -F 'brew install --cask agentdeck-app-rc' "$rc_cask" >/dev/null
 
@@ -298,6 +300,22 @@ done
 rm -rf "$fixture_root"
 fixture_root=
 
+# 5a. The Sparkle feed and key guards and Sparkle's nested signing order are
+# asserted by the standalone packaging test, which needs no Homebrew.
+bash "$root/scripts/test-package-macos-app.sh"
+# Production mode reads its Sparkle key from packaging/sparkle/public-ed-key.txt
+# beside the script, and no variable redirects it. The sections below package
+# through a copy of the script in a fixture repository root holding a key made
+# for this run, so they run in production mode whether or not the release key
+# has been committed.
+packaging_root="$temporary/packaging-root"
+mkdir -p "$packaging_root/scripts" "$packaging_root/apps/macos" "$packaging_root/packaging/sparkle"
+cp "$root/scripts/package-macos-app.sh" "$packaging_root/scripts/package-macos-app.sh"
+cp "$root/apps/macos/AgentDeck.entitlements" "$root/apps/macos/AgentDeckWidget.entitlements" \
+  "$packaging_root/apps/macos/"
+/usr/bin/head -c 32 /dev/urandom | /usr/bin/base64 >"$packaging_root/packaging/sparkle/public-ed-key.txt"
+package_script="$packaging_root/scripts/package-macos-app.sh"
+
 # The fixtures below are real bundles that macOS registers. The packaging script
 # writes them into a DMG and section 6 mounts it, and `hdiutil attach` registers
 # whatever identifier the image carries: `-nobrowse` withholds the mount from
@@ -318,11 +336,36 @@ shipping_widget_bundle_id=com.kitdine.agentdeck.widget
 make_bundle() {
   local bundle=$1 version=$2 build_number=${3:-1}
   local widget="$bundle/Contents/PlugIns/AgentDeckWidget.appex"
+  local sparkle="$bundle/Contents/Frameworks/Sparkle.framework"
+  local sparkle_current="$sparkle/Versions/B"
+  local updater="$sparkle_current/Updater.app/Contents"
   rm -rf "$bundle"
-  mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$widget/Contents/MacOS"
+  mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$widget/Contents/MacOS" \
+    "$sparkle_current/Resources" "$updater/MacOS"
   printf 'int main(void) { return 0; }\n' >"$temporary/stub.c"
   cc -o "$bundle/Contents/MacOS/AgentDeck" "$temporary/stub.c"
   cc -o "$widget/Contents/MacOS/AgentDeckWidget" "$temporary/stub.c"
+  # The main packaging case really signs this fixture. Give the required
+  # Sparkle components Mach-O code and the normal versioned framework layout.
+  cc -dynamiclib -install_name @rpath/Sparkle.framework/Versions/B/Sparkle \
+    -o "$sparkle_current/Sparkle" "$temporary/stub.c"
+  cp "$bundle/Contents/MacOS/AgentDeck" "$sparkle_current/Autoupdate"
+  cp "$bundle/Contents/MacOS/AgentDeck" "$updater/MacOS/Updater"
+  ln -s B "$sparkle/Versions/Current"
+  local component
+  for component in Sparkle Resources Autoupdate Updater.app; do
+    ln -s "Versions/Current/$component" "$sparkle/$component"
+  done
+  plutil -create xml1 "$sparkle_current/Resources/Info.plist"
+  plutil -insert CFBundleIdentifier -string "$fixture_bundle_id.sparkle" "$sparkle_current/Resources/Info.plist"
+  plutil -insert CFBundleExecutable -string Sparkle "$sparkle_current/Resources/Info.plist"
+  plutil -insert CFBundlePackageType -string FMWK "$sparkle_current/Resources/Info.plist"
+  plutil -insert CFBundleVersion -string 1 "$sparkle_current/Resources/Info.plist"
+  plutil -create xml1 "$updater/Info.plist"
+  plutil -insert CFBundleIdentifier -string "$fixture_bundle_id.sparkle.updater" "$updater/Info.plist"
+  plutil -insert CFBundleExecutable -string Updater "$updater/Info.plist"
+  plutil -insert CFBundlePackageType -string APPL "$updater/Info.plist"
+  plutil -insert CFBundleVersion -string 1 "$updater/Info.plist"
   cat >"$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -388,7 +431,7 @@ package_dist="$temporary/package-dist"
 make_bundle "$bundle" 1.2.3 37
 mkdir -p "$package_dist"
 AGENTDECK_SKIP_NOTARIZATION=1 \
-  bash "$root/scripts/package-macos-app.sh" "$bundle" v1.2.3 "$package_dist" \
+  bash "$package_script" "$bundle" v1.2.3 "$package_dist" \
   >"$temporary/package.log" 2>&1
 
 dmg="$package_dist/AgentDeck_v1.2.3_universal.dmg"
@@ -398,6 +441,8 @@ test -f "$dmg"
 test -f "$zip_archive"
 test "$(plutil -extract CFBundleVersion raw -o - "$bundle/Contents/Info.plist")" = 37
 test "$(plutil -extract CFBundleVersion raw -o - "$bundle/Contents/PlugIns/AgentDeckWidget.appex/Contents/Info.plist")" = 37
+test "$(plutil -extract SUFeedURL raw -o - "$bundle/Contents/Info.plist")" = \
+  https://github.com/kitdine/agent-deck/releases/latest/download/appcast.xml
 test "$(wc -l <"$package_checksums" | tr -d ' ')" -eq 2
 
 mismatched_bundle="$temporary/AgentDeck-mismatched.app"
@@ -405,7 +450,7 @@ cp -R "$bundle" "$mismatched_bundle"
 plutil -replace CFBundleVersion -string 38 \
   "$mismatched_bundle/Contents/PlugIns/AgentDeckWidget.appex/Contents/Info.plist"
 if AGENTDECK_SKIP_NOTARIZATION=1 \
-  bash "$root/scripts/package-macos-app.sh" \
+  bash "$package_script" \
     "$mismatched_bundle" v1.2.3 "$temporary/mismatched-dist" \
     >"$temporary/mismatched-build.log" 2>&1; then
   echo "packaging accepted mismatched App and Widget build numbers" >&2
@@ -499,7 +544,7 @@ STUB_LOG="$stub_log" \
   AGENTDECK_NOTARY_PROFILE=agentdeck-test \
   AGENTDECK_NOTARY_KEYCHAIN="$stub_keychain" \
   AGENTDECK_REQUIRE_GATEKEEPER=1 \
-  bash "$root/scripts/package-macos-app.sh" "$stub_bundle" v1.2.3 "$stub_dist" >/dev/null 2>&1
+  bash "$package_script" "$stub_bundle" v1.2.3 "$stub_dist" >/dev/null 2>&1
 
 signing_order=$(grep -c . "$stub_log")
 test "$signing_order" -ge 6
@@ -588,7 +633,7 @@ if AGENTDECK_CODESIGN="$stub_bin/codesign" \
      AGENTDECK_NOTARY_PROFILE=agentdeck-test \
      AGENTDECK_NOTARY_KEYCHAIN="$temporary/absent.keychain-db" \
      STUB_LOG="$temporary/unused-stub.log" \
-     bash "$root/scripts/package-macos-app.sh" \
+     bash "$package_script" \
      "$missing_keychain_bundle" v1.2.3 "$temporary/fail-keychain" >/dev/null 2>&1; then
   echo "packaging accepted a notarization keychain that does not exist" >&2
   exit 1
@@ -602,7 +647,7 @@ fail_closed() {
   local case_bundle="$temporary/Fail$name.app"
   mkdir -p "$case_dist"
   make_bundle "$case_bundle" 1.2.3
-  if env "$@" bash "$root/scripts/package-macos-app.sh" "$case_bundle" "${FAIL_TAG:-v1.2.3}" "$case_dist" >/dev/null 2>&1; then
+  if env "$@" bash "$package_script" "$case_bundle" "${FAIL_TAG:-v1.2.3}" "$case_dist" >/dev/null 2>&1; then
     echo "packaging accepted $name" >&2
     exit 1
   fi
@@ -622,7 +667,7 @@ missing_widget="$temporary/MissingWidget.app"
 make_bundle "$missing_widget" 1.2.3
 rm -rf "$missing_widget/Contents/PlugIns"
 if AGENTDECK_SKIP_NOTARIZATION=1 \
-     bash "$root/scripts/package-macos-app.sh" "$missing_widget" v1.2.3 "$temporary/fail-widget" >/dev/null 2>&1; then
+     bash "$package_script" "$missing_widget" v1.2.3 "$temporary/fail-widget" >/dev/null 2>&1; then
   echo "packaging accepted an app bundle without the widget extension" >&2
   exit 1
 fi

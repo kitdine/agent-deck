@@ -1,7 +1,8 @@
-// Opt-in fixtures for tools/menubar-specimens.mjs. Keep the v080 shelf frozen.
+// Preserve the archived IDs and width query values for legacy-link coverage.
+const panelWidth = 420;
 const sample = (usageRound, lang, width, theme, count, partial = false, failed = false) => ({
   id: [usageRound, lang, width, theme].join("-"), frame: "window",
-  q: { usageRound, lang, width, theme, tab: "usage" }, count, partial, failed,
+  q: { usageRound, lang, width, theme, tab: "usage" }, panelWidth, count, partial, failed,
 });
 
 export const cases = [
@@ -24,7 +25,7 @@ export async function verify(run, item, check) {
 }
 
 // Runs in a private Chrome profile against the single-file build.
-async function inPage({ q, count, partial, failed }, check) {
+async function inPage({ q, panelWidth, count, partial, failed }, check) {
   const el = (selector) => document.querySelector(selector);
   const assert = (value, name) => { if (!value) throw Error(name); };
   const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -37,6 +38,8 @@ async function inPage({ q, count, partial, failed }, check) {
   await settle();
   const zh = q.lang === "zh";
   function expect(n, limited = false, failure = false) {
+    const panel = el(".popover").getBoundingClientRect();
+    assert(Math.abs(panel.width - panelWidth) <= 1, "panel width");
     const note = el("[data-usage-notice]");
     const live = document.querySelectorAll(".usage-round-status [role=status]");
     assert(live.length === 1 && live[0].ariaLive === "polite" && live[0].ariaAtomic === "true", "live region");
@@ -49,9 +52,8 @@ async function inPage({ q, count, partial, failed }, check) {
     const result = zh ? `跳过了 ${number} 条格式损坏的记录` : `Skipped ${number} malformed ${n === 1 ? "record" : "records"}`;
     const detail = zh ? "部分来源未能读取，仅统计本轮已返回的记录。" : "Some sources couldn’t be read. Only reported counts are included.";
     assert(note.textContent === scope + result + (limited ? detail : ""), "scope/count/coverage");
-    const panel = el(".popover").getBoundingClientRect();
     const rect = note.getBoundingClientRect();
-    assert(Math.abs(panel.width - q.width) <= 1 && rect.left >= panel.left && rect.right <= panel.right &&
+    assert(rect.left >= panel.left && rect.right <= panel.right &&
       rect.top >= panel.top && rect.bottom <= el(".clients").getBoundingClientRect().top && rect.height > 0, "notice bounds");
     for (const child of [note, ...note.querySelectorAll("div,strong")]) {
       assert(child.scrollWidth <= child.clientWidth + 1 && child.scrollHeight <= child.clientHeight + 1, "text clipped");

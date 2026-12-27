@@ -103,6 +103,8 @@ type Event struct {
 	TurnIndex                                                   int
 	Tokens                                                      map[string]int64
 	Facts                                                       *RequestFacts `json:"request_facts,omitempty"`
+	// RequestID is the request a Claude record names. Only its digest is stored.
+	RequestID string `json:"-"`
 }
 type Result struct {
 	Tokens               map[string]int64 `json:"tokens"`
@@ -340,20 +342,31 @@ type SourceFile interface {
 }
 
 type InventoryEntry struct {
-	trace               readset.Reason
-	Path                string `json:"path"`
-	Client              string `json:"client"`
-	Identity            string `json:"identity"`
-	Size                int64  `json:"size"`
-	ModifiedAt          int64  `json:"modified_at"`
-	ChangedAt           int64  `json:"changed_at"`
-	Stable              bool   `json:"stable"`
+	trace      readset.Reason
+	Path       string `json:"path"`
+	Client     string `json:"client"`
+	Identity   string `json:"identity"`
+	Size       int64  `json:"size"`
+	ModifiedAt int64  `json:"modified_at"`
+	ChangedAt  int64  `json:"changed_at"`
+	Stable     bool   `json:"stable"`
+	// format is the format discovery chose, or "" for the client's default.
+	format              string
 	readError           error
 	native              *ingest.AntigravitySource
 	needsSourceIdentity bool
-	forceReplay         bool
-	replaySession       string
-	plannedReplay       *ingest.UsageReplayCapture
+	// claude is the discovery this entry belongs to. claudeDue asks for a full
+	// read, because a held message of the source can be decided now.
+	// claudeSettled reports that the discovery checked an earlier read failure.
+	claude         *claudeRound
+	claudeDue      bool
+	claudeSettled  bool
+	claudeBackfill bool
+	claudeHistory  *claudeHistory
+	forceReplay    bool
+	commandRebuild bool // an explicit Rebuild, distinct from targeted replays
+	replaySession  string
+	plannedReplay  *ingest.UsageReplayCapture
 	// replayGroup is every session request that one read of the source
 	// answers. replayClosure is the complete dependency set of a session that
 	// another source of the plan holds together with other sessions.
@@ -375,6 +388,7 @@ type Inventory struct {
 	hidden []string
 	// Only slices of a captured plan carry the round's recovery decisions.
 	plannedBatch bool
+	history      *claudeHistory
 }
 
 // ScanProgress is the source-file progress for one scan or rebuild operation.
@@ -738,6 +752,11 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 		s.held = nil
 	}
 	s.unbound = nil
+	if !inventory.plannedBatch {
+		if err := s.RegisterClaudeHistory(ctx, inventory); err != nil {
+			return nil, err
+		}
+	}
 	out := newScanResult(len(inventory.Entries))
 	reason := ""
 	if inventory.ParserVersionReread {
@@ -779,10 +798,19 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 	}
 	// Partition once. A failed coverage observation belongs to this
 	// inventory's issues, and must not be read again as fresh work.
-	var unchanged []InventoryEntry
+	var unchanged, companions []InventoryEntry
 	work := make([]InventoryEntry, 0, min(len(changed), len(inventory.Entries)))
 	for _, entry := range inventory.Entries {
-		if !forceRebuild(entry) && !changed[entry.Path] && failures.KnownFor(entry.source(), ingest.DomainUsage) == nil {
+		knownFailure := failures.KnownFor(entry.source(), ingest.DomainUsage) != nil
+		if entry.isClaudeCompanion() {
+			entry.forceReplay = forceRebuild(entry)
+			if knownFailure {
+				changed[entry.Path] = true
+			}
+			companions = append(companions, entry)
+			continue
+		}
+		if !forceRebuild(entry) && !changed[entry.Path] && !knownFailure {
 			unchanged = append(unchanged, entry)
 		} else {
 			work = append(work, entry)
@@ -807,7 +835,11 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 			}
 			continue
 		}
-		if s.Coordinator != nil {
+		if s.Coordinator != nil && s.CoverageBatch && entry.claude != nil {
+			// An earlier batch may have asked for a replay that this batch's plan
+			// has and the round's inventory has not. The next round makes it.
+			s.Coordinator.Discard(entry.Path, ingest.ConsumerUsage)
+		} else if s.Coordinator != nil {
 			s.Coordinator.Skip(entry.Path, ingest.ConsumerUsage)
 		}
 		skipped++
@@ -816,15 +848,38 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 		}
 	}
 	processed := skipped
-	scanErr := s.scanSources(ctx, work, failures, forceRebuild, func(stats map[string]int) {
+	applied := func(stats map[string]int) {
 		processed++
 		if progress != nil {
 			progress.Update(ScanProgress{Processed: processed, Skipped: skipped, Total: len(inventory.Entries), Reason: reason})
 		}
-		for key, value := range stats {
-			out[key] += value
+		mergeScanResult(out, stats)
+	}
+	scanErr := s.scanSources(ctx, work, failures, forceRebuild, applied)
+	inventory.history.rememberFailures(errors.Join(coverageIssues, scanErr))
+	if len(companions) > 0 && (scanErr == nil || ingest.IsSourceReadError(scanErr)) {
+		// This call starts only after the ordinary writer flushed its last
+		// transaction. An unchanged companion can have become decidable.
+		work, reused, err := s.claudeCompanionWork(ctx, companions, changed)
+		if err != nil {
+			return out, err
 		}
-	})
+		coverage := s.commitUnchangedSourcesCoverage(ctx, reused, failures)
+		if coverage != nil && !ingest.IsSourceReadError(coverage) {
+			return out, coverage
+		}
+		coverageIssues = errors.Join(coverageIssues, coverage)
+		skipped += len(reused)
+		processed += len(reused)
+		if len(reused) > 0 && progress != nil {
+			progress.Update(ScanProgress{Processed: processed, Skipped: skipped, Total: len(inventory.Entries), Reason: reason})
+		}
+		decided := s.scanSources(ctx, work, failures, forceRebuild, applied)
+		if decided != nil && !ingest.IsSourceReadError(decided) {
+			return out, decided
+		}
+		scanErr = errors.Join(scanErr, decided)
+	}
 	if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
 		return out, scanErr
 	}
@@ -851,7 +906,7 @@ func (s *Service) scanInventory(ctx context.Context, inventory Inventory, progre
 		}
 	}
 	if !s.CoverageBatch && len(s.held) == 0 && !ingest.NeedsRetry(scanErr) {
-		if err := s.Store.SetSetting(ctx, "watch.fingerprint.usage", inventory.Fingerprint); err != nil {
+		if err := s.settleHistoryFingerprint(ctx, inventory); err != nil {
 			return nil, err
 		}
 	}
@@ -871,7 +926,7 @@ func (s *Service) FinalizeInventory(ctx context.Context, inventory Inventory, sc
 	if len(held) > 0 || ingest.NeedsRetry(scanErr) {
 		return nil
 	}
-	return s.Store.SetSetting(ctx, "watch.fingerprint.usage", inventory.Fingerprint)
+	return s.settleHistoryFingerprint(ctx, inventory)
 }
 
 func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error) {
@@ -891,6 +946,9 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 		return nil, nil, err
 	}
 	s.held, s.unbound = nil, nil
+	if err := s.RegisterClaudeHistory(ctx, inventory); err != nil {
+		return nil, nil, err
+	}
 	out := newScanResult(len(inventory.Entries))
 	if s.Progress != nil {
 		s.Progress.Update(ScanProgress{Total: len(inventory.Entries)})
@@ -906,8 +964,25 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 	// ordering, so a failed owner remains authoritative and a lower-priority
 	// duplicate cannot take its row in a separately committed transaction.
 	processed := 0
-	for index := len(inventory.Entries) - 1; index >= 0; index-- {
-		entry := inventory.Entries[index]
+	ordinaryFailed := false
+	for _, entry := range claudeRebuildOrder(inventory.Entries) {
+		if err := ctx.Err(); err != nil {
+			return out, nil, err
+		}
+		if entry.isClaudeCompanion() {
+			ready, err := entry.claudeHistory.ready(ctx, s.Store.DB, entry.Path)
+			if err != nil {
+				return out, nil, err
+			}
+			if !ready || ordinaryFailed {
+				if err := s.markHeldClaudeCompanions(ctx, []InventoryEntry{entry}); err != nil {
+					return out, nil, err
+				}
+				warningSet["usage_source_rebuild_failed"] = true
+				continue
+			}
+		}
+		entry.commandRebuild = true
 		var stats map[string]int
 		rebuildErr := failures.KnownFormatFailure(entry.source(), ingest.DomainUsage)
 		if rebuildErr == nil {
@@ -916,6 +991,7 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 			s.ProofRound.RememberFailure(failures, entry.source(), rebuildErr, s.Home, true)
 		}
 		if rebuildErr != nil {
+			ordinaryFailed = ordinaryFailed || entry.Client == string(sourceid.Claude) && !entry.isClaudeCompanion()
 			if err := s.revokeHeldProofs(ctx, rebuildErr); err != nil {
 				return out, nil, err
 			}
@@ -962,7 +1038,7 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 			return nil, nil, err
 		}
 		if len(s.held)+len(s.unbound) == 0 {
-			err = s.Store.SetSetting(ctx, "watch.fingerprint.usage", inventory.Fingerprint)
+			err = s.settleHistoryFingerprint(ctx, inventory)
 		}
 		if err != nil {
 			return nil, nil, err
@@ -1025,7 +1101,9 @@ func (s *Service) inventoryEntries(ctx context.Context) ([]InventoryEntry, error
 			entries = append(entries, inventoryEntry(src))
 			continue
 		}
-		entries = append(entries, inventoryEntry(ingest.ObserveSource(src.Client, src.PhysicalPath(), src.Priority, info)))
+		observed := ingest.ObserveSource(src.Client, src.PhysicalPath(), src.Priority, info)
+		observed.Format = src.Format
+		entries = append(entries, inventoryEntry(observed))
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 	return entries, nil
@@ -1033,7 +1111,7 @@ func (s *Service) inventoryEntries(ctx context.Context) ([]InventoryEntry, error
 
 func inventoryEntry(src ingest.Source) InventoryEntry {
 	return InventoryEntry{Path: src.Path, Client: src.Client, Identity: src.Identity,
-		Size: src.Size, ModifiedAt: src.ModifiedAt, ChangedAt: src.ChangedAt, Stable: src.Stable, readError: src.ReadError, native: src.Native}
+		Size: src.Size, ModifiedAt: src.ModifiedAt, ChangedAt: src.ChangedAt, Stable: src.Stable, format: src.Format, readError: src.ReadError, native: src.Native}
 }
 
 func (entry InventoryEntry) sourceKey() sourceid.Key {
@@ -1041,12 +1119,23 @@ func (entry InventoryEntry) sourceKey() sourceid.Key {
 	if entry.Client == ingest.Antigravity {
 		kind = sourceid.Conversation
 	}
+	if format, ok := ingest.DefaultRegistry().Format(entry.format); ok {
+		kind = format.Kind
+	}
 	return sourceid.PathKey(sourceid.Client(entry.Client), kind, entry.Path)
+}
+
+// usageRevision is the usage revision of the entry's own format.
+func (entry InventoryEntry) usageRevision() ingest.Revision {
+	if format, ok := ingest.DefaultRegistry().Format(entry.format); ok {
+		return format.Revisions[ingest.DomainUsage]
+	}
+	return ingest.ClientRevision(entry.Client, ingest.DomainUsage)
 }
 
 func (entry InventoryEntry) source() ingest.Source {
 	return ingest.Source{Path: entry.Path, Client: entry.Client, Identity: entry.Identity,
-		Size: entry.Size, ModifiedAt: entry.ModifiedAt, ChangedAt: entry.ChangedAt, Stable: entry.Stable, Native: entry.native, ReadError: entry.readError}
+		Size: entry.Size, ModifiedAt: entry.ModifiedAt, ChangedAt: entry.ChangedAt, Stable: entry.Stable, Format: entry.format, Native: entry.native, ReadError: entry.readError}
 }
 func (inventory Inventory) sources() []ingest.Source {
 	sources := make([]ingest.Source, 0, len(inventory.Entries))
@@ -1111,6 +1200,15 @@ func (s *Service) scanFileWithFailures(ctx context.Context, entry InventoryEntry
 	if prepared.unchanged {
 		return prepared.r, s.commitUnchangedSourceCoverage(ctx, entry)
 	}
+	unchecked, err := uncheckedClaudeSources(ctx, s.Store.DB, prepared)
+	if err != nil {
+		return prepared.r, err
+	}
+	if err := s.checkClaudeRequests(ctx, prepared, unchecked, func(entry InventoryEntry, failure error) {
+		s.ProofRound.RememberFailure(failures, entry.source(), failure, s.Home, false)
+	}); err != nil {
+		return prepared.r, err
+	}
 	finishWait := perftrace.Span(perftrace.UsagePublicationWait)
 	tx, release, err := beginSourcePublication(ctx, s.Store.DB)
 	finishWait()
@@ -1118,7 +1216,7 @@ func (s *Service) scanFileWithFailures(ctx context.Context, entry InventoryEntry
 		return prepared.r, err
 	}
 	defer release()
-	if entry.Client == "codex" {
+	if entry.Client == "codex" || entry.format == ingest.FormatClaudeModelCalls || entry.claudeBackfill {
 		current, err := s.checkpointCurrent(ctx, tx, prepared)
 		if err != nil {
 			return prepared.r, err
@@ -1132,6 +1230,12 @@ func (s *Service) scanFileWithFailures(ctx context.Context, entry InventoryEntry
 	if err = prepared.validate(); err != nil {
 		return prepared.r, err
 	}
+	if held, err := s.holdClaudeCompanion(ctx, tx, entry); err != nil || held {
+		if held && err == nil {
+			s.held = append(s.held, entry.Path)
+		}
+		return newSourceStats(), err
+	}
 	if err = s.publishPrepared(ctx, tx, prepared); err != nil {
 		return prepared.r, err
 	}
@@ -1143,6 +1247,11 @@ func (s *Service) scanFileWithFailures(ctx context.Context, entry InventoryEntry
 			return prepared.r, err
 		}
 	}
+	if entry.isClaudeCompanion() {
+		if err := entry.claudeHistory.validate(entry.Path); err != nil {
+			return prepared.r, ingest.SourceFailure(entry.source(), err)
+		}
+	}
 	finishCommit := perftrace.Span(perftrace.UsageCommit)
 	err = tx.Commit()
 	finishCommit()
@@ -1151,6 +1260,9 @@ func (s *Service) scanFileWithFailures(ctx context.Context, entry InventoryEntry
 	}
 	if err == nil && prepared.unbound {
 		s.unbound = append(s.unbound, entry)
+	}
+	if err == nil && !prepared.held && !prepared.unbound && prepared.cursor == entry.Size {
+		entry.claudeHistory.observe(entry, prepared.claudeSessions, prepared.claudeFromStart)
 	}
 	return prepared.r, err
 }
@@ -1174,16 +1286,24 @@ type preparedSource struct {
 	forceRebuild bool
 	r            map[string]int
 	// unchanged sources only commit coverage; nothing was read.
-	unchanged, checkpointOnly   bool
-	checkpoint                  usageCheckpoint
-	pendingReplay               ingest.UsageReplayCapture
-	localExecutionSource        bool
-	telemetrySettlement         *store.RolloutSettlement
-	publicationAt               time.Time
-	coverageInventoryID         string
-	legacyExecutionStarts       map[string]int64
-	legacyReplayOldKeys         map[[2]string][]string
+	unchanged, checkpointOnly bool
+	checkpoint                usageCheckpoint
+	pendingReplay             ingest.UsageReplayCapture
+	localExecutionSource      bool
+	telemetrySettlement       *store.RolloutSettlement
+	publicationAt             time.Time
+	coverageInventoryID       string
+	legacyExecutionStarts     map[string]int64
+	legacyReplayOldKeys       map[[2]string][]string
+	// provedPrefix is the end of the stored checkpoint's bytes that this read
+	// verified in full. A matching trailing anchor alone proves nothing.
+	provedPrefix                int64
+	codexLegacyTimes            map[string]string
+	unprovedLegacy              map[string]string
+	codexSessions               map[string]bool
+	undecided                   bool
 	recognizedUsagePrefix       bool
+	emptyPlainGeneration        bool
 	formatID                    string
 	found, reset, sourceMutated bool
 	fullNativeReplay            bool
@@ -1191,7 +1311,25 @@ type preparedSource struct {
 	priorStarted                string
 	events                      []Event
 	claudeReplaySnapshots       map[string][]Event
-	codexResponses              map[string][]codexResponseCandidate
+	// claudeCaptured keeps every event of a Claude capture while its blocks are
+	// published. claudeFromStart marks a capture from a transcript's start.
+	// claudeChecked holds other reads made to check what is already counted, and
+	// claudeUnread the stored paths whose transcripts could not be read for it.
+	// claudeReplay names those that were read and hold uncounted messages.
+	// claudeHeld has the new messages, by event key, that need one of those.
+	claudeCaptured  []Event
+	claudeFromStart bool
+	claudeSessions  map[string]bool
+	claudeChecked   []claudeTranscriptRequests
+	claudeUnread    []string
+	claudeReplay    []sourceid.Key
+	claudeHeld      map[string]heldClaudeEvent
+	// disputedCalls are the returns of model calls whose request has different
+	// ones. callsReparsed marks the first read of an unchanged part of the file
+	// under a newer parser, the only one that corrects what a call counted.
+	disputedCalls  []Event
+	callsReparsed  bool
+	codexResponses map[string][]codexResponseCandidate
 	// codexReread marks a whole read that reread evidence started.
 	codexReread   bool
 	codexTailPair *codexTailPair
@@ -1315,7 +1453,7 @@ func (s *Service) checkpointCurrent(ctx context.Context, tx *sql.Tx, p *prepared
 	if err != nil {
 		return false, err
 	}
-	if p.unchanged || p.entry.plannedReplay != nil {
+	if p.unchanged || p.entry.plannedReplay != nil || p.entry.claudeHistory != nil || p.entry.claudeBackfill {
 		if err := verifyUsageReplay(ctx, tx, p.entry, p.pendingReplay); err != nil {
 			return false, err
 		}
@@ -1330,6 +1468,18 @@ func (s *Service) checkpointCurrent(ctx context.Context, tx *sql.Tx, p *prepared
 		}
 	}
 	return current == p.checkpoint, nil
+}
+
+// Only a blank plain generation can cover bytes beyond the last newline.
+// There is no partial JSON token, and a later append still needs recognition.
+func (p *preparedSource) plainCursor(prior, offset int64, tail []byte, recognition ingest.Recognition) int64 {
+	blankTail := len(bytes.Trim(tail, " \t\r\n")) == 0
+	p.undecided = p.sourceMutated && p.formatID == "" && !blankTail
+	if p.formatID == "" && blankTail && !recognition.HasRecord() {
+		p.emptyPlainGeneration = prior == 0
+		return p.entry.Size
+	}
+	return offset
 }
 
 // prepareSource reads and reduces one source from its committed checkpoint. It
@@ -1365,6 +1515,9 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	if entry.native != nil {
 		return p, s.prepareAntigravity(ctx, p, coordinator)
 	}
+	if entry.format == ingest.FormatClaudeModelCalls {
+		return p, s.prepareClaudeModelCalls(ctx, p, coordinator)
+	}
 	r := p.r
 	path, client := entry.Path, entry.Client
 	checkpoint, err := loadUsageCheckpoint(ctx, s.Store.DB, path)
@@ -1373,6 +1526,16 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	}
 	if err := p.captureReplay(ctx, s.Store.DB, checkpoint.session); err != nil {
 		return p, err
+	}
+	promoted := entry.plannedReplay != nil || len(entry.replayGroup) > 0
+	if entry.claudeDue || entry.claude != nil && p.pendingReplay.Pending() && !promoted && !entry.claudeBackfill {
+		p.forceRebuild = true
+		// The plan may be older, and hold another range. Only a promoted replay
+		// was sealed with its whole source.
+		if coordinator != nil {
+			coordinator.Discard(path, ingest.ConsumerUsage)
+			coordinator = nil
+		}
 	}
 	forceRebuild = p.forceRebuild
 	cursor := checkpoint.cursor
@@ -1434,8 +1597,16 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 	backfill := parserOutdated && !reparse && !forceRebuild
 	factsEnd, facts := int64(0), []Event(nil)
 	factsState := parseState{codexCumulative: map[string]map[string]int64{}}
+	if entry.claudeHistory != nil {
+		p.claudeSessions = make(map[string]bool)
+	}
 	codex := codexSourceReducer{state: &state, path: path, fromCursor: cursor > 0, replay: replay}
 	emit := func(value map[string]any, recordOffset int64) {
+		if p.claudeSessions != nil {
+			if session, ok := value["sessionId"].(string); ok && session != "" {
+				p.claudeSessions[session] = true
+			}
+		}
 		// Claude only: Codex encodes its session creation time in a UUIDv7 id and
 		// its branch of the judgement is unchanged, so nothing reads this for it.
 		if client == "claude" && state.startedAt == "" {
@@ -1446,6 +1617,9 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			}
 		}
 		ev, ok := parse(client, value, &state, path, recordOffset)
+		if p.claudeSessions != nil && ev.SessionID != "" {
+			p.claudeSessions[ev.SessionID] = true
+		}
 		if client == "codex" {
 			ok = codex.observe(value, recordOffset, ev) || ok
 			activityParser.SetContext(state.session, state.turn, state.model)
@@ -1505,7 +1679,11 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			return err
 		}
 		events, p.codexResponses = codex.reduce()
-		p.legacyExecutionStarts = codex.legacyExecutionStarts
+		p.codexLegacyTimes = make(map[string]string, len(codex.legacy))
+		for _, old := range codex.legacy {
+			p.codexLegacyTimes[old.event.Key] = old.event.EventAt
+		}
+		p.legacyExecutionStarts, p.codexSessions = codex.legacyExecutionStarts, codex.sessions
 		if pair := codex.tailPair; pair != nil {
 			var held bool
 			err := s.Store.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_correction_evidence
@@ -1589,7 +1767,15 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			return replayCodex()
 		}
 		p.codexTailPair = codex.tailPair
+		if found && !sourceMutated && (tryPrefix || cursor == capture.Cursor && ingest.MatchPrefix(oldHash, capture.Complete, false)) {
+			p.provedPrefix = fullyProvedPrefix(oldHash, cursor)
+		}
 		p.found, p.reset, p.sourceMutated = found, reset, sourceMutated
+		if !entry.source().Compressed() {
+			if end := p.plainCursor(prior, capture.Cursor, capture.Partial, recognition); end != capture.Cursor {
+				capture.Cursor, capture.Complete, capture.Incomplete = end, capture.Whole, false
+			}
+		}
 		p.state, p.priorStarted, p.events, p.tools = state, priorStarted, events, toolActivities
 		p.facts, p.cursor = facts, capture.Cursor
 		p.anchorHash = ingest.PackPrefix(capture.Complete.Anchor, capture.Complete.Digest, capture.Incomplete)
@@ -1642,6 +1828,9 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			return p, digestErr
 		}
 		appendOnly = ingest.MatchPrefix(oldHash, ingest.PrefixProof{Digest: observed}, false)
+	}
+	if appendOnly && checkFullPrefix {
+		p.provedPrefix = fullyProvedPrefix(oldHash, cursor)
 	}
 	sourceMutated := !appendOnly && found
 	reset := sourceMutated || reparse || (forceRebuild && found)
@@ -1743,14 +1932,11 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		}
 		p.codexTailPair = codex.tailPair
 	}
-	// A cursor is always the end of a complete record.  The unfinished suffix is
-	// deliberately re-read next time, so an interrupted write cannot be skipped.
-	// An all-whitespace generation has no partial JSON token. Its entire
-	// verified range can be covered. A later append still needs recognition.
-	if p.formatID == "" && checkpoint.formatID == "" && len(bytes.Trim(tail, " \t\r\n")) == 0 && !recognition.HasRecord() {
-		offset = entry.Size
+	if entry.claudeBackfill {
+		entry.claudeHistory.bodyBytes.Add(entry.Size - capturedCursor)
 	}
-	cursor = offset
+	p.sourceMutated = sourceMutated
+	cursor = p.plainCursor(cursor, offset, tail, recognition)
 	anchorStart := max(int64(0), cursor-4096)
 	anchor := make([]byte, cursor-anchorStart)
 	if len(anchor) > 0 {
@@ -1773,8 +1959,12 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		}
 		// Reduce before the writer can split a first import into blocks.
 		events, p.claudeReplaySnapshots = finalClaudeReplayEvents(events)
+		// A facts backfill reads its older part only for pricing facts.
+		p.claudeCaptured = events
+		p.claudeFromStart = capturedCursor == 0 && factsEnd == 0 &&
+			(p.formatID == ingest.FormatClaudeProjectJSONL || offset == entry.Size && !recognition.HasRecord())
 	}
-	p.found, p.reset, p.sourceMutated = found, reset, sourceMutated
+	p.found, p.reset = found, reset
 	p.state, p.priorStarted, p.events, p.tools = state, priorStarted, events, toolActivities
 	p.facts, p.cursor, p.anchorHash = facts, cursor, hash(anchor)
 	if client == "codex" {
@@ -1832,7 +2022,11 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 // bulk path when cold allows it, and adds their logical changes to r. It
 // returns the rejected native record offsets for the remaining signal writes.
 func publishFacts(ctx context.Context, tx *sql.Tx, path string, cold bool, events []Event, tools []activity.Record, r map[string]int, replay *preparedSource) (map[int64]bool, error) {
-	if cold {
+	var heldClaude map[string]heldClaudeEvent
+	if replay != nil {
+		heldClaude = replay.claudeHeld
+	}
+	if cold && len(heldClaude) == 0 {
 		handled, imported, updated, err := publishColdSource(ctx, tx, path, events, tools)
 		if err != nil {
 			return nil, err
@@ -1851,8 +2045,47 @@ func publishFacts(ctx context.Context, tx *sql.Tx, path string, cold bool, event
 	defer prepared.Close()
 	var rejectedOffsets map[int64]bool
 	var conflictingSteps map[string]bool
+	withoutCalls := make(map[string]bool)
 	for _, event := range events {
-		inserted, changed, upsertErr := upsertReplayEvent(ctx, prepared, event, replay)
+		oldKey, same, err := claudeRequestHolder(ctx, prepared, event)
+		if err != nil {
+			return nil, err
+		}
+		// The message takes the place of a call it proves equal.
+		takeover := same && isClaudeCall(oldKey) && !isClaudeCall(event.Key)
+		if oldKey != "" && !takeover {
+			if err := aliasClaudeRequest(ctx, prepared, event, oldKey); err != nil {
+				return nil, err
+			}
+		}
+		if same && !takeover {
+			// The request is counted under another event of the session.
+			continue
+		}
+		var inserted, changed bool
+		upsertErr := errConflictingReplay
+		oldKeys, evidence := []string{oldKey}, ""
+		if held, wait := heldClaude[event.Key]; wait && oldKey == "" {
+			oldKeys, evidence = held.old, claudeUnread+held.unread
+		} else if overlaps, err := newClaudeOverlaps(ctx, tx, event, oldKey, withoutCalls); err != nil {
+			return nil, err
+		} else if len(overlaps) != 0 {
+			oldKeys, evidence = overlaps, claudeUnnumbered
+		} else if oldKey == "" || takeover {
+			oldKeys[0] = event.Key
+			inserted, changed, upsertErr = upsertReplayEvent(ctx, prepared, event, replay)
+			if upsertErr == nil && takeover {
+				if err := takeOverClaudeCall(ctx, tx, event, oldKey); err != nil {
+					return nil, err
+				}
+			}
+			if upsertErr == nil || errors.Is(upsertErr, errConflictingReplay) {
+				// Disputed counts leave the message's request undisputed.
+				if err := registerClaudeRequest(ctx, prepared, event); err != nil {
+					return nil, err
+				}
+			}
+		}
 		if errors.Is(upsertErr, errAntigravityEventConflict) || errors.Is(upsertErr, errConflictingReplay) {
 			if rejectedOffsets == nil {
 				rejectedOffsets = make(map[int64]bool)
@@ -1865,7 +2098,15 @@ func publishFacts(ctx context.Context, tx *sql.Tx, path string, cold bool, event
 			family := ingest.DefaultRegistry().UsageFamily(ingest.FactIdentity{
 				Client: sourceid.Client(event.Client), EventKey: event.Key,
 			}).Name
-			if err := putReplayPending(ctx, tx, pendingReplayFact(replay, event, family, []string{event.Key})); err != nil {
+			pending := pendingReplayFact(replay, event, family, oldKeys)
+			pending.SourceEvidence = evidence
+			if event.Client == "claude" {
+				pending.Candidate.ClaudeCacheSplit = claudeCacheSplit(event.Facts)
+			}
+			if err := noteUncoveredCall(ctx, tx, replay, pending, r); err != nil {
+				return nil, err
+			}
+			if err := putReplayPending(ctx, tx, pending); err != nil {
 				return nil, err
 			}
 			if event.Client == ingest.Antigravity {
@@ -1948,6 +2189,16 @@ func publishRequestFacts(ctx context.Context, tx *sql.Tx, path string, events []
 	return nil
 }
 
+// fullyProvedPrefix returns the end of a prefix whose every byte was compared
+// with the checkpoint. The caller has matched its digest, or its anchor when an
+// older checkpoint has no digest. The anchor covers a short prefix completely.
+func fullyProvedPrefix(checkpoint string, cursor int64) int64 {
+	if _, digest, _ := ingest.UnpackPrefix(checkpoint); digest == "" && cursor > 4096 {
+		return 0
+	}
+	return cursor
+}
+
 // publishPrepared writes one reduced source and its checkpoint in tx. The
 // caller has validated the captured range and owns the commit.
 func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSource) error {
@@ -1973,6 +2224,12 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		}
 		return store.CommitUsageSourceCoverage(ctx, tx, s.CoverageInventoryID, path, entry.Identity, entry.Client, entry.Size, coverage)
 	}
+	if p.undecided {
+		// Nothing in the rewritten source says what it is yet. Its facts,
+		// tool calls, signals and checkpoint stay those of the generation
+		// last recognized, so the next read compares against it again.
+		return store.CommitUsageSourceCoverage(ctx, tx, s.CoverageInventoryID, path, entry.Identity, entry.Client, entry.Size, coverage)
+	}
 	admission, asked := p.admission, p.admissionAsked
 	p.admissionAsked = false
 	var err error
@@ -1987,10 +2244,21 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		}
 		return nil
 	}
+	// A held source writes nothing, so its requests are settled only now.
+	if err := p.settleClaudeRequests(ctx, tx); err != nil {
+		return err
+	}
+	if err := p.addDisputedCalls(ctx, tx); err != nil {
+		return err
+	}
 	affected, err := affectedSessions(ctx, tx, path)
 	if err != nil {
 		return err
 	}
+	// A committed prefix read again with the part that continues it shows
+	// which events the transcript no longer has, as a full replay does.
+	_, claudeWhole := p.claudeWholeSource()
+	fullReplay := p.fullUsageReplay() || found && claudeWhole
 	var prior []replayUsageFact
 	var legacyKeys map[string]bool
 	var rebindLegacyPending map[string]bool
@@ -1999,12 +2267,15 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	// The removal of a source ended its waits. When it reappears, its records
 	// are compared with the detached ones again, as after a rewrite.
 	reappeared := client == "codex" && found && p.checkpoint.changed < 0
-	if p.fullUsageReplay() || reappeared {
+	if fullReplay || reappeared {
 		prior, err = replayFactsForSource(ctx, tx, entry)
 		if err != nil {
 			return err
 		}
 		if client == "codex" {
+			if prior, err = p.renameRederivedLegacy(ctx, tx, prior, affected); err != nil {
+				return err
+			}
 			legacyKeys = make(map[string]bool, len(prior))
 			for _, fact := range prior {
 				legacyKeys[fact.key] = true
@@ -2023,6 +2294,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	}
 	if client == "codex" && (reset || !found) {
 		if err := p.includeMissingLegacyCopies(ctx, tx, &missingLegacy); err != nil {
+			return err
+		}
+		if _, err := p.holdRelocatedLegacy(ctx, tx); err != nil {
 			return err
 		}
 	}
@@ -2060,6 +2334,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		if !legacyKeys[event.Key] && booked[event.Key] == replayUnbooked {
 			pos := replayPosition(event, "codex_legacy")
 			old := slices.Concat(missingLegacy[[2]string{event.SessionID, event.EventID}], rewriteOverlap[pos], cumulativeGap[pos])
+			if key := p.unprovedLegacy[event.Key]; key != "" && event.SourcePath == path && !slices.Contains(old, key) {
+				old = append(old, key)
+			}
 			if len(old) > 0 {
 				if err := putReplayPending(ctx, tx, pendingReplayFact(p, event, "codex_legacy", old)); err != nil {
 					return err
@@ -2121,10 +2398,21 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 		}
 		return rebuildSessions(ctx, tx, affected)
 	}
-	if p.fullUsageReplay() && p.replayComplete() {
+	detach := fullReplay && p.replayComplete()
+	if fullReplay && !detach && client == "claude" && sourceMutated {
+		// The proof of this source's older events ends with its generation.
+		// They leave with it now. One in the unfinished end returns by its key.
+		if detach, err = claudeSourceProven(ctx, tx, path); err != nil {
+			return err
+		}
+	}
+	if detach {
 		if err := p.detachMissingReplayFacts(ctx, tx, prior); err != nil {
 			return err
 		}
+	}
+	if err := p.recordClaudeSource(ctx, tx); err != nil {
+		return err
 	}
 	cumulativeBytes, err := json.Marshal(state.codexCumulative)
 	if err != nil {
@@ -2145,7 +2433,8 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	var formatID string
 	if p.formatID != "" {
 		formatID = p.formatID
-	} else if p.recognizedUsagePrefix || len(p.events) != 0 || len(p.codexResponses) != 0 {
+	} else if !p.emptyPlainGeneration && (p.recognizedUsagePrefix || len(p.events) != 0 || len(p.codexResponses) != 0) {
+		// Retained responses cannot establish the format of a blank rewrite.
 		if format, ok := ingest.DefaultRegistry().DefaultFormat(sourceid.Client(client)); ok {
 			formatID = format.ID
 		}
@@ -2161,10 +2450,13 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	  imported=usage_source_files.imported+excluded.imported,replaced=usage_source_files.replaced+excluded.replaced,
 	  malformed=usage_source_files.malformed+excluded.malformed,unsupported=usage_source_files.unsupported+excluded.unsupported,
 	  modified_at=excluded.modified_at,changed_at=excluded.changed_at,
-	  format_id=COALESCE(NULLIF(excluded.format_id,''),usage_source_files.format_id)`,
+	  format_id=CASE WHEN ? THEN excluded.format_id ELSE COALESCE(NULLIF(excluded.format_id,''),usage_source_files.format_id) END`,
 		path, entry.Identity, entry.Size, cursor, p.anchorHash, state.session, storedTurn, state.model, startedAt,
-		currentUsageRevision(client), string(cumulativeBytes), r["imported"], r["replaced"], r["malformed"], r["unsupported"],
-		entry.ModifiedAt, entry.ChangedAt, p.thread, proof, formatID)
+		entry.usageRevision().Current, string(cumulativeBytes), r["imported"], r["replaced"], r["malformed"], r["unsupported"],
+		entry.ModifiedAt, entry.ChangedAt, p.thread, proof, formatID,
+		// A whole read decides the format from its own records. Only an append
+		// to a proved prefix keeps what that prefix established.
+		p.fullUsageReplay())
 	if err != nil {
 		return err
 	}
@@ -2324,7 +2616,7 @@ func (s *Service) commitUnchangedCoverageBlock(ctx context.Context, entries []In
 	// and its coverage is published, so an earlier retryable failure of the
 	// same generation no longer holds.
 	for _, entry := range confirmed {
-		failures.ClearConfirmed(entry.source())
+		entry.clearConfirmed(failures)
 	}
 	return issues
 }
@@ -2360,9 +2652,19 @@ func (s *Service) retryUnchangedFailures(ctx context.Context, entries []Inventor
 			issues = errors.Join(issues, failure)
 			continue
 		}
-		failures.ClearConfirmed(sources[i])
+		entry.clearConfirmed(failures)
 	}
 	return issues
+}
+
+// clearConfirmed clears the failure of an entry whose metadata was observed
+// again. That does not show that a Claude transcript can be read, and another
+// source of this round may have just failed to read it, so the failure stays
+// for the next discovery to check.
+func (entry InventoryEntry) clearConfirmed(failures *ingest.FailureCache) {
+	if entry.Client != string(sourceid.Claude) || entry.format != "" || entry.claudeSettled {
+		failures.ClearConfirmed(entry.source())
+	}
 }
 
 // verificationReader reads bytes that only prove what an earlier read consumed.
@@ -2658,7 +2960,7 @@ func parse(client string, v map[string]any, state *parseState, path string, offs
 		t["cache_write_1h_tokens"] = integer(creation["ephemeral_1h_input_tokens"])
 	}
 	at := stringValue(v, "timestamp")
-	return Event{Key: "claude:" + sid + ":" + id, Client: client, SessionID: sid, EventID: id, EventAt: at, Model: model, SourcePath: path, SourceOffset: offset, TurnIndex: state.turnIndex, Tokens: t, Facts: claudeRequestFacts(usage, creation, at, stringValue(v, "version"))}, true
+	return Event{Key: "claude:" + sid + ":" + id, Client: client, SessionID: sid, EventID: id, EventAt: at, Model: model, SourcePath: path, SourceOffset: offset, TurnIndex: state.turnIndex, Tokens: t, Facts: claudeRequestFacts(usage, creation, at, stringValue(v, "version")), RequestID: stringValue(v, "requestId")}, true
 }
 func stringValue(v map[string]any, k string) string { x, _ := v[k].(string); return x }
 func upsertTx(ctx context.Context, tx ingestionExecutor, e Event) (bool, bool, error) {
@@ -2675,8 +2977,9 @@ func upsertReplayEvent(ctx context.Context, tx ingestionExecutor, e Event, repla
 	var existingSourceIndexed int
 	var existingInput, existingCachedInput, existingOutput, existingCacheRead, existingCacheCreation, existingCacheWrite5m, existingCacheWrite1h, existingCacheWrite int64
 	var existingTurnIndex int
+	var existingOffset int64
 	var existingFacts sql.NullString
-	lookupErr := tx.QueryRowContext(ctx, lookupUsageEventSQL, e.Key).Scan(&existingPath, &existingSourceIndexed, &existingEventAt, &existingModel, &existingTurnIndex, &existingInput, &existingCachedInput, &existingOutput, &existingCacheRead, &existingCacheCreation, &existingCacheWrite5m, &existingCacheWrite1h, &existingCacheWrite, &existingFacts)
+	lookupErr := tx.QueryRowContext(ctx, lookupUsageEventSQL, e.Key).Scan(&existingPath, &existingSourceIndexed, &existingEventAt, &existingModel, &existingTurnIndex, &existingInput, &existingCachedInput, &existingOutput, &existingCacheRead, &existingCacheCreation, &existingCacheWrite5m, &existingCacheWrite1h, &existingCacheWrite, &existingFacts, &existingOffset)
 	exists := lookupErr == nil
 	if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
 		return false, false, lookupErr
@@ -2684,7 +2987,7 @@ func upsertReplayEvent(ctx context.Context, tx ingestionExecutor, e Event, repla
 	priorVector := store.UsageEvidenceVector{Input: existingInput, CachedInput: existingCachedInput,
 		Output: existingOutput, Read: existingCacheRead, Creation: existingCacheCreation,
 		Write5m: existingCacheWrite5m, Write1h: existingCacheWrite1h, Write: existingCacheWrite}
-	preserveFacts := false
+	preserveFacts, correctCall := false, false
 	if exists && replay != nil && e.Client != ingest.Antigravity {
 		incoming := replayUsageVector(e)
 		incoming.Session, incoming.EventAt, incoming.Model = "", "", ""
@@ -2694,10 +2997,22 @@ func upsertReplayEvent(ctx context.Context, tx ingestionExecutor, e Event, repla
 		// re-reduction of the same bytes retain their producer order.
 		unproved := existingPath != e.SourcePath || replay.sourceMutated
 		checkPending := !unproved
-		if !sameAccounting && e.Client == "claude" {
+		if isClaudeCall(e.Key) {
+			sameAccounting = priorVector == incoming && usageDay(existingEventAt) == usageDay(e.EventAt) && existingModel == e.Model
+			if !sameAccounting {
+				if !replay.correctsClaudeCall(e, existingPath, existingOffset) {
+					return false, false, errConflictingReplay
+				}
+				correctCall = true
+			}
+			checkPending = false
+		} else if !sameAccounting && e.Client == "claude" {
 			oldAt, err := time.Parse(time.RFC3339Nano, existingEventAt)
 			oldInputs, newInputs := priorVector, incoming
 			oldInputs.Output, newInputs.Output = 0, 0
+			if !unproved && fillsClaudeCacheSplit(existingFacts, e.Facts) {
+				oldInputs.Write5m, oldInputs.Write1h = newInputs.Write5m, newInputs.Write1h
+			}
 			if err != nil || existingModel != e.Model || oldInputs != newInputs {
 				return false, false, errConflictingReplay
 			}
@@ -2746,6 +3061,12 @@ func upsertReplayEvent(ctx context.Context, tx ingestionExecutor, e Event, repla
 	}
 	if _, err = tx.ExecContext(ctx, upsertUsageEventSQL, usageEventValues(e)...); err != nil {
 		return false, false, err
+	}
+	if correctCall {
+		priorVector.Session, priorVector.EventAt, priorVector.Model = e.SessionID, existingEventAt, existingModel
+		if err = replay.recordClaudeCallCorrection(ctx, tx, e, priorVector); err != nil {
+			return false, false, err
+		}
 	}
 	if preserveFacts || exists && !facts.Valid {
 		facts = existingFacts
@@ -3134,6 +3455,12 @@ func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory)
 	for _, source := range confirmed {
 		if err := clearReplayEvidence(ctx, tx, source.client, s.CoverageInventoryID, "source_path=?", []any{source.path},
 			func(pendingReplayPosition) bool { return false }); err != nil {
+			return err
+		}
+		// Requests for any other reason wait for the source to return.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM usage_replay_pending WHERE client=? AND domain='usage'
+		  AND target_kind='source' AND target_key=? AND reasons=? AND evidence_digest=?`,
+			source.client, source.path, `["`+string(ingest.ReasonEvidence)+`"]`, renamedKeyEvidence); err != nil {
 			return err
 		}
 	}

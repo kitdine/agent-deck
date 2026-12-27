@@ -130,6 +130,28 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		XCTAssertEqual(quota.modes, [.local, .manual], "run one upgraded follow-up")
 	}
 
+	func testQueuedOrdinaryQuotaBurstCannotAcquireExplicitPermission() async {
+		let first = expectation(description: "local-only operation owns transport")
+		let quota = ModeRecordingQuotaRefresher(firstRequest: first)
+		let coordinator = DesktopRefreshCoordinator(host: UnusedQuotaScheduleHost(), quotaRefresher: quota, snapshotStore: nil)
+		let local = Task { await coordinator.requestLocalQuotaRefresh() }
+		await waitForQuotaRequest(first)
+		var requests: [Task<Void, Never>] = []
+		for manual in [false, true, false, true] {
+			let joined = expectation(description: "ordinary request queued")
+			requests.append(Task {
+				joined.fulfill()
+				await coordinator.requestQuotaRefresh(manual: manual)
+			})
+			await waitForQuotaRequest(joined)
+		}
+		XCTAssertEqual(quota.modes, [.local])
+		quota.releaseFirst()
+		await local.value
+		for request in requests { await request.value }
+		XCTAssertEqual(quota.modes, [.local, .manual])
+	}
+
 	func testButtonWaitsForOrdinaryQuotaAndConsumesOneExplicitCycle() async {
 		let first = expectation(description: "periodic transport entered")
 		let quota = ModeRecordingQuotaRefresher(firstRequest: first)

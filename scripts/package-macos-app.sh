@@ -9,6 +9,15 @@ set -euo pipefail
 # supplied deliberately. An isolated test drives the whole path with an ad-hoc
 # identity and a stubbed notary tool, which is why every external command is an
 # overridable variable rather than a hardcoded invocation.
+#
+# Every package carries the Sparkle update feed and public key, written into the
+# App's Info.plist before anything is signed. By default (production mode) they
+# are the fixed release feed and the key committed at
+# packaging/sparkle/public-ed-key.txt, located relative to this script so no
+# variable can substitute another production key. Test mode is only for isolated
+# rehearsal: AGENTDECK_SPARKLE_ALLOW_TEST_OVERRIDE=1 together with a test key file
+# (AGENTDECK_SPARKLE_PUBLIC_KEY_FILE) and a loopback feed
+# (AGENTDECK_SPARKLE_FEED_URL), with every artifact under <dist-dir>/sparkle-test/.
 
 usage() {
   echo "usage: package-macos-app.sh <app-path> <version-tag> <dist-dir>" >&2
@@ -54,9 +63,78 @@ for tool in ditto hdiutil lipo plutil shasum; do
   fi
 done
 
+# Sparkle update feed and key. Both modes are resolved and validated here,
+# before any output directory exists, so a refused run leaves nothing behind.
+production_feed_url=https://github.com/kitdine/agent-deck/releases/latest/download/appcast.xml
+production_key_file="$repo_root/packaging/sparkle/public-ed-key.txt"
+# A Sparkle public key is a raw 32-byte Ed25519 key in base64.
+ed_public_key_pattern='^[A-Za-z0-9+/]{43}=$'
+loopback_feed_pattern='^https?://(127\.0\.0\.1|\[::1\]|localhost)(:[0-9]{1,5})?(/[^[:space:]]*)?$'
+
+# Prints the key held in $2; refuses a missing, empty, or malformed file. The
+# key itself is never echoed into a diagnostic.
+read_sparkle_public_key() {
+  local key_role=$1 key_path=$2 key_content
+  if [[ ! -f $key_path ]]; then
+    echo "$key_role Sparkle public key file does not exist: $key_path" >&2
+    exit 1
+  fi
+  key_content=$(cat "$key_path")
+  if [[ -z ${key_content//[[:space:]]/} ]]; then
+    echo "$key_role Sparkle public key file is empty: $key_path" >&2
+    exit 1
+  fi
+  if [[ ! $key_content =~ $ed_public_key_pattern ]]; then
+    echo "$key_role Sparkle public key file does not hold one base64 Ed25519 public key: $key_path" >&2
+    exit 1
+  fi
+  printf '%s' "$key_content"
+}
+
+if [[ ${AGENTDECK_SPARKLE_ALLOW_TEST_OVERRIDE-} == 1 ]]; then
+  sparkle_mode=test
+  if [[ -z ${AGENTDECK_SPARKLE_PUBLIC_KEY_FILE-} || -z ${AGENTDECK_SPARKLE_FEED_URL-} ]]; then
+    echo "Sparkle test mode requires both AGENTDECK_SPARKLE_PUBLIC_KEY_FILE and AGENTDECK_SPARKLE_FEED_URL" >&2
+    exit 1
+  fi
+  sparkle_feed_url=$AGENTDECK_SPARKLE_FEED_URL
+  if [[ $sparkle_feed_url == "$production_feed_url" ]]; then
+    echo "Sparkle test mode refuses the production feed URL" >&2
+    exit 1
+  fi
+  if [[ ! $sparkle_feed_url =~ $loopback_feed_pattern ]]; then
+    echo "Sparkle test mode accepts only an http or https feed on 127.0.0.1, [::1], or localhost: $sparkle_feed_url" >&2
+    exit 1
+  fi
+  sparkle_public_key=$(read_sparkle_public_key test "$AGENTDECK_SPARKLE_PUBLIC_KEY_FILE")
+  # Before the production key is committed there is nothing to collide with.
+  if [[ -f $production_key_file && $(cat "$production_key_file") == "$sparkle_public_key" ]]; then
+    echo "Sparkle test mode refuses a test key equal to the production key" >&2
+    exit 1
+  fi
+  # Test artifacts never take the release file names in the release directory.
+  dist_dir="$dist_dir/sparkle-test"
+else
+  sparkle_mode=production
+  present_test_variables=
+  if [[ -n ${AGENTDECK_SPARKLE_ALLOW_TEST_OVERRIDE+set} ]]; then
+    present_test_variables="$present_test_variables AGENTDECK_SPARKLE_ALLOW_TEST_OVERRIDE"
+  fi
+  if [[ -n ${AGENTDECK_SPARKLE_PUBLIC_KEY_FILE+set} ]]; then
+    present_test_variables="$present_test_variables AGENTDECK_SPARKLE_PUBLIC_KEY_FILE"
+  fi
+  if [[ -n ${AGENTDECK_SPARKLE_FEED_URL+set} ]]; then
+    present_test_variables="$present_test_variables AGENTDECK_SPARKLE_FEED_URL"
+  fi
+  if [[ -n $present_test_variables ]]; then
+    echo "Sparkle production packaging refuses test variables:$present_test_variables" >&2
+    exit 1
+  fi
+  sparkle_feed_url=$production_feed_url
+  sparkle_public_key=$(read_sparkle_public_key production "$production_key_file")
+fi
+
 app=$(cd "$app" && pwd)
-mkdir -p "$dist_dir"
-dist_dir=$(cd "$dist_dir" && pwd)
 
 helper="$app/Contents/Helpers/agentdeck"
 widget="$app/Contents/PlugIns/AgentDeckWidget.appex"
@@ -70,6 +148,36 @@ for required in "$helper" "$widget" "$info_plist" "$widget_info_plist"; do
     exit 1
   fi
 done
+
+resolve_sparkle_version_dir() {
+  local sparkle_root=$1 sparkle_version sparkle_current sparkle_component
+  if [[ ! -d $sparkle_root ]]; then
+    echo "app bundle is missing Sparkle.framework: $sparkle_root" >&2
+    exit 1
+  fi
+  if [[ ! -L $sparkle_root/Versions/Current ]]; then
+    echo "Sparkle.framework has no Versions/Current link: $sparkle_root" >&2
+    exit 1
+  fi
+  sparkle_version=$(readlink "$sparkle_root/Versions/Current")
+  if [[ ! $sparkle_version =~ ^[A-Za-z0-9]+$ ]]; then
+    echo "Sparkle.framework Versions/Current does not name a version directory: $sparkle_version" >&2
+    exit 1
+  fi
+  sparkle_current="$sparkle_root/Versions/$sparkle_version"
+  # XPC services are optional for the non-sandboxed host. The library and
+  # both updater executables are required in every package.
+  for sparkle_component in Sparkle Autoupdate Updater.app/Contents/MacOS/Updater; do
+    if [[ ! -f $sparkle_current/$sparkle_component ]]; then
+      echo "Sparkle.framework is missing $sparkle_component: $sparkle_current" >&2
+      exit 1
+    fi
+  done
+  printf '%s\n' "$sparkle_current"
+}
+
+# Check the complete required layout before changing the app or output directory.
+sparkle_current=$(resolve_sparkle_version_dir "$frameworks/Sparkle.framework")
 
 # 1. Preconditions. Notarization inputs are resolved before anything is signed
 # or assembled, so a missing credential refuses the run instead of leaving an
@@ -123,6 +231,16 @@ if ! grep -F "\"version\":\"$tag\"" <<<"$helper_identity" >/dev/null; then
   exit 1
 fi
 
+mkdir -p "$dist_dir"
+dist_dir=$(cd "$dist_dir" && pwd)
+
+# The update keys are part of what the App signature seals, so they are written
+# now and the plist is not touched again once signing starts. Stable and RC
+# packages both carry them, so an RC install also receives the next release.
+plutil -replace SUFeedURL -string "$sparkle_feed_url" "$info_plist"
+plutil -replace SUPublicEDKey -string "$sparkle_public_key" "$info_plist"
+printf 'Sparkle %s mode: feed %s\n' "$sparkle_mode" "$sparkle_feed_url"
+
 # 3. Shell completions. The Cask exposes these from inside the bundle, so they
 # are packaged rather than generated on the installing machine.
 completions="$app/Contents/Resources/completions"
@@ -141,9 +259,11 @@ done
 
 # 4. Signing, strictly inside-out: nested code must already be sealed when the
 # enclosing signature is computed, or the enclosing seal records nothing.
+# Nothing is signed with --deep: each nested item is signed on its own.
 sign() {
   local target=$1
   local entitlements=${2:-}
+  local preserve_entitlements=${3:-0}
   local arguments=(--force --sign "$identity" --options runtime --generate-entitlement-der)
   if [[ $identity == - ]]; then
     # An ad-hoc signature cannot carry a secure timestamp; a real identity must.
@@ -154,7 +274,28 @@ sign() {
   if [[ -n $entitlements ]]; then
     arguments+=(--entitlements "$entitlements")
   fi
+  if [[ $preserve_entitlements == 1 ]]; then
+    arguments+=(--preserve-metadata=entitlements)
+  fi
   "$codesign_tool" "${arguments[@]}" "$target"
+}
+
+# Sparkle's nested code is signed before the framework that contains it, as
+# Sparkle's code-signing guide requires: the XPC services (Downloader.xpc keeps
+# its own entitlements), Autoupdate, and Updater.app inside the current version.
+sign_sparkle_components() {
+  local sparkle_current=$1 sparkle_service
+  if [[ -d $sparkle_current/XPCServices ]]; then
+    while IFS= read -r sparkle_service; do
+      if [[ $(basename "$sparkle_service") == Downloader.xpc ]]; then
+        sign "$sparkle_service" "" 1
+      else
+        sign "$sparkle_service"
+      fi
+    done < <(find "$sparkle_current/XPCServices" -mindepth 1 -maxdepth 1 -name '*.xpc' -print | LC_ALL=C sort)
+  fi
+  sign "$sparkle_current/Autoupdate"
+  sign "$sparkle_current/Updater.app"
 }
 
 resolved_widget_entitlements="$dist_dir/AgentDeckWidget.resolved.entitlements"
@@ -169,8 +310,11 @@ done
 sign "$helper"
 if [[ -d $frameworks ]]; then
   while IFS= read -r framework; do
+    if [[ $(basename "$framework") == Sparkle.framework ]]; then
+      sign_sparkle_components "$sparkle_current"
+    fi
     sign "$framework"
-  done < <(find "$frameworks" -maxdepth 1 -name '*.framework' -print)
+  done < <(find "$frameworks" -mindepth 1 -maxdepth 1 -name '*.framework' -print | LC_ALL=C sort)
 fi
 sign "$widget" "$resolved_widget_entitlements"
 sign "$app" "$resolved_app_entitlements"
@@ -178,6 +322,12 @@ sign "$app" "$resolved_app_entitlements"
 "$codesign_tool" --verify --deep --strict --verbose=2 "$app"
 "$codesign_tool" --display --entitlements - "$widget" |
   grep -F "$app_group" >/dev/null
+# Read back, never rewrite: the sealed plist must carry what was resolved above.
+if [[ $(plutil -extract SUFeedURL raw -o - "$info_plist") != "$sparkle_feed_url" ||
+      $(plutil -extract SUPublicEDKey raw -o - "$info_plist") != "$sparkle_public_key" ]]; then
+  echo "signed app bundle does not carry the resolved Sparkle feed and public key" >&2
+  exit 1
+fi
 
 # 5. Direct-download and Cask artifacts. Both carry the same bundle, so a user
 # who downloads the DMG and a user who installs the Cask run the same code.

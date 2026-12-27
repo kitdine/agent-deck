@@ -127,6 +127,9 @@ jobs:
           REAL_STATE_EVIDENCE_ID: ${{ inputs.real_state_evidence_id }}
           TARGET_SHA: ${{ inputs.target_sha }}
         run: |
+          app_version=$(awk -F'=' '/^AGENTDECK_MARKETING_VERSION/ { gsub(/ /, "", $2); print $2 }' \
+            apps/macos/Config/AgentDeck.xcconfig)
+          macos_build_number=$(bash scripts/macos-build-number.sh "v$app_version")
           ARTIFACT_VERSION="preflight-$TARGET_SHA"
           ruby scripts/release-preflight-manifest.rb create \
             dist/release-preflight.json \
@@ -134,7 +137,7 @@ jobs:
             "$TARGET_SHA" \
             "$GITHUB_RUN_ID" \
             "$REAL_STATE_EVIDENCE_ID" \
-            "$GITHUB_RUN_NUMBER" \
+            "$macos_build_number" \
             "dist/agentdeck_${ARTIFACT_VERSION}_checksums.txt"
 
       - name: Upload preflight evidence
@@ -196,13 +199,74 @@ jobs:
         env:
           TARGET_SHA: ${{ inputs.target_sha }}
         run: |
+          set +x
+          set -euo pipefail
           app_version=$(awk -F'=' '/^AGENTDECK_MARKETING_VERSION/ { gsub(/ /, "", $2); print $2 }' \
             apps/macos/Config/AgentDeck.xcconfig)
-          test -n "$app_version"
+          macos_build_number=$(bash scripts/macos-build-number.sh "v$app_version")
+          tag="v$app_version"
           make build-macos-release \
-            VERSION="v$app_version" \
+            VERSION="$tag" \
             COMMIT="$TARGET_SHA" \
             BRANCH=preflight \
             APP_VERSION="$app_version" \
-            APP_BUILD_NUMBER="$GITHUB_RUN_NUMBER"
-          AGENTDECK_SKIP_NOTARIZATION=1 make package-macos-app VERSION="v$app_version"
+            APP_BUILD_NUMBER="$macos_build_number"
+
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/agentdeck-sparkle-preflight.XXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          source scripts/render-appcast.sh
+          prepare_sparkle_archive "$scratch"
+          export AGENTDECK_SPARKLE_TOOLS_ARCHIVE="$scratch/$sparkle_archive"
+          tar -xf "$AGENTDECK_SPARKLE_TOOLS_ARCHIVE" -C "$scratch" ./bin/generate_keys
+
+          # Sparkle 2.11.0 writes to the default keychain. Scope the search
+          # list and default to this disposable keychain during generation.
+          (
+            original_default=$(security default-keychain -d user | sed -E 's/^[[:space:]]*"([^"]+)"[[:space:]]*$/\1/')
+            original_listing=$(security list-keychains -d user)
+            original_keychains=()
+            while IFS= read -r entry; do
+              entry=${entry#*\"}
+              entry=${entry%\"}
+              if [[ -n $entry ]]; then
+                original_keychains+=("$entry")
+              fi
+            done <<<"$original_listing"
+            [[ -n $original_default && -f $original_default && ${#original_keychains[@]} -gt 0 ]]
+            keychain="$scratch/sparkle.keychain-db"
+            password=$(openssl rand -hex 32)
+            restore_preflight_keychains() {
+              local cleanup_exit=$?
+              trap - EXIT
+              security default-keychain -d user -s "$original_default" || cleanup_exit=1
+              security list-keychains -d user -s "${original_keychains[@]}" || cleanup_exit=1
+              if [[ -f $keychain ]]; then
+                security delete-keychain "$keychain" || cleanup_exit=1
+              fi
+              exit "$cleanup_exit"
+            }
+            trap restore_preflight_keychains EXIT
+            security create-keychain -p "$password" "$keychain"
+            security unlock-keychain -p "$password" "$keychain"
+            security list-keychains -d user -s "$keychain"
+            security default-keychain -d user -s "$keychain"
+            account=agentdeck-preflight
+            "$scratch/bin/generate_keys" --account "$account" >/dev/null
+            "$scratch/bin/generate_keys" --account "$account" -p >"$scratch/public-ed-key.txt"
+            "$scratch/bin/generate_keys" --account "$account" -x "$scratch/private-ed-key.txt" >/dev/null
+          )
+
+          AGENTDECK_SKIP_NOTARIZATION=1 \
+            AGENTDECK_SPARKLE_ALLOW_TEST_OVERRIDE=1 \
+            AGENTDECK_SPARKLE_PUBLIC_KEY_FILE="$scratch/public-ed-key.txt" \
+            AGENTDECK_SPARKLE_FEED_URL=http://127.0.0.1:9/appcast.xml \
+            make package-macos-app VERSION="$tag"
+          test_dir=dist/sparkle-test
+          zip="$test_dir/AgentDeck_${tag}_universal.zip"
+          printf '## Preflight\n\nIsolated Sparkle release candidate.\n' >"$scratch/release-notes.md"
+          export AGENTDECK_SPARKLE_DOWNLOAD_URL_PREFIX=http://127.0.0.1:9/
+          bash scripts/render-appcast.sh "$tag" "$zip" "$scratch/release-notes.md" "$test_dir" \
+            <"$scratch/private-ed-key.txt"
+          bash scripts/render-appcast.sh --verify "$tag" "$zip" "$test_dir/appcast.xml" \
+            <"$scratch/private-ed-key.txt"

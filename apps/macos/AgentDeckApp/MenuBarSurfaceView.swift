@@ -132,8 +132,7 @@ struct PanelTabLayout: Layout {
 }
 
 enum MenuBarGeometry {
-	static let defaultWidth: CGFloat = 420
-	static let narrowWidth: CGFloat = 280
+	static let width: CGFloat = 420
 	static let maximumHeight: CGFloat = 760
 	static let screenMargin: CGFloat = 72
 	static let footerHeight: CGFloat = 38
@@ -143,19 +142,8 @@ enum MenuBarGeometry {
 	static let betweenRows: CGFloat = 8
 	static let betweenSections: CGFloat = 16
 
-	static var width: CGFloat {
-		#if DEBUG
-		if ProcessInfo.processInfo.environment["AGENTDECK_TEST_WIDTH"] == "280" {
-			return narrowWidth
-		}
-		#endif
-		return defaultWidth
-	}
-
 	/// Chinese glyphs stand taller than the Latin line around them.
 	static func line(_ latin: CGFloat) -> CGFloat { QuotaIdentityPunctuation.isChinese ? latin + 2 : latin }
-
-	static var isNarrow: Bool { width <= narrowWidth }
 
 	static func height(visibleFrameHeight: CGFloat) -> CGFloat {
 		max(0, min(maximumHeight, visibleFrameHeight - screenMargin))
@@ -355,7 +343,7 @@ struct MenuBarSurfaceView: View {
 				content
 			}
 
-			FooterView(model: model)
+			HealthFooterView(model: model)
 		}
 		.background(DesktopVisualTheme.background)
 		.perfDataFrame(model.perfDataFrame)
@@ -363,11 +351,6 @@ struct MenuBarSurfaceView: View {
 
 	private func usageRoundStatus(_ notice: DesktopCopy.UsageRoundNotice) -> some View {
 		VStack(alignment: .leading, spacing: 8) {
-			if MenuBarGeometry.isNarrow, let freshness = model.freshnessText {
-				Text(verbatim: freshness)
-					.font(.system(size: 11))
-					.foregroundStyle(DesktopVisualTheme.dim)
-			}
 			if let failure = model.pinnedRefreshFailure {
 				NoticeRow(text: failure, severity: .error)
 			}
@@ -404,14 +387,13 @@ struct MenuBarSurfaceView: View {
 	}
 
 	private var header: some View {
-		let narrow = MenuBarGeometry.isNarrow
-		return HStack(spacing: narrow ? 4 : 8) {
+		HStack(spacing: 8) {
 			// The name goes whole or not at all, never as an ellipsis.
 			ViewThatFits(in: .horizontal) {
-				HStack(spacing: narrow ? 4 : 8) {
+				HStack(spacing: 8) {
 					brandIcon
 					Text(t(DesktopCopy.appName))
-						.font(.system(size: narrow ? 13 : 15, weight: .semibold))
+						.font(.system(size: 15, weight: .semibold))
 						.tracking(-0.15)
 						.lineLimit(1)
 				}
@@ -425,8 +407,8 @@ struct MenuBarSurfaceView: View {
 			// The trailing group takes its width first: an even split cut the
 			// data's age short beside Retry while space stood empty, and the age
 			// of what is still on screen matters more than the name.
-			HStack(spacing: narrow ? 4 : 8) {
-				if !narrow, let freshnessText = model.freshnessText {
+			HStack(spacing: 8) {
+				if let freshnessText = model.freshnessText {
 					Text(freshnessText)
 						.font(.system(size: 11))
 						.foregroundStyle(DesktopVisualTheme.dim)
@@ -440,7 +422,7 @@ struct MenuBarSurfaceView: View {
 			}
 			.layoutPriority(1)
 		}
-		.padding(.horizontal, narrow ? 9 : 12)
+		.padding(.horizontal, 12)
 		.frame(height: 46)
 		.accessibilityValue(model.qualifierSummary ?? "")
 		.onChange(of: model.completedRefreshGeneration) {
@@ -545,8 +527,7 @@ struct MenuBarSurfaceView: View {
 
 	private var hero: some View {
 		let hero = model.hero
-		let narrow = MenuBarGeometry.isNarrow
-		return HStack(alignment: .bottom, spacing: narrow ? 6 : 10) {
+		return HStack(alignment: .bottom, spacing: 10) {
 			VStack(alignment: .leading, spacing: 4) {
 				Text(verbatim: hero.scopeLine)
 					.font(.system(size: 11))
@@ -554,14 +535,14 @@ struct MenuBarSurfaceView: View {
 					.lineLimit(1)
 				HStack(spacing: 4) {
 					Text(verbatim: hero.amount.text)
-						.font(.system(size: narrow ? 25 : 30, weight: .semibold))
-						.tracking(narrow ? -0.5 : -0.6)
+						.font(.system(size: 30, weight: .semibold))
+						.tracking(-0.6)
 						.monospacedDigit()
 						.foregroundStyle(DesktopVisualTheme.accent)
 						.lineLimit(1)
 						.minimumScaleFactor(0.6)
 						.fixedSize(horizontal: false, vertical: true)
-						.frame(height: narrow ? 25 : 30)
+						.frame(height: 30)
 					if !hero.hint.isEmpty {
 						HintIconButton(id: "money", label: t(DesktopCopy.moneyAbout), lines: hero.hint, titled: true) {
 							model.showsHealthDetail = false
@@ -571,7 +552,7 @@ struct MenuBarSurfaceView: View {
 						.padding(.trailing, -6)
 					}
 				}
-				.frame(minHeight: narrow ? 25 : 30)
+				.frame(minHeight: 30)
 			}
 			.layoutPriority(1)
 			Spacer(minLength: 0)
@@ -629,7 +610,7 @@ struct MenuBarSurfaceView: View {
 		.accessibilityLabel(t(DesktopCopy.periodFilter))
 	}
 
-	/// An icon and a name per panel, only the icon when narrow, and no value:
+	/// An icon and a name per panel, and no value:
 	/// the headline number already sits directly above it.
 	private var panelSwitcher: some View {
 		PanelTabLayout(spacing: 2) {
@@ -647,13 +628,11 @@ struct MenuBarSurfaceView: View {
 							// SwiftUI gives a `checkmark…` symbol the selected trait, and
 							// the button merges it: only `selected` below may set it.
 							.accessibilityRemoveTraits(.isSelected)
-						if !MenuBarGeometry.isNarrow {
-							Text(tab.title)
-								.font(.system(size: 11))
-								.lineLimit(1)
-								.fixedSize()
-								.foregroundStyle(selected ? DesktopVisualTheme.text : DesktopVisualTheme.muted)
-						}
+						Text(tab.title)
+							.font(.system(size: 11))
+							.lineLimit(1)
+							.fixedSize()
+							.foregroundStyle(selected ? DesktopVisualTheme.text : DesktopVisualTheme.muted)
 						if tab.marked {
 							Circle().fill(DesktopVisualTheme.warning).frame(width: 5, height: 5)
 						}
@@ -880,7 +859,7 @@ private struct StableRefreshControl: View {
 		)
 		.frame(minWidth: MenuBarGeometry.rowMinimumHeight, minHeight: MenuBarGeometry.rowMinimumHeight)
 		.fixedSize(horizontal: true, vertical: true)
-		.padding(.horizontal, model.refreshActionState == .failed && !MenuBarGeometry.isNarrow ? 6 : 0)
+		.padding(.horizontal, model.refreshActionState == .failed ? 6 : 0)
 		.preference(key: RefreshControlIdentityPreferenceKey.self, value: identity)
 	}
 }
@@ -910,7 +889,7 @@ private struct StableRefreshButtonRepresentable: NSViewRepresentable {
 		let enabled = !model.switchPresentation.blocksSurface && !model.isRefreshing
 		context.coordinator.updateEnabled(enabled, on: button)
 		button.update(
-			title: model.refreshActionState == .failed && !MenuBarGeometry.isNarrow ? t(DesktopCopy.retry) : "",
+			title: model.refreshActionState == .failed ? t(DesktopCopy.retry) : "",
 			symbol: model.refreshActionSymbol,
 			failed: model.refreshActionState == .failed,
 			running: model.isRefreshing,
@@ -1471,36 +1450,15 @@ private struct HealthCopyButton: NSViewRepresentable {
 	}
 }
 
-struct FooterView: View {
+struct HealthFooterView: View {
 	@Bindable var model: MenuBarViewModel
 
 	var body: some View {
-		let routesText = model.providerRoutesText
-		HStack(spacing: 0) {
-			HStack(spacing: 8) {
-				if !MenuBarGeometry.isNarrow {
-					Text(t(DesktopCopy.footerProviders))
-						.font(.system(size: 11))
-						.foregroundStyle(DesktopVisualTheme.dim)
-				}
-				Text(routesText)
-					.font(.system(size: 11, weight: .medium))
-					.lineLimit(1)
-					.frame(maxWidth: .infinity, alignment: .leading)
-			}
-			.padding(.horizontal, 12)
-			.frame(maxWidth: .infinity, minHeight: MenuBarGeometry.footerHeight)
-			.accessibilityElement(children: .ignore)
-			.accessibilityLabel(t(DesktopCopy.footerProviders))
-			.accessibilityValue(routesText)
-			.accessibilityIdentifier("provider-picker.summary")
-			.help(routesText)
-			Rectangle().fill(DesktopVisualTheme.lineSoft).frame(width: 1)
-			healthButton
-		}
-		.fixedSize(horizontal: false, vertical: true)
-		.background(DesktopVisualTheme.surface)
-		.overlay(alignment: .top) { Rectangle().fill(DesktopVisualTheme.lineSoft).frame(height: 1) }
+		healthButton
+			.frame(maxWidth: .infinity, alignment: .trailing)
+			.frame(height: MenuBarGeometry.footerHeight)
+			.background(DesktopVisualTheme.surface)
+			.overlay(alignment: .top) { Rectangle().fill(DesktopVisualTheme.lineSoft).frame(height: 1) }
 	}
 
 	private var healthButton: some View {
@@ -1524,6 +1482,7 @@ struct FooterView: View {
 				.contentShape(Rectangle())
 		}
 		.buttonStyle(.plain)
+		.accessibilityIdentifier("health.entry")
 		.accessibilityLabel(attention == nil ? t(DesktopCopy.healthTitle) : "\(t(DesktopCopy.healthTitle)) · \(t(DesktopCopy.healthAttention))")
 	}
 }
