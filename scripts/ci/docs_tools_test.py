@@ -2346,6 +2346,15 @@ class CIWorkflowPathTest(unittest.TestCase):
                     reuse_step = next(step for step in job['steps'] if step.get('name', '').startswith('Reuse '))
                     self.assertEqual(evaluate_workflow_if(reuse_step['if'], needs, step_status='success'), eligible)
 
+    def test_desktop_swift_tests_bind_hosted_runner_in_step_env(self):
+        desktop = parsed_workflow()['jobs']['desktop']
+        swift_tests = named_step(desktop, 'Build Swift targets and run Swift unit tests')
+        self.assertEqual(
+            _as_mapping(swift_tests.get('env')).get('AGENTDECK_HOSTED_DESKTOP'),
+            "${{ runner.environment || 'unavailable' }}",
+            'Desktop Swift tests must bind step env AGENTDECK_HOSTED_DESKTOP',
+        )
+
     def test_product_jobs_and_steps_cannot_mask_failures(self):
         ci = parsed_workflow()['jobs']
         brew = parsed_workflow('cask-real-brew.yml')

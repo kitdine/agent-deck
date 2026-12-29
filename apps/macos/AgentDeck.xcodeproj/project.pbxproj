@@ -18,6 +18,8 @@
 		A10000000000000000000004 /* DesktopWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* DesktopWire.swift */; };
 		A10000000000000000000005 /* AppGroupSnapshotStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000004 /* AppGroupSnapshotStore.swift */; };
 		A10000000000000000000006 /* EmbeddedHelperRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000005 /* EmbeddedHelperRunner.swift */; };
+		A10000000000000000000101 /* ResidentHelperSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000101 /* ResidentHelperSession.swift */; };
+		A10000000000000000000102 /* ResidentHelperSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000102 /* ResidentHelperSessionTests.swift */; };
 		A10000000000000000000007 /* DesktopLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* DesktopLog.swift */; };
 		A10000000000000000000046 /* PerfTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000003F /* PerfTrace.swift */; };
 		A10000000000000000000008 /* FixtureSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000000A /* FixtureSupport.swift */; };
@@ -124,6 +126,8 @@
 		A20000000000000000000003 /* DesktopWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopWire.swift; sourceTree = "<group>"; };
 		A20000000000000000000004 /* AppGroupSnapshotStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppGroupSnapshotStore.swift; sourceTree = "<group>"; };
 		A20000000000000000000005 /* EmbeddedHelperRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedHelperRunner.swift; sourceTree = "<group>"; };
+		A20000000000000000000101 /* ResidentHelperSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentHelperSession.swift; sourceTree = "<group>"; };
+		A20000000000000000000102 /* ResidentHelperSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentHelperSessionTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000006 /* DesktopLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLog.swift; sourceTree = "<group>"; };
 		A2000000000000000000003F /* PerfTrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerfTrace.swift; sourceTree = "<group>"; };
 		A20000000000000000000012 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -336,6 +340,7 @@
 				A2000000000000000000003C /* WidgetSnapshotPublisher.swift */,
 				A2000000000000000000003D /* DesktopRefreshScheduler.swift */,
 				A20000000000000000000005 /* EmbeddedHelperRunner.swift */,
+				A20000000000000000000101 /* ResidentHelperSession.swift */,
 				A20000000000000000000054 /* SessionOriginTransport.swift */,
 				A20000000000000000000006 /* DesktopLog.swift */,
 				A2000000000000000000003F /* PerfTrace.swift */,
@@ -350,6 +355,7 @@
 				A2000000000000000000000A /* FixtureSupport.swift */,
 				A2000000000000000000000B /* DesktopWireTests.swift */,
 				A2000000000000000000000C /* EmbeddedHelperRunnerTests.swift */,
+				A20000000000000000000102 /* ResidentHelperSessionTests.swift */,
 				A20000000000000000000057 /* SessionOriginTransportTests.swift */,
 				A2000000000000000000000D /* AppGroupSnapshotStoreTests.swift */,
 				A2000000000000000000000E /* DesktopLogPolicyTests.swift */,
@@ -688,6 +694,7 @@
 				A10000000000000000000042 /* WidgetSnapshotPublisher.swift in Sources */,
 				A10000000000000000000043 /* DesktopRefreshScheduler.swift in Sources */,
 				A10000000000000000000006 /* EmbeddedHelperRunner.swift in Sources */,
+				A10000000000000000000101 /* ResidentHelperSession.swift in Sources */,
 				A10000000000000000000054 /* SessionOriginTransport.swift in Sources */,
 				A10000000000000000000007 /* DesktopLog.swift in Sources */,
 				A10000000000000000000046 /* PerfTrace.swift in Sources */,
@@ -701,6 +708,7 @@
 				A10000000000000000000008 /* FixtureSupport.swift in Sources */,
 				A10000000000000000000009 /* DesktopWireTests.swift in Sources */,
 				A1000000000000000000000A /* EmbeddedHelperRunnerTests.swift in Sources */,
+				A10000000000000000000102 /* ResidentHelperSessionTests.swift in Sources */,
 				A10000000000000000000057 /* SessionOriginTransportTests.swift in Sources */,
 				A1000000000000000000000B /* AppGroupSnapshotStoreTests.swift in Sources */,
 				A1000000000000000000000C /* DesktopLogPolicyTests.swift in Sources */,

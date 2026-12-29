@@ -65,13 +65,14 @@ raise "preflight must not override workflow shell defaults" if preflight.key?("d
 
 desktop = preflight.fetch("jobs").fetch("desktop")
 job = preflight.fetch("jobs").fetch("preflight")
+swift_test_step = "Run Swift tests and the widget sandbox gate"
 require_native_checks(job, "preflight", [
   "Check out exact target", "Require exact target SHA", "Require an arm64 runner", "Set up Go",
   "Install fish", "Run technical preflight"
 ])
 require_native_checks(desktop, "desktop", [
   "Check out exact target", "Require exact target SHA", "Select the pinned Xcode", "Set up Go",
-  "Run Swift tests and the widget sandbox gate", "Build and package the desktop candidate"
+  swift_test_step, "Build and package the desktop candidate"
 ])
 identity = <<~'SH'
   [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
@@ -92,10 +93,13 @@ require_run(desktop, "Select the pinned Xcode", <<~'SH')
   sudo xcode-select --switch "$xcode/Contents/Developer"
   xcodebuild -version
 SH
-require_run(desktop, "Run Swift tests and the widget sandbox gate", <<~'SH')
+require_run(desktop, swift_test_step, <<~'SH')
   make test-macos-app
   make check-widget-sandbox
 SH
+hosted_runner = "${{ runner.environment || 'unavailable' }}"
+raise "#{swift_test_step} must bind step env AGENTDECK_HOSTED_DESKTOP to #{hosted_runner}" unless
+  step(desktop, swift_test_step).dig("env", "AGENTDECK_HOSTED_DESKTOP") == hosted_runner
 require_run(desktop, "Build and package the desktop candidate", <<~'SH')
   app_version=$(awk -F'=' '/^AGENTDECK_MARKETING_VERSION/ { gsub(/ /, "", $2); print $2 }' \
     apps/macos/Config/AgentDeck.xcconfig)
