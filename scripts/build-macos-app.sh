@@ -70,7 +70,9 @@ if [[ ${1:-} == --resident-xctest || ${1:-} == --hosted-xctest ]]; then
   if [[ $build_action == build-for-testing ]]; then
     # Only the admitted hosted desktop job uses its original standard scheme.
     scheme=AgentDeck
-    xcode_runner=("${isolated[@]}" "$developer/usr/bin/xcodebuild")
+    # Swift Build schedules policy tasks even for XCTest bundles. Require
+    # evidence that the action itself skipped registration on this runner.
+    xcode_runner=("${isolated[@]}" DisableExecutionPolicyExceptionRegistration=YES "$developer/usr/bin/xcodebuild")
     private_args=(-jobs 4 -destination "platform=macOS,arch=$arch" -disableAutomaticPackageResolution
       -skipPackageUpdates "ARCHS=$arch" ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO)
   fi

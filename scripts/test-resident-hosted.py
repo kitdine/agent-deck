@@ -1,10 +1,14 @@
-"""Inert hosted-XCTest orchestration tests. No helper, Apple tool or service."""
+"""Inert hosted-XCTest orchestration tests. No builds or services. Project parsing uses plutil."""
 import contextlib
 import copy
 import importlib.util
 import io
 import json
 import os
+import plistlib
+import shutil
+import struct
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,9 +19,465 @@ g = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g)
 
 
+# Inventory of the checksum-verified 2.11.0 macOS slice. Keep this independent
+# of the guard's allowlist. Only payload bytes are inert.
+def sparkle_fixture(framework):
+    links = {
+        "Autoupdate": "Versions/Current/Autoupdate",
+        "Headers": "Versions/Current/Headers",
+        "Modules": "Versions/Current/Modules",
+        "PrivateHeaders": "Versions/Current/PrivateHeaders",
+        "Resources": "Versions/Current/Resources",
+        "Sparkle": "Versions/Current/Sparkle",
+        "Updater.app": "Versions/Current/Updater.app",
+        "Versions/Current": "B",
+        "XPCServices": "Versions/Current/XPCServices",
+    }
+    binaries = {
+        "Autoupdate", "Sparkle", "Updater.app/Contents/MacOS/Updater",
+        "XPCServices/Downloader.xpc/Contents/MacOS/Downloader",
+        "XPCServices/Installer.xpc/Contents/MacOS/Installer",
+    }
+    resources = {
+        "Modules/module.modulemap", "Modules/module.private.modulemap", "Resources/Info.plist",
+        "Resources/ReleaseNotesColorStyle.css", "Resources/SUUpdateAlert.nib",
+        "Resources/SUUpdatePermissionPrompt.nib", "Updater.app/Contents/Info.plist",
+        "Updater.app/Contents/PkgInfo", "Updater.app/Contents/_CodeSignature/CodeResources",
+        "XPCServices/Downloader.xpc/Contents/Info.plist",
+        "XPCServices/Downloader.xpc/Contents/_CodeSignature/CodeResources",
+        "XPCServices/Installer.xpc/Contents/Info.plist",
+        "XPCServices/Installer.xpc/Contents/_CodeSignature/CodeResources", "_CodeSignature/CodeResources",
+    }
+    resources.update("Headers/" + name for name in (
+        "SPUAppcastSigningValidationStatus.h", "SPUDownloadData.h", "SPUStandardUpdaterController.h",
+        "SPUStandardUserDriver.h", "SPUStandardUserDriverDelegate.h", "SPUUpdateCheck.h",
+        "SPUUpdatePermissionRequest.h", "SPUUpdater.h", "SPUUpdaterDelegate.h", "SPUUpdaterSettings.h",
+        "SPUUserDriver.h", "SPUUserUpdateState.h", "SUAppcast.h", "SUAppcastItem.h", "SUErrors.h", "SUExport.h",
+        "SUStandardVersionComparator.h", "SUUpdatePermissionResponse.h", "SUUpdater.h", "SUUpdaterDelegate.h",
+        "SUVersionComparisonProtocol.h", "SUVersionDisplayProtocol.h", "Sparkle.h",
+    ))
+    resources.update("PrivateHeaders/" + name for name in (
+        "SPUAppcastItemStateResolver.h", "SPUGentleUserDriverReminders.h", "SPUInstallationType.h",
+        "SPUStandardUserDriver+Private.h", "SPUUserAgent+Private.h", "SUAppcastItem+Private.h",
+        "SUInstallerLauncher+Private.h",
+    ))
+    resources.update("Resources/" + locale + ".lproj/Sparkle.strings" for locale in (
+        "Base", "ar", "ca", "cs", "da", "de", "el", "es", "fa", "fi", "fr", "he", "hr", "hu", "is", "it", "ja",
+        "ko", "nb", "nl", "nn", "pl", "pt-BR", "pt-PT", "ro", "ru", "sk", "sl", "sv", "th", "tr", "uk", "vi",
+        "zh_CN", "zh_HK", "zh_TW",
+    ))
+    for name in resources | binaries:
+        path = framework / "Versions/B" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((bytes.fromhex("cffaedfe") if name in binaries else b"") + name.encode())
+    for name, target in links.items():
+        (framework / name).symlink_to(target)
+
+
+def macho(kind, cpus=(0x01000007, 0x0100000c)):
+    header = struct.pack(">II", 0xcafebabe, len(cpus))
+    body = b""
+    for cpu in cpus:
+        header += struct.pack(">5I", cpu, 0, 8 + 20 * len(cpus) + len(body), 32, 0)
+        body += struct.pack("<8I", 0xfeedfacf, cpu, 0, kind, 0, 0, 0, 0)
+    return header + body
+
+
+def staged_symbols(package, products):
+    library = dict(LibraryIdentifier="macos-arm64_x86_64", LibraryPath="Sparkle.framework", DebugSymbolsPath="dSYMs")
+    (package / "Info.plist").write_bytes(plistlib.dumps(dict(AvailableLibraries=[library])))
+    symbols = package / "macos-arm64_x86_64/dSYMs"
+    for name in ("Sparkle.framework", "Updater.app", "Autoupdate", "Downloader.xpc", "Installer.xpc"):
+        bundle = symbols / (name + ".dSYM")
+        binary = bundle / "Contents/Resources/DWARF" / Path(name).stem
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(macho(10) + name.encode())
+        (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleName": name}))
+        for arch in ("aarch64", "x86_64"):
+            relocation = binary.parents[1] / "Relocations" / arch / (binary.name + ".yml")
+            relocation.parent.mkdir(parents=True)
+            relocation.write_text(arch)
+        shutil.copytree(bundle, products / bundle.name)
+    return symbols
+
+
 def result(target, suite, names):
     return {"name": target, "children": [{"name": suite, "children": [
         {"name": name + "()", "nodeType": "Test Case", "result": "Passed"} for name in names]}]}
+
+
+@unittest.skipUnless(Path("/usr/bin/plutil").is_file(), "Xcode project parser requires macOS plutil")
+class ProjectTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source = Path(tmp.name).resolve()
+        self.project = self.source / g.PROJECT
+        repo = Path(__file__).resolve().parents[1]
+        config = g.MAC / "Config/AgentDeck.xcconfig"
+        (self.source / config).parent.mkdir(parents=True)
+        shutil.copyfile(repo / config, self.source / config)
+        for relative in ("project.pbxproj", "xcshareddata/xcschemes/AgentDeck.xcscheme",
+                         "xcshareddata/xcschemes/AgentDeckUpdateAcceptance.xcscheme",
+                         "project.xcworkspace/xcshareddata/swiftpm/Package.resolved"):
+            dest = self.project / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / g.PROJECT / relative, dest)
+        self.lock = self.project / "project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+
+    def test_hosted_merged_project_with_locked_sparkle(self):
+        before = g.sha(self.lock)
+        cfg = g.configure_project(self.source, hosted=True)
+        self.assertEqual(cfg["bundle"], g.DEBUG_ID)
+        self.assertEqual(g.sha(self.lock), before)
+        self.assertTrue((self.project / "project.xcworkspace/contents.xcworkspacedata").is_file())
+
+    def test_private_schemes_exclude_update_acceptance(self):
+        g.configure_project(self.source)
+        self.assertEqual({p.stem for p in (self.project / "xcshareddata/xcschemes").glob("*.xcscheme")},
+                         {"ResidentAppBuild", "ResidentSharedTests"})
+        data = g.xcode_project(self.project / "project.pbxproj")
+        objects = data["objects"]
+        self.assertFalse(self.lock.exists())
+        self.assertFalse(any("Package" in obj["isa"] or "productRef" in obj for obj in objects.values()))
+        ref, = [key for key, obj in objects.items() if obj.get("lastKnownFileType") == "wrapper.xcframework"]
+        self.assertEqual((self.source / g.MAC / objects[ref]["path"]).resolve(), self.source.parent / g.OFFLINE_PACKAGE)
+        app, = [o for o in objects.values() if o["isa"] == "PBXNativeTarget" and o["name"] == "AgentDeck"]
+        self.assertCountEqual([objects[p].get("name", objects[p]["isa"]) for p in app["buildPhases"]
+                               for key in objects[p].get("files", []) if objects[key].get("fileRef") == ref],
+                              ["PBXFrameworksBuildPhase", "Embed Frameworks"])
+
+    def test_shared_scheme_rejected_before_either_projection(self):
+        extra = self.project / "xcshareddata/xcschemes/ExtraValidation.xcscheme"
+        shutil.copyfile(extra.with_name("AgentDeck.xcscheme"), extra)
+        for hosted in (True, False):
+            with self.subTest(hosted=hosted), self.assertRaisesRegex(ValueError, "unexpected shared schemes"):
+                g.configure_project(self.source, hosted=hosted)
+            self.assertFalse((self.project / "project.xcworkspace/contents.xcworkspacedata").exists())
+
+    def test_early_rejections_omit_private_paths(self):
+        workspace = self.project / "project.xcworkspace/contents.xcworkspacedata"
+        workspace.write_text("private-marker")
+        for filename, message in ((workspace, "workspace definition already exists"),
+                                  (self.lock, "Sparkle lock missing or unreadable")):
+            if filename == self.lock:
+                self.lock.unlink()
+            evidence = self.source / filename.name
+            evidence.mkdir()
+            with self.assertRaisesRegex(ValueError, "^" + message + "$"):
+                g.configure_project(self.source, hosted=True)
+            with patch.object(g, "hosted_prepare", side_effect=lambda *args: g.configure_project(self.source, True)), \
+                 self.assertRaises(ValueError) as caught:
+                g.hosted_action("hosted-prepare", self.source, self.source, evidence)
+            self.assertEqual(str(caught.exception), message)
+            self.assertIn(str(filename), (evidence / "prepare-error.log").read_text())
+            (evidence / "prepare.log").write_text(f"resident XCTest guard: {caught.exception}\n")
+            (evidence / "invocation.exit").write_text("1")
+            public = io.StringIO()
+            with contextlib.redirect_stdout(public):
+                g.hosted_summary(evidence)
+            self.assertIn(message, json.loads(public.getvalue())["diagnostics"]["prepare"])
+            self.assertNotIn(str(self.source), public.getvalue())
+            self.assertNotIn("private-marker", public.getvalue())
+            if filename == workspace:
+                self.assertEqual(workspace.read_text(), "private-marker")
+                workspace.unlink()
+
+    def test_package_checksum_before_unpacking(self):
+        def corrupt(root, log, tool, *args, **kwargs):
+            self.assertEqual(tool, "/usr/bin/curl")
+            self.assertEqual(kwargs["url"], g.SPARKLE_URL)
+            Path(args[args.index("--output") + 1]).write_bytes(b"unverified")
+            return b"200 "
+        with patch.object(g, "package_command", side_effect=corrupt) as command, \
+             self.assertRaisesRegex(ValueError, "^Sparkle download failed$"):
+            g.prepare_sparkle(self.source, self.source)
+        self.assertIn("checksum mismatch", (self.source / "package.log").read_text())
+        self.assertEqual(command.call_count, 1)
+        self.assertFalse((self.source / g.OFFLINE_PACKAGE).exists())
+
+    redirect = b"https://release-assets.githubusercontent.com/download?private-marker"
+
+    def test_checked_redirect_and_offline_unpack(self):
+        calls = []
+        timeouts = []
+
+        def run(argv, **kwargs):
+            self.assertEqual(argv[:2], ["/usr/bin/sandbox-exec", "-p"])
+            self.assertIn("(deny file-write*", argv[2])
+            self.assertIn("lsregister", argv[2])
+            self.assertNotIn("private-marker", str(argv))
+            calls.append(argv[3])
+            if argv[3] == "/usr/bin/curl":
+                self.assertNotIn("--location", argv)
+                self.assertIn("--globoff", argv)
+                self.assertEqual(argv[argv.index("--proto") + 1], "=https")
+                url = g.SPARKLE_URL.encode() if len(calls) == 1 else self.redirect
+                self.assertEqual(kwargs["input"], b'url = "' + url + b'"\n')
+                timeouts.append((kwargs["timeout"], argv[argv.index("--max-time") + 1]))
+                if len(calls) == 1:
+                    return subprocess.CompletedProcess(argv, 0, b"302 " + self.redirect, b"")
+                Path(argv[argv.index("--output") + 1]).write_bytes(b"verified")
+            else:
+                self.assertEqual(argv[3], "/usr/bin/unzip")
+                self.assertIn("(deny network*)", argv[2])
+                sparkle_fixture(self.source / g.OFFLINE_PACKAGE / g.SPARKLE_SLICE)
+            return subprocess.CompletedProcess(argv, 0, b"200 ", b"")
+
+        with patch.object(g.subprocess, "run", side_effect=run), \
+             patch.object(g.time, "monotonic", side_effect=[5, 5, 76]), \
+             patch.object(g, "SPARKLE_SHA256", g.hashlib.sha256(b"verified").hexdigest()):
+            self.assertGreater(g.prepare_sparkle(self.source, self.source)["paths"], 150)
+        self.assertEqual(calls, ["/usr/bin/curl", "/usr/bin/curl", "/usr/bin/unzip"])
+        self.assertEqual(timeouts, [(120, "120.000"), (49, "49.000")])
+        self.assertFalse((self.source / "SourcePackages/Sparkle.zip").exists())
+        self.assertNotIn("private-marker", (self.source / "package.log").read_text())
+
+    def test_redirect_refused_before_request(self):
+        for url in (b"https://unlisted.example/a", b"http://github.com/a", b"https://github.com.evil.example/a",
+                    b"https://github.com@unlisted.example/a", b"https://github.com:444/a",
+                    b'https://github.com/a"\nurl="https://unlisted.example/', b"https://github.com\\@example.org/a"):
+            with self.subTest(url=url), patch.object(g, "package_command", side_effect=[b"302 " + self.redirect,
+                    b"307 " + url, b"200 "]) as command:
+                with self.assertRaisesRegex(ValueError, "destination"):
+                    g.download_sparkle(self.source, io.BytesIO(), self.source / "archive")
+                self.assertEqual(command.call_count, 2)
+
+    def test_redirect_limits_and_timeout(self):
+        with patch.object(g, "package_command", return_value=b"302 " + self.redirect) as command:
+            with self.assertRaisesRegex(ValueError, "too many"):
+                g.download_sparkle(self.source, io.BytesIO(), self.source / "archive")
+            self.assertEqual(command.call_count, 5)
+            command.reset_mock()
+            with patch.object(g.time, "monotonic", side_effect=[1, 2, 121]), \
+                 self.assertRaisesRegex(ValueError, "timed out"):
+                g.download_sparkle(self.source, io.BytesIO(), self.source / "archive")
+            self.assertEqual(command.call_count, 1)
+
+    def test_private_package_failures(self):
+        for stage in ("download", "extraction"):
+            root = self.source / stage
+            root.mkdir()
+
+            def fail(argv, **kwargs):
+                if stage == "extraction" and argv[3] == "/usr/bin/curl":
+                    Path(argv[argv.index("--output") + 1]).write_bytes(b"verified")
+                    return subprocess.CompletedProcess(argv, 0, b"200 ", b"")
+                return subprocess.CompletedProcess(argv, 6, b"", b"private-offline " + self.redirect)
+
+            public = io.StringIO()
+            with self.subTest(stage=stage), patch.object(g.subprocess, "run", side_effect=fail) as run, \
+                 patch.object(g, "SPARKLE_SHA256", g.hashlib.sha256(b"verified").hexdigest()), \
+                 contextlib.redirect_stdout(public), contextlib.redirect_stderr(public), \
+                 self.assertRaises(ValueError) as caught:
+                g.prepare_sparkle(root, root)
+            self.assertEqual(str(caught.exception), f"Sparkle {stage} failed")
+            self.assertEqual(public.getvalue(), "")
+            self.assertEqual(run.call_count, 1 if stage == "download" else 2)
+            private = (root / "package.log").read_text()
+            self.assertIn("private-offline", private)
+            self.assertIn("sandbox-exec", private)
+            self.assertIn(str(root), private)
+            self.assertNotIn("private-marker", private)
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").exists(), "requires Darwin sandbox")
+    def test_offline_profile_limits_updater_access(self):
+        with tempfile.TemporaryDirectory(dir="/private/tmp") as name:
+            root = Path(name)
+            source = root / g.OFFLINE_PACKAGE / g.SPARKLE_SLICE
+            staged = (root / g.APP_PRODUCT).parent / "Sparkle.framework"
+            embedded = root / g.APP_PRODUCT / g.SPARKLE
+            sparkle_fixture(source)
+            profile = g.sandbox_rules(root, Path("/Applications/Xcode.app/Contents/Developer"), "build")
+            self.assertIn("(deny network*)", profile)
+            self.assertIn("lsregister", profile)
+            self.assertIn(g.private_exec(root, ()), profile)
+
+            def allowed(tool, *args):
+                return subprocess.run(["/usr/bin/sandbox-exec", "-p", profile, tool, *map(str, args)],
+                                      capture_output=True).returncode == 0
+
+            for target in (staged, embedded):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self.assertTrue(allowed("/bin/cp", "-RP", source, target))
+                self.assertEqual(os.readlink(target / "Updater.app"), "Versions/Current/Updater.app")
+            other = staged / "Other.app"
+            other.mkdir()
+            (other / "probe").touch()
+            member = "Versions/B/Updater.app/Contents/Info.plist"
+            self.assertTrue(allowed("/bin/cat", source / member))
+            self.assertTrue(allowed("/bin/cat", source / "Updater.app/Contents/Info.plist"))
+            self.assertFalse(allowed("/bin/cat", other / "probe"))
+            self.assertFalse(allowed("/usr/bin/touch", source / member))
+            self.assertFalse(allowed("/usr/bin/touch", source / "Versions/B/Sparkle"))
+            self.assertTrue(allowed("/usr/bin/touch", staged / (member + ".new")))
+            self.assertTrue(allowed("/usr/bin/touch", embedded / (member + ".new")))
+            self.assertFalse(allowed("/usr/bin/touch", other / "new"))
+
+    def test_reject_different_package_revision(self):
+        lock = g.load(self.lock)
+        lock["pins"][0]["state"]["revision"] = "0" * 40
+        g.dump(self.lock, lock)
+        with self.assertRaisesRegex(ValueError, "pin"):
+            g.configure_project(self.source, hosted=True)
+
+    def test_reject_foreign_routing(self):
+        pbx = self.project / "project.pbxproj"
+        original = pbx.read_text()
+        for old, new in (('projectDirPath = "";', 'projectDirPath = "foreign";'),
+                         ("github.com/sparkle-project", "example.invalid/other"),
+                         ("exactVersion", "branch"), ("packageReferences = (", "packageReferences = (OTHER,")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                pbx.write_text(original.replace(old, new))
+                g.configure_project(self.source, hosted=True)
+
+
+class SelectorTests(unittest.TestCase):
+    repo = Path(__file__).resolve().parents[1]
+    routing = "AgentDeckSharedTests/ResidentReadRoutingTests"
+    method = "testPairedReadsReuseOneChildAndSendTheOriginalSelectors"
+
+    def test_shell_accepts_only_current_classes_and_methods(self):
+        script = self.repo / "scripts/test-resident-xcode.sh"
+        text = script.read_text()
+        # Exercise only the admission prefix. Never create a build root or
+        # call the developer toolchain, even for a successful selection.
+        prefix = text[:text.index("root=$(mktemp")]
+        self.assertIn('"-only-testing:$selector" test-without-building', text)
+        self.assertIn('results "$private_source" "$selector"', text)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").mkdir()
+            (root / "scripts/selector.sh").write_text(prefix)
+            shutil.copyfile(self.repo / "scripts/resident-xcode-harness.py", root / "scripts/resident-xcode-harness.py")
+            (root / g.TEST_SOURCE).parent.mkdir(parents=True)
+            for source in g.SUITE_SOURCES.values():
+                shutil.copyfile(self.repo / source, root / source)
+            for args, status in [([self.routing], 0), ([self.routing + "/" + self.method], 0),
+                                 ([g.SUITE], 0), ([g.SUITE + "/testEmbeddedHelperHandshakeAndMiss"], 0),
+                                 (["--allow-xcode-registration", g.SUITE], 0),
+                                 (["--allow-xcode-registration", self.routing], 2),
+                                 ([self.routing, g.SUITE], 2), ([self.routing + "/../" + self.method], 2),
+                                 ([self.routing + "/test*"], 2), ([self.routing + "/testEmbeddedHelperHandshakeAndMiss"], 2),
+                                 (["AgentDeckSharedTests/ResidentScanDrainTests"], 2),
+                                 (["AgentDeckAppTests/ResidentReadRoutingTests"], 2)]:
+                with self.subTest(args=args):
+                    run = subprocess.run(["/bin/bash", str(root / "scripts/selector.sh"), *args], capture_output=True)
+                    self.assertEqual(run.returncode, status, run.stderr)
+
+    def test_explicit_class_and_exact_method_only(self):
+        for selected in (self.routing, self.routing + "/" + self.method):
+            try:
+                suite, names = g.selector(self.repo, selected, "0")
+            except ValueError as error:
+                self.fail(f"routing selector refused: {error}")
+            self.assertEqual(suite, self.routing)
+            self.assertIn(self.method, names)
+            if selected == self.routing:
+                self.assertGreaterEqual(len(names), 20)
+            else:
+                self.assertEqual(names, {self.method})
+        for bad in (self.routing + "/test*", self.routing + "/test?", self.routing + "/../" + self.method,
+                    self.routing + "/" + self.method + "/../" + self.method,
+                    self.routing + "/" + self.method + "/more", self.routing + "/" + self.method + "()",
+                    self.routing + "/testEmbeddedHelperHandshakeAndMiss", self.routing + "/", g.SUITE + "/" + self.method,
+                    "AgentDeckAppTests/ResidentAppDrainTests", "AgentDeckSharedTests/ResidentRefreshIntentTests"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                g.selector(self.repo, bad, "0")
+        with self.assertRaisesRegex(ValueError, "registration"):
+            g.selector(self.repo, self.routing, "1")
+
+    def test_routing_results_match_only_selected_cases(self):
+        methods = g.test_names(self.repo, self.routing)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(tmp) / "results.json"
+            def check(selected, suite, names, target=g.SHARED, status="Passed"):
+                tree = result(target, suite, names)
+                for case in tree["children"][0]["children"]:
+                    case["result"] = status
+                g.dump(path, dict(testNodes=[tree]))
+                return g.results(self.repo, selected, path)
+            cls = "ResidentReadRoutingTests"
+            single = self.routing + "/" + self.method
+            self.assertEqual(check(self.routing, cls, methods), dict(passed=len(methods), skipped=0))
+            self.assertEqual(check(single, cls, [self.method]), dict(passed=1, skipped=0))
+            for args in ((self.routing, cls, []), (self.routing, cls, methods - {self.method}),
+                         (single, cls, methods), (single, cls, [self.method, self.method]),
+                         (single, "ResidentHelperSessionTests", [self.method]), (single, cls, [self.method], g.APP_TESTS),
+                         (single, cls, [self.method], g.SHARED, "Skipped"), (single, cls, [self.method], g.SHARED, "Failed"),
+                         (g.SUITE + "/testEmbeddedHelperHandshakeAndMiss", cls, ["testEmbeddedHelperHandshakeAndMiss"])):
+                with self.subTest(selected=args[0], suite=args[1]), self.assertRaises(ValueError):
+                    check(*args)
+
+    def test_empty_and_duplicate_routing_sources_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            file = repo / g.SUITE_SOURCES[self.routing]
+            file.parent.mkdir(parents=True)
+            for count in (0, 2):
+                file.write_text("final class ResidentReadRoutingTests: XCTestCase {\n" +
+                                "    func testRead() {}\n" * count + "}\n")
+                with self.assertRaises(ValueError):
+                    g.selector(repo, self.routing, "0")
+
+    def test_unlisted_class_stays_closed_even_if_source_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            file = repo / g.TEST_SOURCE.with_name("ResidentScanDrainTests.swift")
+            file.parent.mkdir(parents=True)
+            file.write_text("final class ResidentScanDrainTests: XCTestCase {\n    func testRead() {}\n}\n")
+            for suffix in ("", "/testRead"):
+                with self.assertRaisesRegex(ValueError, "unsupported resident XCTest selector"):
+                    g.selector(repo, "AgentDeckSharedTests/ResidentScanDrainTests" + suffix, "0")
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").exists(), "requires Darwin sandbox")
+    def test_routing_policy_only_allows_the_inert_fixture(self):
+        with tempfile.TemporaryDirectory(prefix="agentdeck-macos-xctest.case-1 with space.", dir="/private/tmp") as tmp:
+            root = Path(tmp)
+            developer = Path("/Applications/Xcode.app/Contents/Developer")
+            regular = g.sandbox_rules(root, developer, "test-run")
+            routing = g.sandbox_rules(root, developer, "routing-run", (root / g.INNER_HELPER,))
+            self.assertIn("(deny network*)", routing)
+            self.assertIn("(deny file-map-executable ", routing)
+            folder = root / "tmp/agentdeck-read-routing.123aBC"
+            folder.mkdir(parents=True)
+            helpers = folder / "RoutingFixture.app/Contents/Helpers"
+            helper = helpers / "agentdeck"
+            def allowed(profile, *args):
+                return subprocess.run(["/usr/bin/sandbox-exec", "-p", profile, *args], capture_output=True).returncode == 0
+            self.assertFalse(allowed(regular, "/bin/mkdir", "-p", helpers))
+            self.assertTrue(allowed(routing, "/bin/mkdir", "-p", helpers))
+            self.assertTrue(allowed(routing, "/usr/bin/touch", helper))
+            self.assertTrue(allowed(routing, "/bin/chmod", "0700", helper))
+            self.assertTrue(allowed(routing, "/bin/test", "-x", helper))
+            self.assertTrue(allowed(routing, "/bin/cat", helper))
+            self.assertFalse(allowed(regular, "/bin/test", "-x", helper))
+            unrelated = folder / "agentdeck"
+            unrelated.touch(mode=0o700)
+            self.assertFalse(allowed(routing, "/bin/test", "-x", unrelated))
+            embedded = root / g.INNER_HELPER
+            embedded.parent.mkdir(parents=True)
+            embedded.touch(mode=0o700)
+            self.assertFalse(allowed(routing, "/bin/test", "-x", embedded))
+            home = folder / "home"
+            home.mkdir()
+            alias = home / "Current.app"
+            other = root / "tmp/agentdeck-read-routing.aBc123/RoutingFixture.app"
+            self.assertTrue(allowed(routing, "/bin/mkdir", "-p", other / "Contents/Helpers"))
+            self.assertTrue(allowed(routing, "/usr/bin/touch", other / "Contents/Helpers/agentdeck"))
+            self.assertTrue(allowed(routing, "/bin/chmod", "0700", other / "Contents/Helpers/agentdeck"))
+            for bundle in (folder / "RoutingFixture.app", other):
+                self.assertTrue(allowed(routing, "/bin/ln", "-s", bundle, alias))
+                self.assertTrue(allowed(routing, "/bin/cat", alias / "Contents/Helpers/agentdeck"))
+                self.assertTrue(allowed(routing, "/bin/test", "-x", alias / "Contents/Helpers/agentdeck"))
+                self.assertTrue(allowed(routing, "/bin/rm", alias))
+            self.assertFalse(allowed(routing, "/usr/bin/touch", helpers / "other"))
+            self.assertFalse(allowed(routing, "/bin/mkdir", folder / "Other.app"))
+            self.assertFalse(allowed(routing, "/bin/mkdir", root / "tmp/RoutingFixture.app"))
+            self.assertFalse(allowed(routing, "/bin/mkdir", home / "Other.app"))
+            self.assertTrue(allowed(routing, "/bin/mv", folder / "RoutingFixture.app", home / "old.app"))
+            self.assertTrue(allowed(routing, "/bin/cat", home / "old.app/Contents/Helpers/agentdeck"))
+            self.assertFalse(allowed(routing, "/bin/test", "-x", home / "old.app/Contents/Helpers/agentdeck"))
 
 
 class HostedTests(unittest.TestCase):
@@ -56,9 +516,15 @@ class HostedTests(unittest.TestCase):
         self.names = ["testEmbeddedHelperHandshakeAndMiss"] + ["testCase" + str(i) for i in range(15)]
         source = self.r / "source" / g.TEST_SOURCE
         source.parent.mkdir(parents=True, exist_ok=True)
-        source.write_text("".join("    func " + n + "() {}\n" for n in self.names))
+        source.write_text("final class ResidentHelperSessionTests: XCTestCase {\n" +
+                          "".join("    func " + n + "() {}\n" for n in self.names) + "}\n")
+        self.routing_names = ["testRead" + str(i) for i in range(20)]
+        source.with_name("ResidentReadRoutingTests.swift").write_text(
+            "final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {\n" +
+            "".join("    func " + n + "() async throws {}\n" for n in self.routing_names) + "}\n")
         self.cases = {
             "resident": [result(g.SHARED, "ResidentHelperSessionTests", self.names)],
+            "routing": [result(g.SHARED, "ResidentReadRoutingTests", self.routing_names)],
             "ordinary": [result(name, "Ordinary", ["testOne"]) for name in g.HOSTED_TARGETS],
             **{"restart" + i: [result(g.APP_TESTS, "SettingsRestartAcceptanceTests", ["testRestartPhase" + i])]
                for i in ("1", "2")}}
@@ -81,6 +547,91 @@ class HostedTests(unittest.TestCase):
         with patch.dict(os.environ, {"AGENTDECK_HOSTED_DESKTOP": "github-hosted", "CI": "true"}, clear=True):
             with self.assertRaises(ValueError):
                 g.hosted_context(self.base)
+
+    def prepared_profiles(self, selected, *, hosted=False):
+        # Fake project and tool files; use the real preparation, policy
+        # generation and fingerprinting, without starting any child.
+        root = self.base / "agentdeck-macos-xctest.prepare-1 with space"
+        root.mkdir()
+        developer = self.base / "Toolchain.app/Contents/Developer"
+        for item in ("usr/bin/xcodebuild", "usr/bin/xcresulttool", "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/SDKSettings.plist",
+                     *("Toolchains/XcodeDefault.xctoolchain/usr/bin/" + tool for tool in ("swiftc", "clang", "clang++"))):
+            path = developer / item
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"inert")
+        (developer.parent / "version.plist").write_bytes(plistlib.dumps(
+            dict(CFBundleShortVersionString="26.4", ProductBuildVersion="inert")))
+        with patch.object(g, "source_files", return_value={}), patch.object(g, "hosted_context", return_value={}), \
+             patch.object(g, "configure_project", return_value={"script": "inert"}), \
+             patch.object(g, "prepare_sparkle", return_value={}), patch.object(g, "root_identity", return_value="fixture"), \
+             patch.object(g, "mac_temporary", side_effect=lambda kind: self.base / kind):
+            g.prepare(self.r / "source", root, self.e, developer, selected, "0", hosted=hosted)
+        return root
+
+    def test_standalone_routing_method_selects_isolated_profile(self):
+        root = self.prepared_profiles(g.ROUTING_SUITE + "/testRead1")
+        profile = (root / "test-run.sb").read_text()
+        self.assertIn("agentdeck-read-routing", profile)
+        self.assertIn("(deny file-map-executable ", profile)
+        self.assertEqual(profile, (self.e / "test-run.sb").read_text())
+        self.assertNotIn("agentdeck-read-routing", (root / "build.sb").read_text())
+
+    def test_hosted_prepare_requires_routing_source_before_snapshot(self):
+        (self.r / "source" / g.SUITE_SOURCES[g.ROUTING_SUITE]).unlink()
+        with self.assertRaisesRegex(ValueError, "missing resident XCTest source"):
+            self.prepared_profiles(g.SUITE, hosted=True)
+        self.assertFalse((self.e / "source.json").exists())
+
+    def test_hosted_routing_profile_protects_inputs_and_evidence(self):
+        root = self.prepared_profiles(g.SUITE, hosted=True)
+        config = root / "source" / g.MAC / "Config/AgentDeck.xcconfig"
+        config.parent.mkdir(parents=True)
+        config.write_text("AGENTDECK_DEVELOPMENT_TEAM = N2FZ2FNRTU")
+        developer = Path("/Applications/Xcode.app/Contents/Developer")
+        with patch.object(g, "hosted_context"), patch.object(g, "prepare"), \
+             patch.object(g, "canonical", side_effect=lambda p: p), patch.object(g, "root_identity", side_effect=str):
+            g.hosted_prepare(self.r / "source", root, self.e, developer, self.f)
+        policy = (root / "routing-run.sb").read_text()
+        self.assertEqual(policy, (self.e / "routing-run.sb").read_text())
+        products = (root / g.APP_PRODUCT).parent.parent
+        for path in (products, root / "source", root / "configuration.json", self.e, root / "routing-run.sb"):
+            self.assertIn(g.subpath(path), policy)
+        self.assertIn("(deny file-write-unlink " + g.literals(*[p for p in products.parents if p.is_relative_to(root)]) + ")", policy)
+        self.assertNotIn("agentdeck-read-routing", (root / "test-run.sb").read_text())
+
+    def test_routing_profile_digest_changes_with_policy(self):
+        root = self.prepared_profiles(g.SUITE, hosted=True)
+        (root / "goroot").mkdir()
+        (root / "source/vendor").mkdir()
+        for name in ("go.mod", "go.sum", "vendor/inert"):
+            (root / "source" / name).touch()
+        profile = root / "routing-run.sb"
+        before, _ = g.private_inputs(root)
+        self.assertEqual(before["profiles"].get("routing-run"), g.sha(profile))
+        profile.write_text("changed")
+        after, _ = g.private_inputs(root)
+        self.assertNotEqual(before, after)
+
+    def test_routing_canary_must_be_hidden(self):
+        root = self.prepared_profiles(g.SUITE, hosted=True)
+        def probe(argv, **kwargs):
+            visible = argv[-1].endswith("/home") or argv[2].endswith("/routing-run.sb")
+            return subprocess.CompletedProcess(argv, 0 if visible else 1, "", "No such file or directory")
+        with patch.object(g.subprocess, "run", side_effect=probe) as spy, \
+             self.assertRaisesRegex(ValueError, "routing-run exposed the isolation canary"):
+            g.canaries(root, self.e, "0")
+        self.assertEqual([c.args[0][-1] for c in spy.call_args_list if c.args[0][2].endswith("/routing-run.sb")],
+                         [str(root / "home"), str(root / "hidden-canary")])
+
+    def test_finish_rejects_post_test_helper_and_app_drift(self):
+        self.inner.write_bytes(b"changed after test")
+        g.dump(self.e / "sealed-app.json", {"app": "before"})
+        with patch.object(g.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)), \
+             patch.object(g, "verify_compiled_inputs"), patch.object(g, "app_facts", return_value={"app": "after"}), \
+             self.assertRaisesRegex(ValueError, "physical Helper comparison failed; sealed App changed"):
+            g.finish(self.r / "source", self.r, self.e)
+        self.assertEqual(g.load(self.e / "test-finish.json")["failures"],
+                         ["test-after physical Helper comparison failed", "sealed App changed during XCTest"])
 
     def test_projected_plan_preserves_original(self):
         original = copy.deepcopy(self.plan)
@@ -109,19 +660,27 @@ class HostedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 g.hosted_plans(self.r, self.dev, self.plan)
 
+    def signature_tool(self, command, *, display=None, rc=0, verify=0, arch="arm64", **kwargs):
+        if "--display" in command:
+            return subprocess.CompletedProcess(command, rc, self.signed if display is None else display)
+        if "-archs" in command:
+            self.assertNotEqual(command[-1], str(self.r / g.APP_PRODUCT))
+            return subprocess.CompletedProcess(command, 0, arch + "\n")
+        self.assertIn("--verify", command)
+        self.assertIn("--strict", command)
+        path = Path(command[-1])
+        main = path.suffix == ".app" or path.parent.name == "MacOS" or path.parent.parent.name == "Versions"
+        if main and "--ignore-resources" not in command:
+            return subprocess.CompletedProcess(command, 1, "code has no resources but signature indicates they must be present")
+        return subprocess.CompletedProcess(command, verify, "")
+
     def standalone_signatures(self, display, rc=0, verify=0):
         app = self.r / g.APP_PRODUCT
         self.inner.write_bytes(bytes.fromhex("cffaedfe"))
         inventory = {"entries": {str(self.inner.relative_to(app)): ["file"]}}
 
         def run(command, **kwargs):
-            if "--display" in command:
-                return g.subprocess.CompletedProcess(command, rc, display)
-            if "-archs" in command:
-                self.assertNotEqual(command[-1], str(app))
-                return g.subprocess.CompletedProcess(command, 0, "arm64\n")
-            self.assertEqual(command[-3:-1], ["--verify", "--strict"])
-            return g.subprocess.CompletedProcess(command, verify)
+            return self.signature_tool(command, display=display, rc=rc, verify=verify, **kwargs)
 
         with patch.object(g.subprocess, "run", side_effect=run) as tool:
             g.check_signatures(self.r, self.e, inventory)
@@ -141,7 +700,46 @@ class HostedTests(unittest.TestCase):
             self.standalone_signatures(self.signed, verify=1)
 
     signed = ("CodeDirectory v=20400 flags=0x20002(adhoc,linker-signed) hashes=20+0 location=embedded\n"
-              "Signature=adhoc\nTeamIdentifier=not set\n")
+              "Signature=adhoc\nTeamIdentifier=not set\nSealed Resources=none\n")
+
+    def test_linker_signature_without_resource_seal(self):
+        app = self.r / g.APP_PRODUCT
+        for path in (app, app / "Contents/MacOS/AgentDeck", app / "Contents/Frameworks/Shared.framework/Versions/A/Shared",
+                     self.products / "AgentDeckWidget.appex/Contents/MacOS/AgentDeckWidget",
+                     self.products / "AgentDeckSharedTests.xctest/Contents/MacOS/AgentDeckSharedTests"):
+            with self.subTest(bundle=path.name), patch.object(g.subprocess, "run", side_effect=self.signature_tool):
+                try:
+                    result = g.inspect_signature(self.r, path, hosted=path != app)
+                except ValueError as error:
+                    self.fail(f"valid unsealed bundle rejected: {error}")
+                self.assertEqual(result["kind"], "linker-adhoc")
+                self.assertTrue(result["verified"])
+
+    def test_signature_double_models_missing_seal(self):
+        command = ["/usr/bin/codesign", "--verify", "--strict"]
+        main = str(self.r / g.APP_PRODUCT / "Contents/MacOS/AgentDeck")
+        self.assertEqual(self.signature_tool(command + [main]).returncode, 1)
+        self.assertEqual(self.signature_tool(command + ["--ignore-resources", main]).returncode, 0)
+        self.assertEqual(self.signature_tool(command + [str(self.fixed)]).returncode, 0)
+        with self.assertRaisesRegex(ValueError, "resource seal"):
+            g.hosted_signature(self.signed.replace("Resources=none", "Resources=version2"), 0, "arm64", True)
+
+    def test_unsigned_hosted_architecture_rejected(self):
+        def run(argv, **kwargs):
+            return self.signature_tool(argv, display="inert: code object is not signed at all\n",
+                                       rc=1, arch="x86_64", **kwargs)
+        with patch.object(g.subprocess, "run", side_effect=run), \
+             self.assertRaisesRegex(ValueError, "unexpected Mach-O architecture"):
+            g.inspect_signature(self.r, self.inner, hosted=True)
+
+    def test_inspection_uses_selected_developer_directory(self):
+        with patch.object(g.subprocess, "run", side_effect=self.signature_tool) as tool:
+            g.inspect_signature(self.r, self.inner, hosted=True)
+        self.assertEqual(tool.call_count, 3)
+        for call in tool.call_args_list:
+            self.assertEqual(call.kwargs["env"].get("DEVELOPER_DIR"), str(self.dev))
+        self.assertEqual(tool.call_args_list[1].args[0][-3],
+                         str(self.dev / "Toolchains/XcodeDefault.xctoolchain/usr/bin/lipo"))
 
     def test_signature_rejects_wrong_arch_authority_entitlements_and_corruption(self):
         signed = self.signed
@@ -197,15 +795,19 @@ class HostedTests(unittest.TestCase):
             self.assertEqual(argv[-1], "test-without-building")
             self.assertNotIn("build", argv)
             self.assertNotIn("-scheme", argv)
-            self.assertEqual(argv[argv.index("-xctestrun")+1], str(projected if name == "resident" else original))
-            if name == "resident":
-                self.assertIn("-only-testing:" + g.SUITE, argv)
-                if self.prove:
+            self.assertEqual(argv[argv.index("-xctestrun")+1], str(projected if name in ("resident", "routing") else original))
+            if name in ("resident", "routing"):
+                expected = g.SUITE if name == "resident" else "AgentDeckSharedTests/ResidentReadRoutingTests"
+                self.assertEqual([a for a in argv if a.startswith("-only-testing:")], ["-only-testing:" + expected])
+                profile = "test-run.sb" if name == "resident" else "routing-run.sb"
+                self.assertIn(str(self.r / profile), argv)
+                if self.prove and name == "resident":
                     (self.r / g.HANDSHAKE).write_text(g.inheritance_identity(self.r) + "\n" + g.sha(self.inner) + "\n")
                 self.assertEqual(env["TEST_RUNNER_AGENTDECK_RESIDENT_XCTEST_ROOT"], str(self.r))
                 self.assertNotIn("AGENTDECK_NATIVE_FIXTURE_ROOT", env)
             elif name == "ordinary":
                 self.assertIn("-skip-testing:" + g.SUITE, argv)
+                self.assertIn("-skip-testing:AgentDeckSharedTests/ResidentReadRoutingTests", argv)
                 self.assertEqual(env["TEST_RUNNER_AGENTDECK_NATIVE_FIXTURE_ROOT"], str(self.f))
             else:
                 self.assertEqual(env["TEST_RUNNER_AGENTDECK_SETTINGS_RESTART_PHASE"], name[-1])
@@ -224,8 +826,10 @@ class HostedTests(unittest.TestCase):
             for resident in (True, False):
                 g.hosted_groups(self.r, self.e, self.f, resident)
 
-    def test_one_seal_four_passes_one_final(self):
+    def test_one_seal_five_passes_one_final(self):
         self.simulate()
+        self.assertEqual(g.PHASES, ("resident", "routing", "ordinary", "restart1", "restart2"))
+        self.assertEqual(g.load(self.e / "routing-passed.json")["passed"], 20)
         self.assertEqual(self.calls, ["seal"] + [x for p in g.PHASES for x in (p+"-before", p, p+"-after")] + ["final"])
 
     def test_65_not_replaced_by_integrity_error(self):
@@ -252,6 +856,61 @@ class HostedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.simulate()
         self.assertNotIn("ordinary", self.calls)
+
+    def test_incomplete_routing_blocks_ordinary(self):
+        self.cases["routing"][0]["children"][0]["children"].pop()
+        with self.assertRaises(ValueError):
+            self.simulate()
+        self.assertNotIn("ordinary", self.calls)
+        self.assertFalse((self.e / "routing-passed.json").exists())
+
+    def test_ordinary_rejects_routing_replay(self):
+        self.cases["ordinary"].extend(self.cases["routing"])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            self.simulate()
+
+    def test_routing_marker_requires_all_cases_before_ordinary(self):
+        for phase, passed in (("resident", 16), ("routing", 19)):
+            path = self.e / (phase + "-results.json")
+            g.dump(path, dict(testNodes=self.cases[phase]))
+            g.dump(self.e / (phase + "-passed.json"), dict(passed=passed, skipped=0, result_sha=g.sha(path)))
+        with patch.object(g, "inheritance_check"), patch.object(g, "hosted_run") as run, \
+             patch.object(g, "hosted_check"), self.assertRaisesRegex(ValueError, "resident gate missing"):
+            g.hosted_groups(self.r, self.e, self.f, False)
+        run.assert_not_called()
+
+    def test_routing_results_cannot_change_after_pass(self):
+        for phase, passed in (("resident", 16), ("routing", len(self.routing_names))):
+            path = self.e / (phase + "-results.json")
+            g.dump(path, dict(testNodes=self.cases[phase]))
+            g.dump(self.e / (phase + "-passed.json"), dict(passed=passed, skipped=0, result_sha=g.sha(path)))
+        g.dump(self.e / "routing-results.json", dict(testNodes=[]))
+        with patch.object(g, "inheritance_check"), patch.object(g, "hosted_run") as run, \
+             patch.object(g, "hosted_check"), self.assertRaisesRegex(ValueError, "resident gate missing"):
+            g.hosted_groups(self.r, self.e, self.f, False)
+        run.assert_not_called()
+
+    def test_standalone_plan_binds_routing_selector_and_shared_target(self):
+        config = dict(root_id="fixture", developer=str(self.dev), selector=g.ROUTING_SUITE + "/testRead1", opt_in=False)
+        g.dump(self.r / "configuration.json", config)
+        (self.e / "embedded.sha256").write_text("fake")
+        (self.e / "test-build.log").write_text("    Target 'AgentDeckSharedTests' in project 'AgentDeck'\n"
+                                              "    Target 'AgentDeckShared' in project 'AgentDeck'\n")
+        g.dump(self.e / "sealed-app.json", {})
+        source = self.products.parent / "Shared.xctestrun"
+        target = next(t for t in self.targets if t["BlueprintName"] == g.SHARED)
+        with patch.object(g, "app_facts", return_value={}):
+            for change in ({"BlueprintName": g.APP_TESTS}, {"OnlyTestIdentifiers": ["ResidentHelperSessionTests"]},
+                           {"SkipTestIdentifiers": ["ResidentReadRoutingTests"]}):
+                source.write_bytes(plistlib.dumps(dict(TestConfigurations=[dict(TestTargets=[dict(target, **change)])])))
+                with self.assertRaises(ValueError):
+                    g.test_plan(self.r, self.e)
+            source.write_bytes(plistlib.dumps(dict(TestConfigurations=[dict(TestTargets=[target])])))
+            g.test_plan(self.r, self.e)
+        projected = plistlib.loads((self.e / "ResidentSharedTests.checked.xctestrun").read_bytes())
+        only, = projected["TestConfigurations"][0]["TestTargets"]
+        self.assertEqual(only["BlueprintName"], g.SHARED)
+        self.assertEqual(only["EnvironmentVariables"]["AGENTDECK_TEST_HOME"], str(self.r / "home"))
 
     def test_restart_skip_blocks_success(self):
         self.cases["restart2"][0]["children"][0]["children"][0]["result"] = "Skipped"
@@ -319,7 +978,8 @@ class HostedTests(unittest.TestCase):
                       "invocation", "fixtures", "resident-stage", "ordinary-stage", *g.PHASES):
             (self.e / (stage + ".exit")).write_text("0")
         for phase in g.PHASES:
-            g.dump(self.e / (phase + "-passed.json"), dict(passed=16, skipped=0, result_sha="e" * 64))
+            g.dump(self.e / (phase + "-passed.json"), dict(passed=20 if phase == "routing" else 16,
+                                                         skipped=0, result_sha="e" * 64))
             (self.e / (phase + "-parse.exit")).write_text("0")
         g.dump(self.e / "configuration.json", dict(hosted=dict(head="a"*40, tree="b"*40),
                xcode_version="26.4", xcode_build="synthetic", repo="/private/not-for-publication"))
@@ -338,7 +998,10 @@ class HostedTests(unittest.TestCase):
             g.hosted_summary(self.e)
         self.assertNotIn("private/", public.getvalue())
         self.assertNotIn(str(self.base), public.getvalue())
-        self.assertEqual(len(json.loads(public.getvalue())["stages"]), 17)
+        self.assertEqual(len(json.loads(public.getvalue())["stages"]), 19)
+        g.dump(self.e / "routing-passed.json", dict(passed=0, skipped=0, result_sha="e" * 64))
+        with self.assertRaisesRegex(ValueError, "missing hosted stage"):
+            g.hosted_summary(self.e)
         g.dump(self.e / "cleanup-products.json", dict(checked={}, rejected=[]))
         with self.assertRaisesRegex(ValueError, "missing hosted cleanup"):
             g.hosted_summary(self.e)
@@ -348,7 +1011,6 @@ class HostedTests(unittest.TestCase):
             g.hosted_summary(self.e)
 
     def build_products(self):
-        import plistlib
         app = self.r / g.APP_PRODUCT
         widget = app / "Contents/PlugIns" / g.WIDGET
         for item in self.products.glob("*.xctest"):
@@ -366,13 +1028,819 @@ class HostedTests(unittest.TestCase):
             path = app / "Contents" / file
             path.parent.mkdir(parents=True)
             path.touch()
+        artifact = self.r / "build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/Sparkle.xcframework"
+        framework = artifact / "macos-arm64_x86_64/Sparkle.framework"
+        sparkle_fixture(framework)
+        shutil.copytree(framework, app / g.SPARKLE, symlinks=True)
+        shutil.copytree(framework, self.products / "Sparkle.framework", symlinks=True)
         phase = self.r / "build/DerivedData/Build/Intermediates.noindex/AgentDeck.build/Debug/AgentDeck.build/Script-A60000000000000000000005.sh"
         phase.parent.mkdir(parents=True)
         phase.write_text("#!/bin/sh\n" + g.EMBED_SCRIPT + "\n")
         return widget, info
 
+    def standalone_products(self):
+        for item in self.products.glob("*.xctest"):
+            shutil.rmtree(item)
+        shutil.rmtree(self.products / g.WIDGET)
+        shutil.rmtree(self.r / g.APP_PRODUCT / "Contents/PlugIns")
+        (self.r / "build/DerivedData/SourcePackages").rename(self.r / "SourcePackages")
+
+    def standalone_configuration(self):
+        pbx = self.r / "source" / g.PROJECT / "project.pbxproj"
+        native = self.dev / "usr/bin/xcodebuild"
+        for path in (pbx, native):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        g.dump(self.r / "configuration.json", dict(root_id="synthetic", developer=str(self.dev),
+               xcode_sha256=g.sha(native), private_pbx=g.sha(pbx), bundle=g.DEBUG_ID, group=g.DEBUG_GROUP,
+               script="A60000000000000000000005"))
+
+    def test_standalone_seal_rejects_changed_sparkle_resource(self):
+        self.build_products()
+        self.standalone_products()
+        self.standalone_configuration()
+        resource = self.r / g.APP_PRODUCT / g.SPARKLE / "Versions/B/Resources/Info.plist"
+        resource.write_bytes(b"changed")
+        def run(argv, **kwargs):
+            if argv[0] == "/usr/bin/cmp":
+                return subprocess.CompletedProcess(argv, 0)
+            return self.signature_tool(argv, **kwargs)
+        with patch.object(g, "root_identity", return_value="synthetic"), patch.object(g.subprocess, "run", side_effect=run), \
+             self.assertRaisesRegex(g.ProductError, "Sparkle artifact mismatch: resource"):
+            g.app_facts(self.r, self.e, inspect_signature=True)
+        self.assertFalse((self.e / "built-app-info.plist").exists())
+
+    def test_standalone_seal_collects_identity_helper_and_staging_errors(self):
+        self.build_products()
+        self.standalone_products()
+        self.standalone_configuration()
+        app = self.r / g.APP_PRODUCT
+        info = app / "Contents/Info.plist"
+        info.write_bytes(plistlib.dumps(dict(plistlib.loads(info.read_bytes()), AgentDeckAppGroupIdentifier="other")))
+        (app / "Contents/Resources/Assets.car").unlink()
+        self.fixed.unlink()
+        staged = self.products / "Sparkle.framework"
+        shutil.rmtree(staged)
+        staged.symlink_to("missing")
+        (self.products / "unknown").write_bytes(macho(6))
+        (self.products / "Other.app").mkdir()
+        with patch.object(g, "root_identity", return_value="synthetic"), patch.object(g.subprocess, "run", side_effect=self.signature_tool), \
+             self.assertRaises(g.ProductError) as caught:
+            g.app_facts(self.r, self.e, inspect_signature=True)
+        self.assertCountEqual([row["reason"] for row in caught.exception.summary["issues"]],
+                              ["incorrect App identity or group", "incomplete App", "fixed Helper drifted",
+                               "embedded Helper mismatch", "unexpected staged Sparkle link", "unexpected staged Mach-O",
+                               "unexpected executable bundle"])
+
+    def support_products(self):
+        platform = self.dev / "Platforms/MacOSX.platform/Developer"
+        dest = self.r / g.APP_PRODUCT / "Contents/Frameworks"
+        for folder, names in (("Frameworks", ("XCTest", "Testing", "XCUIAutomation")),
+                              ("PrivateFrameworks", ("XCUnit", "XCTAutomationSupport", "XCTestCore", "XCTestSupport"))):
+            for name in names:
+                source = platform / "Library" / folder / (name + ".framework")
+                version = source / "Versions/A"
+                for item in ("Resources/Info.plist", "Resources/version.plist", "_CodeSignature/CodeResources",
+                             "Modules/module.modulemap"):
+                    (version / item).parent.mkdir(parents=True, exist_ok=True)
+                    (version / item).write_text(name + item)
+                (version / name).write_bytes(macho(6) + name.encode())
+                (source / "Versions/Current").symlink_to("A")
+                for item in (name, "Resources", "Modules"):
+                    (source / item).symlink_to("Versions/Current/" + item)
+                shutil.copytree(source, dest / source.name, symlinks=True, ignore=shutil.ignore_patterns("Modules"))
+        (platform / "usr/lib").mkdir(parents=True)
+        for name in ("libXCTestSwiftSupport.dylib", "libXCTestBundleInject.dylib"):
+            path = platform / "usr/lib" / name
+            path.write_bytes(macho(6) + name.encode())
+            shutil.copyfile(path, dest / name)
+        return dest
+
+    def native_products(self):
+        app = self.r / g.APP_PRODUCT
+        binaries = {self.inner, app / "Contents/MacOS/AgentDeck",
+                    app / "Contents/PlugIns/AgentDeckWidget.appex/Contents/MacOS/AgentDeckWidget",
+                    self.products / "AgentDeckWidget.appex/Contents/MacOS/AgentDeckWidget",
+                    app / "Contents/Frameworks/AgentDeckShared.framework/Versions/A/AgentDeckShared",
+                    self.products / "AgentDeckShared.framework/Versions/A/AgentDeckShared"}
+        for bundle in self.products.glob("*.xctest"):
+            binaries.add(bundle / "Contents/MacOS" / bundle.stem)
+        for path in binaries:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(macho(2, (0x0100000c,)))
+        return binaries
+
+    def test_staged_symbols_and_xcode_support_keep_native_checks(self):
+        self.build_products()
+        staged_symbols(self.r / "build/DerivedData" / g.OFFLINE_PACKAGE, self.products)
+        self.support_products()
+        for item in ("Sparkle.xcframework-macos.signature", "AgentDeck.swiftmodule/arm64-apple-macos.swiftdoc",
+                     "AgentDeck.swiftmodule/Project/arm64-apple-macos.swiftsourceinfo", "AgentDeck.xctestrun"):
+            path = self.products / item
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(plistlib.dumps({}) if item.endswith(".signature") else b"\x00\x01metadata")
+        binaries = self.native_products()
+        inventory = g.hosted_inventory(self.r)
+        with patch.object(g, "inspect_signature", return_value={"kind": "linker-adhoc"}) as inspect:
+            g.hosted_signatures(self.r, inventory)
+        self.assertEqual({call.args[1] for call in inspect.call_args_list},
+                         binaries | {self.fixed, self.r / "resident-pipe-peer"})
+        self.assertEqual(sum("/DWARF/" in path for path in inventory["vendor"]), 5)
+
+    def test_symbol_content_location_and_type(self):
+        self.build_products()
+        source = staged_symbols(self.r / "build/DerivedData" / g.OFFLINE_PACKAGE, self.products)
+        name = "Sparkle.framework.dSYM/Contents/Resources/DWARF/Sparkle"
+        staged = self.products / name
+        original = staged.read_bytes()
+        for hosted, check in ((True, g.hosted_inventory), (False, g.check_bundle_tree)):
+            if not hosted:
+                self.standalone_products()
+                source = self.r / g.OFFLINE_PACKAGE / "macos-arm64_x86_64/dSYMs"
+            with self.subTest(hosted=hosted):
+                check(self.r)
+                staged.write_bytes(original + b"changed")
+                with self.assertRaisesRegex(ValueError, "vendor artifact mismatch"):
+                    check(self.r)
+                mixed = bytearray(macho(10))
+                struct.pack_into("<I", mixed, 48 + 32 + 12, 6)  # arm64 is a dylib instead of a dSYM.
+                for data in (macho(2), mixed, macho(10, (0x0100000c,))):
+                    (source / name).write_bytes(data)
+                    staged.write_bytes(data)
+                    with self.assertRaisesRegex(ValueError, "symbol type"):
+                        check(self.r)
+                (source / name).write_bytes(original)
+                staged.unlink()
+                staged.symlink_to("../../../Info.plist")
+                with self.assertRaises((ValueError, OSError)):
+                    check(self.r)
+                staged.unlink()
+                staged.write_bytes(original)
+                extra = staged.with_name("Unknown")
+                extra.write_bytes(macho(2))
+                with self.assertRaisesRegex(ValueError, "vendor contents"):
+                    check(self.r)
+                extra.unlink()
+                bundle = self.products / "Updater.app.dSYM"
+                other = self.products / "moved"
+                bundle.rename(other)
+                with self.assertRaisesRegex(ValueError, "incomplete Sparkle symbols"):
+                    check(self.r)
+                bundle.symlink_to("moved")
+                with self.assertRaisesRegex(ValueError, "vendor directory"):
+                    check(self.r)
+                bundle.unlink()
+                other.rename(bundle)
+
+    def test_symbols_require_declared_directory(self):
+        self.build_products()
+        source = self.r / "build/DerivedData" / g.OFFLINE_PACKAGE
+        staged_symbols(source, self.products)
+        info = source / "Info.plist"
+        manifest = plistlib.loads(info.read_bytes())
+        del manifest["AvailableLibraries"][0]["DebugSymbolsPath"]
+        info.write_bytes(plistlib.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "symbols declaration"):
+            g.hosted_inventory(self.r)
+
+    def test_symbol_collection_reports_missing_redirected_and_wrong_type(self):
+        self.build_products()
+        source = staged_symbols(self.r / "build/DerivedData" / g.OFFLINE_PACKAGE, self.products)
+        shutil.rmtree(self.products / "Installer.xpc.dSYM")
+        redirected = self.products / "Updater.app.dSYM"
+        redirected.rename(self.products / "moved")
+        redirected.symlink_to("moved")
+        name = "Autoupdate.dSYM/Contents/Resources/DWARF/Autoupdate"
+        for base in (source, self.products):
+            (base / name).write_bytes(macho(6))
+        with self.assertRaises(g.ProductError) as caught:
+            g.sparkle_symbols(self.r, hosted=True)
+        self.assertCountEqual([row["reason"] for row in caught.exception.summary["issues"]],
+                              ["incomplete Sparkle symbols", "unexpected vendor directory", "unexpected Sparkle symbol type"])
+
+    def test_product_bundle_inventory_rejects_retargeted_alias(self):
+        self.build_products()
+        app = self.r / g.APP_PRODUCT
+        alias = app / g.SPARKLE / "Updater.app"
+        alias.unlink()
+        alias.symlink_to("Versions/B/Updater.app")
+        with self.assertRaisesRegex(g.ProductError, "unexpected Sparkle link"):
+            g.product_bundles(app)
+
+    def test_unknown_macho_never_trusted_by_suffix(self):
+        self.build_products()
+        self.inner.write_bytes(macho(2, (0x0100000c,)))
+        for name in ("Unknown.dSYM/Contents/Resources/DWARF/Unknown", "Nested/Autoupdate.dSYM/Contents/Resources/DWARF/Autoupdate",
+                     "AgentDeck.app/Contents/Frameworks/libswift_Concurrency.dylib",
+                     "AgentDeck.app/Contents/MacOS/__preview.dylib", "Sparkle.xcframework-macos.signature"):
+            with self.subTest(name=name):
+                path = self.products / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(macho(6, (0x0100000c,)))
+                with patch.object(g, "inspect_signature", return_value={"kind": "linker-adhoc"}), \
+                     self.assertRaisesRegex(ValueError, "unexpected product Mach-O"):
+                    g.hosted_signatures(self.r, g.hosted_inventory(self.r))
+                path.unlink()
+        self.standalone_products()
+        (self.products / "Autoupdate.dSYM").write_bytes(macho(2))
+        with self.assertRaises((OSError, ValueError)):
+            g.check_bundle_tree(self.r)
+
+    def test_xcode_support_tampering(self):
+        self.build_products()
+        dest = self.support_products()
+        for name in ("XCTest.framework/Versions/A/XCTest", "Testing.framework/Versions/A/_CodeSignature/CodeResources",
+                     "XCUnit.framework/Versions/A/Resources/Info.plist", "libXCTestSwiftSupport.dylib",
+                     "libXCTestBundleInject.dylib"):
+            path = dest / name
+            original = path.read_bytes()
+            with self.subTest(name=name):
+                path.write_bytes(macho(6) + b"tampered")
+                with self.assertRaisesRegex(ValueError, "vendor artifact mismatch|XCTest support"):
+                    g.hosted_inventory(self.r)
+                path.write_bytes(original)
+        binary = dest / "libXCTestSwiftSupport.dylib"
+        binary.rename(dest / "other")
+        binary.symlink_to("other")
+        with self.assertRaisesRegex(ValueError, "XCTest support"):
+            g.hosted_inventory(self.r)
+        binary.unlink()
+        (dest / "other").rename(binary)
+        (dest / "XCTest.framework/Versions/A/extra").write_bytes(macho(6))
+        with self.assertRaisesRegex(ValueError, "vendor contents"):
+            g.hosted_inventory(self.r)
+
+    def test_support_link_cannot_redirect_inside_framework(self):
+        self.build_products()
+        link = self.support_products() / "XCTest.framework/XCTest"
+        link.unlink()
+        link.symlink_to("Versions/Current/Resources/Info.plist")
+        self.assertTrue(link.resolve().is_file())
+        with self.assertRaisesRegex(ValueError, "vendor artifact mismatch"):
+            g.hosted_inventory(self.r)
+
+    def test_unexpected_support_resource_is_a_counted_rejection(self):
+        self.build_products()
+        extra = self.support_products() / "XCUnit.framework/Versions/A/Resources/Extra.plist"
+        extra.write_bytes(b"inert")
+        with self.assertRaises(g.ProductError) as caught:
+            g.hosted_inventory(self.r)
+        self.assertIn("unexpected vendor contents", str(caught.exception))
+
+    def test_hard_link_is_reported_before_skipping(self):
+        directory = self.base / "inventory"
+        directory.mkdir()
+        file = directory / "plain"
+        file.touch()
+        os.link(file, self.r / "outside")
+        with self.assertRaises(g.ProductError) as caught:
+            g.private_inventory(directory)
+        self.assertEqual(caught.exception.summary["issues"], [
+            dict(bundle="products", reason="external hard link", signature="none", verification="unchecked", count=1)])
+
+    def test_unreadable_directory_is_reported(self):
+        directory = self.base / "inventory/restricted"
+        directory.mkdir(parents=True)
+        (directory / "inert").touch()
+        mode = directory.stat().st_mode & 0o777
+        try:
+            directory.chmod(0)
+            with self.assertRaisesRegex(g.ProductError, "unreadable directory"):
+                g.private_inventory(directory.parent)
+        finally:
+            directory.chmod(mode)
+
+    def test_inventory_rejects_special_unreadable_and_unsafe_entries(self):
+        directory = self.base / "inventory"
+        directory.mkdir()
+        os.mkfifo(directory / "special")
+        (directory / "hidden").touch()
+        (directory / "dangling").symlink_to("missing")
+        with patch.object(g, "sha", side_effect=PermissionError("private-marker")), self.assertRaises(g.ProductError) as caught:
+            g.private_inventory(directory)
+        self.assertCountEqual([row["reason"] for row in caught.exception.summary["issues"]],
+                              ["unexpected App object", "unreadable product entry", "unsafe App link"])
+        self.assertNotIn("private-marker", str(caught.exception))
+
+    def test_nested_vendor_links_count_once_per_file(self):
+        self.build_products()
+        dest = self.support_products()
+        staged_symbols(self.r / "build/DerivedData" / g.OFFLINE_PACKAGE, self.products)
+        for index, path in enumerate((dest / "XCUnit.framework/Versions/A/Resources/Info.plist",
+                                      self.products / "Autoupdate.dSYM/Contents/Info.plist")):
+            os.link(path, self.r / f"outside-{index}")
+        for path in (dest / "Testing.framework/Resources", self.products / "Updater.app.dSYM/Contents/Info.plist"):
+            path.unlink()
+            path.symlink_to("missing")
+        with self.assertRaises(g.ProductError) as caught:
+            g.hosted_inventory(self.r)
+        rows = caught.exception.summary["issues"]
+        for bundle in ("framework", "symbols"):
+            for reason in ("external hard link", "unsafe App link"):
+                self.assertIn(dict(bundle=bundle, reason=reason, signature="none", verification="unchecked", count=1), rows)
+        os.link(dest / "Testing.framework/Versions/A/Resources/Info.plist", self.r / "outside-third")
+        with self.assertRaises(g.ProductError) as caught:
+            g.hosted_inventory(self.r)
+        self.assertIn(dict(bundle="framework", reason="external hard link", signature="none",
+                           verification="unchecked", count=2), caught.exception.summary["issues"])
+
+    def test_repeated_inventory_rejects_new_unlisted_objects_and_metadata(self):
+        directory = self.base / "inventory"
+        directory.mkdir()
+        before = g.private_inventory(directory)
+        directory.chmod(0o755 if before["mode"] != "0o755" else 0o700)
+        os.mkfifo(directory / "new-fifo")
+        checks = g.ProductChecks()
+        g.check_seal_contents(directory, before, checks)
+        with self.assertRaises(g.ProductError) as caught:
+            checks.finish()
+        self.assertCountEqual([row["reason"] for row in caught.exception.summary["issues"]],
+                              ["unexpected App object", "sealed inventory metadata changed"])
+        directory.rename(directory.with_name("moved"))
+        directory.symlink_to("moved")
+        checks = g.ProductChecks()
+        g.check_seal_contents(directory, before, checks)
+        with self.assertRaisesRegex(g.ProductError, "unsafe product path"):
+            checks.finish()
+
+    def test_signature_scan_requires_all_known_files_and_never_inspects_unknown(self):
+        unknown = self.products / "unknown"
+        unknown.write_bytes(macho(6))
+        inventory = dict(entries={"Debug/unknown": ["file"], "Debug/missing": ["file"]}, vendor=[])
+        def inspect(root, path, **kwargs):
+            if path == self.fixed:
+                return dict(kind="unsigned")
+            raise subprocess.TimeoutExpired("inert", 1)
+        with patch.object(g, "inspect_signature", side_effect=inspect) as sign, \
+             self.assertRaises(g.ProductError) as caught:
+            g.hosted_signatures(self.r, inventory)
+        self.assertEqual([call.args[1] for call in sign.call_args_list], [self.fixed, self.r / "resident-pipe-peer"])
+        self.assertCountEqual([row["reason"] for row in caught.exception.summary["issues"]],
+                              ["unexpected product Mach-O", "unreadable product entry", "missing embedded Mach-O",
+                               "unexpected arm64 Go signature", "signature inspection error"])
+        with self.assertRaisesRegex(ValueError, "cannot skip signatures"):
+            g.inspect_products(self.r, inventory, g.ProductChecks(), hosted=True, skip=(self.fixed,))
+
+    def test_hosted_inventory_accumulates_invalid_layout(self):
+        widget, _ = self.build_products()
+        shutil.rmtree(self.products / "AgentDeckAppTests.xctest")
+        (self.products / "AgentDeckSharedTests.xctest/Contents/MacOS/AgentDeckSharedTests").unlink()
+        (widget / "Contents/Info.plist").write_bytes(b"broken")
+        (self.r / g.APP_PRODUCT / "Contents/Resources/Assets.car").unlink()
+        phase, = (self.r / "build/DerivedData/Build/Intermediates.noindex").rglob("Script-*.sh")
+        phase.write_text("#!/bin/sh\n# different\n")
+        (self.products / "Unknown.appex").symlink_to(g.WIDGET)
+        with self.assertRaises(g.ProductError) as caught:
+            g.hosted_inventory(self.r)
+        issues = {(row["bundle"], row["reason"]) for row in caught.exception.summary["issues"]}
+        self.assertTrue({("test", "unexpected product bundle set"), ("test", "missing XCTest executable"),
+                         ("widget", "unexpected bundled identity"), ("app", "incomplete App"),
+                         ("products", "unexpected generated Embed script"), ("widget", "unsafe product path")} <= issues)
+
+    def test_sparkle_missing_framework_and_changed_entry_type(self):
+        self.build_products()
+        shutil.rmtree(self.r / g.APP_PRODUCT / g.SPARKLE)
+        path = self.products / "Sparkle.framework/Versions/B/Resources/Info.plist"
+        path.unlink()
+        path.mkdir()
+        link = self.products / "Sparkle.framework/Resources"
+        link.unlink()
+        link.symlink_to("Versions/B/Resources")
+        with self.assertRaises(g.ProductError) as caught:
+            g.hosted_inventory(self.r)
+        self.assertCountEqual([row["reason"] for row in caught.exception.summary["issues"]],
+                              ["missing physical Sparkle framework", "unexpected Sparkle entry type", "unexpected Sparkle link"])
+
+    def test_embedded_sparkle_rejects_extra_plain_resource(self):
+        self.build_products()
+        extra = self.r / g.APP_PRODUCT / g.SPARKLE / "Versions/B/Resources/unlisted.plist"
+        extra.write_bytes(b"unexpected non-code resource")
+        with self.assertRaisesRegex(g.ProductError, "incomplete Sparkle framework or unexpected content"):
+            g.hosted_inventory(self.r)
+
+    def test_seal_collects_inventory_and_signature_failures(self):
+        self.build_products()
+        app = self.r / g.APP_PRODUCT
+        support = self.support_products()
+        (support / "XCTest.framework/Versions/A/Resources/Info.plist").write_text("private-marker")
+        (app / g.SPARKLE / "Versions/B/Resources/Info.plist").write_text("private-marker")
+        (self.products / "private-marker").write_bytes(macho(6))
+        self.inner.write_bytes(macho(2))
+        bad = [self.products / g.WIDGET / "Contents/MacOS/AgentDeckWidget",
+               app / "Contents/PlugIns" / g.WIDGET / "Contents/MacOS/AgentDeckWidget"]
+        test = self.products / "AgentDeckSharedTests.xctest/Contents/MacOS/AgentDeckSharedTests"
+        for binary in [*bad, test]:
+            binary.write_bytes(macho(2))
+
+        def run(argv, **kwargs):
+            path = Path(argv[-1])
+            display = self.signed + ("Entitlements=private-marker\n" if path == test else "")
+            return self.signature_tool(argv, display=display, verify=int(path in bad), **kwargs)
+
+        (self.e / "invocation.exit").write_text("1")
+        with patch.object(g, "hosted_seal", side_effect=lambda root, e: g.seal_products(root, e, self.dev)), \
+             patch.object(g, "project_hosted_plan", return_value={}), patch.object(g, "hosted_run") as start, \
+             patch.object(g.subprocess, "run", side_effect=run), \
+             (self.e / "resident-stage.log").open("w") as log, contextlib.redirect_stderr(log), \
+             self.assertRaises(ValueError):
+            g.hosted_groups(self.r, self.e, self.f, True)
+        start.assert_not_called()
+        for name in ("sealed-products.json", "signatures.json", "plans.json"):
+            self.assertFalse((self.e / name).exists())
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        self.assertNotIn("private-marker", public.getvalue())
+        self.assertNotIn(str(self.base), public.getvalue())
+        diagnostics = json.loads(public.getvalue())["diagnostics"]
+        self.assertNotIn("signature", diagnostics["resident-stage"])
+        self.assertIn("product_issues", diagnostics)
+        info = diagnostics["product_issues"]
+        self.assertEqual(info["omitted"], 0)
+        self.assertEqual(info["total"], 6)
+        self.assertCountEqual([row["reason"] for row in info["issues"]], [
+            "vendor artifact mismatch", "Sparkle artifact mismatch: resource", "unexpected product Mach-O",
+            "signature verification failed", "signature entitlements"])
+        self.assertIn(dict(bundle="widget", signature="linker-adhoc", verification="failed",
+                           reason="signature verification failed", count=2), info["issues"])
+        self.assertIn(dict(bundle="test", signature="linker-adhoc", verification="passed",
+                           reason="signature entitlements", count=1), info["issues"])
+
+    def test_issue_summary_is_bounded_and_redacted(self):
+        checks = g.ProductChecks()
+        for owner in ("A.app", "B.appex", "C.xctest", "D.framework", "E.xpc"):
+            for reason in ("vendor artifact mismatch", "unexpected product Mach-O", "external hard link"):
+                checks.reject(Path(owner), reason, 3)
+        # A reduced public bound must never affect the private rows.
+        with patch.object(g, "ISSUE_LIMIT", 12):
+            with self.assertRaises(g.ProductError) as caught:
+                checks.finish()
+            report = caught.exception.summary
+            self.assertEqual((len(report["issues"]), report["omitted"]), (15, 0))
+            g.dump(self.e / "product-issues.json", report)
+            bounded = g.hosted_diagnostics(self.e)["product_issues"]
+            self.assertEqual(len(bounded["issues"]), 12)
+            self.assertEqual(bounded["omitted"], 9)
+        report["issues"][0]["reason"] = "private-marker"
+        report["issues"][1]["path"] = "private-marker"
+        report["issues"][2]["bundle"] = ["private-marker"]
+        g.dump(self.e / "product-issues.json", report)
+        public = g.hosted_diagnostics(self.e)["product_issues"]
+        self.assertNotIn("private-marker", str(public))
+        self.assertEqual((public["total"], public["omitted"]), (45, 6))
+
+    def test_public_capacity_covers_every_valid_issue_key(self):
+        import itertools
+        keys = itertools.product(g.ISSUE_BUNDLES, g.ISSUE_REASONS, g.ISSUE_SIGNATURES, g.ISSUE_VERIFICATIONS)
+        report = g.ProductError({key: 1 for key in keys}).summary
+        path = self.e / "product-issues.json"
+        g.dump(path, report)
+        public = g.public_product_issues(path)
+        self.assertEqual(public["omitted"], 0)
+        self.assertEqual(len(public["issues"]), report["total"])
+
+    def failed_seal_summary(self, run):
+        (self.e / "invocation.exit").write_text("1")
+        with patch.object(g, "hosted_seal", side_effect=lambda root, e: g.seal_products(root, e, self.dev)), \
+             patch.object(g, "project_hosted_plan", return_value={}), patch.object(g.subprocess, "run", side_effect=run), \
+             (self.e / "resident-stage.log").open("w") as log, contextlib.redirect_stderr(log), \
+             self.assertRaises(g.ProductError):
+            g.hosted_groups(self.r, self.e, self.f, True)
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        self.assertNotIn(str(self.base), public.getvalue())
+        self.assertNotIn("private-marker", public.getvalue())
+        summary = json.loads(public.getvalue())["diagnostics"]["product_issues"]
+        self.assertEqual(summary, g.load(self.e / "product-issues.json"))
+        self.assertEqual(summary["omitted"], 0)
+        return summary
+
+    def test_summary_includes_all_fifteen_support_symbols_and_signature_groups(self):
+        self.build_products()
+        self.native_products()
+        staged_symbols(self.r / "build/DerivedData" / g.OFFLINE_PACKAGE, self.products)
+        dest = self.support_products()
+        paths = [*dest.glob("*.framework/Versions/A/*"), *dest.glob("*.dylib"),
+                 *self.products.glob("*.dSYM/Contents/Resources/DWARF/*")]
+        binaries = [p for p in paths if p.is_file() and not p.is_symlink() and p.name != "AgentDeckShared"]
+        self.assertEqual(len(binaries), 14)
+        for path in binaries:
+            path.write_bytes(path.read_bytes() + b"changed")
+        summary = self.failed_seal_summary(lambda argv, **kw: self.signature_tool(argv, verify=1, **kw))
+        self.assertEqual((len(summary["issues"]), summary["total"]), (15, 65))
+        for bundle, count in (("test", 3), ("widget", 2)):
+            self.assertIn(dict(bundle=bundle, reason="signature verification failed", signature="linker-adhoc",
+                               verification="failed", count=count), summary["issues"])
+        self.assertIn(dict(bundle="symbols", reason="vendor artifact mismatch", signature="none",
+                           verification="unchecked", count=5), summary["issues"])
+
+    def test_widget_flags_survive_many_other_inventory_errors(self):
+        widget, _ = self.build_products()
+        self.native_products()
+        staged_symbols(self.r / "build/DerivedData" / g.OFFLINE_PACKAGE, self.products)
+        dest = self.support_products()
+        app = self.r / g.APP_PRODUCT
+        (dest / "libUnknown.dylib").write_bytes(macho(6))
+        (dest / "libXCTestSwiftSupport.dylib").write_bytes(macho(6))
+        (app / "Contents/_CodeSignature").mkdir()
+        (app / "Contents/_CodeSignature/CodeResources").touch()
+        (app / "Contents/Resources/Assets.car").unlink()
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier="wrong")))
+        (app / "Contents/PkgInfo").symlink_to("private-marker")
+        (dest / "XCTest.framework/Versions/A/Resources/extra").write_bytes(macho(6))
+        (dest / "Testing.framework/Versions/A/_CodeSignature/CodeResources").write_bytes(b"wrong")
+        for item in ("Sparkle", "Resources/Info.plist", "extra"):
+            (dest / "Sparkle.framework/Versions/B" / item).write_bytes(macho(6))
+        (self.products / "Autoupdate.dSYM/Contents/Resources/DWARF/Autoupdate").write_bytes(macho(10))
+        (self.products / "Unknown.xpc").mkdir()
+        bad = widget / "Contents/MacOS/AgentDeckWidget"
+        def run(argv, **kwargs):
+            path = Path(argv[-1])
+            display = self.signed.replace("0x20002(adhoc,linker-signed)", "0x2(adhoc)") if path == bad else self.signed
+            if path.name == "AgentDeckSharedTests":
+                display += "Entitlements=private-marker\n"
+            arch = "arm64 x86_64" if path == self.products / "AgentDeckShared.framework/Versions/A/AgentDeckShared" else "arm64"
+            return self.signature_tool(argv, display=display, arch=arch, **kwargs)
+        rows = self.failed_seal_summary(run)["issues"]
+        self.assertGreater(len(rows), 12)
+        self.assertIn(dict(bundle="widget", reason="signature flags or special slots", signature="adhoc",
+                           verification="passed", count=1), rows)
+        self.assertIn(dict(bundle="test", reason="signature entitlements", signature="linker-adhoc",
+                           verification="passed", count=1), rows)
+
+    def test_resource_drift_during_and_after_seal(self):
+        self.build_products()
+        app = self.r / g.APP_PRODUCT
+        assets = app / "Contents/Resources/Assets.car"
+        self.inner.write_bytes(macho(2))
+        before = g.hosted_inventory(self.r)
+        def modify(root, path, **kwargs):
+            if path == self.inner:
+                assets.write_bytes(b"changed")
+            return {"kind": "linker-adhoc"}
+        with patch.object(g, "project_hosted_plan", return_value={}), patch.object(g, "inspect_signature", side_effect=modify), \
+             self.assertRaisesRegex(ValueError, "product changed during seal"):
+            g.seal_products(self.r, self.e, self.dev)
+        self.assertNotEqual(before, g.hosted_inventory(self.r))
+        self.assertFalse((self.e / "sealed-products.json").exists())
+        self.standalone_products()
+        (app / "Contents/_CodeSignature").mkdir()
+        inventory = g.private_inventory(app, {str(g.SPARKLE / p) for p in g.SPARKLE_BUNDLES | {g.SPARKLE_ALIAS}})
+        inventory["vendor"] = g.sparkle_files(self.r, app, inventory)
+        with patch.object(g.subprocess, "run", side_effect=self.signature_tool), \
+             self.assertRaisesRegex(ValueError, "product signature material"):
+            g.check_signatures(self.r, self.e, inventory)
+
+    def test_sealed_resource_and_peer_drift_reported_together(self):
+        self.build_products()
+        self.inner.write_bytes(macho(2))
+        self.fixed.write_bytes(self.inner.read_bytes())
+        g.pin_helper(self.r, self.e)
+        peer = self.r / "resident-pipe-peer"
+        peer.write_bytes(macho(2))
+        g.dump(self.e / "peer.json", g.sha(peer))
+        (self.products.parent / "native.xctestrun").write_bytes(plistlib.dumps(self.plan))
+        with patch.object(g, "root_identity", return_value="fixture"), \
+             patch.object(g.subprocess, "run", side_effect=self.signature_tool):
+            g.seal_products(self.r, self.e, self.dev)
+        self.assertTrue((self.e / "sealed-products.json").is_file())
+        self.assertTrue((self.e / "plans.json").is_file())
+        self.assertEqual(len(g.load(self.e / "signatures.json")), 3)
+        with patch.object(g, "hosted_inputs"), patch.object(g.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            g.hosted_check(self.r, self.e, "before")
+            added = self.r / g.APP_PRODUCT / "Contents/Resources/new"
+            added.touch()
+            with self.assertRaisesRegex(g.ProductError, "sealed product drift"):
+                g.hosted_check(self.r, self.e, "added")
+            self.assertEqual(g.hosted_diagnostics(self.e)["product_issues"]["total"], 1)
+            added.unlink()
+            peer.write_bytes(b"changed")
+            (self.r / g.APP_PRODUCT / "Contents/Resources/Assets.car").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "sealed product drift"):
+                g.hosted_check(self.r, self.e, "after")
+        rows = g.hosted_diagnostics(self.e)["product_issues"]["issues"]
+        self.assertCountEqual([row["bundle"] for row in rows], ["app", "peer"])
+
+    def test_hosted_recheck_collects_helper_errors(self):
+        self.build_products()
+        self.inner.chmod(0o700)
+        self.fixed.unlink()
+        peer = self.r / "resident-pipe-peer"
+        peer.touch()
+        g.dump(self.e / "peer.json", g.sha(peer))
+        g.dump(self.e / "sealed-products.json", g.hosted_inventory(self.r))
+        with patch.object(g, "hosted_inputs"), self.assertRaises(g.ProductError) as caught:
+            g.hosted_check(self.r, self.e, "invalid")
+        self.assertTrue((self.e / "product-issues.json").is_file())
+        self.assertEqual(caught.exception.summary, g.load(self.e / "product-issues.json"))
+        self.assertCountEqual([row["reason"] for row in caught.exception.summary["issues"]],
+                              ["embedded Helper mismatch", "fixed Helper drifted", "invalid embedded Helper"])
+
+    def test_bad_native_plan_does_not_hide_inventory_errors(self):
+        self.build_products()
+        (self.products / "private-marker").write_bytes(macho(2))
+        self.inner.write_bytes(macho(2))
+        with patch.object(g.subprocess, "run", side_effect=self.signature_tool), \
+             (self.e / "resident-stage.log").open("w") as log, contextlib.redirect_stderr(log), \
+             self.assertRaises(g.ProductError) as caught:
+            g.seal_products(self.r, self.e, self.dev)
+        self.assertEqual(g.hosted_diagnostics(self.e)["native xctestrun count"], 0)
+        self.assertIn("unexpected product Mach-O", str(caught.exception))
+        self.assertIn("invalid native test plan", str(caught.exception))
+        self.assertNotIn("private-marker", str(caught.exception))
+
+    def test_failed_helper_pair_still_checks_built_products(self):
+        self.build_products()
+        self.fixed.unlink()
+        self.inner.write_bytes(macho(2))
+        (self.products / "extra").write_bytes(macho(6))
+        (self.r / g.APP_PRODUCT / "Contents/Resources/Assets.car").unlink()
+        with patch.object(g, "hosted_commands", return_value={"developer": str(self.dev)}), \
+             patch.object(g, "hosted_stage") as stage, \
+             patch.object(g.subprocess, "run", side_effect=self.signature_tool) as tools, \
+             self.assertRaises(Exception) as caught:
+            g.hosted_seal(self.r, self.e)
+        self.assertIsInstance(caught.exception, g.ProductError)
+        stage.assert_not_called()
+        self.assertEqual({call.args[0][-1] for call in tools.call_args_list}, {str(self.inner)})
+        self.assertCountEqual([row["reason"] for row in caught.exception.summary["issues"]],
+                              ["fixed Helper drifted", "embedded Helper mismatch", "incomplete App",
+                               "unexpected product Mach-O"])
+
+    def test_seal_failure_emits_only_fixed_product_classes(self):
+        self.build_products()
+        staged_symbols(self.r / "build/DerivedData" / g.OFFLINE_PACKAGE, self.products)
+        dest = self.support_products()
+        (dest / "libXCTestBundleInject.dylib").write_bytes(macho(6))
+        (self.products / "private-marker").write_bytes(macho(1, (0x0100000c,)))
+        self.inner.write_bytes(macho(2, (0x0100000c,)))
+        (self.e / "invocation.exit").write_text("1")
+        with (self.e / "resident-stage.log").open("w") as log, contextlib.redirect_stderr(log), \
+             patch.object(g, "hosted_seal", side_effect=lambda root, _: g.hosted_inventory(root)), \
+             self.assertRaisesRegex(ValueError, "XCTest support"):
+            print("product-class private-marker x86_64 products unlisted 100", file=log)
+            print("product-class dylib private-marker app match 100", file=log)
+            g.hosted_groups(self.r, self.e, self.f, resident=True)
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        self.assertNotIn(str(self.base), public.getvalue())
+        self.assertNotIn("private-marker", public.getvalue())
+        rows = json.loads(public.getvalue())["diagnostics"]["product_classes"]
+        for kind, arch, owner, status, n in (("dsym", ["arm64", "x86_64"], "symbols", "match", 5),
+                                            ("dylib", ["arm64", "x86_64"], "app", "mismatch", 1),
+                                            ("signature", ["none"], "framework", "match", 9),
+                                            ("object", ["arm64"], "products", "unlisted", 1),
+                                            ("execute", ["arm64"], "helper", "native", 1)):
+            self.assertIn(dict(kind=kind, architectures=arch, bundle=owner, vendor=status, count=n), rows)
+
+    def test_standalone_staged_sparkle_must_match(self):
+        self.build_products()
+        self.standalone_products()
+        self.assertEqual(g.check_bundle_tree(self.r), self.r / g.APP_PRODUCT)
+        (self.products / "Sparkle.framework/Versions/B/Sparkle").write_bytes(b"wrong")
+        with self.assertRaisesRegex(ValueError, "artifact mismatch"):
+            g.check_bundle_tree(self.r)
+
+    def test_vendor_binary_and_foreign_bundle_rejected(self):
+        self.build_products()
+        framework = self.r / g.APP_PRODUCT / g.SPARKLE
+        binary = framework / "Versions/B/Updater.app/Contents/MacOS/Updater"
+        binary.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "artifact mismatch"):
+            g.hosted_inventory(self.r)
+        (framework / "Versions/B/Other.app").mkdir()
+        with self.assertRaisesRegex(ValueError, "product bundle set"):
+            g.hosted_inventory(self.r)
+
+    def test_wrong_alias_and_extra_bundle_in_both_routes(self):
+        self.build_products()
+        app = self.r / g.APP_PRODUCT
+        for hosted, check in ((True, g.hosted_inventory), (False, g.check_bundle_tree)):
+            if not hosted:
+                self.standalone_products()
+            for framework in (app / g.SPARKLE, self.products / "Sparkle.framework"):
+                alias = framework / "Updater.app"
+                actual = os.readlink(alias)
+                alias.unlink()
+                for target in ("Versions/B/Updater.app", "Versions/Current/XPCServices/Installer.xpc", "..", None):
+                    with self.subTest(hosted=hosted, target=target, placement=framework.parent.name):
+                        if target:
+                            alias.symlink_to(target)
+                        else:
+                            alias.mkdir()
+                        with self.assertRaisesRegex(ValueError, "Sparkle link"):
+                            check(self.r)
+                        if target:
+                            alias.unlink()
+                        else:
+                            alias.rmdir()
+                alias.symlink_to(actual)
+                extra = framework / "Versions/B/Extra.xpc"
+                extra.mkdir()
+                with self.assertRaisesRegex(ValueError, "bundle"):
+                    check(self.r)
+                extra.rmdir()
+
+    def test_missing_vendor_resource_and_redirected_source(self):
+        self.build_products()
+        source = self.r / "build/DerivedData" / g.OFFLINE_PACKAGE / g.SPARKLE_SLICE
+        link = source / "Versions/Current"
+        link.unlink()
+        link.symlink_to("./B")
+        with self.assertRaisesRegex(ValueError, "source links"):
+            g.hosted_inventory(self.r)
+        link.unlink()
+        link.symlink_to("B")
+        (self.r / g.APP_PRODUCT / g.SPARKLE / "Versions/B/_CodeSignature/CodeResources").unlink()
+        with self.assertRaisesRegex(ValueError, "incomplete Sparkle"):
+            g.hosted_inventory(self.r)
+
+    def test_release_and_stripped_layout_through_both_guards(self):
+        self.build_products()
+        app = self.r / g.APP_PRODUCT
+        framework = app / g.SPARKLE
+        self.assertEqual(len(list(framework.rglob("*"))), 150)
+        for binary in (self.fixed, self.inner, self.r / "resident-pipe-peer"):
+            binary.write_bytes(bytes.fromhex("cffaedfe") + b"inert helper")
+        g.pin_helper(self.r, self.e)
+        checked = []
+
+        def inspect(argv, **kwargs):
+            if argv[0] == "/usr/bin/cmp":
+                self.assertEqual(Path(argv[-2]).read_bytes(), Path(argv[-1]).read_bytes())
+                return subprocess.CompletedProcess(argv, 0)
+            elif "--display" in argv:
+                checked.append(Path(argv[-1]))
+            return self.signature_tool(argv, **kwargs)
+
+        with patch.object(g.subprocess, "run", side_effect=inspect):
+            for stripped in (False, True):
+                if stripped:
+                    for directory in ("Headers", "PrivateHeaders", "Modules"):
+                        (framework / directory).unlink()
+                        shutil.rmtree(framework / "Versions/B" / directory)
+                inventory = g.hosted_inventory(self.r)
+                self.assertIn(str((framework / "Updater.app").relative_to(self.products.parent)), inventory["vendor"])
+                self.assertEqual(set(g.hosted_signatures(self.r, inventory)),
+                                 {str(g.FIXED_HELPER), str(g.INNER_HELPER), "resident-pipe-peer"})
+                self.check_structure(stripped)
+            self.standalone_products()
+            self.standalone_configuration()
+            with patch.object(g, "root_identity", return_value="synthetic"):
+                for stripped in (True, False):
+                    if not stripped:
+                        shutil.rmtree(framework)
+                        shutil.copytree(self.products / "Sparkle.framework", framework, symlinks=True)
+                    checked.clear()
+                    facts = g.app_facts(self.r, self.e, inspect_signature=True)
+                    self.assertIn(str(g.SPARKLE / "Updater.app"), facts["app"]["vendor"])
+                    self.assertEqual(checked, [app, self.fixed, self.inner])
+
+    def check_structure(self, stripped):
+        (self.e / "invocation.exit").write_text("1")
+        with (self.e / "cleanup.log").open("w") as log, contextlib.redirect_stderr(log):
+            g.sparkle_structure(self.r)
+            print("sparkle-structure foreign private=42", file=log)
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        self.assertNotIn(str(self.base), public.getvalue())
+        structure = json.loads(public.getvalue())["diagnostics"]["sparkle_structure"]
+        self.assertEqual(set(structure), {"input", "staged", "embedded"})
+        self.assertEqual(structure["input"]["links"], 9)
+        self.assertEqual(structure["embedded"]["links"], 6 if stripped else 9)
+        for counts in structure.values():
+            self.assertEqual((counts["alias"], counts["current"], counts["wrong_links"]), (1, 1, 0))
+            self.assertEqual((counts["bundles"], counts["binaries"], counts["signatures"]), (3, 5, 4))
+
+    def test_exact_arm64_slice_only(self):
+        import struct
+        data = b"inert"
+        self.fixed.write_bytes(struct.pack(">12I", 0xcafebabe, 2, 7, 0, 48, 1, 0,
+                                           0x0100000c, 0, 49, len(data), 0) + b"x" + data)
+        self.inner.write_bytes(data)
+        self.assertTrue(g.matches_package_file(self.fixed, self.inner))
+        self.inner.write_bytes(b"other")
+        self.assertFalse(g.matches_package_file(self.fixed, self.inner))
+
+    def test_redacted_failure_categories(self):
+        (self.e / "invocation.exit").write_text("65")
+        (self.e / "resident-stage.log").write_text("resident XCTest guard: unexpected XCTest bundle private-value\nresident XCTest guard: native xctestrun count=2 expected=1")
+        (self.e / "app-build.log").write_text("    Target 'private-value' in project 'AgentDeck'\n"
+                                              "RegisterWithLaunchServices /private-value\n")
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        self.assertNotIn("private-value", public.getvalue())
+        diag = json.loads(public.getvalue())["diagnostics"]
+        self.assertIn("XCTest bundle", diag["resident-stage"])
+        self.assertEqual(diag["other_targets"], 1)
+        self.assertEqual(diag["native xctestrun count"], 2)
+        self.assertEqual(diag["node_lines"][g.LS_NODE], 1)
+
     def test_original_product_shape_and_identity(self):
-        import plistlib
         widget, info = self.build_products()
         original = g.hosted_inventory(self.r)
         self.inner.write_bytes(b"changed")
@@ -515,6 +1983,26 @@ class HostedTests(unittest.TestCase):
     def test_indented_policy_node_during_test_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "unexpected registration or policy"):
             g.hosted_nodes(self.r, self.e, "ordinary", f"    {g.POLICY_NODE} {self.r / g.APP_PRODUCT}\n")
+
+    def test_build_test_nodes_require_proven_noop(self):
+        tests = [self.products / (name + ".xctest") for name in (g.SHARED, g.WIDGET_TESTS)]
+        tests.append(self.r / g.APP_PRODUCT / "Contents/PlugIns/AgentDeckAppTests.xctest")
+        (self.e / "app-build.argv").write_bytes(b"DisableExecutionPolicyExceptionRegistration=YES\0xcodebuild\0")
+        log = "".join(f"{g.POLICY_NODE} {path} (in target '{path.stem}' from project 'AgentDeck')\n" for path in tests)
+        notes = [f"note: {g.POLICY_SKIPPED} (in target '{path.stem}' from project 'AgentDeck')\n" for path in tests]
+        with patch.object(g, "registration_manifest", side_effect=lambda r, l, n, **kw: tests if n == g.POLICY_NODE else []):
+            for invalid in ([], notes[:-1], notes[1:] + notes[1:2]):
+                with self.assertRaisesRegex(ValueError, "policy skip"):
+                    g.hosted_nodes(self.r, self.e, "app-build", log + "".join(invalid))
+            full = log + "".join(notes)
+            self.assertEqual(g.hosted_nodes(self.r, self.e, "app-build", full)[g.POLICY_NODE], 3)
+            with self.assertRaisesRegex(ValueError, "unexpected build node"):
+                g.hosted_nodes(self.r, self.e, "app-build", full + f"{g.POLICY_NODE} {self.products}/Other.xctest\n")
+            (self.e / "app-build.argv").write_bytes(b"xcodebuild\0")
+            with self.assertRaisesRegex(ValueError, "policy skip"):
+                g.hosted_nodes(self.r, self.e, "app-build", full)
+        builder = Path(__file__).with_name("build-macos-app.sh").read_text()
+        self.assertEqual(builder.count("DisableExecutionPolicyExceptionRegistration=YES"), 1)
 
     def test_inheritance_missing_or_mismatch(self):
         g.inheritance_check(self.r, self.e)

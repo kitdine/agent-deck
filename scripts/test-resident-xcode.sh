@@ -5,21 +5,22 @@ umask 077
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$repo_root"
 suite=AgentDeckSharedTests/ResidentHelperSessionTests
+routing=AgentDeckSharedTests/ResidentReadRoutingTests
 opt_in=0
 if [[ ${1:-} == --allow-xcode-registration ]]; then
   opt_in=1
   shift
 fi
-if [[ $# != 1 || ( $1 != "$suite" && $1 != "$suite"/test* ) || ( $opt_in == 1 && $1 != "$suite" ) ]]; then
-  echo "Usage: scripts/test-resident-xcode.sh [--allow-xcode-registration] $suite" >&2
-  echo "Single-method selectors cannot opt in to registration." >&2
+if [[ $# != 1 || ( $opt_in == 1 && $1 != "$suite" ) ]]; then
+  echo "Usage: scripts/test-resident-xcode.sh {$suite|$routing}[/testMethod]" >&2
+  echo "Only the full $suite can opt in with --allow-xcode-registration." >&2
   exit 2
 fi
 selector=$1
 python=$(command -v python3)
 guard="$repo_root/scripts/resident-xcode-harness.py"
-# The selector is checked against the current Swift suite before creating a build workspace.
-"$python" -I -S -B "$guard" selector "$repo_root" "$selector" "$opt_in"
+# The guard owns the closed class and method list. Reject before creating any workspace.
+"$python" -I -S -B "$guard" selector "$repo_root" "$selector" "$opt_in" || exit 2
 
 root=$(mktemp -d /private/tmp/agentdeck-macos-xctest.XXXXXXXX)
 root_id=$(/usr/bin/stat -f '%d:%i' "$root")
@@ -47,7 +48,6 @@ if [[ -n ${AGENTDECK_RESIDENT_EVIDENCE_DIR:-} ]]; then
 else
   evidence=$(mktemp -d /private/tmp/agentdeck-resident-evidence.XXXXXXXX)
 fi
-printf 'Resident XCTest evidence: %s\n' "$evidence"
 
 developer=${DEVELOPER_DIR:-$(/usr/bin/xcode-select -p)}
 developer=$(cd "$developer" && pwd -P)
@@ -62,6 +62,7 @@ for tool in "$xcodebuild" "$xcresulttool" "$swiftc"; do
 done
 [[ -d $sdk ]]
 "$python" -I -S -B "$guard" prepare "$repo_root" "$root" "$evidence" "$developer" "$selector" "$opt_in"
+printf 'Resident XCTest evidence: %s\n' "$evidence"
 
 private_source="$root/source"
 home="$root/home"

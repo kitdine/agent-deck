@@ -77,7 +77,12 @@ hosted_desktop() {
   developer=$(/usr/bin/xcode-select -p)
   DEVELOPER_DIR=$(cd -P "$developer" && pwd -P)
   export DEVELOPER_DIR
-  hosted_guard hosted-prepare "$repo_root" "$root" "$evidence" "$DEVELOPER_DIR" "$test_root"
+  hosted_guard hosted-prepare "$repo_root" "$root" "$evidence" "$DEVELOPER_DIR" "$test_root" \
+      >"$evidence/prepare.log" 2>&1 || {
+    local prepare_status=$?
+    echo "Hosted desktop preparation failed." >&2
+    return "$prepare_status"
+  }
   repo_root=$root/source
   cd -P "$repo_root"
   source scripts/macos-build-lock.sh

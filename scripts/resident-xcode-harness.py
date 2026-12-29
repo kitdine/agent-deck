@@ -13,13 +13,21 @@ import secrets
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
+from collections import Counter
+from contextlib import contextmanager
+from functools import wraps
 
 
 SUITE = "AgentDeckSharedTests/ResidentHelperSessionTests"
 TEST_SOURCE = Path("apps/macos/AgentDeckTests/ResidentHelperSessionTests.swift")
+ROUTING_SUITE = "AgentDeckSharedTests/ResidentReadRoutingTests"
+SUITE_SOURCES = {SUITE: TEST_SOURCE, ROUTING_SUITE: TEST_SOURCE.with_name("ResidentReadRoutingTests.swift")}
+HOSTED_SUITES = {"resident": SUITE, "routing": ROUTING_SUITE}
 MAC = Path("apps/macos")
 PROJECT = MAC / "AgentDeck.xcodeproj"
 APP_PRODUCT = Path("build/DerivedData/Build/Products/Debug/AgentDeck.app")
@@ -41,6 +49,27 @@ mkdir -p "$destination"
 '''
 MACHO = {bytes.fromhex(value) for value in ("cffaedfe", "feedfacf", "cefaedfe", "feedface",
                                                    "cafebabe", "bebafeca", "cafebabf", "bfbafeca")}
+
+# Sparkle 2.11.0, Package.swift at bef2743ccad93e1c04e70c44cd80252d90d2637f.
+SPARKLE_URL = "https://github.com/sparkle-project/Sparkle/releases/download/2.11.0/Sparkle-for-Swift-Package-Manager.zip"
+SPARKLE_SHA256 = "f5328479d1cc4474e22ee872b4bba05f1db736490aedf9edfa50cf07f98a6c15"
+OFFLINE_PACKAGE = Path("SourcePackages/artifacts/sparkle/Sparkle/Sparkle.xcframework")
+SPARKLE_SLICE = Path("macos-arm64_x86_64/Sparkle.framework")
+SPARKLE = Path("Contents/Frameworks/Sparkle.framework")
+SPARKLE_LINKS = {name: "Versions/Current/" + name for name in
+                 ("Autoupdate", "Headers", "Modules", "PrivateHeaders", "Resources", "Sparkle", "Updater.app", "XPCServices")}
+SPARKLE_LINKS["Versions/Current"] = "B"
+SPARKLE_BUNDLES = {Path("Versions/B") / name for name in
+                   ("Updater.app", "XPCServices/Downloader.xpc", "XPCServices/Installer.xpc")}
+SPARKLE_ALIAS = Path("Updater.app")
+SPARKLE_MACHO = {"Versions/B/Sparkle", "Versions/B/Autoupdate",
+                 *(str(p / "Contents/MacOS" / p.stem) for p in SPARKLE_BUNDLES)}
+SPARKLE_DSYMS = ("Sparkle.framework", "Autoupdate", "Updater.app", "Downloader.xpc", "Installer.xpc")
+XCTEST_FRAMEWORKS = {
+    **{name: "Frameworks" for name in ("XCTest", "Testing", "XCUIAutomation")},
+    **{name: "PrivateFrameworks" for name in ("XCUnit", "XCTestCore", "XCTestSupport", "XCTAutomationSupport")},
+}
+XCTEST_LIBS = ("libXCTestSwiftSupport.dylib", "libXCTestBundleInject.dylib")
 
 
 def require(condition, message):
@@ -76,19 +105,30 @@ def root_identity(root):
     return f"{info.st_dev}:{info.st_ino}"
 
 
-def test_names(repo):
-    lines = (repo / TEST_SOURCE).read_text()
-    names = re.findall(r"^    func (test[A-Za-z0-9_]+)\(", lines, re.M)
-    require(len(names) == len(set(names)) == 16 and "testEmbeddedHelperHandshakeAndMiss" in names,
-            "the resident suite no longer has the expected 16 distinct methods")
+def test_names(repo, suite=SUITE):
+    require(suite in SUITE_SOURCES, "unsupported resident XCTest class")
+    source = repo / SUITE_SOURCES[suite]
+    require(source.is_file() and not source.is_symlink(), "missing resident XCTest source")
+    name = suite.split("/")[1]
+    bodies = re.findall(r"^final class " + name + r": XCTestCase[^{]*\{(.*?)^\}", source.read_text(), re.M | re.S)
+    require(len(bodies) == 1, "missing or ambiguous resident XCTest class")
+    names = re.findall(r"^    func (test[A-Za-z0-9_]+)\(\)", bodies[0], re.M)
+    require(names and len(names) == len(set(names)), "empty or duplicate resident XCTest methods")
+    if suite == SUITE:
+        require(len(names) == 16 and "testEmbeddedHelperHandshakeAndMiss" in names,
+                "the resident suite no longer has the expected 16 distinct methods")
     return set(names)
 
 
 def selector(repo, selected, opted_in):
     require(opted_in in ("0", "1"), "invalid registration mode")
-    names = test_names(repo)
-    require(selected in {SUITE, *(SUITE + "/" + name for name in names)}, "unsupported resident XCTest selector")
+    parts = selected.split("/")
+    suite = "/".join(parts[:2])
+    require(len(parts) in (2, 3) and suite in SUITE_SOURCES, "unsupported resident XCTest selector")
+    names = test_names(repo, suite)
+    require(len(parts) == 2 or parts[2] in names, "unsupported resident XCTest method")
     require(opted_in == "0" or selected == SUITE, "registration requires the exact full resident suite")
+    return suite, names if len(parts) == 2 else {parts[2]}
 
 
 def source_files(repo, output=None):
@@ -124,7 +164,8 @@ def source_files(repo, output=None):
 
 
 def xcode_project(pbx):
-    return json.loads(subprocess.check_output(["/usr/bin/plutil", "-convert", "json", "-o", "-", str(pbx)]))
+    return json.loads(subprocess.check_output(["/usr/bin/plutil", "-convert", "json", "-o", "-", str(pbx)],
+                                              stderr=subprocess.PIPE))
 
 
 def replace_once(text, old, new):
@@ -157,17 +198,89 @@ def make_scheme(directory, name, reference, testable=None):
     ET.ElementTree(scheme).write(directory / f"{name}.xcscheme", encoding="UTF-8", xml_declaration=True)
 
 
+def project_routing(source, project, objects, app_id):
+    app = objects[app_id]
+    url = "https://github.com/sparkle-project/Sparkle"
+    version = "2.11.0"
+    revision = "bef2743ccad93e1c04e70c44cd80252d90d2637f"
+    refs = project.get("packageReferences", [])
+    products = app.get("packageProductDependencies", [])
+    require(not project["projectDirPath"] and not project["projectRoot"] and not project.get("projectReferences"),
+            "unexpected macOS project routing: nonempty directory, root or project references")
+    require(len(refs) == len(products) == 1, f"packageReferences={len(refs)} App products={len(products)}")
+    ref, product = refs[0], products[0]
+    require({key for key, obj in objects.items() if obj["isa"] in
+             ("XCRemoteSwiftPackageReference", "XCLocalSwiftPackageReference", "XCSwiftPackageProductDependency")}
+            == {ref, product} and objects[ref] == dict(isa="XCRemoteSwiftPackageReference", repositoryURL=url,
+                                requirement=dict(kind="exactVersion", version=version)) and
+            objects[product] == dict(isa="XCSwiftPackageProductDependency", package=ref, productName="Sparkle"),
+            "expected only the exact Sparkle 2.11.0 remote product")
+    links = [key for key, obj in objects.items() if "productRef" in obj]
+    require(len(links) == 1 and objects[links[0]] == dict(isa="PBXBuildFile", productRef=product) and
+            not any(obj.get("packageProductDependencies") for obj in objects.values() if obj is not app) and
+            [(target, objects[phase]["isa"]) for target in project["targets"]
+             for phase in objects[target]["buildPhases"] if links[0] in objects[phase].get("files", [])] ==
+            [(app_id, "PBXFrameworksBuildPhase")],
+            "Sparkle must link only to App Frameworks")
+    workspace = source / PROJECT / "project.xcworkspace"
+    lock = workspace / "xcshareddata/swiftpm/Package.resolved"
+    try:
+        require(canonical(lock) == lock, "unsafe Sparkle lock")
+        resolved = load(lock)
+    except (OSError, json.JSONDecodeError, UnicodeError) as error:
+        raise ValueError("Sparkle lock missing or unreadable") from error
+    require(isinstance(resolved, dict) and resolved.get("pins") == [
+        dict(identity="sparkle", kind="remoteSourceControl", location=url, state=dict(revision=revision, version=version))
+    ], "unexpected Sparkle Package.resolved pin")
+    schemes = source / PROJECT / "xcshareddata/xcschemes"
+    expected = {"AgentDeck.xcscheme", "AgentDeckUpdateAcceptance.xcscheme"}
+    require({p.name for p in schemes.iterdir() if p.suffix.lower() == ".xcscheme"} == expected and
+            all(canonical(schemes / name) == schemes / name and (schemes / name).is_file() for name in expected)
+            and not any(p.suffix.lower() == ".xcscheme" for p in workspace.rglob("*")), "unexpected shared schemes")
+    # The tracked pin already creates the workspace. Never follow or overwrite
+    # an existing workspace definition in the private snapshot.
+    try:
+        with (workspace / "contents.xcworkspacedata").open("x") as stream:
+            stream.write('<Workspace version="1.0"><FileRef location="self:"/></Workspace>')
+    except FileExistsError as error:
+        raise ValueError("workspace definition already exists") from error
+    except OSError as error:
+        raise ValueError("workspace definition unavailable") from error
+
+
+def offline_sparkle(source, expected, project, objects, app):
+    # Only the disposable standalone snapshot uses the binary target directly.
+    # Reuse the two verified package IDs for the file reference and embed copy.
+    ref, = project.pop("packageReferences")
+    product, = app.pop("packageProductDependencies")
+    link, = [obj for obj in objects.values() if obj.get("productRef") == product]
+    embed, = [objects[key] for key in app["buildPhases"] if objects[key].get("name") == "Embed Frameworks"]
+    require(embed["isa"] == "PBXCopyFilesBuildPhase" and embed["dstSubfolderSpec"] == "10"
+            and not embed["dstPath"], "unexpected framework copy destination")
+    objects[ref] = dict(isa="PBXFileReference", lastKnownFileType="wrapper.xcframework",
+                        path=os.path.relpath(source.parent / OFFLINE_PACKAGE, source / MAC), sourceTree="SOURCE_ROOT")
+    objects[project["mainGroup"]]["children"].append(ref)
+    del link["productRef"]
+    link["fileRef"] = ref
+    objects[product] = dict(isa="PBXBuildFile", fileRef=ref, settings=dict(ATTRIBUTES=["RemoveHeadersOnCopy"]))
+    embed["files"].append(product)
+    pbx = source / PROJECT / "project.pbxproj"
+    pbx.write_bytes(plistlib.dumps(expected))
+    require(xcode_project(pbx) == expected, "unexpected offline framework projection")
+    (source / PROJECT / "project.xcworkspace/xcshareddata/swiftpm/Package.resolved").unlink()
+
+
 def configure_project(source, hosted=False):
     pbx = source / PROJECT / "project.pbxproj"
     before = pbx.read_text()
     expected = xcode_project(pbx)
     objects = expected["objects"]
     project = objects[expected["rootObject"]]
-    require(not project["projectDirPath"] and not project["projectRoot"] and not project.get("packageReferences"),
-            "unexpected macOS project routing")
     targets = {objects[key]["name"]: key for key in project["targets"]}
     app_id, shared_id, test_id = (targets[name] for name in ("AgentDeck", "AgentDeckShared", "AgentDeckSharedTests"))
     app, shared, tests = (objects[key] for key in (app_id, shared_id, test_id))
+
+    project_routing(source, project, objects, app_id)
 
     def deps(target):
         return [objects[key]["target"] for key in target["dependencies"]]
@@ -200,14 +313,16 @@ def configure_project(source, hosted=False):
                     fields["AGENTDECK_APP_GROUP"] == "$(AGENTDECK_DEVELOPMENT_TEAM).group." + DEBUG_ID,
                     "unexpected hosted Debug product")
         scheme = ET.parse(source / PROJECT / "xcshareddata/xcschemes/AgentDeck.xcscheme")
-        entry, = scheme.findall("./BuildAction/BuildActionEntries/BuildActionEntry")
+        entries = scheme.findall("./BuildAction/BuildActionEntries/BuildActionEntry")
+        require(len(entries) == 1, f"AgentDeck scheme build entries={len(entries)} expected=1")
+        entry = entries[0]
         enabled = scheme.findall("./TestAction/Testables/TestableReference")
         require(entry.get("buildForTesting") == "YES" and
                 entry.find("BuildableReference").get("BlueprintIdentifier") == app_id and
                 len(enabled) == 3 and all(item.get("skipped") == "NO" for item in enabled) and
                 {item.find("BuildableReference").get("BlueprintIdentifier") for item in enabled} ==
                 {targets[name] for name in HOSTED_TARGETS} and not scheme.findall(".//ExecutionAction"),
-                "unexpected hosted scheme")
+                f"unexpected AgentDeck scheme: testables={len(enabled)} expected=3")
         return dict(bundle=DEBUG_ID, group=DEBUG_GROUP, script=helper, private_pbx=sha(pbx))
 
     app["dependencies"].remove(widget_dep)
@@ -234,9 +349,11 @@ def configure_project(source, hosted=False):
                          f'PRODUCT_BUNDLE_IDENTIFIER = "{bundle}";\n\t\t\t\tEXCLUDED_SOURCE_FILE_NAMES = WidgetIntents.swift;')
     pbx.write_text(after[:start] + block + after[end:])
     require(xcode_project(pbx) == expected, "private project has unexpected changes")
+    offline_sparkle(source, expected, project, objects, app)
 
     schemes = source / PROJECT / "xcshareddata/xcschemes"
-    original_scheme, = schemes.glob("*.xcscheme")
+    original_scheme = schemes / "AgentDeck.xcscheme"
+    (schemes / "AgentDeckUpdateAcceptance.xcscheme").unlink()
     xml = ET.parse(original_scheme)
     reference, = xml.findall("./BuildAction/BuildActionEntries/BuildActionEntry/BuildableReference")
     require(reference.attrib["BlueprintIdentifier"] == app_id, "unexpected App scheme")
@@ -245,10 +362,6 @@ def configure_project(source, hosted=False):
     original_scheme.unlink()
     make_scheme(schemes, "ResidentAppBuild", reference)
     make_scheme(schemes, "ResidentSharedTests", testable.find("BuildableReference"), testable)
-    workspace = source / PROJECT / "project.xcworkspace"
-    workspace.mkdir()
-    (workspace / "contents.xcworkspacedata").write_text(
-        '<?xml version="1.0" encoding="UTF-8"?>\n<Workspace version="1.0"><FileRef location="self:"/></Workspace>\n')
     return dict(bundle=bundle, group=group, debug_id=debug_id, script=helper, private_pbx=sha(pbx))
 
 
@@ -280,11 +393,12 @@ def mac_temporary(kind):
     return Path("/private" + name.removeprefix("/private"))
 
 
-def private_exec(root, allowed):
+def private_exec(root, allowed, *, fixture=None):
     scope = f"(require-any {subpath(root)})"
-    if not allowed:
+    if not allowed and fixture is None:
         return f"(deny process-exec {scope})"
-    exceptions = f"(require-all (vnode-type REGULAR-FILE) (require-any {literals(*allowed)}))"
+    locations = fixture if fixture is not None else f"(require-any {literals(*allowed)})"
+    exceptions = f"(require-all (vnode-type REGULAR-FILE) {locations})"
     return f"(deny process-exec (require-all {scope} (require-not {exceptions})))"
 
 
@@ -325,11 +439,107 @@ def registration_rules(registered):
     return rules
 
 
+def package_command(root, log, tool, *args, url=None, timeout=120):
+    require(tool in ("/usr/bin/curl", "/usr/bin/unzip"), "unexpected package preparation tool")
+    directory = root / "SourcePackages"
+    rules = base_policy(root, Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()) + registration_rules(False)
+    rules += [f"(deny process-exec (require-not (literal {quote(tool)})))",
+              f"(deny file-write* (require-not (subpath {quote(directory)})))"]
+    if tool == "/usr/bin/unzip":
+        rules.append("(deny network*)")
+    command = ["/usr/bin/sandbox-exec", "-p", "\n".join(rules), tool, *args]
+    # A GitHub release redirect carries a signed query. Keep it out of argv
+    # and evidence, including curl's redirect_url output.
+    log.write((shlex.join(command) + "\n").encode())
+    result = subprocess.run(command, input=f'url = "{url}"\n'.encode() if url else b"",
+                            capture_output=True, timeout=timeout, cwd=directory,
+                            env=dict(SAFE_ENV, HOME=str(root / "home"), CFFIXED_USER_HOME=str(root / "home"),
+                                     TMPDIR=str(directory)))
+    log.write(re.sub(rb"https?://\S+", b"<url>", result.stderr))
+    if not url:
+        log.write(result.stdout)
+    result.check_returncode()
+    return result.stdout
+
+
+def download_sparkle(root, log, archive):
+    deadline = time.monotonic() + 120
+    url = SPARKLE_URL
+    for _ in range(5):  # initial request plus at most four redirects
+        # Validate the complete authority before curl sees each URL. The
+        # restricted alphabet also makes it a single literal curl config value.
+        require(re.fullmatch(r"https://(?:github\.com|release-assets\.githubusercontent\.com)/[!-~]+", url)
+                and not any(c in url for c in '"\\#'), "unexpected Sparkle download destination")
+        remaining = deadline - time.monotonic()
+        require(remaining >= 0.001, "Sparkle download timed out")
+        response = package_command(root, log, "/usr/bin/curl", "-q", "--fail", "--silent", "--show-error",
+                                   "--proto", "=https", "--globoff", "--max-time", f"{remaining:.3f}",
+                                   "--output", str(archive), "--write-out", "%{response_code} %{redirect_url}",
+                                   "--config", "-", url=url, timeout=remaining)
+        code, _, redirect = response.partition(b" ")
+        if code == b"200":
+            require(archive.is_file() and canonical(archive) == archive and sha(archive) == SPARKLE_SHA256,
+                    "Sparkle binary target checksum mismatch")
+            return
+        require(code in (b"301", b"302", b"303", b"307", b"308"), "unexpected Sparkle download response")
+        url = redirect.decode("ascii")
+    raise ValueError("too many Sparkle redirects")
+
+
+def prepare_sparkle(root, evidence):
+    # No Xcode, SwiftPM, manifest evaluation, registration or shared cache.
+    directory = root / "SourcePackages"
+    archive = directory / "Sparkle.zip"
+    category = "Sparkle download failed"
+    try:
+        with (evidence / "package.log").open("xb") as log:
+            try:
+                directory.mkdir()
+                download_sparkle(root, log, archive)
+                category = "Sparkle extraction failed"
+                package = root / OFFLINE_PACKAGE
+                package.parent.mkdir(parents=True)
+                package_command(root, log, "/usr/bin/unzip", "-q", str(archive),
+                                "Sparkle.xcframework/*", "-d", str(package.parent))
+                archive.unlink()
+                sparkle_source(package / SPARKLE_SLICE)
+                return tree_fingerprint(directory)[0]
+            except Exception as error:
+                log.write((str(error) + "\n").encode(errors="replace"))
+                raise
+    except Exception:
+        raise ValueError(category) from None
+
+
 def sandbox_rules(root, developer, stage, allowed=()):
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     temp, cache = (mac_temporary(f"DARWIN_USER_{name}_DIR") for name in ("TEMP", "CACHE"))
     app = root / APP_PRODUCT
     xcode = developer.parent.parent
+    staged = app.parent / "Sparkle.framework"
+    vendor = root / OFFLINE_PACKAGE / SPARKLE_SLICE
+    reads, writes = [subpath(xcode, app)], [subpath(app)]
+    placeholder = None
+    if stage == "routing-run":
+        # SBPL regex literals preserve backslashes. Only '.' needs quoting
+        # in this restricted root alphabet; '-' and space are already literal.
+        stage = "test-run"
+        allowed = ()
+        require(re.fullmatch(r"[A-Za-z0-9_./ -]+", str(root)), "invalid routing root")
+        prefix = "^" + str(root / "tmp").replace(".", "[.]") + "/agentdeck-read-routing[.]" + "[A-Za-z0-9]" * 6
+        pattern = prefix + "/(home/Current[.]app|(RoutingFixture|home/old)[.]app(/Contents(/Helpers(/agentdeck)?)?)?)$"
+        fixture = f"(regex #{quote(pattern)})"
+        reads.append(fixture)
+        writes.append(fixture)
+        helper = prefix + "/RoutingFixture[.]app/Contents/Helpers/agentdeck$"
+        placeholder = f"(regex #{quote(helper)})"
+    # The Updater entry is a symlink. Permit the entry itself and the
+    # physical subtree only, never a generic *.app or SourcePackages tree.
+    if stage in ("build", "test-build", "registration"):
+        for framework in (vendor, staged):
+            reads += [literals(framework / SPARKLE_ALIAS), subpath(framework / "Versions/B/Updater.app")]
+    if stage == "build":
+        writes += [literals(staged / SPARKLE_ALIAS), subpath(staged / "Versions/B/Updater.app")]
     rules = base_policy(root, home) + registration_rules(stage == "registration")
     rules += ["(deny network*)", f"(deny file-read* file-write* {subpath(home)} (with errno 2))",
               '(deny process-exec (regex #"/(lsd|lsregisterd|syspolicyd|codesign|spctl)(/|$)"))',
@@ -337,7 +547,7 @@ def sandbox_rules(root, developer, stage, allowed=()):
               '(deny file-read-data (literal "/Applications") (with errno 2))',
               f'(deny file-read* (require-all (subpath "/Applications") (require-not (literal "/Applications")) (require-not (subpath {quote(xcode)}))) (with errno 2))',
               f'(deny file-read* {subpath("/opt/homebrew", "/usr/local", "/System/Applications", "/Users/Shared")} (with errno 2))',
-              f'(deny file-read* (require-all (regex #"[.][aA][pP][pP](/|$)") (require-not (subpath {quote(xcode)})) (require-not (subpath {quote(app)}))) (with errno 2))',
+              f'(deny file-read* (require-all (regex #"[.][aA][pP][pP](/|$)") (require-not (require-any {" ".join(reads)}))) (with errno 2))',
               f"(deny file-write* {subpath('/Applications', '/System', '/Library', '/bin', '/sbin', '/usr', '/opt', '/Users', '/private/etc', '/private/var/db', '/private/var/root', '/Volumes')})"]
     # XCTest and both children share one profile. Include the embedded
     # root-only write boundary; never rely on a nested sandbox_apply.
@@ -357,7 +567,8 @@ def sandbox_rules(root, developer, stage, allowed=()):
         rules.append(f"(deny file-read-data {subpath(temp)} (with errno 33))")
     rules += [
         f"(deny file-read-data (require-all (require-any {subpath(cache)}) (require-not (require-any {subpath(cache / 'com.apple.DeveloperTools')}))) (with errno 2))",
-        f"(deny file-write* (require-all (regex #\"[.][aA][pP][pP](/|$)\") (require-not (subpath {quote(app)}))))",
+        f'(deny file-write* (require-all (regex #"[.][aA][pP][pP](/|$)") (require-not (require-any {" ".join(writes)}))))',
+        f"(deny file-write* {subpath(root / 'SourcePackages')})",
     ]
     if stage != "go":
         rules.append(f"(deny file-write* (subpath {quote(root / 'source')}))")
@@ -387,7 +598,11 @@ def sandbox_rules(root, developer, stage, allowed=()):
             f"(deny file-write* (subpath {quote(root / 'goroot')}))",
         ]
     else:
-        rules.append(private_exec(root, allowed))
+        # access(X_OK) consults process-exec. Permit that check for the
+        # regular fixture file only; it never needs executable mappings.
+        rules.append(private_exec(root, allowed, fixture=placeholder))
+        if placeholder:
+            rules.append(f"(deny file-map-executable {placeholder})")
     return "\n".join(rules) + "\n"
 
 
@@ -421,7 +636,9 @@ def inheritance_check(root, evidence, *, after=False):
 
 
 def prepare(repo, root, evidence, developer, selected, opted_in, hosted=False):
-    selector(repo, selected, opted_in)
+    suite, _ = selector(repo, selected, opted_in)
+    if hosted:
+        test_names(repo, ROUTING_SUITE)
     require(not evidence.is_relative_to(repo) and not evidence.is_relative_to(root), "evidence must be outside source and build roots")
     require(developer.name == "Developer" and developer.parent.name == "Contents"
             and developer.parent.parent.suffix == ".app", "select a full Xcode installation")
@@ -431,18 +648,16 @@ def prepare(repo, root, evidence, developer, selected, opted_in, hosted=False):
     cfg = configure_project(source, hosted)
     if hosted:
         cfg["hosted"] = hosted_context(repo)
-        workspace = source / PROJECT / "project.xcworkspace"
-        workspace.mkdir()
-        (workspace / "contents.xcworkspacedata").write_text(
-            '<Workspace version="1.0"><FileRef location="self:"/></Workspace>')
     version = plistlib.loads((developer.parent / "version.plist").read_bytes())
     cfg.update(root_id=root_identity(root), repo=str(repo), developer=str(developer), evidence=str(canonical(evidence)), selector=selected,
                opt_in=opted_in == "1", xcode_version=version["CFBundleShortVersionString"],
                xcode_build=version["ProductBuildVersion"], xcode_sha256=sha(developer / "usr/bin/xcodebuild"))
-    dump(root / "configuration.json", cfg)
-    dump(evidence / "configuration.json", cfg)
     for item in ("home/.agentdeck-dev", "tmp", "build", "cache/go", "cache/modules", "cache/swift", "gopath"):
         (root / item).mkdir(parents=True, exist_ok=True)
+    if not hosted:
+        cfg["sparkle"] = prepare_sparkle(root, evidence)
+    dump(root / "configuration.json", cfg)
+    dump(evidence / "configuration.json", cfg)
     (root / INHERITANCE_CANARY).write_bytes(b"resident inheritance\n")
     (root / INHERITANCE_CANARY).chmod(0o600)
     (root / "hidden-canary").write_text("resident XCTest isolation canary\n")
@@ -450,8 +665,11 @@ def prepare(repo, root, evidence, developer, selected, opted_in, hosted=False):
     allowed = {"go": (), "embedded": (root / INNER_HELPER,), "inspect": (),
                "build": (phase, root / FIXED_HELPER), "test-build": (),
                "test-run": (root / INNER_HELPER, root / "resident-pipe-peer")}
+    if hosted:
+        allowed["routing-run"] = ()
     for stage, files in allowed.items():
-        text = sandbox_rules(root, developer, stage, files)
+        policy = "routing-run" if stage == "test-run" and suite == ROUTING_SUITE else stage
+        text = sandbox_rules(root, developer, policy, files)
         (root / f"{stage}.sb").write_text(text)
         (evidence / f"{stage}.sb").write_text(text)
 
@@ -517,6 +735,11 @@ def private_inputs(root):
                   go_tags=[], cwd=str(root / "source"))
     require(result["xcode"][str(tools[0])]["sha256"] == config["xcode_sha256"],
             "native Xcode differed from the prepared toolchain")
+    if "hosted" not in config:
+        result["sparkle"] = tree_fingerprint(root / "SourcePackages")[0]
+        require(result["sparkle"] == config["sparkle"], "offline Sparkle inputs changed")
+    else:
+        result["profiles"]["routing-run"] = sha(root / "routing-run.sb")
     return result, files
 
 
@@ -626,7 +849,10 @@ def canaries(root, evidence, opted_in):
     dump(evidence / "inheritance.json", dict(id=inheritance_identity(root), profile=sha(root / "test-run.sb")))
     log = evidence / "sandbox-preflight.log"
     with log.open("w") as output:
-        for stage in ("build", "test-build", "test-run", "embedded"):
+        stages = ["build", "test-build", "test-run", "embedded"]
+        if (root / "routing-run.sb").exists():
+            stages.append("routing-run")
+        for stage in stages:
             sandbox = ["/usr/bin/sandbox-exec", "-f", str(root / f"{stage}.sb")]
             output.write(f"{stage}\n")
             subprocess.run(sandbox + ["/usr/bin/stat", "-f", "%Sp", str(root / "home")], env=env, check=True, stdout=output)
@@ -637,29 +863,124 @@ def canaries(root, evidence, opted_in):
         output.write(f"registration opt-in staged: {opted_in}\n")
 
 
-def private_inventory(app, allowed=()):
+PRODUCT_OWNERS = {".app": "app", ".appex": "widget", ".xctest": "test", ".framework": "framework",
+                  ".xpc": "xpc", ".dsym": "symbols"}
+
+
+def product_owner(path):
+    if path.name == "agentdeck" and path.parent.name in ("Helpers", "build"):
+        return "helper"
+    if path.name == "resident-pipe-peer":
+        return "peer"
+    return next((PRODUCT_OWNERS[p.suffix.lower()] for p in (path, *path.parents)
+                 if p.suffix.lower() in PRODUCT_OWNERS), "products")
+
+
+class ProductError(ValueError):
+    def __init__(self, counts):
+        rows = sorted(counts.items())
+        self.summary = {
+            "total": sum(counts.values()),
+            "omitted": 0,
+            "issues": [dict(bundle=b, reason=r, signature=s, verification=v, count=n)
+                       for (b, r, s, v), n in rows],
+        }
+        super().__init__(json.dumps(self.summary, sort_keys=True))
+
+
+class SignatureError(ValueError):
+    def __init__(self, reason, shape, verified):
+        super().__init__(reason)
+        self.shape = shape
+        self.verification = "unchecked" if verified is None else ("passed" if verified else "failed")
+
+
+class ProductChecks:
+    """Only fixed labels enter the public summary. Never include exception text or paths."""
+    def __init__(self):
+        self.counts = Counter()
+
+    def reject(self, path, reason, count=1, *, signature="none", verification="unchecked"):
+        self.counts[product_owner(path), reason, signature, verification] += count
+
+    @contextmanager
+    def checking(self, path, reason):
+        try:
+            yield
+        except SignatureError as error:
+            self.reject(path, str(error), signature=error.shape, verification=error.verification)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError,
+                plistlib.InvalidFileException, struct.error):
+            self.reject(path, reason)
+
+    def finish(self):
+        if self.counts:
+            raise ProductError(self.counts)
+
+
+def product_check(action):
+    # Nested checks share one verdict. A direct call must never return a
+    # partially validated inventory, even when some entries were usable.
+    @wraps(action)
+    def checked(*args, checks=None, **kwargs):
+        if checks is not None:
+            return action(*args, checks=checks, **kwargs)
+        checks = ProductChecks()
+        result = action(*args, checks=checks, **kwargs)
+        checks.finish()
+        return result
+    return checked
+
+
+@product_check
+def private_inventory(app, allowed=(), *, checks):
     require(canonical(app) == app and app.is_dir(), "missing physical Debug App")
     entries = {}
-    for directory, dirs, files in os.walk(app, followlinks=False):
+    for directory, dirs, files in os.walk(app, followlinks=False,
+                                          onerror=lambda _: checks.reject(app, "unreadable directory")):
         for name in dirs + files:
             path = Path(directory, name)
             relative = str(path.relative_to(app))
-            info = path.lstat()
-            require(relative in allowed or not relative.endswith((".app", ".appex", ".xpc", ".systemextension", ".xctest", ".plugin")),
-                    f"unexpected executable bundle inside App: {relative}")
-            if path.is_symlink():
-                target = os.readlink(path)
-                require(not Path(target).is_absolute() and canonical(path).is_relative_to(app), f"unsafe App link {relative}")
-                entries[relative] = ["link", target, info.st_ino]
-            elif stat.S_ISREG(info.st_mode):
-                require(info.st_nlink == 1, f"App file has an external hard link: {relative}")
-                entries[relative] = ["file", oct(stat.S_IMODE(info.st_mode)), info.st_ino, sha(path)]
-            elif stat.S_ISDIR(info.st_mode):
-                entries[relative] = ["directory", oct(stat.S_IMODE(info.st_mode)), info.st_ino]
-            else:
-                raise ValueError(f"unexpected App object: {relative}")
+            if relative not in allowed and relative.endswith((".app", ".appex", ".xpc", ".systemextension", ".xctest", ".plugin")):
+                checks.reject(path, "unexpected executable bundle")
+            with checks.checking(path, "unreadable product entry"):
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    with checks.checking(path, "unsafe App link"):
+                        target = os.readlink(path)
+                        require(not Path(target).is_absolute() and canonical(path).is_relative_to(app), "unsafe App link")
+                        entries[relative] = ["link", target, info.st_ino]
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink != 1:
+                        checks.reject(path, "external hard link")
+                        continue
+                    entries[relative] = ["file", oct(stat.S_IMODE(info.st_mode)), info.st_ino, sha(path)]
+                elif stat.S_ISDIR(info.st_mode):
+                    entries[relative] = ["directory", oct(stat.S_IMODE(info.st_mode)), info.st_ino]
+                else:
+                    checks.reject(path, "unexpected App object")
     root_stat = app.lstat()
     return dict(dev=root_stat.st_dev, inode=root_stat.st_ino, mode=oct(stat.S_IMODE(root_stat.st_mode)), entries=entries)
+
+
+def compare_inventory(base, inventory, after, checks, reason="sealed product drift"):
+    if {k: v for k, v in inventory.items() if k != "entries"} != {k: v for k, v in after.items() if k != "entries"}:
+        checks.reject(base, "sealed inventory metadata changed")
+    before = inventory["entries"]
+    for name in before.keys() | after["entries"].keys():
+        if before.get(name) != after["entries"].get(name):
+            checks.reject(base / name, reason)
+
+
+def check_seal_contents(base, inventory, checks):
+    # Linker signatures cover code, not resources. Compare every path, inode,
+    # mode, symlink and digest again after the last signature inspection.
+    with checks.checking(base, "unsafe product path"):
+        repeat = ProductChecks()
+        after = private_inventory(base, inventory["entries"], checks=repeat)
+        checks.counts |= repeat.counts  # Do not count the same invalid link twice.
+        compare_inventory(base, {k: v for k, v in inventory.items() if k != "vendor"}, after, checks,
+                          "product changed during seal")
 
 
 def current_helper(root, evidence):
@@ -672,30 +993,336 @@ def current_helper(root, evidence):
     return helper, actual
 
 
-def check_bundle_tree(root):
+def matches_package_file(original, built):
+    if sha(original) == sha(built):
+        return True
+    # Xcode can thin the pinned universal binary on arm64. Compare the
+    # complete slice, including its signature, never just a filename or ID.
+    with original.open("rb") as stream:
+        if stream.read(8) != bytes.fromhex("cafebabe00000002"):
+            return False
+        header = stream.read(40)
+        if len(header) != 40:
+            return False
+        for cpu, _, offset, size, _ in struct.iter_unpack(">5I", header):
+            if cpu == 0x0100000C and size == built.stat().st_size:
+                stream.seek(offset)
+                return stream.read(size) == built.read_bytes()
+    return False
+
+
+def sparkle_source(source):
+    require(source.is_dir() and canonical(source) == source, "unexpected Sparkle artifact layout")
+    entries = private_inventory(source, {str(p) for p in SPARKLE_BUNDLES | {SPARKLE_ALIAS}})["entries"]
+    require({name: entry[1] for name, entry in entries.items() if entry[0] == "link"} == SPARKLE_LINKS,
+            "unexpected Sparkle source links")
+    binaries = set()
+    for name, entry in entries.items():
+        require(not name.lower().endswith(".framework"), "nested Sparkle framework")
+        if entry[0] == "file":
+            with (source / name).open("rb") as stream:
+                if stream.read(4) in MACHO:
+                    binaries.add(name)
+    require(binaries == SPARKLE_MACHO and
+            all(entries.get(str(p), [None])[0] == "directory" for p in SPARKLE_BUNDLES) and
+            all(entries.get(str(p / "_CodeSignature/CodeResources"), [None])[0] == "file"
+                for p in [Path("Versions/B"), *(item / "Contents" for item in SPARKLE_BUNDLES)]),
+            "incomplete Sparkle source")
+    return entries
+
+
+@product_check
+def sparkle_files(root, base, inventory, *, hosted=False, checks):
+    # Hosted SwiftPM verifies the pinned binary target. The offline copy is
+    # checksum-verified before extraction and fingerprinted across the build.
+    source = (root / "build/DerivedData" if hosted else root) / OFFLINE_PACKAGE / SPARKLE_SLICE
+    originals = None
+    with checks.checking(source, "unexpected Sparkle source links or inventory"):
+        originals = sparkle_source(source)
+    if originals is None:
+        return []
     app = root / APP_PRODUCT
-    products = root / "build/DerivedData/Build/Products"
-    wrappers = [item for item in products.rglob("*")
-                if item.name.lower().endswith((".app", ".appex", ".xctest", ".xpc", ".plugin", ".systemextension"))]
-    require(wrappers == [app], "App build contains an unexpected executable bundle")
+    entries = inventory["entries"]
+    verified = []
+    for framework in (app / SPARKLE, app.parent / "Sparkle.framework"):
+        if not framework.is_relative_to(base):
+            continue
+        prefix = str(framework.relative_to(base))
+        if framework == base:
+            prefix = ""
+        else:
+            if framework != app / SPARKLE and prefix not in entries:
+                continue
+            if entries.get(prefix, [None])[0] != "directory":
+                checks.reject(framework, "missing physical Sparkle framework")
+                continue
+            prefix += "/"
+        contents = {name[len(prefix):] for name in entries if name.startswith(prefix)}
+        expected = set(originals)
+        if framework == app / SPARKLE:
+            # builtin-copy -exclude drops both the public link and versioned
+            # directory. Never make runtime resources or signatures optional.
+            for item in ("Headers", "PrivateHeaders", "Modules"):
+                if item not in contents:
+                    directory = "Versions/B/" + item
+                    expected -= {key for key in originals if key in (item, directory) or key.startswith(directory + "/")}
+        for relative in contents ^ expected:
+            checks.reject(framework / relative, "incomplete Sparkle framework or unexpected content")
+        for relative in contents & expected:
+            name = prefix + relative
+            entry = entries[name]
+            path = base / name
+            original = source / relative
+            if entry[0] != originals[relative][0]:
+                checks.reject(path, "unexpected Sparkle entry type")
+                continue
+            if entry[0] == "link":
+                with checks.checking(path, "unexpected Sparkle link"):
+                    require(entry[1] == SPARKLE_LINKS[relative] and
+                            canonical(path) == framework / canonical(original).relative_to(source), "unexpected Sparkle link")
+                    verified.append(name)
+                continue
+            elif entry[0] == "file":
+                if entry[-1] != originals[relative][-1]:
+                    kind = "binary" if relative in SPARKLE_MACHO else (
+                        "signature" if relative.endswith("/_CodeSignature/CodeResources") else "resource")
+                    with checks.checking(path, "Sparkle artifact mismatch: " + kind):
+                        require(kind == "binary" and matches_package_file(original, path), "Sparkle artifact mismatch")
+                        verified.append(name)
+                    continue
+            verified.append(name)
+    return sorted(verified)
+
+
+def macho_shape(path):
+    # Read only headers, including each slice's own CPU and file type. Never
+    # run a tool on an untrusted product to generate public diagnostics.
+    with path.open("rb") as stream:
+        def header(fmt):
+            size = struct.calcsize(fmt)
+            data = stream.read(size)
+            require(len(data) == size, "truncated Mach-O header")
+            return struct.unpack(fmt, data)
+
+        magic = stream.read(4)
+        if magic not in MACHO:
+            return None
+        length = os.fstat(stream.fileno()).st_size
+        slices = [(None, 0, length)]
+        if magic == bytes.fromhex("cafebabe"):
+            count, = header(">I")
+            require(0 < count <= 32, "invalid universal Mach-O")
+            slices = []
+            for _ in range(count):
+                cpu, _, start, size, _ = header(">5I")
+                require(start >= 8 + 20 * count and start + size <= length, "invalid Mach-O slice")
+                slices.append((cpu, start, size))
+        kinds, arches = set(), set()
+        for expected, start, size in slices:
+            stream.seek(start)
+            magic, cpu, subtype, kind = header("<4I")
+            require(size >= 32 and magic == 0xfeedfacf and expected in (None, cpu), "invalid Mach-O header")
+            arch = {0x01000007: "x86_64", 0x0100000c: "arm64"}.get(cpu, "other")
+            if arch == "arm64" and subtype & 0xffffff == 2:
+                arch = "arm64e"
+            arches.add(arch)
+            kinds.add({1: "object", 2: "execute", 6: "dylib", 8: "bundle", 10: "dsym"}.get(kind, "other"))
+        require(len(arches) == len(slices), "duplicate Mach-O slice")
+        return (next(iter(kinds)) if len(kinds) == 1 else "mixed", ",".join(sorted(arches)))
+
+
+@product_check
+def verified_copy(source, target, *, framework=False, checks):
+    require(canonical(source) == source and canonical(target) == target and source.is_dir() and target.is_dir(),
+            "unexpected vendor directory")
+    originals = tree_fingerprint(source)[1]
+    entries = private_inventory(target, checks=checks)["entries"]
+    expected = set(originals)
+    if framework:
+        # Xcode's builtin-copy omits developer content, never runtime files.
+        for item in ("Headers", "PrivateHeaders", "Modules"):
+            if item not in entries:
+                directory = "Versions/A/" + item
+                expected -= {key for key in originals if key in (item, directory) or key.startswith(directory + "/")}
+    for name in entries.keys() ^ expected:
+        checks.reject(target / name, "unexpected vendor contents")
+    verified = []
+    for name in entries.keys() & expected:
+        entry = entries[name]
+        original = originals[name]
+        if entry[0] == original[0] and (entry[0] == "directory" or
+                (entry[0] == "file" and entry[-1] == original[-1]) or
+                (framework and entry[0] == "link" and entry[1] == original[-1])):
+            verified.append(target / name)
+        else:
+            checks.reject(target / name, "vendor artifact mismatch")
+    return verified
+
+
+@product_check
+def sparkle_symbols(root, *, hosted, checks):
+    products = (root / APP_PRODUCT).parent
+    source = (root / "build/DerivedData" if hosted else root) / OFFLINE_PACKAGE
+    symbols = source / SPARKLE_SLICE.parent / "dSYMs"
+    targets = {item: products / (item + ".dSYM") for item in SPARKLE_DSYMS}
+    if not any(path.exists() or path.is_symlink() for path in targets.values()):
+        return []
+    # Only the exact, unthinned siblings delivered by ProcessXCFramework.
+    info = source / "Info.plist"
+    declared = False
+    with checks.checking(symbols, "unexpected Sparkle symbols declaration"):
+        require(canonical(info) == info and canonical(symbols) == symbols, "unexpected Sparkle symbols path")
+        library, = plistlib.loads(info.read_bytes())["AvailableLibraries"]
+        require(library["LibraryIdentifier"] == SPARKLE_SLICE.parent.name and
+                library["LibraryPath"] == SPARKLE_SLICE.name and library.get("DebugSymbolsPath") == "dSYMs",
+                "unexpected Sparkle symbols declaration")
+        declared = True
+    if not declared:
+        return []
+    verified = []
+    for item, target in targets.items():
+        if not target.is_dir():
+            checks.reject(target, "incomplete Sparkle symbols")
+            continue
+        with checks.checking(target, "unexpected vendor directory"):
+            paths = verified_copy(symbols / target.name, target, checks=checks)
+            dwarf = target / "Contents/Resources/DWARF" / Path(item).stem
+            with checks.checking(dwarf, "unexpected Sparkle symbol type"):
+                require(dwarf in paths and canonical(dwarf) == dwarf and dwarf.is_file() and
+                        macho_shape(dwarf) == ("dsym", "arm64,x86_64"), "unexpected Sparkle symbol type")
+                verified.append(dwarf)
+    return verified
+
+
+@product_check
+def xctest_support(root, *, checks):
+    # Only App-hosted tests embed Apple's signed test support. Bind to the
+    # admitted Xcode installation, not just the filename or signer identity.
+    platform = Path(load(root / "configuration.json")["developer"]) / "Platforms/MacOSX.platform/Developer"
+    destination = root / APP_PRODUCT / "Contents/Frameworks"
+    def is_library(binary):
+        shape = macho_shape(binary)
+        return shape is not None and shape[0] == "dylib" and "arm64" in shape[1].split(",")
+
+    verified = []
+    for name, directory in XCTEST_FRAMEWORKS.items():
+        target = destination / (name + ".framework")
+        if target.exists() or target.is_symlink():
+            with checks.checking(target, "unexpected XCTest support framework"):
+                source = platform / "Library" / directory / target.name
+                paths = verified_copy(source, target, framework=True, checks=checks)
+                binary = target / "Versions/A" / name
+                require(binary in paths and canonical(binary) == binary and
+                        (target / "Versions/A/_CodeSignature/CodeResources").is_file() and
+                        is_library(binary), "unexpected XCTest support framework")
+                verified.extend(paths)
+    for name in XCTEST_LIBS:
+        target = destination / name
+        if target.exists() or target.is_symlink():
+            with checks.checking(target, "unexpected XCTest support library"):
+                source = platform / "usr/lib" / name
+                require(canonical(source) == source and source.is_file() and canonical(target) == target
+                        and target.is_file() and sha(source) == sha(target) and is_library(target),
+                        "unexpected XCTest support library")
+                verified.append(target)
+    return verified
+
+
+def native_binaries(app, *, hosted):
+    shared = Path("AgentDeckShared.framework/Versions/A/AgentDeckShared")
+    paths = {app / "Contents/MacOS/AgentDeck", app / "Contents/Helpers/agentdeck",
+             app / "Contents/Frameworks" / shared, app.parent / shared}
+    if hosted:
+        bundles = [app.parent / WIDGET, app / "Contents/PlugIns" / WIDGET,
+                   app / "Contents/PlugIns" / (APP_TESTS + ".xctest"),
+                   *(app.parent / (name + ".xctest") for name in HOSTED_TARGETS)]
+        paths.update(bundle / "Contents/MacOS" / bundle.stem for bundle in bundles)
+    return paths
+
+
+@product_check
+def product_bundles(app, *, checks):
+    require(canonical(app.parent.parent) == app.parent.parent, "unsafe product root")
+    actual = {p for p in app.parent.parent.rglob("*") if p.suffix.lower() in
+              (".app", ".appex", ".plugin", ".xpc", ".systemextension", ".xctest")}
+    aliases = {framework / SPARKLE_ALIAS for framework in (app / SPARKLE, app.parent / "Sparkle.framework")}
+    for path in actual:
+        if path in aliases:
+            with checks.checking(path, "unexpected Sparkle link"):
+                require(path.is_symlink() and os.readlink(path) == SPARKLE_LINKS["Updater.app"] and
+                        canonical(path) == path.parent / "Versions/B/Updater.app", "unexpected Sparkle link")
+        else:
+            with checks.checking(path, "unsafe product path"):
+                require(canonical(path) == path and path.is_dir(), "unsafe product path")
+    vendor = {alias.parent / item for alias in aliases for item in SPARKLE_BUNDLES} | aliases
+    return actual, actual - vendor
+
+
+@product_check
+def check_bundle_tree(root, *, checks):
+    app = root / APP_PRODUCT
+    _, wrappers = product_bundles(app, checks=checks)
+    for path in wrappers ^ {app}:
+        checks.reject(path, "unexpected executable bundle")
+    staged = app.parent / "Sparkle.framework"
+    allowed = set(sparkle_symbols(root, hosted=False, checks=checks)) | native_binaries(app, hosted=False)
+    if staged.exists() or staged.is_symlink():
+        with checks.checking(staged, "unexpected staged Sparkle link"):
+            require(canonical(staged) == staged, "unexpected staged Sparkle link")
+            staged_inventory = private_inventory(staged, {str(item) for item in SPARKLE_BUNDLES | {SPARKLE_ALIAS}},
+                                                 checks=checks)
+            allowed.update(staged / name for name in sparkle_files(root, staged, staged_inventory, checks=checks))
+    for path in app.parent.parent.rglob("*"):
+        if not path.is_relative_to(app) and path not in allowed and not path.is_symlink() and path.is_file():
+            with checks.checking(path, "unexpected staged Mach-O"), path.open("rb") as stream:
+                require(stream.read(4) not in MACHO, "unexpected staged Mach-O")
     return app
 
 
-def check_signatures(root, evidence, inventory):
+def check_material(base, inventory, checks):
+    forbidden = {"CodeResources", "_CodeSignature", "embedded.mobileprovision", "embedded.provisionprofile"}
+    for relative in inventory["entries"].keys() - set(inventory.get("vendor", ())):
+        if forbidden.intersection(Path(relative).parts):
+            checks.reject(base / relative, "product signature material")
+
+
+def inspect_products(root, inventory, checks, *, hosted, log=None, skip=()):
+    require(not skip or checks.counts, "cannot skip signatures on a passing seal")
     app = root / APP_PRODUCT
-    paths_to_check = [app, root / FIXED_HELPER]
-    for relative, item in inventory["entries"].items():
-        if item[0] != "file":
+    base = app.parent.parent if hosted else app
+    paths = [root / FIXED_HELPER, root / "resident-pipe-peer"] if hosted else [app, root / FIXED_HELPER]
+    native = native_binaries(app, hosted=hosted)
+    vendor = set(inventory.get("vendor", ()))
+    for relative, entry in inventory["entries"].items():
+        if entry[0] != "file" or relative in vendor:
             continue
-        path = app / relative
-        require(path.name not in ("embedded.provisionprofile", "embedded.mobileprovision", "CodeResources")
-                and "_CodeSignature" not in path.parts, f"unexpected App signature material: {relative}")
-        with path.open("rb") as stream:
-            if stream.read(4) in MACHO:
-                paths_to_check.append(path)
+        path = base / relative
+        with checks.checking(path, "unreadable product entry"), path.open("rb") as stream:
+            if stream.read(4) not in MACHO:
+                continue
+            if path not in native:
+                checks.reject(path, "unexpected product Mach-O")
+                continue
+            paths.append(path)
+    if hosted and root / INNER_HELPER not in paths:
+        checks.reject(root / INNER_HELPER, "missing embedded Mach-O")
+    signatures = {}
+    for path in paths:
+        if path in skip:
+            continue
+        with checks.checking(path, "signature inspection error"):
+            result = inspect_signature(root, path, hosted=hosted, log=log)
+            if hosted and path in (root / FIXED_HELPER, root / INNER_HELPER) and result["kind"] != "linker-adhoc":
+                checks.reject(path, "unexpected arm64 Go signature", signature="unsigned")
+            signatures[str(path.relative_to(root))] = result
+    return signatures
+
+
+@product_check
+def check_signatures(root, evidence, inventory, *, checks, skip=()):
+    check_material(root / APP_PRODUCT, inventory, checks)
     with (evidence / "signing.log").open("w") as log:
-        for path in paths_to_check:
-            inspect_signature(root, path, log=log)
+        inspect_products(root, inventory, checks, hosted=False, log=log, skip=skip)
 
 
 def app_facts(root, evidence, inspect_signature=False):
@@ -703,27 +1330,37 @@ def app_facts(root, evidence, inspect_signature=False):
     require(root_identity(root) == cfg["root_id"], "XCTest root changed")
     require(sha(Path(cfg["developer"]) / "usr/bin/xcodebuild") == cfg["xcode_sha256"], "native Xcode changed")
     require(sha(root / "source" / PROJECT / "project.pbxproj") == cfg["private_pbx"], "private Xcode project changed")
-    app = check_bundle_tree(root)
-    inventory = private_inventory(app)
+    checks = ProductChecks()
+    app = check_bundle_tree(root, checks=checks)
+    inventory = private_inventory(app, {str(SPARKLE / item) for item in SPARKLE_BUNDLES | {SPARKLE_ALIAS}}, checks=checks)
+    inventory["vendor"] = sparkle_files(root, app, inventory, checks=checks)
     info_path = app / "Contents/Info.plist"
-    info = plistlib.loads(info_path.read_bytes())
-    require(info["CFBundleIdentifier"] == cfg["bundle"] and info["AgentDeckAppGroupIdentifier"] == cfg["group"] and
-            info["CFBundleExecutable"] == "AgentDeck" and info["CFBundlePackageType"] == "APPL",
-            "incorrect App identity or group")
-    helper, actual = current_helper(root, evidence)
+    with checks.checking(app, "incorrect App identity or group"):
+        require(canonical(info_path) == info_path, "unsafe App plist")
+        info = plistlib.loads(info_path.read_bytes())
+        require(info["CFBundleIdentifier"] == cfg["bundle"] and info["AgentDeckAppGroupIdentifier"] == cfg["group"] and
+                info["CFBundleExecutable"] == "AgentDeck" and info["CFBundlePackageType"] == "APPL",
+                "incorrect App identity or group")
+    actual = None
+    with checks.checking(root / FIXED_HELPER, "fixed Helper drifted"):
+        helper, actual = current_helper(root, evidence)
     embedded = root / INNER_HELPER
-    require(canonical(embedded) == embedded and embedded.is_file() and
-            stat.S_IMODE(embedded.stat().st_mode) == 0o755 and sha(embedded) == actual["sha256"],
-            "embedded Helper differs from the fixed freshly built Helper")
-    subprocess.run(["/usr/bin/cmp", "-s", str(helper), str(embedded)], check=True)
+    with checks.checking(embedded, "embedded Helper mismatch"):
+        require(canonical(embedded) == embedded and embedded.is_file() and
+                stat.S_IMODE(embedded.stat().st_mode) == 0o755 and actual and sha(embedded) == actual["sha256"],
+                "embedded Helper differs from the fixed freshly built Helper")
+        subprocess.run(["/usr/bin/cmp", "-s", str(helper), str(embedded)], check=True)
     phase = root / "build/DerivedData/Build/Intermediates.noindex/AgentDeck.build/Debug/AgentDeck.build" / f"Script-{cfg['script']}.sh"
-    require(canonical(phase) == phase and phase.read_bytes() == ("#!/bin/sh\n" + EMBED_SCRIPT + "\n").encode(),
-            "Xcode generated a different Helper script")
+    check_embed_script(phase, checks)
     for item in ("Contents/MacOS/AgentDeck", "Contents/Resources/Assets.car",
                  "Contents/Frameworks/AgentDeckShared.framework/Versions/A/AgentDeckShared"):
-        require((app / item).is_file(), f"missing App product {item}")
+        if not (app / item).is_file():
+            checks.reject(app / item, "incomplete App")
     if inspect_signature:
-        check_signatures(root, evidence, inventory)
+        check_signatures(root, evidence, inventory, checks=checks, skip=() if actual else (root / FIXED_HELPER,))
+        check_seal_contents(app, inventory, checks)
+    checks.finish()
+    if inspect_signature:
         shutil.copyfile(info_path, evidence / "built-app-info.plist")
     return dict(app=inventory, helper=actual, bundle=cfg["bundle"], group=cfg["group"])
 
@@ -824,6 +1461,8 @@ def test_plan(root, evidence):
     if "TestConfigurations" in plan:
         configuration, = plan["TestConfigurations"]
         target, = configuration["TestTargets"]
+        require(configuration.get("IsEnabled", True) and target.get("BlueprintName") == SHARED,
+                "unexpected XCTest target")
     else:
         key, = [key for key in plan if not key.startswith("__")]
         require(key == "AgentDeckSharedTests", "unexpected XCTest target")
@@ -834,6 +1473,10 @@ def test_plan(root, evidence):
             and not target.get("IsAppHostedTestBundle") and not target.get("UITargetAppPath"),
             "native test plan does not contain exactly one hostless SharedTests bundle")
     cfg = load(root / "configuration.json")
+    selector(root / "source", cfg["selector"], "1" if cfg["opt_in"] else "0")
+    require(target.get("IsEnabled", True) and not any(target.get(k) for k in
+            ("OnlyTestIdentifiers", "SkipTestIdentifiers", "OnlyTesting", "SkipTesting", "IsSkipped")),
+            "filtered or disabled resident test plan")
     for key in ("EnvironmentVariables", "TestingEnvironmentVariables"):
         env = target.get(key, {})
         require(not any(name in env for name in ("AGENTDECK_ALLOW_DEBUG_REAL_STATE",
@@ -917,16 +1560,16 @@ def finish(repo, root, evidence):
 
 
 def results(repo, selected, path):
-    target, suite = SUITE.split("/")
-    expected = test_names(repo) if selected == SUITE else {selected.rsplit("/", 1)[1]}
+    selected_suite, expected = selector(repo, selected, "0")
+    target, suite = selected_suite.split("/")
     cases = {}
 
     def visit(node, ancestors):
         name = node.get("name", "")
         if node.get("nodeType") == "Test Case":
             method = name.removesuffix("()")
-            require(target in ancestors and suite in ancestors and method in expected and method not in cases,
-                    f"unexpected or duplicate XCTest result: {name}")
+            require([p for p in ancestors if p in HOSTED_TARGETS] == [target] and ancestors[-1] == suite
+                    and method in expected and method not in cases, "unexpected or duplicate XCTest result")
             cases[method] = node.get("result")
         for child in node.get("children", []):
             visit(child, (*ancestors, name))
@@ -936,8 +1579,9 @@ def results(repo, selected, path):
     require(set(cases) == expected and all(result == "Passed" for result in cases.values()),
             "selected resident cases are missing or did not all pass")
     for method in sorted(cases):
-        print(f"Passed\t{SUITE}/{method}")
+        print(f"Passed\t{selected_suite}/{method}")
     print(f"{len(cases)} selected XCTest cases passed")
+    return dict(passed=len(cases), skipped=0)
 
 
 def cleanup(root, identity):
@@ -953,7 +1597,7 @@ DEBUG_GROUP = "N2FZ2FNRTU.group." + DEBUG_ID
 SHARED, APP_TESTS, WIDGET_TESTS = HOSTED_TARGETS = (
     "AgentDeckSharedTests", "AgentDeckAppTests", "AgentDeckWidgetTests")
 WIDGET = "AgentDeckWidget.appex"
-PHASES = ("resident", "ordinary", "restart1", "restart2")
+PHASES = (*HOSTED_SUITES, "ordinary", "restart1", "restart2")
 
 
 def runner_worker(pid, executable, parent):
@@ -977,12 +1621,12 @@ def hosted_context(repo):
             env.get("GITHUB_REPOSITORY") == "kitdine/agent-deck" and
             env.get("GITHUB_JOB") == "desktop" and env.get("GITHUB_ACTIONS") == "true" and
             env.get("GITHUB_WORKFLOW_REF", "").startswith(prefix) and
-            env.get("GITHUB_EVENT_NAME") in events.get(workflow, ()) and
-            env.get("RUNNER_OS") == "macOS" and env.get("RUNNER_ARCH") == "ARM64" and
-            sys.platform == "darwin" and os.uname().machine == "arm64" and
-            pwd.getpwuid(os.getuid()).pw_dir == "/Users/runner" and
+            env.get("GITHUB_EVENT_NAME") in events.get(workflow, ()), "not a hosted AgentDeck desktop job")
+    require(env.get("RUNNER_OS") == "macOS" and env.get("RUNNER_ARCH") == "ARM64" and
+            sys.platform == "darwin" and os.uname().machine == "arm64", "runner OS or ARM64 mismatch")
+    require(pwd.getpwuid(os.getuid()).pw_dir == "/Users/runner" and
             repo == canonical(Path(env["GITHUB_WORKSPACE"])) == Path("/Users/runner/work/agent-deck/agent-deck"),
-            "not a hosted AgentDeck desktop job")
+            "runner home or canonical workspace mismatch")
     # Corroborate workflow routing with the actual process ancestry, never
     # argv[0], PATH lookup, or a CI=true switch. This is not remote attestation.
     import ctypes
@@ -1018,7 +1662,7 @@ def hosted_prepare(repo, root, evidence, developer, fixture):
     require(root_identity(root) != root_identity(fixture), "shared fixture root")
     prepare(repo, root, evidence, developer, SUITE, "0", hosted=True)
     cfg = load(root / "configuration.json")
-    require(cfg["xcode_version"].startswith("26."), "unexpected Xcode version")
+    require(cfg["xcode_version"].startswith("26."), "expected Xcode 26.x")
     require("AGENTDECK_DEVELOPMENT_TEAM = N2FZ2FNRTU" in (root / "source" / MAC / "Config/AgentDeck.xcconfig").read_text(),
             "unexpected Debug team")
     dump(evidence / "binding.json", dict(root=root_identity(root), fixture=root_identity(fixture),
@@ -1031,7 +1675,7 @@ def hosted_prepare(repo, root, evidence, developer, fixture):
     ancestors = [p for p in products.parents if p.is_relative_to(root)]
     protection = ('(deny file-write* ' + subpath(*protected) + ')\n'
                   '(deny file-write-unlink ' + literals(*ancestors) + ')\n')
-    for name in ("embedded", "test-run", "ordinary"):
+    for name in ("embedded", "test-run", "routing-run", "ordinary"):
         path = root / (name + ".sb")
         base = path.read_text() if name != "ordinary" else "(version 1)\n(allow default)\n"
         path.write_text(base + protection)
@@ -1070,7 +1714,8 @@ def hosted_commands(root, evidence):
                 "-destination", "platform=macOS,arch=arm64", "-disableAutomaticPackageResolution",
                 "-skipPackageUpdates", "ARCHS=arm64", "ONLY_ACTIVE_ARCH=YES", "COMPILER_INDEX_STORE_ENABLE=NO",
                 "build-for-testing"]
-    require(argv == expected and read_argv(evidence, "app-build")[-len(argv):] == argv, "wrong hosted build")
+    require(argv == expected and read_argv(evidence, "app-build")[-len(argv)-1:] == [SKIP_POLICY, *argv],
+            "wrong hosted build")
     go = read_argv(evidence, "go-build")
     binary = str(root / "goroot/bin/go")
     i = go.index(binary)
@@ -1092,25 +1737,47 @@ def hosted_commands(root, evidence):
     return cfg
 
 
-def hosted_signature(display, rc, arch, verified):
-    # A linker-generated CodeDirectory with no special slots cannot carry
-    # entitlements. A certificate-free signature alone is insufficient.
+def signature_shape(display, rc):
     if rc == 1 and len(display.splitlines()) == 1 and display.strip().endswith(": code object is not signed at all"):
         return "unsigned"
-    require(arch == "arm64" and rc == 0 and verified and "Signature=adhoc" in display and
-            re.search(r"^CodeDirectory .*flags=0x20002\(adhoc,linker-signed\).*hashes=\d+\+0\b", display, re.M)
-            and re.search(r"^TeamIdentifier=not set$", display, re.M)
-            and not re.search(r"^(Authority|Entitlements|TeamIdentifier=(?!not set$))", display, re.M),
-            "not a verified arm64 linker signature")
-    return "linker-adhoc"
+    if rc:
+        return "unknown"
+    if re.search(r"^(Authority|TeamIdentifier=(?!not set$))", display, re.M):
+        return "identity"
+    if "Signature=adhoc" in display:
+        return "linker-adhoc" if "linker-signed" in display else "adhoc"
+    return "other"
+
+
+def hosted_signature(display, rc, arch, verified):
+    shape = signature_shape(display, rc)
+    if shape == "unsigned":
+        return shape
+    if rc:
+        raise SignatureError("signature display failed", shape, None)
+    if arch != "arm64":
+        raise SignatureError("unexpected Mach-O architecture", shape, verified)
+    if shape == "identity" or not re.search(r"^TeamIdentifier=not set$", display, re.M):
+        raise SignatureError("signature identity", shape, verified)
+    if re.search(r"^Entitlements", display, re.M):
+        raise SignatureError("signature entitlements", shape, verified)
+    if re.search(r"^Sealed Resources=(?!none$)", display, re.M):
+        raise SignatureError("unexpected resource seal", shape, verified)
+    if shape != "linker-adhoc" or not re.search(
+            r"^CodeDirectory .*flags=0x20002\(adhoc,linker-signed\).*hashes=\d+\+0\b", display, re.M):
+        raise SignatureError("signature flags or special slots", shape, verified)
+    if not verified:
+        raise SignatureError("signature verification failed", shape, verified)
+    return shape
 
 
 def inspect_signature(root, path, *, hosted=False, log=None):
+    developer = Path(load(root / "configuration.json")["developer"])
     def inspect(*args):
         return subprocess.run(["/usr/bin/sandbox-exec", "-f", str(root / "inspect.sb"), *args],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15,
                               env=dict(SAFE_ENV, HOME=str(root / "home"), CFFIXED_USER_HOME=str(root / "home"),
-                                       TMPDIR=str(root / "tmp") + "/"))
+                                       TMPDIR=str(root / "tmp") + "/", DEVELOPER_DIR=str(developer)))
     display = inspect("/usr/bin/codesign", "--display", "--verbose=4", str(path))
     if log is not None:
         log.write(display.stdout)
@@ -1118,10 +1785,14 @@ def inspect_signature(root, path, *, hosted=False, log=None):
     if hosted or display.returncode == 0:
         # lipo accepts the executable, not the bundle inspected by codesign.
         binary = path / "Contents/MacOS/AgentDeck" if path == root / APP_PRODUCT else path
-        result = inspect("/usr/bin/lipo", "-archs", str(binary))
+        result = inspect(str(developer / "Toolchains/XcodeDefault.xctoolchain/usr/bin/lipo"), "-archs", str(binary))
         arch = result.stdout.strip()
-        require(result.returncode == 0 and arch == "arm64", "unexpected Mach-O architecture")
-    verified = display.returncode == 0 and inspect("/usr/bin/codesign", "--verify", "--strict", str(path)).returncode == 0
+        if result.returncode != 0 or arch != "arm64":
+            raise SignatureError("unexpected Mach-O architecture", signature_shape(display.stdout, display.returncode), None)
+    # The linker signs the executable with zero special slots and no bundle
+    # resource seal. Product inventories independently cover all resources.
+    verified = display.returncode == 0 and inspect("/usr/bin/codesign", "--verify", "--strict",
+                                                    "--ignore-resources", str(path)).returncode == 0
     kind = hosted_signature(display.stdout, display.returncode, arch, verified)
     return dict(kind=kind, display=display.stdout, verified=verified)
 
@@ -1129,6 +1800,9 @@ def inspect_signature(root, path, *, hosted=False, log=None):
 
 LS_NODE = "RegisterWithLaunchServices"
 POLICY_NODE = "RegisterExecutionPolicyException"
+SKIP_POLICY = "DisableExecutionPolicyExceptionRegistration=YES"
+POLICY_SKIPPED = ("Execution policy exception registration was skipped because the "
+                  "DisableExecutionPolicyExceptionRegistration feature flag is set")
 
 
 def hosted_nodes(root, evidence, phase, log, *, complete=True):
@@ -1145,6 +1819,18 @@ def hosted_nodes(root, evidence, phase, log, *, complete=True):
         if phase != "app-build":
             require(not observed, "unexpected registration or policy task during " + phase)
             continue
+        if node == POLICY_NODE and any(path not in paths for path in observed):
+            # The native build schedules these nodes even with the feature
+            # flag set. A planned node alone never proves it was a no-op.
+            tests = {app.parent / (name + ".xctest") for name in (SHARED, WIDGET_TESTS)}
+            tests.add(app / "Contents/PlugIns" / (APP_TESTS + ".xctest"))
+            require(set(observed) <= paths | tests and all(p.resolve() == p for p in tests),
+                    "unexpected build node")
+            skipped = re.findall(r"^note: " + re.escape(POLICY_SKIPPED) +
+                                 r" \(in target '([^']+)' from project 'AgentDeck'\)$", log, re.M)
+            require(SKIP_POLICY in read_argv(evidence, "app-build") and
+                    Counter(skipped) == Counter(path.stem for path in observed), "unverified policy skip")
+            paths = paths | tests
         require(len(set(observed)) == len(observed) and set(observed) <= paths, "unexpected build node")
         if complete or "Build description path: " in log:
             plan = registration_manifest(root, log, node, complete=complete)
@@ -1222,47 +1908,52 @@ def hosted_unregister(root, evidence, fixture):
     require(not failures, "unverified native product or build node during cleanup")
 
 
-def hosted_inventory(root):
+def check_embed_script(phase, checks):
+    with checks.checking(phase, "unexpected generated Embed script"):
+        require(canonical(phase) == phase and phase.read_bytes() == ("#!/bin/sh\n" + EMBED_SCRIPT + "\n").encode(),
+                "unexpected generated Embed script")
+
+
+@product_check
+def hosted_inventory(root, *, checks):
     app = root / APP_PRODUCT
     products = app.parent
     widget = app / "Contents/PlugIns" / WIDGET
     expected = {app, widget, products / WIDGET, products / (SHARED + ".xctest"), products / (WIDGET_TESTS + ".xctest")}
     hosts = {products / (APP_TESTS + ".xctest"), app / "Contents/PlugIns" / (APP_TESTS + ".xctest")}
-    actual = {p for p in products.parent.rglob("*") if p.suffix.lower() in
-              (".app", ".appex", ".plugin", ".xpc", ".systemextension", ".xctest")}
-    require(actual - hosts == expected and actual & hosts, "unexpected product bundle set")
-    for path in actual:
-        require(canonical(path) == path and path.is_dir(), "unsafe product path")
+    actual, wrappers = product_bundles(app, checks=checks)
+    for path in (wrappers - hosts) ^ expected:
+        checks.reject(path, "unexpected product bundle set")
+    if not wrappers & hosts:
+        checks.reject(products / (APP_TESTS + ".xctest"), "unexpected product bundle set")
     for bundle in (p for p in actual if p.suffix == ".xctest"):
         executable = bundle / "Contents/MacOS" / bundle.stem
-        require(canonical(executable) == executable and executable.is_file(), "missing XCTest executable")
+        with checks.checking(bundle, "missing XCTest executable"):
+            require(canonical(executable) == executable and executable.is_file(), "missing XCTest executable")
     for path, suffix in ((app, ""), (widget, ".widget"), (products / WIDGET, ".widget")):
-        hosted_bundle(path, suffix)
+        with checks.checking(path, "unexpected bundled identity"):
+            hosted_bundle(path, suffix)
     for item in ("Contents/Resources/Assets.car", "Contents/Frameworks/AgentDeckShared.framework/Versions/A/AgentDeckShared"):
-        require((app / item).is_file(), "incomplete App")
+        if not (app / item).is_file():
+            checks.reject(app / item, "incomplete App")
     phase = root / "build/DerivedData/Build/Intermediates.noindex/AgentDeck.build/Debug/AgentDeck.build/Script-A60000000000000000000005.sh"
-    require(canonical(phase) == phase and phase.read_bytes() == ("#!/bin/sh\n" + EMBED_SCRIPT + "\n").encode(),
-            "unexpected generated Embed script")
-    inventory = private_inventory(products.parent, {str(p.relative_to(products.parent)) for p in actual})
-    for relative in inventory["entries"]:
-        require(not set(Path(relative).parts) & {"CodeResources", "_CodeSignature", "embedded.mobileprovision",
-                                                 "embedded.provisionprofile"}, "product signature material")
+    check_embed_script(phase, checks)
+    inventory = private_inventory(products.parent, {str(p.relative_to(products.parent)) for p in actual}, checks=checks)
+    inventory["vendor"] = sparkle_files(root, products.parent, inventory, hosted=True, checks=checks)
+    # Both vendor checks walk subtrees of the same inventory. Merge once
+    # across all copies so distinct bad links still count separately.
+    copies = ProductChecks()
+    inventory["vendor"] += sorted(str(path.relative_to(products.parent))
+                                  for path in sparkle_symbols(root, hosted=True, checks=copies)
+                                  + xctest_support(root, checks=copies))
+    checks.counts |= copies.counts
+    check_material(products.parent, inventory, checks)
     return inventory
 
 
-def hosted_signatures(root, inventory):
-    products = (root / APP_PRODUCT).parent.parent
-    paths = [root / FIXED_HELPER, root / "resident-pipe-peer"]
-    for name, entry in inventory["entries"].items():
-        if entry[0] == "file":
-            with (products / name).open("rb") as stream:
-                if stream.read(4) in MACHO:
-                    paths.append(products / name)
-    require(root / INNER_HELPER in paths, "missing embedded Mach-O")
-    signatures = {str(path.relative_to(root)): inspect_signature(root, path, hosted=True) for path in paths}
-    require(signatures[str(FIXED_HELPER)]["kind"] == signatures[str(INNER_HELPER)]["kind"] == "linker-adhoc",
-            "unexpected arm64 Go signature")
-    return signatures
+@product_check
+def hosted_signatures(root, inventory, *, checks):
+    return inspect_products(root, inventory, checks, hosted=True)
 
 
 def hosted_plans(root, developer, plan):
@@ -1271,7 +1962,9 @@ def hosted_plans(root, developer, plan):
         version = projected["__xctestrun_metadata__"]["FormatVersion"]
         require(version == (2 if "TestConfigurations" in projected else 1), "unsupported plan version")
     if "TestConfigurations" in projected:
-        config, = projected["TestConfigurations"]
+        configs = projected["TestConfigurations"]
+        require(len(configs) == 1, f"native test configuration count={len(configs)} expected=1")
+        config = configs[0]
         require(config.get("IsEnabled", True), "disabled test configuration")
         targets = config["TestTargets"]
         config["TestTargets"] = [t for t in targets if t.get("BlueprintName") == SHARED]
@@ -1326,28 +2019,38 @@ def hosted_plans(root, developer, plan):
 
 
 def hosted_check(root, evidence, phase):
-    record_helper_pair(root, evidence, phase)
-    hosted_inputs(root, evidence)
-    current_helper(root, evidence)
+    checks = ProductChecks()
     embedded = root / INNER_HELPER
-    info = embedded.lstat()
-    require(info.st_uid == os.getuid() and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o755
-            and os.access(embedded, os.X_OK), "invalid embedded Helper")
-    require(hosted_inventory(root) == load(evidence / "sealed-products.json") and
-            sha(root / "resident-pipe-peer") == load(evidence / "peer.json"), "sealed product drift")
+    with checks.checking(embedded, "embedded Helper mismatch"):
+        record_helper_pair(root, evidence, phase)
+    hosted_inputs(root, evidence)
+    with checks.checking(root / FIXED_HELPER, "fixed Helper drifted"):
+        current_helper(root, evidence)
+    with checks.checking(embedded, "invalid embedded Helper"):
+        info = embedded.lstat()
+        require(info.st_uid == os.getuid() and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o755
+                and os.access(embedded, os.X_OK), "invalid embedded Helper")
+    inventory = hosted_inventory(root, checks=checks)
+    compare_inventory((root / APP_PRODUCT).parent.parent, load(evidence / "sealed-products.json"), inventory, checks)
+    peer = root / "resident-pipe-peer"
+    with checks.checking(peer, "sealed product drift"):
+        require(canonical(peer) == peer and sha(peer) == load(evidence / "peer.json"), "sealed product drift")
+    if checks.counts:
+        error = ProductError(checks.counts)
+        dump(evidence / "product-issues.json", error.summary)
+        raise error
 
 
 def hosted_result(repo, phase, path):
-    if phase == "resident":
-        results(repo, SUITE, path)
-        return dict(passed=16, skipped=0)
+    if phase in HOSTED_SUITES:
+        return results(repo, HOSTED_SUITES[phase], path)
     cases = {}
     def visit(node, parents):
         name = node.get("name", "")
         if node.get("nodeType") == "Test Case":
             target, = [p for p in parents if p in HOSTED_TARGETS]
             key = (target, parents[-1], name.removesuffix("()"))
-            require(key not in cases and "ResidentHelperSessionTests" not in parents, "duplicate XCTest")
+            require(key not in cases and not any(s.split("/")[1] in parents for s in SUITE_SOURCES), "duplicate XCTest")
             cases[key] = node.get("result")
         for child in node.get("children", []):
             visit(child, parents + [name])
@@ -1378,11 +2081,52 @@ def hosted_env(root, developer):
                 TMPDIR=str(root / "tmp") + "/", DEVELOPER_DIR=str(developer))
 
 
+def project_hosted_plan(root, developer):
+    products = (root / APP_PRODUCT).parent.parent
+    originals = list(products.glob("*.xctestrun"))
+    require(len(originals) == 1, f"native xctestrun count={len(originals)} expected=1")
+    original = originals[0]
+    require(canonical(original) == original, "unsafe plan source")
+    plan, runner = hosted_plans(root, developer, plistlib.loads(original.read_bytes()))
+    projected = products / "Resident.checked.xctestrun"
+    with projected.open("xb") as stream:
+        plistlib.dump(plan, stream)
+    return dict(original=str(original), projected=str(projected), runner=runner,
+                original_sha=sha(original), projected_sha=sha(projected))
+
+
+def seal_products(root, evidence, developer):
+    checks = ProductChecks()
+    with checks.checking(root, "invalid native test plan"):
+        try:
+            plans = project_hosted_plan(root, developer)
+        except ValueError as error:
+            if re.fullmatch(r"native (xctestrun|test configuration) count=\d{1,6} expected=1", str(error)):
+                print("resident XCTest guard:", error, file=sys.stderr)
+            raise
+    inventory = hosted_inventory(root, checks=checks)
+    signatures = hosted_signatures(root, inventory, checks=checks)
+    check_seal_contents((root / APP_PRODUCT).parent.parent, inventory, checks)
+    checks.finish()
+    dump(evidence / "signatures.json", signatures)
+    dump(evidence / "sealed-products.json", inventory)
+    dump(evidence / "plans.json", plans)
+
+
 def hosted_seal(root, evidence):
     cfg = hosted_commands(root, evidence)
     developer = Path(cfg["developer"])
-    current_helper(root, evidence)
-    record_helper_pair(root, evidence, "sealed")
+    checks = ProductChecks()
+    with checks.checking(root / FIXED_HELPER, "fixed Helper drifted"):
+        current_helper(root, evidence)
+    with checks.checking(root / INNER_HELPER, "embedded Helper mismatch"):
+        record_helper_pair(root, evidence, "sealed")
+    if checks.counts:
+        # Do not build a peer or inspect an untrusted fixed Helper. Still
+        # diagnose independent products of the already completed build.
+        inventory = hosted_inventory(root, checks=checks)
+        inspect_products(root, inventory, checks, hosted=True, skip=(root / FIXED_HELPER, root / "resident-pipe-peer"))
+        checks.finish()
     hosted_stage(evidence, "peer-build", ["/usr/bin/sandbox-exec", "-f", str(root / "build.sb"),
         str(developer / "Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"), "-sdk",
         str(developer / "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"), "-swift-version", "6",
@@ -1390,18 +2134,7 @@ def hosted_seal(root, evidence):
         str(root / "source" / MAC / "AgentDeckTests/Fixtures/ResidentPipePeer.swift"),
         "-o", str(root / "resident-pipe-peer")], hosted_env(root, developer))
     dump(evidence / "peer.json", sha(root / "resident-pipe-peer"))
-    products = (root / APP_PRODUCT).parent.parent
-    original, = products.glob("*.xctestrun")
-    require(canonical(original) == original, "unsafe plan source")
-    plan, runner = hosted_plans(root, developer, plistlib.loads(original.read_bytes()))
-    projected = products / "Resident.checked.xctestrun"
-    with projected.open("xb") as stream:
-        plistlib.dump(plan, stream)
-    inventory = hosted_inventory(root)
-    dump(evidence / "signatures.json", hosted_signatures(root, inventory))
-    dump(evidence / "sealed-products.json", inventory)
-    dump(evidence / "plans.json", dict(original=str(original), projected=str(projected), runner=runner,
-                                      original_sha=sha(original), projected_sha=sha(projected)))
+    seal_products(root, evidence, developer)
 
 
 def hosted_run(root, evidence, fixture, phase):
@@ -1411,14 +2144,14 @@ def hosted_run(root, evidence, fixture, phase):
     developer = Path(load(root / "configuration.json")["developer"])
     env = hosted_env(root, developer)
     plan = load(evidence / "plans.json")
-    key = "projected" if phase == "resident" else "original"
+    key = "projected" if phase in HOSTED_SUITES else "original"
     require(sha(Path(plan[key])) == plan[key + "_sha"], "changed test plan")
     args = []
-    if phase == "resident":
-        inheritance_check(root, evidence)
-        profile = root / "test-run.sb"
+    if phase in HOSTED_SUITES:
+        inheritance_check(root, evidence, after=phase == "routing")
+        profile = root / ("test-run.sb" if phase == "resident" else "routing-run.sb")
         values = plan["runner"]
-        args = ["-only-testing:" + SUITE, "-test-timeouts-enabled", "YES",
+        args = ["-only-testing:" + HOSTED_SUITES[phase], "-test-timeouts-enabled", "YES",
                 "-maximum-test-execution-time-allowance", "60"]
     else:
         profile = root / "ordinary.sb"
@@ -1426,7 +2159,7 @@ def hosted_run(root, evidence, fixture, phase):
         values = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(fixture / "tmp") + "/",
                       AGENTDECK_TEST_HOME=str(home))
         if phase == "ordinary":
-            args = ["-skip-testing:" + SUITE]
+            args = ["-skip-testing:" + suite for suite in HOSTED_SUITES.values()]
             values.update(AGENTDECK_NATIVE_FIXTURE_ROOT=str(fixture), AGENTDECK_TEST_REQUIRE_QUOTA_PEERS="1",
                           AGENTDECK_TEST_QUOTA_GUARD_PEER=str(fixture / "quota-guard-peer"),
                           AGENTDECK_TEST_QUOTA_COMMAND_PEER=str(fixture / "quota-command-peer"))
@@ -1479,15 +2212,117 @@ def hosted_fixtures(fixture, evidence):
 
 def hosted_groups(root, evidence, fixture, resident):
     if resident:
-        hosted_seal(root, evidence)
-        hosted_run(root, evidence, fixture, "resident")
+        try:
+            hosted_seal(root, evidence)
+        except Exception as error:
+            if isinstance(error, ProductError):
+                dump(evidence / "product-issues.json", error.summary)
+            # Keep the full product shape even on a failed seal.
+            try:
+                product_classes(root)
+            except (OSError, ValueError, KeyError, RuntimeError):
+                print("product inventory unavailable", file=sys.stderr)
+            raise
+        for phase in HOSTED_SUITES:
+            hosted_run(root, evidence, fixture, phase)
     else:
-        require(load(evidence / "resident-passed.json")["passed"] == 16, "resident gate missing")
+        for phase, suite in HOSTED_SUITES.items():
+            proof = load(evidence / (phase + "-passed.json"))
+            require(proof["passed"] == len(test_names(root / "source", suite)) and proof["skipped"] == 0
+                    and proof["result_sha"] == sha(evidence / (phase + "-results.json")), "resident gate missing")
         inheritance_check(root, evidence, after=True)
         hosted_fixtures(fixture, evidence)
-        for phase in PHASES[1:]:
+        for phase in PHASES[len(HOSTED_SUITES):]:
             hosted_run(root, evidence, fixture, phase)
         hosted_check(root, evidence, "final")
+
+
+def product_classes(root):
+    app = root / APP_PRODUCT
+    products = app.parent.parent
+    if not products.is_dir() or canonical(products) != products:
+        return
+    origins = {}
+    source = root / "build/DerivedData" / OFFLINE_PACKAGE / SPARKLE_SLICE
+    for target in (app / SPARKLE, app.parent / "Sparkle.framework"):
+        for name in SPARKLE_MACHO:
+            origins[target / name] = source / name
+        for parent in [Path("Versions/B"), *(item / "Contents" for item in SPARKLE_BUNDLES)]:
+            signature = parent / "_CodeSignature/CodeResources"
+            origins[target / signature] = source / signature
+    for name in SPARKLE_DSYMS:
+        path = Path(name + ".dSYM") / "Contents/Resources/DWARF" / Path(name).stem
+        origins[app.parent / path] = source.parent / "dSYMs" / path
+    platform = Path(load(root / "configuration.json")["developer"]) / "Platforms/MacOSX.platform/Developer"
+    frameworks = app / "Contents/Frameworks"
+    for name, directory in XCTEST_FRAMEWORKS.items():
+        path = Path(name + ".framework/Versions/A") / name
+        origins[frameworks / path] = platform / "Library" / directory / path
+        signature = path.parent / "_CodeSignature/CodeResources"
+        origins[frameworks / signature] = platform / "Library" / directory / signature
+    for name in XCTEST_LIBS:
+        origins[frameworks / name] = platform / "usr/lib" / name
+    native = native_binaries(app, hosted=True)
+    counts = Counter()
+    for directory, _, files in os.walk(products, followlinks=False):
+        for name in files:
+            path = Path(directory) / name
+            owner = product_owner(path)
+            status = "native" if path in native else "unlisted"
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    continue
+                shape = macho_shape(path)
+                if not shape:
+                    if name == "CodeResources":
+                        shape = ("signature", "none")
+                    elif path in origins or path in native:
+                        shape = ("invalid", "none")
+                    elif path.suffix in {".signature", ".bcsymbolmap", ".xctestrun", ".swiftmodule",
+                                         ".swiftsourceinfo", ".swiftdoc", ".car", ".tbd"}:
+                        shape = ("metadata", "none")
+                    else:
+                        continue
+                if path in origins:
+                    status = "mismatch"
+                    original = origins[path]
+                    if canonical(original) == original and original.is_file():
+                        if (matches_package_file(original, path) if original.is_relative_to(source)
+                                else sha(original) == sha(path)):
+                            status = "match"
+            except (OSError, ValueError, RuntimeError):
+                shape = ("invalid", "unknown")
+            counts[(*shape, owner, status)] += 1
+    for fields, count in sorted(counts.items()):
+        print("product-class", *fields, count, file=sys.stderr)
+
+
+def sparkle_structure(root):
+    # Call before the private root disappears, even on partial builds. Never
+    # walk a redirected framework or publish a path supplied by a product.
+    app = root / APP_PRODUCT
+    source = root / "build/DerivedData" / OFFLINE_PACKAGE / SPARKLE_SLICE
+    for label, framework in (("input", source), ("staged", app.parent / "Sparkle.framework"),
+                             ("embedded", app / SPARKLE)):
+        try:
+            if not framework.is_dir() or canonical(framework) != framework:
+                print("sparkle-structure", label, "physical=0", file=sys.stderr)
+                continue
+            paths = {str(p.relative_to(framework)): p for p in framework.rglob("*")}
+            links = {name: os.readlink(p) for name, p in paths.items() if p.is_symlink()}
+            physical = paths.keys() - links.keys()
+            counts = dict(physical=1, entries=len(paths), links=len(links),
+                          alias=int(links.get("Updater.app") == SPARKLE_LINKS["Updater.app"]),
+                          current=int(links.get("Versions/Current") == "B"),
+                          wrong_links=sum(SPARKLE_LINKS.get(k) != v for k, v in links.items()),
+                          headers=sum(k in links for k in ("Headers", "PrivateHeaders", "Modules")),
+                          bundles=sum(name.lower().endswith((".app", ".xpc", ".framework")) for name in physical),
+                          binaries=len(SPARKLE_MACHO & physical),
+                          signatures=sum(k.endswith("/_CodeSignature/CodeResources") for k in physical))
+            print("sparkle-structure", label, *(f"{key}={value}" for key, value in counts.items()), file=sys.stderr)
+        except (OSError, RuntimeError):
+            continue
 
 
 def hosted_clean(root, evidence, fixture):
@@ -1501,6 +2336,7 @@ def hosted_clean(root, evidence, fixture):
         require(not (evidence / "nested.exit").exists(), "nested locks missing after invocation")
         return
     verify_locks(root, evidence)
+    sparkle_structure(root)
     try:
         hosted_unregister(root, evidence, fixture)
     finally:
@@ -1528,6 +2364,105 @@ def hosted_leaks(root, evidence, fixture):
         time.sleep(.1)
     dump(evidence / "leaks.json", live)
     require(not live, "live private processes after XCTest")
+
+
+ISSUE_BUNDLES = {*PRODUCT_OWNERS.values(), "helper", "peer", "products"}
+ISSUE_SIGNATURES = {"none", "unsigned", "unknown", "identity", "linker-adhoc", "adhoc", "other"}
+ISSUE_VERIFICATIONS = {"unchecked", "passed", "failed"}
+ISSUE_REASONS = {
+    "unreadable directory", "unexpected executable bundle", "unreadable product entry",
+    "unsafe App link", "external hard link", "unexpected App object", "sealed inventory metadata changed",
+    "sealed product drift", "invalid embedded Helper", "fixed Helper drifted",
+    "product changed during seal", "unexpected Sparkle source links or inventory", "missing physical Sparkle framework",
+    "incomplete Sparkle framework or unexpected content", "unexpected Sparkle entry type", "unexpected Sparkle link",
+    "Sparkle artifact mismatch: binary", "Sparkle artifact mismatch: resource", "Sparkle artifact mismatch: signature",
+    "unexpected vendor contents", "vendor artifact mismatch", "unexpected Sparkle symbols declaration",
+    "incomplete Sparkle symbols", "unexpected vendor directory", "unexpected Sparkle symbol type",
+    "unexpected XCTest support framework", "unexpected XCTest support library", "unsafe product path",
+    "unexpected staged Sparkle link", "unexpected staged Mach-O", "product signature material",
+    "unexpected product Mach-O", "missing embedded Mach-O", "signature inspection error",
+    "unexpected arm64 Go signature", "incorrect App identity or group", "embedded Helper mismatch",
+    "incomplete App", "signature display failed", "unexpected Mach-O architecture", "signature identity",
+    "signature entitlements", "unexpected resource seal", "signature flags or special slots",
+    "signature verification failed", "unexpected generated Embed script", "unexpected product bundle set",
+    "missing XCTest executable", "unexpected bundled identity", "invalid native test plan",
+}
+# One row per Counter key. No valid combination can displace another.
+ISSUE_LIMIT = len(ISSUE_BUNDLES) * len(ISSUE_REASONS) * len(ISSUE_SIGNATURES) * len(ISSUE_VERIFICATIONS)
+
+
+def public_product_issues(path):
+    # Filter the complete private report before applying the public bound.
+    data = load(path)
+    rows = []
+    for row in data["issues"]:
+        if (isinstance(row, dict) and all(isinstance(row.get(key), str)
+                                         for key in ("bundle", "reason", "signature", "verification"))
+                and row["bundle"] in ISSUE_BUNDLES and row["reason"] in ISSUE_REASONS
+                and row["signature"] in ISSUE_SIGNATURES and row["verification"] in ISSUE_VERIFICATIONS
+                and type(row.get("count")) is int and row["count"] > 0):
+            rows.append({key: row[key] for key in ("bundle", "reason", "signature", "verification", "count")})
+    total = data["total"] if type(data["total"]) is int else 0
+    redacted = max(0, total - sum(row["count"] for row in rows))
+    return dict(issues=rows[:ISSUE_LIMIT], total=total,
+                omitted=redacted + sum(row["count"] for row in rows[ISSUE_LIMIT:]))
+
+
+def hosted_diagnostics(evidence):
+    # Stage stderr stays private. Export only fixed categories and counts.
+    result = {}
+    if (evidence / "product-issues.json").is_file():
+        result["product_issues"] = public_product_issues(evidence / "product-issues.json")
+    for stage in ("prepare", "nested", "resident-stage", "ordinary-stage", "cleanup", "app-build"):
+        path = evidence / (stage + ".log")
+        if not path.is_file():
+            continue
+        text = path.read_text(errors="replace")
+        markers = ("workspace definition already exists", "workspace definition unavailable",
+                   "Sparkle lock missing or unreadable", "unexpected shared schemes", "unexpected Sparkle entry type",
+                   "Sparkle", "package dependencies", "Package.resolved", "error:", "CodeSign ",
+                   "hosted build graph", "hosted Go build", "Go build metadata", "private input",
+                   "lock descriptor", "unexpected build node", "unauthorized planned build node", "unverified policy skip",
+                   "test configuration", "native test plan", "xctestrun", "test host", "XCTest bundle",
+                   "target dependency", "product bundle set", "architecture", "handshake",
+                   "generated Embed script", "unsafe product", "cleanup", "resident XCTest guard:",
+                   "vendor artifact mismatch", "unexpected vendor", "unexpected Sparkle symbol",
+                   "unexpected XCTest support", "unexpected product Mach-O", "product inventory unavailable",
+                   "artifact mismatch", "artifact mismatch: binary", "artifact mismatch: signature",
+                   "artifact mismatch: resource", "artifact layout", "incomplete Sparkle", "Sparkle link",
+                   "unexpected Sparkle source links", "hosted project preparation failed",
+                   "wrong hosted build", "unsafe plan source", "plan version", "filtered or unsupported",
+                   "test environment overrides", "not a verified", "unexpected executable bundle",
+                   "FileNotFoundError", "No such file", "Permission denied", "Operation not permitted")
+        result[stage] = [key for key in markers if key in text]
+        if stage == "resident-stage":
+            arch = r"(?:arm64e?|x86_64|unknown|other|none)"
+            rows = re.findall(r"^product-class (object|execute|dylib|bundle|dsym|mixed|invalid|other|signature|metadata) "
+                              rf"({arch}(?:,{arch}){{0,3}}) (app|widget|test|framework|xpc|symbols|products|helper) "
+                              r"(native|unlisted|match|mismatch) ([1-9][0-9]{0,5})$", text, re.M)
+            result["product_classes"] = [dict(kind=k, architectures=a.split(","), bundle=b, vendor=v, count=int(n))
+                                         for k, a, b, v, n in rows]
+        if stage == "cleanup":
+            for label, fields in re.findall(r"^sparkle-structure (input|staged|embedded) (.+)$", text, re.M):
+                result.setdefault("sparkle_structure", {})[label] = {
+                    key: int(value) for key, value in re.findall(
+                        r"\b(physical|entries|links|alias|current|wrong_links|headers|bundles|binaries|signatures)=(\d{1,6})\b",
+                        fields)}
+        for field in ("native xctestrun count", "native test configuration count"):
+            match = re.search(r"resident XCTest guard: " + field + r"=(\d{1,6}) expected=1", text)
+            if match:
+                result[field] = int(match[1])
+        if stage == "app-build":
+            targets = set(graph_targets(text))
+            expected = {"AgentDeck", "AgentDeckShared", "AgentDeckWidget", *HOSTED_TARGETS}
+            result["missing_targets"] = sorted(expected - targets)
+            result["other_targets"] = len(targets - expected)
+            result["sparkle_target"] = "Target 'Sparkle' in project 'Sparkle'" in text
+            result["embed_count"] = text.count(r"PhaseScriptExecution Embed\ AgentDeck\ Helper ")
+            result["node_lines"] = {node: sum(line.lstrip().startswith(node + " ") for line in text.splitlines())
+                                    for node in (LS_NODE, POLICY_NODE)}
+            result["policy_skips"] = text.count(POLICY_SKIPPED)
+    return result
 
 
 def hosted_summary(evidence):
@@ -1568,12 +2503,15 @@ def hosted_summary(evidence):
     if (evidence / "handshake.json").is_file():
         report["inherited_handshake"] = load(evidence / "handshake.json")["verified"]
     if status:
+        report["diagnostics"] = hosted_diagnostics(evidence)
         report["failed_stages"] = [name for name, code in report["stages"].items() if code]
     if not status:
         require(report.get("cleanup_attempts") == 4 and report["cleanup_rejected"] == 0,
                 "missing hosted cleanup for App, both Widgets or fixture")
         require(report.get("inherited_handshake") is True and set(report["node_counts"]) == {"app-build", *PHASES}
                 and set(report["groups"]) == set(PHASES) and not any(report["stages"].values()) and
+                all(report["groups"][phase]["passed"] > 0 and report["groups"][phase]["skipped"] == 0
+                    for phase in HOSTED_SUITES) and
                 len(report["stages"]) == 9 + 2 * len(PHASES) and load(evidence / "leaks.json") == [] and
                 all(k in report for k in ("head", "tree", "plans", "helper_sha256", "signatures", "automatic_app_tasks")),
                 "missing hosted stage")
@@ -1585,7 +2523,21 @@ def hosted_action(action, *args):
     if action == "hosted-admit":
         hosted_context(*args)
     elif action == "hosted-prepare":
-        hosted_prepare(*args)
+        try:
+            hosted_prepare(*args)
+        except Exception as error:
+            # The shell captures preflight output too. Keep the guard safe
+            # even when invoked directly, before the normal summary exists.
+            category = str(error) if str(error) in {
+                "workspace definition already exists", "workspace definition unavailable",
+                "Sparkle lock missing or unreadable", "unexpected shared schemes",
+                "unexpected Sparkle Package.resolved pin"} else "hosted project preparation failed"
+            try:
+                with (args[2] / "prepare-error.log").open("x") as stream:
+                    print(error, error.__cause__ or "", file=stream)
+            except OSError:
+                pass
+            raise ValueError(category) from None
     elif action == "hosted-builder":
         hosted_binding(*args)
     elif action in ("hosted-resident", "hosted-ordinary"):
