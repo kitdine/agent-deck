@@ -55,6 +55,26 @@ final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {
         XCTAssertTrue(peer.reaped)
     }
 
+    func testResidentQuotaAnswersOnlyItsOwnRequest() async throws {
+        let fixture = try makeFixture()
+        let snapshot = try servingCoordinatorFixture(id: "quota-answer", full: true)
+        XCTAssertTrue(snapshot.payload.data.subscription.available)
+        let unanswered = HelperProcessOutput(exitStatus: 0, stdout: try Self.envelope("desktop.serving", snapshot))
+        for (name, echoes, reply, answered) in [("own", true, unanswered, true),
+            ("replayed", false, unanswered.answering("an-earlier-request"), false), ("unanswered", false, unanswered, false)] {
+            let peer = RoutingPeer(echoesRequestID: echoes) { _ in .data(reply.stdout) }
+            let process = fixture.process()
+            let runner = fixture.runner(process, peers: .init([peer]))
+            let restored = try await runner.readServingSnapshot()
+            XCTAssertEqual(restored.payload.data.subscription == .unavailable, !answered, name)
+            XCTAssertEqual(restored.payload.data.subscription == snapshot.payload.data.subscription, answered, name)
+            XCTAssertEqual(restored.header, snapshot.header, name)
+            XCTAssertEqual(restored.payload.data.usage, snapshot.payload.data.usage, name)
+            XCTAssertEqual(process.commands, [.location, .version], name)
+            await runner.stopResidentReads()
+        }
+    }
+
     func testOptInRequiresPairedPhysicalTestHomeAndDefaultsToFinite() async throws {
         let fixture = try makeFixture()
         let alias = fixture.home.deletingLastPathComponent().appendingPathComponent("alias")
@@ -1283,6 +1303,8 @@ private final class RoutingPeer: ResidentHelperTransport, @unchecked Sendable {
     private let refuseHandshake: Bool
     private let waitForReap: (@Sendable () -> Void)?
     private let lateReply: Data?
+    /// The real helper returns the frame's `request_id` in the quota section.
+    private let echoesRequestID: Bool
     private let answer: @Sendable (Request) -> Reply
     private let diagnostics = AsyncStream<Void>.makeStream()
     private let exit = AsyncStream<Void>.makeStream()
@@ -1297,11 +1319,12 @@ private final class RoutingPeer: ResidentHelperTransport, @unchecked Sendable {
     var reaped: Bool { lock.withLock { didReap } }
 
     init(protocolVersion: Int = 1, refuseHandshake: Bool = false, waitForReap: (@Sendable () -> Void)? = nil,
-         lateReply: Data? = nil, _ answer: @escaping @Sendable (Request) -> Reply) {
+         lateReply: Data? = nil, echoesRequestID: Bool = true, _ answer: @escaping @Sendable (Request) -> Reply) {
         self.protocolVersion = protocolVersion
         self.refuseHandshake = refuseHandshake
         self.waitForReap = waitForReap
         self.lateReply = lateReply
+        self.echoesRequestID = echoesRequestID
         self.answer = answer
     }
 
@@ -1319,7 +1342,7 @@ private final class RoutingPeer: ResidentHelperTransport, @unchecked Sendable {
                 let request = try JSONDecoder().decode(Request.self, from: body)
                 lock.withLock { recorded.append(request) }
                 var reply = answer(request)
-                if case .data(let data) = reply, let requestID = request.params.request_id {
+                if echoesRequestID, case .data(let data) = reply, let requestID = request.params.request_id {
                     reply = .data(HelperProcessOutput(exitStatus: 0, stdout: data).answering(requestID).stdout)
                 }
                 try send(reply, session: frame["session"], id: request.id)

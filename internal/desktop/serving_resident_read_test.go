@@ -437,17 +437,25 @@ func TestResidentReadServingKeepsOtherDomainWarning(t *testing.T) {
 type residentReadInstallation struct {
 	isolatedStateTestResolver
 	checks, refuseAt int
+	changeAt         int // The check that runs change first.
+	change           func()
 }
 
 func (r *residentReadInstallation) Resolve() platform.InstallationIdentity {
 	r.checks++
+	if r.checks == r.changeAt {
+		r.change()
+	}
 	if r.refuseAt > 0 && r.checks >= r.refuseAt {
 		return platform.InstallationIdentity{Reason: "receipt_missing"}
 	}
 	return platform.InstallationIdentity{Installed: true}
 }
 
-func TestResidentReadServingOwnershipRefusal(t *testing.T) {
+// newInstalledServingFixture moves the state to the isolated account's own
+// root, where every root check asks the returned installation.
+func newInstalledServingFixture(t *testing.T) (Service, *residentReadInstallation) {
+	t.Helper()
 	base, ok := platform.CurrentInstallationResolver().(isolatedStateTestResolver)
 	if !ok {
 		t.Fatal("test requires the isolated installation resolver")
@@ -472,22 +480,97 @@ func TestResidentReadServingOwnershipRefusal(t *testing.T) {
 		}
 		platform.SetInstallationResolver(base)
 	})
+	return s, resolver
+}
+
+func TestResidentReadServingOwnershipRefusal(t *testing.T) {
+	s, resolver := newInstalledServingFixture(t)
+	ctx := proofServingContext(t)
 	request := Request{WireVersion: WireVersion, RecentLimit: 1}
-	if _, err := s.PublishServingSnapshot(t.Context(), request, true); err != nil {
+	if _, err := s.PublishServingSnapshot(ctx, request, true); err != nil {
 		t.Fatal(err)
 	}
 	// The root is guarded by the request, the file reader, the identity
 	// reader, and finally the core store used for subscription reprojection.
 	for _, check := range []int{1, 2, 3, 4} {
 		resolver.checks, resolver.refuseAt = 0, check
-		got, hit, err := s.ReadResidentServingSnapshot(t.Context(), request)
+		got, hit, err := s.ReadResidentServingSnapshot(ctx, request)
 		var refused *platform.ErrStateOwnershipRefused
 		if hit || got.Header.PublicationID != "" || !errors.As(err, &refused) || refused.Reason != "receipt_missing" || resolver.checks != check {
 			t.Fatalf("refusal at guard %d: hit=%v header=%+v checks=%d err=%v", check, hit, got.Header, resolver.checks, err)
 		}
 		resolver.checks = 0
-		if _, err := s.ReadOrBootstrapServingSnapshot(t.Context(), request); !errors.As(err, &refused) || resolver.checks != check {
+		if _, err := s.ReadOrBootstrapServingSnapshot(ctx, request); !errors.As(err, &refused) || resolver.checks != check {
 			t.Fatalf("finite path retried refusal at guard %d: checks=%d err=%v", check, resolver.checks, err)
+		}
+	}
+}
+
+// Another process can upgrade the core database, or the installation can
+// change, after the file and both identities were read. Whichever later open
+// of the core meets the change must refuse the read, not serve the rest.
+func TestResidentReadServingRefusesAChangeAfterVerification(t *testing.T) {
+	s, resolver := newInstalledServingFixture(t)
+	ctx := proofServingContext(t)
+	request := Request{WireVersion: WireVersion, RecentLimit: 1, RequestID: "late-1"}
+	if _, err := s.PublishServingSnapshot(ctx, request, true); err != nil {
+		t.Fatal(err)
+	}
+	core, err := store.Open(ctx, s.StateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer core.Close()
+	now, verified := s.now(), false
+	s.Now = func() time.Time {
+		// The file and the first identity have been read. The second identity
+		// read makes no root check, so counting restarts at the later opens.
+		if !verified {
+			verified, resolver.checks = true, 0
+		}
+		return now
+	}
+	reads := map[string]func() (ServingSnapshot, error){
+		"resident": func() (ServingSnapshot, error) {
+			got, hit, err := s.ReadResidentServingSnapshot(ctx, request)
+			if hit != (err == nil) {
+				t.Errorf("hit=%v with err=%v", hit, err)
+			}
+			return got, err
+		},
+		"finite": func() (ServingSnapshot, error) { return s.ReadOrBootstrapServingSnapshot(ctx, request) },
+	}
+	for _, reader := range []string{"subscription", "price_freshness"} {
+		at := 1
+		if reader == "price_freshness" {
+			// A newer usage revision opens the core once more, at the last check.
+			projectionSQL(t, core, `UPDATE serving_generation SET revision=revision+1`)
+			verified, resolver.changeAt = false, 0
+			if _, err := reads["resident"](); err != nil {
+				t.Fatalf("unchanged database: %v", err)
+			}
+			at = resolver.checks
+		}
+		for _, change := range []string{"upgraded", "revoked"} {
+			for name, read := range reads {
+				t.Run(reader+"/"+change+"/"+name, func(t *testing.T) {
+					verified, resolver.changeAt = false, at
+					resolver.change = func() {
+						if change == "revoked" {
+							resolver.refuseAt = at
+						} else {
+							projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, store.CurrentSchemaVersion+1)
+						}
+					}
+					got, err := read()
+					resolver.refuseAt = 0
+					projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, store.CurrentSchemaVersion)
+					var refused *platform.ErrStateOwnershipRefused
+					if want := errors.As(err, &refused) == (change == "revoked"); !want || !servingReadRefused(err) || got.Header.PublicationID != "" {
+						t.Fatalf("change at check %d of the later opens: header=%+v checks=%d err=%v", at, got.Header, resolver.checks, err)
+					}
+				})
+			}
 		}
 	}
 }

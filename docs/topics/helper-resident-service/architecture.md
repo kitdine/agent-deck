@@ -27,6 +27,8 @@ App actor 按需启动已配对 bundle 内 helper 的内部入口，固定可执
 1. 首轮与每次恢复、每个请求均走现有 resolveStateRoot 和受锁配对复查。真实安装 App 维持既有共享 ownership session 到退出，隔离构建不持长期安装锁。子进程独立从受保护入口解析根，逐次核对物理根及设备、inode、Home 和安装身份。更换或拒绝即废弃会话，禁止回退真实根。只允许既有隔离测试入口注入测试根。
 2. 私有 v1 使用四字节大端长度加 UTF-8 JSON。hello/ack 对齐协议、构建标识、随机 session 与根身份摘要。请求携带 session、递增 id、op、限定参数及剩余毫秒，响应原样关联并且只有一次 result/error/cancelled。请求上限 16 KiB，结果沿用各旧输出上限（serving 8 MiB），读长度后先限界再分配。控制帧 cancel(id)、stop 可在执行中读取。独立有界读写泵，stderr 限量排空，仅记录分类、时长和计数。未知字段、越界、错序、重复终态或断帧关闭会话，丢弃未完成结果。
 3. 白名单为 session-scope 单次和 batch（原 scope、recentLimit、asOf 校验，整批同代）及 serving 快路径。后者复用 ReadOrBootstrapServingSnapshot 的**已验证命中分支**，抽取相同覆盖、身份、代际、价格时效和 Health 投影，禁止仅凭文件存在或直接返回 ReadServingSnapshot。保留 Checks 空数组、订阅重投影和 recentLimit 裁剪。需要内存构建（含损坏缓存原可回退分支）返回 miss，由有限命令重验一次。归属拒绝、参数错误和 schema ahead 原样失败。Swift 沿用原解码校验，无新增公共字段。
+   - serving 请求接受可选 `request_id`：1–128 个可打印 ASCII 字符，不含空格。helper 原样写入本次应答的 `subscription.presentation.request_id`，不写入共享发布；省略时正常服务，该字段为 null。空串或不合规字符串返回 `invalid_argument`，会话保留；null、非字符串或出现在 session-scope 请求中按协议错误关闭会话。App 每次读取都生成新标识，应答缺失或不符时只扣下额度区，其他数据照常使用。
+   - `hello.build` 不是 App 与 helper 的跨版本防线。App 发送的构建标识取自同一 helper 的 `version` 命令，helper 只核对它与自身一致，能发现的是查询版本与启动会话之间 helper 被替换。协议版本同为 1 时，新 App 与不认识 `request_id` 的旧 helper 仍可完成握手，旧 helper 收到首条 serving 帧即断开；App 回收该子进程后走有限命令，旧命令再拒绝 `--request-id` 时去掉该参数重试一次，额度区因无对应应答被扣下。
 4. 同时只跑一个读请求，Swift 保留至多一个待执行同类最新视图，旧等待者明确取消，独立必答读取遇满走原有限只读路径。超时包含排队并受原调用上限约束。取消立刻隔离回调，关闭事务及句柄再确认。传输故障仅在旧只读子进程已回收且身份仍匹配时允许一次原路径重读；miss 回退已执行则不再重试，避免重复构建。版本不合拒绝复用，只有通过现有配对检查才可使用旧路径。故障后本轮熔断，下次独立合格触发才可重建。
 
 ### 每次请求的资源归还

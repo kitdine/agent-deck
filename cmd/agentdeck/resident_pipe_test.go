@@ -453,6 +453,15 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 			t.Fatalf("invalid request id %q: %+v", id, got)
 		}
 	}
+	// Without an id the same publication is served and names no request.
+	got = child.request(t, 7, "serving", map[string]any{"recent_limit": 1})
+	serving.Data = desktop.ServingSnapshot{}
+	if err := json.Unmarshal(got.Data, &serving); err != nil || got.Type != "result" || got.Miss || serving.Data.Header.PublicationID != published.Header.PublicationID {
+		t.Fatalf("serving without a request id: %+v, decode=%v", got, err)
+	}
+	if quota := serving.Data.Payload.Data.Subscription.Presentation; quota == nil || quota.RequestID != nil {
+		t.Fatalf("quota section names a request nobody sent: %+v", quota)
+	}
 	if after, err := os.ReadFile(publication); err != nil || !bytes.Equal(initial, after) {
 		t.Fatalf("resident altered the publication: %v", err)
 	}
@@ -480,7 +489,7 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	if err := os.Remove(publication); err != nil {
 		t.Fatal(err)
 	}
-	if got := child.request(t, 7, "serving", map[string]any{}); got.Type != "result" || !got.Miss || len(got.Data) != 0 {
+	if got := child.request(t, 8, "serving", map[string]any{}); got.Type != "result" || !got.Miss || len(got.Data) != 0 {
 		t.Fatalf("cache miss: %+v", got)
 	}
 	if _, err := os.Stat(publication); !errors.Is(err, os.ErrNotExist) {
@@ -489,7 +498,7 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	if _, err := core.Exec(ctx, "UPDATE schema_metadata SET version=?", store.CurrentSchemaVersion+1); err != nil {
 		t.Fatal(err)
 	}
-	if got := child.request(t, 8, "serving", map[string]any{}); got.Type != "error" || got.Error == nil || got.Error.Code != store.ErrSchemaAhead.Code {
+	if got := child.request(t, 9, "serving", map[string]any{}); got.Type != "error" || got.Error == nil || got.Error.Code != store.ErrSchemaAhead.Code {
 		t.Fatalf("schema ahead became a miss: %+v", got)
 	}
 	if err := child.input.Close(); err != nil {
