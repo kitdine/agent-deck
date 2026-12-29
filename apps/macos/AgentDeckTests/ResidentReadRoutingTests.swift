@@ -927,6 +927,77 @@ final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(peers.launchCount, 0)
     }
 
+    func testSessionShutdownKillsStoppedHelper() async throws {
+        let fixture = try makeFixture()
+        let stopped = XCTestExpectation(description: "collector saw SIGSTOP")
+        let killed = XCTestExpectation(description: "collector saw SIGKILL")
+        let launched = XCTestExpectation(description: "session owns the stopped helper")
+        let child = try ResidentProcess.spawn(executable: "/bin/sh",
+            arguments: ["-c", "trap '' TERM; kill -STOP $$; exit 0"], environment: ["PATH": "/usr/bin:/bin"],
+            didObserve: { code, status in
+                if code == CLD_STOPPED && status == SIGSTOP { stopped.fulfill() }
+                if code == CLD_KILLED && status == SIGKILL { killed.fulfill() }
+            })
+        let session = ResidentHelperSession(timing: .init(terminateAfter: .milliseconds(10), killAfter: .milliseconds(50)),
+            launch: { _ in
+                launched.fulfill()
+                return child
+            })
+        let runner = fixture.runner(fixture.process(), peers: .init([]), session: session)
+        let settled = XCTestExpectation(description: "stopped read settled")
+        Task {
+            await self.assertFailure(HelperExecutionError.cancelled) { try await runner.readServingSnapshot() }
+            settled.fulfill()
+        }
+        await fulfillment(of: [launched, stopped], timeout: 5)
+        let closed = XCTestExpectation(description: "shutdown completed")
+        Task {
+            await runner.stopResidentReads()
+            closed.fulfill()
+        }
+        await assertChildCollected(child.pid, after: [killed, closed, settled])
+    }
+
+    func testSuspendedLaunchAllowsKillBeforeExit() async throws {
+        let pid = try suspendedShell()
+        let stopped = XCTestExpectation(description: "collector saw suspended launch")
+        let killed = XCTestExpectation(description: "collector saw SIGKILL")
+        let child = ResidentChild(pid, didObserve: { code, status in
+            if code == CLD_STOPPED { stopped.fulfill() }
+            if code == CLD_KILLED && status == SIGKILL { killed.fulfill() }
+        })
+        await fulfillment(of: [stopped], timeout: 5)
+        let collected = XCTestExpectation(description: "waiter resumed")
+        // Never call signal on the test executor: a broken collector could
+        // hold its lock until the timeout cleanup below releases the child.
+        DispatchQueue.global().async { child.signal(SIGKILL) }
+        Task {
+            await child.waitForExit()
+            collected.fulfill()
+        }
+        await assertChildCollected(pid, after: [killed, collected])
+    }
+
+    private func assertChildCollected(_ pid: pid_t, after events: [XCTestExpectation],
+                                      file: StaticString = #filePath, line: UInt = #line) async {
+        let result = await XCTWaiter.fulfillment(of: events, timeout: 3)
+        var info = siginfo_t()
+        var status: Int32
+        repeat {
+            status = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+        } while status == -1 && errno == EINTR
+        let gone = status == -1 && errno == ECHILD
+        guard result == .completed, gone else {
+            // Only rescue the recorded, still-owned stopped child. Do not
+            // consume its exit status: the original waiter must finish.
+            if status == 0 && (info.si_pid == 0 || (info.si_pid == pid && info.si_code == CLD_STOPPED)) {
+                Darwin.kill(pid, SIGKILL)
+            }
+            XCTFail("child \(pid) did not complete shutdown in time: \(result), reaped: \(gone)", file: file, line: line)
+            return
+        }
+    }
+
     private static let asOf = "2026-08-13T10:00:00Z"
     private static let selection = DesktopSessionScopeSelectionV1(scope: .work, client: "all", period: "today")
 
