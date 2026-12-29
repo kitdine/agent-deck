@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/desktop"
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/installation"
 	"github.com/kitdine/agent-deck/internal/perftrace"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/provider"
@@ -37,12 +39,13 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/telemetry"
 	"github.com/kitdine/agent-deck/internal/usage"
+	"golang.org/x/sys/unix"
 )
 
 const (
 	// ProtocolVersion prevents a client from treating an incompatible worker as
 	// an accepted scan.  It is intentionally small and private to this runtime.
-	ProtocolVersion = 3
+	ProtocolVersion = 4
 
 	defaultStartupTimeout = 5 * time.Second
 	defaultIdleTimeout    = time.Second
@@ -254,7 +257,7 @@ func (c Client) request(ctx context.Context, scope Scope, onProgress func(Progre
 	if !scope.valid() {
 		return Result{}, ErrInvalidScope
 	}
-	stateRoot, stateID, err := prepareStateRoot(c.StateRoot)
+	stateRoot, stateID, err := admitStateRoot(ctx, c.StateRoot)
 	if err != nil {
 		return Result{}, err
 	}
@@ -344,6 +347,11 @@ func (c Client) connectOrLaunch(ctx context.Context, endpoint, stateRoot string)
 	if conn, err := dial(endpoint); err == nil {
 		return conn, nil
 	}
+	intent, err := tryIntent(stateRoot, unix.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	_ = intent.Close()
 	if c.Launch != nil {
 		if err := c.Launch(ctx, stateRoot); err != nil {
 			return nil, err
@@ -478,16 +486,20 @@ func decodeServingResponse(ctx context.Context, conn net.Conn, reader *bufio.Rea
 // Serve runs the hidden detached worker.  It holds the scan lock for its whole
 // lifetime, which makes socket cleanup and election authority inseparable.
 func Serve(ctx context.Context, stateRoot string) error {
+	return serve(ctx, stateRoot, nil)
+}
+
+func serve(ctx context.Context, stateRoot string, registry *ingest.Registry) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if os.Getenv(workerBackgroundEnv) == "1" {
 		lowerProcessPriority()
 	}
-	stateRoot, stateID, err := prepareStateRoot(stateRoot)
+	stateRoot, stateID, err := admitStateRoot(ctx, stateRoot)
 	if err != nil {
 		return err
 	}
-	lock, err := store.AcquireScanLock(ctx, stateRoot, 0)
+	lock, err := electScanner(ctx, stateRoot, 0)
 	if err != nil {
 		return err
 	}
@@ -521,6 +533,7 @@ func Serve(ctx context.Context, stateRoot string) error {
 		return err
 	}
 	worker := &server{
+		registry:     registry,
 		ctx:          ctx,
 		stateRoot:    stateRoot,
 		stateID:      stateID,
@@ -531,16 +544,33 @@ func Serve(ctx context.Context, stateRoot string) error {
 		startedAt:    time.Now(),
 		lastActivity: time.Now(),
 	}
+	// A ready subscriber may still be writing its terminal frame when
+	// maintenance skips the idle second. Give it a bounded drain, then
+	// close blocked connections before releasing the election lock.
+	var handlers sync.WaitGroup
 	defer func() {
-		cancel()
 		_ = listener.Close()
+		worker.mu.Lock()
+		graceful := worker.closing
+		worker.closing = true
+		worker.mu.Unlock()
+		if graceful {
+			stop := time.AfterFunc(75*time.Millisecond, cancel)
+			handlers.Wait()
+			stop.Stop()
+		}
+		cancel()
 		worker.waitForLaunchedRounds()
+		handlers.Wait()
 	}()
 	if err = worker.recoverReceipts(); err != nil {
 		return err
 	}
 	for {
-		if err = listener.SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		if ctx.Err() != nil || worker.idle() {
+			return nil
+		}
+		if err = listener.SetDeadline(time.Now().Add(75 * time.Millisecond)); err != nil {
 			return err
 		}
 		if err := platform.RevalidateOwnership(stateRoot); err != nil {
@@ -552,17 +582,17 @@ func Serve(ctx context.Context, stateRoot string) error {
 				return nil
 			}
 			if netErr, ok := acceptErr.(net.Error); ok && netErr.Timeout() {
-				if ctx.Err() != nil {
-					return nil
-				}
-				if worker.idle() {
-					return nil
-				}
 				continue
 			}
 			return acceptErr
 		}
-		go worker.handle(conn)
+		handlers.Add(1)
+		go func() {
+			defer handlers.Done()
+			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+			defer stop()
+			worker.handle(conn)
+		}()
 	}
 }
 
@@ -582,13 +612,27 @@ type server struct {
 	nextObservation uint64
 	startedAt       time.Time
 	lastActivity    time.Time
+
+	// databases keeps the container slots of each home. Their schedules go on
+	// from round to round.
+	databases map[string][]*databaseSource
+	// registry is given to every round; nil is the default one.
+	registry *ingest.Registry
+	closing  bool
+	// Tests may announce maintenance at an exact execution boundary.
+	maintenance func() bool
 }
+
+// clientDatabases opens the container slots of the clients under a home. No
+// client has one yet.
+var clientDatabases = func(home string) []*databaseSource { return nil }
 
 // Recovery registers candidates before it can launch them. An error in a
 // later receipt leaves those candidates without a goroutine to close done.
 // Only launched work must finish before Serve releases its resources.
 func (s *server) waitForLaunchedRounds() {
 	s.mu.Lock()
+	s.closing = true
 	pending := make([]*round, 0, len(s.rounds))
 	for _, round := range s.rounds {
 		if round.launched {
@@ -614,6 +658,7 @@ func (s *server) handle(conn *net.UnixConn) {
 		return
 	}
 	round, terminal, err := s.accept(request)
+	accepted := round
 	if err != nil {
 		response := wireResponse{Type: "rejected", Error: err.Error()}
 		_ = errors.As(err, &response.OwnershipRefusal)
@@ -622,7 +667,7 @@ func (s *server) handle(conn *net.UnixConn) {
 	}
 	var releaseOnce sync.Once
 	releaseOwner := func() {
-		releaseOnce.Do(func() { s.mu.Lock(); defer s.mu.Unlock(); round.releaseAppOwner(request.Request) })
+		releaseOnce.Do(func() { s.mu.Lock(); defer s.mu.Unlock(); accepted.releaseHandedOver(request.Request) })
 	}
 	defer releaseOwner()
 	if err := encoder.Encode(wireResponse{Type: "accepted", WorkerID: s.nonce, RoundID: round.id}); err != nil {
@@ -639,42 +684,300 @@ func (s *server) handle(conn *net.UnixConn) {
 		releaseOwner()
 		cancelSubscriber()
 	}()
-	var result Result
-	lastPublication := ""
-	if request.Events {
-		result, err = round.waitWithProgress(subscriberCtx, request.Scope, func(progress Progress) error {
-			if request.Serving {
-				round.mu.RLock()
-				publication := round.publication
-				round.mu.RUnlock()
-				if publication != nil && publication.Header.PublicationID != lastPublication {
-					if err := encoder.Encode(wireResponse{Type: "publication", WorkerID: s.nonce, RoundID: round.id, Publication: publication}); err != nil {
-						return err
-					}
-					lastPublication = publication.Header.PublicationID
-				}
-			}
-			return encoder.Encode(wireResponse{Type: "progress", WorkerID: s.nonce, RoundID: round.id, Progress: &progress})
-		})
+	round, result, err := s.await(subscriberCtx, round, request, encoder.Encode)
+	if err != nil {
+		// An uncertain transfer must disconnect. For a failed terminal
+		// save return an explicit error, without exposing filesystem paths.
+		round.mu.RLock()
+		terminalFailed := round.terminalErr != nil
+		round.mu.RUnlock()
+		if !terminalFailed || errors.Is(err, errHandOverUncertain) {
+			return
+		}
 	} else {
-		result, err = round.wait(subscriberCtx, request.Scope)
+		err = s.terminalReceipt(request.Request, result)
 	}
 	if err != nil {
-		return
-	}
-	if err = s.terminalReceipt(request.Request, result); err != nil {
+		_ = encoder.Encode(wireResponse{Type: "rejected", WorkerID: s.nonce, Error: "scan worker could not persist the terminal receipt"})
 		return
 	}
 	_ = encoder.Encode(wireResponse{Type: "terminal", WorkerID: s.nonce, RoundID: round.id, Result: &result})
 }
 
+// errHandOverUncertain ends a subscription whose request was handed over
+// without proof that the journal is durable. The client reconnects.
+var errHandOverUncertain = errors.New("scan request hand-over is not confirmed")
+
+// await follows a request to the round that ends it. A round that handed the
+// request over is still followed to its own end, but neither its outcome nor
+// its last stage is the request's. The sequence goes on over the rounds.
+func (s *server) await(ctx context.Context, r *round, request wireRequest, send func(any) error) (*round, Result, error) {
+	var base, last uint64
+	sent, lastPublication := false, ""
+	for first := true; ; first = false {
+		subscribe := func(scope Scope) (Result, error) {
+			if !request.Events {
+				return r.wait(ctx, scope)
+			}
+			return r.waitWithProgress(ctx, scope, func(progress Progress) error {
+				if request.Serving {
+					r.mu.RLock()
+					publication := r.publication
+					r.mu.RUnlock()
+					if publication != nil && publication.Header.PublicationID != lastPublication {
+						if err := send(wireResponse{Type: "publication", WorkerID: s.nonce, RoundID: r.id, Publication: publication}); err != nil {
+							return err
+						}
+						lastPublication = publication.Header.PublicationID
+					}
+				}
+				if s.handedOver(r, request.Request) != nil {
+					if progress.Stage == "completed" {
+						return nil
+					}
+					progress.Usage.State = "processing"
+				}
+				if progress.Sequence += base; sent && progress.Sequence <= last || !first && progress.Stage == "waiting" {
+					return nil
+				}
+				if err := send(wireResponse{Type: "progress", WorkerID: s.nonce, RoundID: r.id, Progress: &progress}); err != nil {
+					return err
+				}
+				sent, last = true, progress.Sequence
+				return nil
+			})
+		}
+		// The hand-over is decided before a round wakes any of its waiters.
+		result, err := subscribe(request.Scope)
+		next := s.handedOver(r, request.Request)
+		switch {
+		case next == nil || ctx.Err() != nil:
+			return r, r.receiptResult(request.Request, result), err
+		case next.uncertain:
+			return r, Result{}, errHandOverUncertain
+		}
+		if _, err = subscribe(ScopeBoth); ctx.Err() != nil {
+			return r, Result{}, err
+		}
+		r, base = next.to, last
+	}
+}
+
+func (s *server) handedOver(r *round, id string) *handOver {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if next, ok := r.handed[id]; ok {
+		return &next
+	}
+	return nil
+}
+
+// handOver is a request's next round. An uncertain one is installed in the
+// journal, but its directory could not be synchronized.
+type handOver struct {
+	to        *round
+	uncertain bool
+}
+
+// releaseHandedOver releases a disconnected App from its round and from those
+// it was handed over to. One it never heard of keeps its owner.
+func (r *round) releaseHandedOver(id string) {
+	for {
+		r.releaseAppOwner(id)
+		next, ok := r.handed[id]
+		if !ok || next.uncertain {
+			return
+		}
+		r = next.to
+	}
+}
+
+// roundRequests are a worker's requests as one of its rounds sees them.
+type roundRequests struct {
+	server *server
+	round  *round
+}
+
+func (q roundRequests) waiting() bool {
+	q.server.mu.Lock()
+	defer q.server.mu.Unlock()
+	if q.server.journal != nil {
+		for _, receipt := range q.server.journal.entries {
+			if receipt.awaitsSweep() && receipt.Home == q.round.home && receipt.Sweep == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (q roundRequests) freeze(sweep string) error {
+	s := q.server
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.journal == nil {
+		return nil
+	}
+	for _, receipt := range s.journal.entries {
+		if receipt.awaitsSweep() && receipt.Home == q.round.home && receipt.Sweep == sweep {
+			// Frozen by a worker that stopped before the first page.
+			return s.journal.confirm()
+		}
+	}
+	if err := platform.RevalidateOwnership(s.stateRoot); err != nil {
+		return err
+	}
+	_, err := s.journal.amend(func(receipt *scanReceipt) bool {
+		if !receipt.awaitsSweep() || receipt.Home != q.round.home || receipt.Sweep != "" {
+			return false
+		}
+		receipt.Sweep = sweep
+		return true
+	})
+	if receiptWasInstalled(err) {
+		// Live readers already see the binding, but a crash could still lose
+		// it. No page may be read before it is durable.
+		return s.journal.confirm()
+	}
+	return err
+}
+
+// handOver moves what still waits for OpenCode to at most one queued round,
+// and asks for that round if there is work without a request. The round's
+// other requests stay. It runs before any domain outcome of the round is
+// visible, so that no waiter takes the round's usage for its own. unmet
+// lists requests that end with the round although no sweep it could wait
+// for was completed.
+func (q roundRequests) handOver(duty sweepDuty) (unmet []string) {
+	s, from := q.server, q.round
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from.mu.RLock()
+	pausing, owners := from.pausing, maps.Clone(from.appOwners)
+	from.mu.RUnlock()
+	if pausing || s.ctx.Err() != nil {
+		return nil
+	}
+	// Nobody waits for the request of an App that left.
+	stays := func(receipt scanReceipt) bool {
+		return receipt.RoundID == from.id && receipt.awaitsSweep() && (!receipt.AppOwned || owners[receipt.ID] > 0)
+	}
+	defer func() {
+		if s.journal != nil {
+			for _, receipt := range s.journal.entries {
+				if stays(receipt) && (receipt.Sweep == "" || receipt.Sweep != duty.done) {
+					unmet = append(unmet, receipt.ID)
+				}
+			}
+		}
+	}()
+	release, err := s.admitLocked()
+	if err != nil {
+		return
+	}
+	defer release()
+	moves := func(receipt scanReceipt) bool { return stays(receipt) && duty.keeps(receipt) }
+	waits := false
+	if s.journal != nil {
+		for _, receipt := range s.journal.entries {
+			waits = waits || moves(receipt)
+		}
+	}
+	if !waits && !duty.again {
+		return
+	}
+	next, created := s.followUpLocked(from)
+	if next == nil {
+		return
+	}
+	if waits {
+		var ids []string
+		err := platform.RevalidateOwnership(s.stateRoot)
+		if err == nil {
+			ids, err = s.journal.amend(func(receipt *scanReceipt) bool {
+				if !moves(*receipt) {
+					return false
+				}
+				receipt.RoundID, receipt.Observation = next.id, next.observation
+				return true
+			})
+		}
+		if err != nil {
+			from.recordFailure("usage", withStage("hand_over", err))
+			if !receiptWasInstalled(err) {
+				s.rollbackSelectedRoundLocked(next, created)
+				return
+			}
+		}
+		if from.handed == nil {
+			from.handed = map[string]handOver{}
+		}
+		for _, id := range ids {
+			from.handed[id] = handOver{to: next, uncertain: err != nil}
+			receipt, _ := s.journal.get(id)
+			for range max(owners[id], 1) {
+				next.registerOwner(id, receipt.AppOwned)
+			}
+		}
+		next.unclaimed = false
+	}
+	if created {
+		s.launchRoundLocked(next)
+	}
+	s.lastActivity = time.Now()
+	return
+}
+
+// sameBusinessDay reports two round clocks whose scans describe the same local
+// day. A round without a clock uses the real one.
+func sameBusinessDay(a, b func() time.Time) bool {
+	day := func(clock func() time.Time) string {
+		now := time.Now()
+		if clock != nil {
+			now = clock()
+		}
+		return now.In(time.Local).Format(time.DateOnly)
+	}
+	return day(a) == day(b)
+}
+
+// followUpLocked returns the queued round that can take over from a running
+// one, or queues one. It returns nil if the queued one cannot.
+func (s *server) followUpLocked(from *round) (next *round, created bool) {
+	if pending := s.pending; pending != nil {
+		pending.mu.Lock()
+		defer pending.mu.Unlock()
+		if !pending.pausing {
+			if pending.home != from.home || !sameBusinessDay(pending.cacheNow, from.cacheNow) {
+				return nil, false
+			}
+			pending.serving = pending.serving || from.serving
+			return pending, false
+		}
+	}
+	next = s.newRoundLocked(from.home, from)
+	next.serving, next.cacheNow, next.unclaimed = from.serving, from.cacheNow, true
+	s.pending = next
+	return next, true
+}
+
+// errMaintenance refuses new work while a maintenance waits for the worker.
+// What was accepted before still runs to its end.
+var errMaintenance = errors.New("scan worker is waiting for maintenance")
+
 func (s *server) startOrJoin(home string) (*round, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	release, err := s.admitLocked()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	round, start, err := s.selectRoundLocked(home, ScopeBoth)
 	if err != nil {
 		return nil, err
 	}
+	round.unclaimed = false
 	if start {
 		s.launchRoundLocked(round)
 	}
@@ -692,12 +995,21 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closing {
+		return nil, nil, errMaintenance
+	}
 	if s.journal != nil {
+		if err := s.journal.prune(time.Now().UTC()); err != nil {
+			return nil, nil, err
+		}
 		if receipt, found := s.journal.get(request.Request); found {
 			if receipt.StateID != request.StateID || receipt.Home != request.Home || receipt.Scope != request.Scope || receipt.AppOwned != request.AppOwned {
 				return nil, nil, errors.New("scan request id conflicts with a different requirement")
 			}
 			if receipt.State == receiptTerminal && receipt.Result != nil {
+				if err := s.journal.confirm(); err != nil {
+					return nil, nil, err
+				}
 				result := *receipt.Result
 				return newRoundWithID(receipt.Home, receipt.RoundID, receipt.Observation), &result, nil
 			}
@@ -705,12 +1017,24 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 				return nil, nil, errors.New("scan request receipt expired; re-evaluate required")
 			}
 			if round := s.rounds[receipt.RoundID]; round != nil {
+				// A recovered binding belongs to freeze: failure there
+				// terminates the obligation with an issue, not a rejected retry.
+				if receipt.Sweep == "" {
+					if err := s.journal.confirm(); err != nil {
+						return nil, nil, err
+					}
+				}
 				round.registerOwner(request.Request, request.AppOwned)
 				return round, nil, nil
 			}
 			return nil, nil, errors.New("accepted scan request has no recoverable round")
 		}
 	}
+	release, err := s.admitLocked()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
 	round, start, err := s.selectRoundLocked(request.Home, request.Scope, request.Serving)
 	if err != nil {
 		return nil, nil, err
@@ -721,10 +1045,12 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 			s.rollbackSelectedRoundLocked(round, start)
 			return nil, nil, errors.New("invalid scan worker cache clock")
 		}
+		// A queued round without a request takes the clock of its first one.
+		start := start || round.unclaimed && round == s.pending
 		if !start && round.cacheNow == nil {
 			return nil, nil, errors.New("incompatible scan worker cache clock")
 		}
-		if round.cacheNow != nil && !round.cacheNow().Equal(cacheNow) {
+		if !start && !round.cacheNow().Equal(cacheNow) {
 			return nil, nil, errors.New("incompatible scan worker cache clock")
 		}
 		round.cacheNow = func() time.Time { return cacheNow }
@@ -737,9 +1063,15 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 		}
 		if err = s.journal.accept(receipt); err != nil {
 			if receiptWasInstalled(err) {
+				round.unclaimed = false
 				round.registerOwner(request.Request, request.AppOwned)
 				if start {
 					s.launchRoundLocked(round)
+				}
+				if request.AppOwned {
+					// Installation failed after rename. No acknowledged
+					// subscription will release this App owner.
+					round.releaseAppOwner(request.Request)
 				}
 				s.lastActivity = time.Now()
 			} else {
@@ -748,6 +1080,7 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 			return nil, nil, err
 		}
 	}
+	round.unclaimed = false
 	round.registerOwner(request.Request, request.AppOwned)
 	if start {
 		s.launchRoundLocked(round)
@@ -827,7 +1160,15 @@ func (s *server) rollbackSelectedRoundLocked(round *round, started bool) {
 func (s *server) launchRoundLocked(round *round) {
 	round.launched = true
 	round.diagnostics = s.diagnostics
+	round.registry = s.registry
+	round.requests = roundRequests{server: s, round: round}
+	round.databases = keptDatabases(&s.databases, round.home)
 	round.onTerminal = func(result Result) error { return s.completeRound(round, result) }
+	round.waiting = func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.pending != nil
+	}
 	workCtx, cancel := context.WithCancel(s.ctx)
 	round.mu.Lock()
 	round.cancelWork = cancel
@@ -836,6 +1177,16 @@ func (s *server) launchRoundLocked(round *round) {
 		defer cancel()
 		if round.predecessor != nil {
 			<-round.predecessor.done
+			// Admission can claim automatic work while its predecessor publishes.
+			// Close admission atomically with cancelling an unclaimed successor.
+			s.mu.Lock()
+			if round.unclaimed && s.maintenanceLocked() {
+				round.mu.Lock()
+				round.pausing = true
+				round.mu.Unlock()
+				cancel()
+			}
+			s.mu.Unlock()
 		}
 		if err := workCtx.Err(); err != nil {
 			round.setResult(Result{RoundID: round.id})
@@ -848,12 +1199,28 @@ func (s *server) launchRoundLocked(round *round) {
 	}()
 }
 
+// keptDatabases returns the container slots of a home, opened once. Rounds
+// that share them never run at the same time.
+func keptDatabases(kept *map[string][]*databaseSource, key string) []*databaseSource {
+	databases, ok := (*kept)[key]
+	if !ok {
+		if *kept == nil {
+			*kept = map[string][]*databaseSource{}
+		}
+		databases = clientDatabases(key)
+		(*kept)[key] = databases
+	}
+	return databases
+}
+
 func (s *server) completeRound(round *round, result Result) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var journalErr error
-	if s.journal != nil && platform.RevalidateOwnership(s.stateRoot) == nil {
-		journalErr = s.journal.terminal(round.id, result)
+	if s.journal != nil {
+		if journalErr = platform.RevalidateOwnership(s.stateRoot); journalErr == nil {
+			journalErr = s.journal.terminalResults(round.id, func(id string) Result { return round.receiptResult(id, result) })
+		}
 	}
 	delete(s.rounds, round.id)
 	if s.round == round && s.pending != nil {
@@ -875,6 +1242,12 @@ func (s *server) terminalReceipt(id string, result Result) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closing {
+		if receipt, ok := s.journal.get(id); ok && receipt.RoundID == result.RoundID && receipt.State == receiptTerminal && !s.journal.unconfirmed {
+			return nil
+		}
+		return errMaintenance
+	}
 	return s.journal.terminalReceipt(id, result)
 }
 
@@ -942,23 +1315,67 @@ func (s *server) recoverReceipts() error {
 	return nil
 }
 
+// The listener polls independently of the scanner. Also check at each
+// batch boundary, so even a short automatic successor yields promptly.
+// A maintenance waiter cannot displace an owner or a durable CLI request.
+func (r *round) batchBoundary(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if q, ok := r.requests.(roundRequests); ok {
+		s := q.server
+		s.mu.Lock()
+		if s.maintenance == nil && s.maintenanceLocked() && r.unclaimed {
+			r.mu.Lock()
+			r.pauseIfUnowned()
+			r.mu.Unlock()
+		}
+		s.mu.Unlock()
+	}
+	return ctx.Err()
+}
+
 func (s *server) idle() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	maintenance := s.maintenanceLocked()
 	if (s.round != nil && !s.round.completed()) || s.pending != nil {
+		if maintenance && s.round != nil && s.round.unclaimed {
+			s.round.mu.Lock()
+			s.round.pauseIfUnowned()
+			s.round.mu.Unlock()
+		}
 		return false
 	}
-	return time.Since(s.lastActivity) >= defaultIdleTimeout
+	// Paused App work has already consumed its cancellation budget. Do
+	// not spend another idle second before giving the scan lock back.
+	paused := false
+	if s.round != nil {
+		s.round.mu.RLock()
+		paused = s.round.pausing
+		s.round.mu.RUnlock()
+	}
+	s.closing = maintenance || paused || time.Since(s.lastActivity) >= defaultIdleTimeout
+	return s.closing
 }
 
 type round struct {
-	id          string
-	home        string
-	metrics     *ingest.Metrics // set only while measurement recording is on
-	observation uint64
-	predecessor *round
-	onTerminal  func(Result) error
-	launched    bool // protected by server.mu; registration alone is not launch
+	id      string
+	home    string
+	metrics *ingest.Metrics // set only while measurement recording is on
+	// transactions samples the driver transactions since the round started.
+	transactions func() []perftrace.Count
+	observation  uint64
+	predecessor  *round
+	onTerminal   func(Result) error
+	launched     bool // protected by server.mu; registration alone is not launch
+	// handed are the requests that this round gave to a later one, and
+	// unclaimed marks a queued round that no request asked for. Both are
+	// protected by server.mu.
+	handed    map[string]handOver
+	unclaimed bool
+	// Written before usageDone, read only by terminal receipt projections.
+	unmetIssues map[string][]ingest.SourceIssue
 	// diagnostics is the worker's private failure log; in-process rounds
 	// have none.
 	diagnostics *diagnosticLog
@@ -975,6 +1392,28 @@ type round struct {
 	// serving batch. The lenders must see the caches the writers update.
 	proofs                         *store.AntigravityProofRound
 	usageFailures, sessionFailures *ingest.FailureCache
+
+	// registry decides which formats serve a domain; nil is the default one.
+	registry *ingest.Registry
+	// companions is nil while no client has sources that depend on others.
+	companions *companionSource
+	// databases are the container slots to read. No client has one yet.
+	databases       []*databaseSource
+	databaseOutcome databaseOutcome
+	// requests are the ones that wait for a history sweep, duty is what this
+	// round leaves of that, and evidence proves the completed containers again
+	// for a publication.
+	requests sweepRequests
+	duty     sweepDuty
+	evidence func(context.Context) error
+	// memberProgress counts the containers' members in each domain, beside the
+	// files that the domain's scan counts.
+	memberProgress map[ingest.Domain]*servingDomainProgress
+	// discovered fingerprints the captured discovery for a database slice.
+	discovered      string
+	nextSourceCheck time.Time
+	// waiting reports a round queued behind this one.
+	waiting func() bool
 
 	done               chan struct{}
 	usageDone          chan struct{}
@@ -1064,6 +1503,7 @@ func (r *round) executeWith(ctx context.Context, stateRoot string, lockHeld bool
 		perftrace.Mark(perftrace.JobStart)
 		if perftrace.Enabled() {
 			r.metrics = &ingest.Metrics{}
+			r.transactions = perftrace.MeasureTransactions()
 		}
 		resourcesBefore := currentProcessResources()
 		if run == nil {
@@ -1090,6 +1530,10 @@ func (r *round) executeProduction(ctx context.Context, stateRoot string, lockHel
 }
 
 func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string, lockHeld bool, releaseLock *func() error) {
+	ctx = store.WithScanWrites(ctx)
+	cancelledAt := sync.OnceValue(time.Now)
+	stop := context.AfterFunc(ctx, func() { cancelledAt() })
+	defer stop()
 	started := time.Now().UTC()
 	r.setResult(Result{
 		RoundID: r.id, StartedAt: started,
@@ -1103,7 +1547,7 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 		return
 	}
 	if !lockHeld {
-		lock, err := store.AcquireScanLock(ctx, stateRoot, 5*time.Second)
+		lock, err := electScanner(ctx, stateRoot, 5*time.Second)
 		if err != nil {
 			r.recordFailure("usage,session", withStage("scan_lock", err))
 			r.setUsage(failedUsage(err, 0))
@@ -1117,7 +1561,7 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 		r.beforeDiscovery()
 	}
 	finishDiscovery := perftrace.Span(perftrace.ScanDiscovery)
-	sources, discoverErr := ingest.Discover(r.home)
+	sources, discoverErr := ingest.DiscoverWithMetrics(ctx, r.home, r.metrics)
 	finishDiscovery(perftrace.Count{Key: "sources", Value: int64(len(sources))})
 	r.setDiscovery(time.Since(discoverStarted).Milliseconds())
 	// Admission and capability selection share this boundary. A serving request
@@ -1132,6 +1576,9 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 		r.setSession(failedSession(discoverErr, 0))
 		return
 	}
+	if len(r.databases) > 0 {
+		r.discovered = ingest.FingerprintSources(sources)
+	}
 	if r.afterDiscovery != nil {
 		r.afterDiscovery(sources)
 	}
@@ -1145,6 +1592,14 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 	if openSessions == nil {
 		openSessions = store.OpenSessions
 	}
+	// Checked again under the scan lock. Neither domain may start on a pair
+	// with only one upgraded database, not even a round for the other domain.
+	if err := finishPendingMigration(ctx, stateRoot); err != nil {
+		r.recordFailure("usage,session", withStage("migrate_state", err))
+		r.setUsage(failedUsage(err, 0))
+		r.setSession(failedSession(err, 0))
+		return
+	}
 	core, coreErr := openCore(ctx, stateRoot)
 	if coreErr == nil {
 		defer core.Close()
@@ -1154,6 +1609,11 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 	if sessionsErr == nil {
 		defer sessions.Close()
 	}
+	defer func() {
+		if ctx.Err() != nil && r.inventoryID != "" {
+			pauseCancelledInventories(cancelledAt(), r.inventoryID, core, sessions)
+		}
+	}()
 	sessionsErr = withStage("open_sessions", sessionsErr)
 	if coreErr == nil {
 		r.sessionFailures, coreErr = core.LoadSourceFailures(ctx, ingest.ConsumerSession)
@@ -1219,36 +1679,65 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		sessionsErr = withStage(domainStage("abandon_round_inventories", true), sessionsErr)
 	}
 	r.inventoryID = roundInventoryID(r.id, coreAccepted || sessionsAccepted)
+	databases := (*roundDatabases)(nil)
 	if coreErr == nil {
-		coreErr = withStage(domainStage("accept_inventory", false), acceptDomainInventory(ctx, core, r.inventoryID, sources, false, started))
+		databases, coreErr = r.captureDatabases(ctx, core, sessions)
+		coreErr = withStage("capture_databases", coreErr)
+	}
+	defer databases.close()
+	r.evidence = databases.evidence(core, sessions)
+	if coreErr == nil {
+		coreErr = withStage(domainStage("accept_inventory", false), r.acceptDomainInventory(ctx, core, sources, databases, false, started))
 	}
 	if sessionsErr == nil {
-		sessionsErr = withStage(domainStage("accept_inventory", true), acceptDomainInventory(ctx, sessions, r.inventoryID, sources, true, started))
+		sessionsErr = withStage(domainStage("accept_inventory", true), r.acceptDomainInventory(ctx, sessions, sources, databases, true, started))
 	}
 
+	var usageService *usage.Service
+	var planUsage, planSessions *store.Store
+	usageProgress, sessionProgress := r.domainProgress(sources, databases)
+	r.memberProgress = map[ingest.Domain]*servingDomainProgress{ingest.DomainUsage: &usageProgress, ingest.DomainSession: &sessionProgress}
+	if coreErr == nil {
+		planUsage = core
+		usageService = r.usageService(core, &usageProgress)
+	}
+	if sessionsErr == nil {
+		planSessions = sessions
+	}
+	plan, usagePlanErr, sessionPlanErr := r.planRound(ctx, sources, planUsage, planSessions, usageService)
+	kind := ingest.BatchConfirmation
+	if len(plan.bodies()) > 0 {
+		kind = ingest.BatchBody
+	}
+	r.metrics.RecordBatch(kind)
 	coordinator := ingest.NewCoordinator(sources, ingest.Options{RequirePlans: true, Metrics: r.metrics})
 	defer coordinator.Close()
-	var usageService *usage.Service
 	var usageInventory usage.Inventory
-	usagePlanErr := coreErr
-	if coreErr == nil {
-		usageService = usage.New(core, r.home)
-		usageService.CoverageInventoryID = r.inventoryID
-		usageService.PreparedSources = sources
-		usageService.Coordinator = coordinator
-		usageService.Failures, usageService.ProofRound = r.usageFailures, r.proofs
-		usageInventory, usagePlanErr = usageService.PlanForCoordinator(ctx, coordinator)
-		usagePlanErr = withStage("plan_usage", usagePlanErr)
-	} else {
+	queue := newServingQueue(plan, started)
+	switch {
+	case coreErr != nil:
 		usagePlanErr = withStage("seal_skipped_usage", sealSkippedSources(coordinator, sources, ingest.ConsumerUsage))
 		if usagePlanErr == nil {
 			usagePlanErr = coreErr
 		}
+	case usagePlanErr == nil:
+		usageService.Coordinator = coordinator
+		members := r.usagePaths(queue.take(servingStep{sources: sources}).usage)
+		skipUsageExcept(coordinator, sources, members)
+		usageInventory, usagePlanErr = plan.usage.PlanForCoordinator(ctx, coordinator, members, true)
+		if usagePlanErr == nil {
+			usagePlanErr = withStage("register_claude_history", usageService.RegisterClaudeHistory(ctx, plan.usage.Inventory))
+		}
 	}
-	sessionPlanErr := sessionsErr
+	if coreErr == nil {
+		usagePlanErr = withStage("plan_usage", usagePlanErr)
+	}
+	indexed := r.formats().SourcesFor(ingest.DomainSession, sources)
 	var sessionCurrent bool
 	if sessionsErr == nil {
-		sessionCurrent, sessionPlanErr = planSessionScan(ctx, sessions, r.home, sources, coordinator, nil)
+		if sessionPlanErr == nil {
+			sessionCurrent, sessionPlanErr = planSessionScan(ctx, plan, sessions, r.home, indexed, coordinator)
+		}
 		sessionPlanErr = withStage("plan_session", sessionPlanErr)
 	} else {
 		sessionPlanErr = withStage("seal_skipped_session", sealSkippedSources(coordinator, sources, ingest.ConsumerSession))
@@ -1288,11 +1777,22 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	if r.beforeImport != nil && !cleanup.superseded {
 		r.beforeImport()
 	}
-	if err := cleanup.resolve(ctx, r.home, core, sessions, r.proofs, &usageInventory); err != nil {
+	if err := r.batchBoundary(ctx); err != nil {
+		r.failUsage(err, 0)
+		r.failSession(err, 0)
+		return
+	}
+	removals := &usage.Inventory{}
+	if plan.usage != nil {
+		removals = &plan.usage.Inventory
+	}
+	if err := cleanup.resolve(ctx, r.home, core, sessions, r.proofs, removals, r.metrics); err != nil {
 		r.failUsage(withStage("native_cleanup", err), 0)
 		r.failSession(withStage("native_cleanup", err), 0)
 		return
 	}
+	// The usage batch was cut from the plan before the cleanup settled removals.
+	usageInventory.Removed = removals.Removed
 	if len(cleanup.retry) != 0 {
 		return
 	}
@@ -1312,25 +1812,47 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 			return scanErr, nativeErr != nil
 		}
 		send <- nativeErr
-		peerErr := <-receive
-		return errors.Join(scanErr, peerErr), nativeErr != nil || peerErr != nil
+		select {
+		case <-ctx.Done():
+			return ctx.Err(), true
+		case peerErr := <-receive:
+			return errors.Join(scanErr, peerErr), nativeErr != nil || peerErr != nil
+		}
+	}
+	// Databases follow the file work of both domains, and the session
+	// inventory ends after they have committed.
+	filesIndexed, databasesDone := make(chan struct{}), make(chan struct{})
+	finishFiles, finishDatabases := sync.OnceFunc(func() { close(filesIndexed) }), sync.OnceFunc(func() { close(databasesDone) })
+	if databases.empty() || usagePlanErr != nil {
+		finishDatabases()
+	}
+	if sessionPlanErr != nil {
+		finishFiles()
 	}
 	var wait sync.WaitGroup
 	wait.Add(1)
 	if usagePlanErr == nil {
-		usageService.Progress = usageRoundProgress{round: r}
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
+			defer finishDatabases()
 			defer perftrace.Span(perftrace.ScanUsage)()
 			started := time.Now()
 			changes, scanErr := catchup.scanUsage(ctx, usageService, usageInventory)
-			duration := time.Since(started).Milliseconds()
 			coordinator.ConsumerDone(ingest.ConsumerUsage)
+			usageService.Coordinator = nil
+			scanErr = r.scanReleasedUsage(ctx, core, queue, usageService, &usageProgress, changes, scanErr)
+			duration := time.Since(started).Milliseconds()
 			issues, nativePartial := coverageIssues(scanErr, usageNative, sessionNative)
 			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
-				finishDomainInventory(core, r.inventoryID, scanErr)
+				finishFailedInventory(ctx, core, r.inventoryID, scanErr)
 				r.failUsage(withStage("scan_usage", scanErr), duration)
+				return
+			}
+			nativePartial = nativePartial || len(usageService.HeldSources()) > 0
+			if err := usageService.FinalizeInventory(ctx, plan.usage.Inventory, errors.Join(scanErr, queue.withheldFailure())); err != nil {
+				finishFailedInventory(ctx, core, r.inventoryID, err)
+				r.failUsage(withStage("finalize_usage", err), duration)
 				return
 			}
 			if err := core.SaveSourceFailures(ctx, ingest.ConsumerUsage, usageService.Failures, sources); err != nil {
@@ -1341,15 +1863,35 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				r.failUsage(withStage("mark_usage_failures", err), duration)
 				return
 			}
-			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial); err != nil {
+			if !databases.empty() {
+				select {
+				case <-ctx.Done():
+					r.failUsage(ctx.Err(), duration)
+					return
+				case <-filesIndexed:
+				}
+				if len(plan.bodies())+len(plan.usage.Inventory.Removed) > 0 {
+					// The files' results are not held back by a time slice.
+					r.publishFinalServing(ctx, stateRoot)
+				}
+				if err := databases.scan(ctx, core, planSessions, false); err != nil {
+					finishFailedInventory(ctx, core, r.inventoryID, err)
+					r.failUsage(withStage("scan_databases", err), duration)
+					return
+				}
+				finishDatabases()
+			}
+			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial || !plan.companions.complete() || databases.partial(ingest.DomainUsage), plan.usage.Inventory); err != nil {
 				r.failUsage(withStage("finish_usage_inventory", err), duration)
 				return
 			}
 			if _, err := core.SettleTelemetry(ctx, time.Now(), telemetry.SettleAfter); err != nil {
-				finishDomainInventory(core, r.inventoryID, err)
+				finishFailedInventory(ctx, core, r.inventoryID, err)
 				r.failUsage(withStage("settle_telemetry", err), duration)
 				return
 			}
+			r.handOver(databases)
+			scanErr = errors.Join(scanErr, databases.failures(ingest.DomainUsage))
 			r.setUsage(UsageResult{State: "completed", Changes: changes, Issues: ingest.SourceIssues(scanErr, r.home), DurationMS: duration})
 		}()
 	}
@@ -1360,7 +1902,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		r.mu.Lock()
 		usageResult := r.result.Usage
 		r.mu.Unlock()
-		if usageResult.State != "completed" {
+		if ctx.Err() != nil || usageResult.State != "completed" {
 			return
 		}
 		// Cache publication is best effort and remains independent from the
@@ -1380,13 +1922,13 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
+			defer finishFiles()
 			// Ends when the scan returns, before the wait for usage below.
 			finishSession := perftrace.Span(perftrace.ScanSession)
 			started := time.Now()
-			scan, scanErr := session.ScanWithOptions(ctx, sessions.DB, r.home, session.ScanOptions{
-				PreparedSources: sources, Coordinator: coordinator, Progress: sessionRoundProgress{round: r},
-				CoverageInventoryID: r.inventoryID, Failures: r.sessionFailures, ProofRound: r.proofs,
-			})
+			options := r.sessionOptions(plan, indexed, coordinator)
+			options.Progress = sessionRoundProgress{round: r, serving: &sessionProgress}
+			scan, scanErr := session.ScanWithOptions(ctx, sessions.DB, r.home, options)
 			scan.Documents += cleanup.documents
 			scan.Removed += cleanup.removed
 			finishSession()
@@ -1394,15 +1936,22 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 			catchup.sessionFinished()
 			issues, nativePartial := coverageIssues(scanErr, sessionNative, usageNative)
 			if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
-				finishDomainInventory(sessions, r.inventoryID, scanErr)
+				finishFailedInventory(ctx, sessions, r.inventoryID, scanErr)
 				r.failSession(withStage("scan_session", scanErr), time.Since(started).Milliseconds())
 				return
+			}
+			finishFiles()
+			select {
+			case <-ctx.Done():
+				r.failSession(ctx.Err(), time.Since(started).Milliseconds())
+				return
+			case <-databasesDone:
 			}
 			if err := sessions.MarkInventorySourceFailures(ctx, r.inventoryID, issues); err != nil {
 				r.failSession(withStage("mark_session_failures", err), time.Since(started).Milliseconds())
 				return
 			}
-			if err := finishAcceptedInventory(ctx, sessions, r.inventoryID, nativePartial); err != nil {
+			if err := finishAcceptedInventory(ctx, sessions, r.inventoryID, nativePartial || databases.partial(ingest.DomainSession)); err != nil {
 				r.failSession(withStage("finish_session_inventory", err), time.Since(started).Milliseconds())
 				return
 			}
@@ -1416,7 +1965,12 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				// through deferred transactions that read before writing, so a
 				// concurrent checkpoint commit fails them with SQLITE_BUSY_SNAPSHOT
 				// instead of waiting.
-				<-r.usageDone
+				select {
+				case <-ctx.Done():
+					r.failSession(ctx.Err(), time.Since(started).Milliseconds())
+					return
+				case <-r.usageDone:
+				}
 				if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, r.sessionFailures, sources); err != nil {
 					r.failSession(withStage("save_session_failures", err), time.Since(started).Milliseconds())
 					return
@@ -1434,28 +1988,71 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				}
 			}
 			duration := time.Since(started).Milliseconds()
+			scanErr = errors.Join(scanErr, databases.failures(ingest.DomainSession))
 			r.setSession(SessionResult{State: "completed", Scan: scan, Issues: ingest.SourceIssues(scanErr, r.home), DurationMS: duration})
 		}()
 	}
 	wait.Wait()
 	if r.metrics != nil {
 		coordinator.Close()
-		finishIngest(r.metrics.Counts()...)
+		finishIngest(append(r.metrics.Counts(), perftrace.Count{Key: "claude_dependency_body_bytes", Value: usageInventory.ClaudeDependencyBodyBytes()})...)
 	}
 }
 
-// A native reader skips the shared stream even when it has work. Preserve
-// the session planner's unchanged-set result for native inventories instead
-// of inferring it from a sealed skip. Mixed plans still use the shared reader.
-func planSessionScan(ctx context.Context, sessions *store.Store, home string, sources []ingest.Source, coordinator *ingest.Coordinator, unreadable map[string]bool) (bool, error) {
-	for _, src := range sources {
-		if src.Native == nil {
-			return false, session.PlanForCoordinatorWithUnreadablePaths(ctx, sessions.DB, home, sources, coordinator, unreadable)
+// scanReleasedUsage reads the dependent sources that the evidence committed so
+// far releases, until no further one is, and confirms what is left. issues are
+// the recoverable failures of the scans before it.
+func (r *round) scanReleasedUsage(ctx context.Context, core *store.Store, queue *servingQueue, service *usage.Service, progress *servingDomainProgress, changes map[string]int, issues error) error {
+	if r.companions == nil {
+		return issues
+	}
+	for issues == nil || ingest.IsSourceReadError(issues) {
+		if err := r.batchBoundary(ctx); err != nil {
+			return err
+		}
+		if err := r.planCompanions(ctx, queue.plan, core); err != nil {
+			return err
+		}
+		step, ok := queue.next()
+		if !ok {
+			progress.base = progress.current
+			progress.finishBatch(queue.waiting())
+			break
+		}
+		kind := ingest.BatchConfirmation
+		if len(step.body) > 0 {
+			kind = ingest.BatchBody
+		}
+		r.metrics.RecordBatch(kind)
+		inventory, err := queue.plan.usage.Batch(r.usagePaths(step.usage), false)
+		if err != nil {
+			return err
+		}
+		progress.base = progress.current
+		more, err := service.ScanInventory(ctx, inventory)
+		if err != nil && !ingest.IsSourceReadError(err) {
+			return err
+		}
+		issues = errors.Join(issues, err)
+		for key, value := range more {
+			if key != "files" {
+				changes[key] += value
+			}
 		}
 	}
-	current, err := session.PreparedSourcesUnchanged(ctx, sessions.DB, home, sources)
-	if err != nil && !ingest.IsSourceReadError(err) {
-		return false, err
+	return issues
+}
+
+// A native reader skips the shared stream even when it has work. Preserve
+// the session plan's unchanged result for native sources instead of
+// inferring it from a sealed skip. Mixed plans still use the shared reader.
+func planSessionScan(ctx context.Context, plan *changeSet, sessions *store.Store, home string, sources []ingest.Source, coordinator *ingest.Coordinator) (bool, error) {
+	current := true
+	for _, src := range sources {
+		if src.Native == nil {
+			return false, session.PlanForCoordinatorWithReplays(ctx, sessions.DB, home, sources, coordinator, plan.sessions.UnreadablePaths, plan.sessionsPending)
+		}
+		current = current && plan.sessions.Reusable[src.Path]
 	}
 	return current, sealSkippedSources(coordinator, sources, ingest.ConsumerSession)
 }
@@ -1706,6 +2303,10 @@ func (r *round) markEnd() {
 	r.mu.Unlock()
 	if r.metrics != nil {
 		counts = append(counts, r.metrics.Counts()...)
+		counts = append(counts, r.metrics.ClassifiedCounts()...)
+	}
+	if r.transactions != nil {
+		counts = append(counts, r.transactions()...)
 	}
 	perftrace.Mark(perftrace.ScanEnd, counts...)
 }
@@ -1945,6 +2546,129 @@ func bindScanPublications(ctx context.Context, root string, access store.Antigra
 	return nil, usageErr, sessionErr
 }
 
+// The intent file stays in place. Each attempt owns a fresh descriptor, so
+// closing it (including on process death) releases only that attempt's flock.
+const maintenanceFile = "scan-maintenance.lock"
+
+func tryIntent(root string, mode int) (*os.File, error) {
+	path := filepath.Join(root, maintenanceFile)
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	var st unix.Stat_t
+	if err = unix.Fstat(fd, &st); err == nil && (st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0777 != 0600 || st.Nlink != 1 || int(st.Uid) != os.Geteuid()) {
+		err = errors.New("invalid scan maintenance lock")
+	}
+	if err == nil {
+		err = unix.Flock(fd, mode|unix.LOCK_NB)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			err = errMaintenance
+		}
+	}
+	if err == nil {
+		var current unix.Stat_t
+		if err = unix.Lstat(path, &current); err == nil && (current.Dev != st.Dev || current.Ino != st.Ino) {
+			err = store.ErrLockLost
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// Hold shared intent through admission (including durable installation), never
+// while waiting behind another scanner. Called with the admission mutex held.
+func (s *server) admitLocked() (func(), error) {
+	if s.closing || s.maintenance != nil && s.maintenance() {
+		return nil, errMaintenance
+	}
+	if s.stateRoot == "" {
+		return func() {}, nil
+	}
+	f, err := tryIntent(s.stateRoot, unix.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = f.Close() }, nil
+}
+
+func (s *server) maintenanceLocked() bool {
+	release, err := s.admitLocked()
+	if err != nil {
+		return true
+	}
+	release()
+	return false
+}
+
+func electScanner(ctx context.Context, root string, timeout time.Duration) (*store.Lock, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		intent, err := tryIntent(root, unix.LOCK_SH)
+		if err != nil {
+			return nil, err
+		}
+		lock, err := store.AcquireScanLock(ctx, root, 0)
+		_ = intent.Close()
+		if !errors.Is(err, store.ErrStateBusy) || time.Until(deadline) <= 0 {
+			return lock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(min(25*time.Millisecond, time.Until(deadline))):
+		}
+	}
+}
+
+func acquireMaintenance(ctx context.Context, root string, timeout time.Duration, migrate bool) (func() error, error) {
+	deadline := time.Now().Add(timeout)
+	held := platform.StateOwnershipHeld()
+	root, _, err := prepareStateRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		intent, err := tryIntent(root, unix.LOCK_EX)
+		if errors.Is(err, errMaintenance) {
+			if time.Until(deadline) <= 0 {
+				return nil, store.ErrStateBusy
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(min(10*time.Millisecond, time.Until(deadline))):
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if migrate {
+			if err := installation.FinishStateMigrationBefore(ctx, root, held, deadline); err != nil {
+				_ = intent.Close()
+				return nil, err
+			}
+		}
+		lock, err := store.AcquireScanLock(ctx, root, max(0, time.Until(deadline)))
+		if err != nil {
+			_ = intent.Close()
+			return nil, err
+		}
+		return func() error { return errors.Join(lock.Release(), intent.Close()) }, nil
+	}
+}
+
 // WithMaintenance waits behind the same worker election lock before a rebuild
 // or watcher mutation.  It deliberately does not join a running round because
 // maintenance has different source semantics; it only prevents a second live
@@ -1963,27 +2687,33 @@ func WithMaintenance(ctx context.Context, stateRoot string, timeout time.Duratio
 // scan.lock can finish rather than deadlocking behind a waiting maintenance
 // command that already owns state.lock.
 func AcquireMaintenance(ctx context.Context, stateRoot string, timeout time.Duration) (func() error, error) {
-	stateRoot, _, err := prepareStateRoot(stateRoot)
-	if err != nil {
-		return nil, err
-	}
-	lock, err := store.AcquireScanLock(ctx, stateRoot, timeout)
-	if err != nil {
-		return nil, err
-	}
-	return lock.Release, nil
+	return acquireMaintenance(ctx, stateRoot, timeout, true)
+}
+
+// AcquireCoreMaintenance is AcquireMaintenance for a watcher without the
+// session domain. It has upgraded older state before its first round, and none
+// of its rounds opens the session database, not even to look at its version.
+func AcquireCoreMaintenance(ctx context.Context, stateRoot string, timeout time.Duration) (func() error, error) {
+	return acquireMaintenance(ctx, stateRoot, timeout, false)
 }
 
 var localRounds = struct {
 	sync.Mutex
 	byState map[string]*round
 	pending map[string]*round
+	// databases are kept per state root and home, as a worker keeps them.
+	databases map[string]map[string][]*databaseSource
 }{
 	byState: map[string]*round{},
 	pending: map[string]*round{},
 }
 
 func selectLocalRoundLocked(stateRoot, home string, scope Scope, now func() time.Time, serving bool) (*round, bool, error) {
+	intent, err := tryIntent(stateRoot, unix.LOCK_SH)
+	if err != nil {
+		return nil, false, err
+	}
+	defer intent.Close()
 	current := localRounds.byState[stateRoot]
 	if current == nil {
 		r := newRound(home)
@@ -2030,9 +2760,30 @@ func selectLocalRoundLocked(stateRoot, home string, scope Scope, now func() time
 	return followUp, true, nil
 }
 
+// localRequests stands for the callers of an in-process round. They have no
+// receipt to bind or to hand over: a round goes on with the list that an
+// earlier one left open, reads a new list once that one ended, and returns
+// what it reached.
+type localRequests struct{}
+
+func (localRequests) waiting() bool               { return true }
+func (localRequests) freeze(string) error         { return nil }
+func (localRequests) handOver(sweepDuty) []string { return nil }
+
 func launchLocalRoundLocked(stateRoot string, r *round) {
 	r.launched = true
+	if localRounds.databases == nil {
+		localRounds.databases = map[string]map[string][]*databaseSource{}
+	}
+	kept := localRounds.databases[stateRoot]
+	r.requests, r.databases = localRequests{}, keptDatabases(&kept, r.home)
+	localRounds.databases[stateRoot] = kept
 	r.onTerminal = func(Result) error { return completeLocalRound(stateRoot, r) }
+	r.waiting = func() bool {
+		localRounds.Lock()
+		defer localRounds.Unlock()
+		return localRounds.pending[stateRoot] != nil
+	}
 	workCtx, cancel := context.WithCancel(context.Background())
 	r.mu.Lock()
 	r.cancelWork = cancel
@@ -2087,6 +2838,32 @@ func localRequest(ctx context.Context, stateRoot, home string, scope Scope, now 
 		})
 	}
 	return r.wait(ctx, scope)
+}
+
+func finishPendingMigration(ctx context.Context, stateRoot string) error {
+	pending, err := store.StateMigrationPending(ctx, stateRoot)
+	if err != nil || !pending {
+		return err
+	}
+	return store.MigrateStateLocked(ctx, stateRoot)
+}
+
+// WithScanMigration applies the worker's maintenance-aware election to
+// migrations performed before a scan, including the CLI's earlier preflight.
+// It takes no lock itself, so current roots can still reconnect or replay.
+func WithScanMigration(ctx context.Context) context.Context {
+	return store.WithScanMigrationElection(ctx, electScanner)
+}
+
+// Only an actual upgrade needs election here. A current root must still
+// allow reconnecting to an accepted request while maintenance waits.
+func admitStateRoot(ctx context.Context, stateRoot string) (string, string, error) {
+	if stateRoot != "" {
+		if err := installation.EnsureStateMigrated(WithScanMigration(ctx), stateRoot); err != nil {
+			return "", "", err
+		}
+	}
+	return prepareStateRoot(stateRoot)
 }
 
 func prepareStateRoot(stateRoot string) (string, string, error) {

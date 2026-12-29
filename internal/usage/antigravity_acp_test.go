@@ -182,12 +182,52 @@ func TestAntigravityACPUsageCountsEachStepOnce(t *testing.T) {
 			t.Fatalf("totals = %s", got)
 		}
 	}
-	// A replica that disagrees on a step is reported and does not rewrite it.
+	// A replica that disagrees on a step is reported, does not rewrite it,
+	// and does not advance its stored source cursor.
+	pairCursors := func() string {
+		rows, err := s.Store.DB.Query("SELECT path, cursor FROM usage_source_files WHERE session_id='pair' ORDER BY path")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var path string
+			var cursor int64
+			if err := rows.Scan(&path, &cursor); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, fmt.Sprintf("%s=%d", path, cursor))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if len(out) != 1 {
+			t.Fatalf("pair source rows = %d, want 1 (%v)", len(out), out)
+		}
+		return strings.Join(out, " ")
+	}
+	priorCursors := pairCursors()
 	fixture.Log(t, roots[1], "pair", platform.AntigravityPrimaryLog, fixture.Planner(1, 99, ""))
 	for range 2 {
 		changes, err := s.Scan(t.Context())
 		if !ingest.IsSourceReadError(err) || !ingest.NeedsRetry(err) || changes["native_conflicts"] != 1 || totals() != "shared=2/30 pair=1/30" {
 			t.Errorf("conflicting replica: changes %v totals %s err %v", changes, totals(), err)
+		}
+		if gotCursors := pairCursors(); gotCursors != priorCursors {
+			t.Errorf("conflicting replica advanced cursor:\ngot:  %s\nwant: %s", gotCursors, priorCursors)
+		}
+	}
+	// Even when the primary replica grows with a new valid step, an active
+	// replica conflict must keep the stored source cursor from advancing.
+	fixture.Log(t, roots[0], "pair", platform.AntigravityPrimaryLog, fixture.Planner(1, 30, "")+fixture.Planner(2, 40, ""))
+	for range 2 {
+		changes, err := s.Scan(t.Context())
+		if !ingest.IsSourceReadError(err) || !ingest.NeedsRetry(err) || changes["native_conflicts"] != 1 || totals() != "shared=2/30 pair=2/70" {
+			t.Errorf("growing primary with conflicting replica: changes %v totals %s err %v", changes, totals(), err)
+		}
+		if gotCursors := pairCursors(); gotCursors != priorCursors {
+			t.Errorf("conflicting replica advanced cursor:\ngot:  %s\nwant: %s", gotCursors, priorCursors)
 		}
 	}
 }

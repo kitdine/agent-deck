@@ -7,7 +7,7 @@ final class DesktopWireTests: XCTestCase {
 		// The same stored/current cells as TestServingCoreSchemaCompatibility.
 		let predecessors: [Int: Set<Int>] = [
 			32: [31], 33: [31, 32], 34: [31, 32, 33], 35: [31, 32, 33, 34],
-			36: [31, 32, 33, 34, 35], 38: [37], 39: [37, 38], 41: [40], 43: [42],
+			36: [31, 32, 33, 34, 35], 38: [37], 39: [37, 38], 41: [40], 46: [45],
 		]
 		for current in 0...(DesktopServingGenerationV2.maximumSupportedCoreSchema + 1) {
 			for stored in 0...(DesktopServingGenerationV2.maximumSupportedCoreSchema + 1) {
@@ -22,7 +22,7 @@ final class DesktopWireTests: XCTestCase {
 	func testServingSchemaRequiresValidatedHelperEnvelope() throws {
 		typealias Object = [String: Any]
 		let encoder = JSONEncoder()
-		for schema in [40, 41, 42, DesktopServingGenerationV2.maximumSupportedCoreSchema] {
+		for schema in 40...DesktopServingGenerationV2.maximumSupportedCoreSchema {
 			let valid = try servingCoordinatorFixture(id: "full-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
 			let encoded = try encoder.encode(valid)
@@ -46,7 +46,9 @@ final class DesktopWireTests: XCTestCase {
 				XCTAssertThrowsError(try decodeDesktopServingSnapshotV2(bytes), key)
 			}
 			for (key, value) in ["state_identity": "", "core_epoch": 0, "session_epoch": 0,
-				"core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema + 1, "session_schema": 2, "usage_revision": -1, "session_revision": -1] as Object {
+				"core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema + 1,
+				"session_schema": DesktopServingGenerationV2.supportedSessionSchema + 1,
+				"usage_revision": -1, "session_revision": -1] as Object {
 				var changed = header
 				changed["generation"] = generation.merging([key: value]) { _, new in new }
 				let bytes = try JSONSerialization.data(withJSONObject: ["header": changed, "payload": payload])
@@ -55,6 +57,19 @@ final class DesktopWireTests: XCTestCase {
 			payload["generated_at"] = "2026-08-13T09:00:00Z"
 			let mismatched = try JSONSerialization.data(withJSONObject: ["header": header, "payload": payload])
 			XCTAssertThrowsError(try decodeDesktopServingSnapshotV2(mismatched))
+		}
+		// Only the session schema differs: the coverage storage of both databases
+		// must be the current one, whatever the core schema is.
+		for schema in [31, 42, 43, 44, 45, 46] {
+			for session in [0, 1, 2, 3] {
+				let build = { try servingCoordinatorFixture(id: "storage-\(session)", full: true,
+					generationChanges: ["core_schema": schema, "session_schema": session]) }
+				if session == DesktopServingGenerationV2.supportedSessionSchema {
+					XCTAssertEqual(try build().header.generation.sessionSchema, session)
+				} else {
+					XCTAssertThrowsError(try build(), "core \(schema), session \(session)")
+				}
+			}
 		}
 		let exported = try desktopFixtureData("snapshot-legacy.json")
 		let envelope = try decodeDesktopWireEnvelopeV1(exported)

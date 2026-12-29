@@ -190,6 +190,21 @@ func (s Sampler) Run(ctx context.Context, action SampleAction, client Client, se
 	return s.publish(ctx, cycle, generation, action, client, sessionID, active, beforeUsage, readings)
 }
 
+// Check answers a request from a core that is open for reading. done reports
+// that nothing is left to do. A request that has to write, or a layout too old
+// for the question, ends in an SQLite error or leaves the request undone.
+func (s Sampler) Check(ctx context.Context, action SampleAction, client Client, sessionID string) (result SampleResult, done bool, err error) {
+	result = SampleResult{Action: action, Status: MeasurementMissing}
+	if client == ClientAntigravity {
+		return s.checkAntigravitySample(ctx, result, sessionID)
+	}
+	_, state, done, err := s.prepare(ctx, action, client, sessionID, &result)
+	if err == nil && !done && action == SampleFinish && !state.lastCallAt.Before(s.Scheduler.now().UTC()) {
+		err = &SampleError{Code: SampleUnsettled}
+	}
+	return result, done, err
+}
+
 func (s Sampler) prepare(ctx context.Context, action SampleAction, client Client, sessionID string, result *SampleResult) (*sampleRow, sampleUsageState, bool, error) {
 	tx, err := s.Scheduler.Store.db.BeginTx(ctx, nil)
 	if err != nil {

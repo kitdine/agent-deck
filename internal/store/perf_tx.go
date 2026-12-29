@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/kitdine/agent-deck/internal/perftrace"
 	"modernc.org/sqlite"
@@ -37,7 +38,123 @@ var registeredSQLiteDriver = sync.OnceValues(func() (driver.Driver, error) {
 	return probe.Driver(), probe.Close()
 })
 
+// WithScanWrites selects interruptible writer admission for the dedicated
+// databases opened by a scan. Ordinary command and reader pools are unchanged.
+func WithScanWrites(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scanWritesKey{}, true)
+}
+
+type scanWritesKey struct{}
+
+func openScanOrWritableSQL(ctx context.Context, dsn, domain string) (*sql.DB, error) {
+	if ctx.Value(scanWritesKey{}) != true || !strings.Contains(dsn, "busy_timeout(5000)") {
+		return openWritableSQL(dsn, domain)
+	}
+	// Start every physical connection at zero, including replacement
+	// connections. SQLite's builtin busy sleep ignores sqlite3_interrupt.
+	dsn = strings.Replace(dsn, "busy_timeout(5000)", "busy_timeout(0)", 1)
+	if !perftrace.Enabled() {
+		domain = ""
+	}
+	return openConfiguredSQL(dsn, domain, true)
+}
+
+// Retry only plain SQLITE_BUSY on one statement, never a script, a stale
+// snapshot or a transaction commit. The original five seconds now elapse in
+// Go, including when a writer reservation explicitly sets busy_timeout=0.
+func scanWait[T any](ctx context.Context, operation func() (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	value, err := operation()
+	if err == nil {
+		return value, nil
+	}
+	for {
+		var coded interface{ Code() int }
+		if !errors.As(err, &coded) || coded.Code() != 5 || time.Until(deadline) <= 0 {
+			return value, err
+		}
+		timer := time.NewTimer(min(10*time.Millisecond, time.Until(deadline)))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		value, err = operation()
+		if err == nil {
+			return value, nil
+		}
+	}
+}
+
+type scanConn struct{ sqliteDriverConn }
+
+func singleScanStatement(query string) bool {
+	if strings.Contains(strings.TrimSuffix(strings.TrimSpace(query), ";"), ";") {
+		return false
+	}
+	// BEGIN IMMEDIATE is itself writer admission (e.g. classification).
+	switch statementControl(query) {
+	case controlCommit, controlRollback:
+		return false
+	}
+	return true
+}
+
+func (c scanConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if !singleScanStatement(query) {
+		return c.sqliteDriverConn.ExecContext(ctx, query, args)
+	}
+	return scanWait(ctx, func() (driver.Result, error) {
+		return c.sqliteDriverConn.ExecContext(ctx, query, args)
+	})
+}
+
+func (c scanConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if !singleScanStatement(query) {
+		return c.sqliteDriverConn.QueryContext(ctx, query, args)
+	}
+	return scanWait(ctx, func() (driver.Rows, error) {
+		return c.sqliteDriverConn.QueryContext(ctx, query, args)
+	})
+}
+
+func (c scanConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	stmt, err := c.sqliteDriverConn.PrepareContext(ctx, query)
+	if err != nil || !singleScanStatement(query) {
+		return stmt, err
+	}
+	if prepared, ok := stmt.(scanStatement); ok {
+		return scanStmt{prepared}, nil
+	}
+	return stmt, nil
+}
+
+// Preserve context-aware queries on prepared statements as well.
+type scanStatement interface {
+	driver.Stmt
+	driver.StmtExecContext
+	driver.StmtQueryContext
+}
+
+type scanStmt struct{ scanStatement }
+
+func (s scanStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	return scanWait(ctx, func() (driver.Result, error) { return s.scanStatement.ExecContext(ctx, args) })
+}
+
 func openStoreSQL(dsn, domain string) (*sql.DB, error) {
+	return openConfiguredSQL(dsn, domain, false)
+}
+
+func openConfiguredSQL(dsn, domain string, scan bool) (*sql.DB, error) {
 	u, err := url.Parse(dsn)
 	if err != nil || u.Scheme != "file" || u.Path == "" {
 		return sql.Open("sqlite", dsn)
@@ -46,7 +163,7 @@ func openStoreSQL(dsn, domain string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return sql.OpenDB(storeConnector{dsn: dsn, path: u.Path, base: base, domain: domain}), nil
+	return sql.OpenDB(storeConnector{dsn: dsn, path: u.Path, base: base, domain: domain, scan: scan}), nil
 }
 
 type storeConnector struct {
@@ -54,10 +171,20 @@ type storeConnector struct {
 	path   string
 	base   driver.Driver
 	domain string
+	scan   bool
 }
 
-func (c storeConnector) Connect(context.Context) (driver.Conn, error) {
-	conn, err := openProofConn(c.base, c.dsn, c.path)
+func (c storeConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	var conn driver.Conn
+	var err error
+	if c.scan {
+		conn, err = scanWait(ctx, func() (driver.Conn, error) { return openProofConn(c.base, c.dsn, c.path) })
+		if proof, ok := conn.(*proofConn); ok {
+			proof.sqliteDriverConn = scanConn{proof.sqliteDriverConn}
+		}
+	} else {
+		conn, err = openProofConn(c.base, c.dsn, c.path)
+	}
 	if err != nil || c.domain == "" {
 		return conn, err
 	}

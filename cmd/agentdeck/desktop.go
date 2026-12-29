@@ -138,7 +138,7 @@ func newDesktopCommand(opts *commandOptions) *cobra.Command {
 			if opts.format != "json" {
 				return &inputError{err: errors.New("desktop refresh-indexes requires --format json")}
 			}
-			stateRoot, err := opts.stateRoot()
+			stateRoot, err := opts.scanStateRoot(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -260,7 +260,7 @@ func newDesktopBootstrapCommand(opts *commandOptions) *cobra.Command {
 		if cmd.Flags().Changed("request-id") && !desktop.ValidRequestID(requestID) {
 			return &inputError{err: errors.New("desktop bootstrap: --request-id must be 1 to 128 printable ASCII characters without spaces")}
 		}
-		root, err := opts.stateRoot()
+		root, err := opts.scanStateRoot(cmd.Context())
 		if err != nil {
 			return err
 		}

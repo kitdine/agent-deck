@@ -626,11 +626,19 @@ func TestProviderRecoverGoldenUsesEmptyArrayAndStableOperationDTO(t *testing.T) 
 
 func validModelsDevFixture(t *testing.T, body string) string {
 	t.Helper()
+	fixture, err := buildModelsDevFixture(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(fixture)
+}
+
+func buildModelsDevFixture(body string) ([]byte, error) {
 	var providers map[string]struct {
 		Models map[string]json.RawMessage `json:"models"`
 	}
 	if err := json.Unmarshal([]byte(body), &providers); err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	for vendor, minimum := range map[string]int{"openai": 90, "anthropic": 12} {
 		provider := providers[vendor]
@@ -642,7 +650,7 @@ func validModelsDevFixture(t *testing.T, body string) string {
 		}
 		providers[vendor] = provider
 	}
-	return string(mustJSON(t, providers))
+	return json.Marshal(providers)
 }
 
 func TestPriceUpdateGoldenUsesInjectedTransport(t *testing.T) {

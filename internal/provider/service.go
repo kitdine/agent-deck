@@ -633,7 +633,7 @@ func (s Service) SetWrapper(ctx context.Context, name, url, kind string, clear b
 	}
 	storedKind := storedWrapperKind(normalizedKind)
 	if name == OfficialProviderName {
-		if err := s.Store.SetOfficialWrapperURL(ctx, stored, storedKind); err != nil {
+		if err := s.setOfficialWrapper(ctx, stored, storedKind); err != nil {
 			return DefinitionResult{}, "", err
 		}
 	} else if _, err := s.Store.SetProviderWrapper(ctx, name, stored, storedKind); err != nil {
@@ -645,6 +645,20 @@ func (s Service) SetWrapper(ctx context.Context, name, url, kind string, clear b
 	}
 	result, err := s.Show(ctx, name)
 	return result, dropped, err
+}
+
+// setOfficialWrapper writes only a change. A stored provider also records when
+// it was last updated, which the built-in one does not.
+func (s Service) setOfficialWrapper(ctx context.Context, url, kind string) error {
+	currentURL, err := s.Store.OfficialWrapperURL(ctx)
+	if err != nil {
+		return err
+	}
+	currentKind, err := s.Store.OfficialWrapperKind(ctx)
+	if err != nil || currentURL == url && currentKind == kind {
+		return err
+	}
+	return s.Store.SetOfficialWrapperURL(ctx, url, kind)
 }
 
 func (s Service) Status(ctx context.Context) ([]Status, error) {
@@ -830,40 +844,39 @@ func (s Service) Use(ctx context.Context, name string, client Client, configPath
 	return s.UseCredential(ctx, name, client, "", configPath, backupPath, false)
 }
 
-// UseCredential switches a client's configuration. via chooses the route: the
-// selected provider's wrapper URL becomes the written endpoint field when
-// true, the credential's own endpoint (or, for official, no endpoint at all)
-// otherwise. The selected credential alone decides the credential field in
-// both cases; a wrapper never changes which secret is written.
-func (s Service) UseCredential(ctx context.Context, name string, client Client, credentialName, configPath, backupPath string, via bool) error {
-	if s.StateRoot != "" {
-		root, err := platform.GuardStateRoot(s.StateRoot)
-		if err != nil {
-			return err
-		}
-		s.StateRoot = root
-	}
-	var (
-		definition             *store.Provider
-		credential             string
-		credentialID           *int64
-		selectedCredentialName string
-		selectedCredential     *store.ProviderCredential
-		err                    error
-	)
+// usePlan is what a switch will write, settled before it writes anything.
+type usePlan struct {
+	definition         *store.Provider
+	credential         string
+	selected           *store.ProviderCredential
+	endpoint           string
+	projectAttribution bool
+	configPath         string
+	fingerprint        string
+	priorKeyed         *bool
+}
+
+// CheckUse reports what UseCredential would refuse. It writes nothing.
+func (s Service) CheckUse(ctx context.Context, name string, client Client, credentialName, configPath string, via bool) error {
+	_, err := s.planUse(ctx, name, client, credentialName, configPath, via)
+	return err
+}
+
+func (s Service) planUse(ctx context.Context, name string, client Client, credentialName, configPath string, via bool) (usePlan, error) {
+	var plan usePlan
 	if client != ClientCodex && client != ClientClaude {
-		return fmt.Errorf("%w: client", ErrInvalidProvider)
+		return plan, fmt.Errorf("%w: client", ErrInvalidProvider)
 	}
 	if name == OfficialProviderName {
 		if credentialName != "" {
-			return fmt.Errorf("%w: official does not accept a credential", ErrInvalidProvider)
+			return plan, fmt.Errorf("%w: official does not accept a credential", ErrInvalidProvider)
 		}
 	} else {
 		stored, lookupErr := s.Store.ProviderByName(ctx, name)
 		if lookupErr != nil {
-			return lookupErr
+			return plan, lookupErr
 		}
-		definition = &stored
+		plan.definition = &stored
 		supported := false
 		for _, mapping := range stored.Clients {
 			if mapping.Client == string(client) {
@@ -872,11 +885,11 @@ func (s Service) UseCredential(ctx context.Context, name string, client Client, 
 			}
 		}
 		if !supported {
-			return fmt.Errorf("%w: provider does not support client", ErrInvalidProvider)
+			return plan, fmt.Errorf("%w: provider does not support client", ErrInvalidProvider)
 		}
 		credentials, credentialErr := s.Store.ListProviderCredentials(ctx, stored.Name)
 		if credentialErr != nil {
-			return credentialErr
+			return plan, credentialErr
 		}
 		var selected *store.ProviderCredential
 		for i := range credentials {
@@ -891,7 +904,7 @@ func (s Service) UseCredential(ctx context.Context, name string, client Client, 
 			}
 			if credentialName == "" {
 				if selected != nil {
-					return fmt.Errorf("%w: credential is ambiguous", ErrInvalidProvider)
+					return plan, fmt.Errorf("%w: credential is ambiguous", ErrInvalidProvider)
 				}
 				selected = &credentials[i]
 			} else if credentials[i].Name == credentialName {
@@ -899,49 +912,45 @@ func (s Service) UseCredential(ctx context.Context, name string, client Client, 
 			}
 		}
 		if selected == nil {
-			return fmt.Errorf("%w: credential", ErrInvalidProvider)
+			return plan, fmt.Errorf("%w: credential", ErrInvalidProvider)
 		}
 		if s.Vault == nil {
-			return errors.New("credential vault is unavailable")
+			return plan, errors.New("credential vault is unavailable")
 		}
 		secret, secretErr := s.Store.CredentialSecret(ctx, selected.ID)
 		if secretErr != nil {
-			return secretErr
+			return plan, secretErr
 		}
-		credential, err = s.Vault.Open(ctx, selected.CredentialRef, sealedRecord(secret))
-		if err != nil {
-			return err
+		plan.credential, credentialErr = s.Vault.Open(ctx, selected.CredentialRef, sealedRecord(secret))
+		if credentialErr != nil {
+			return plan, credentialErr
 		}
-		definition.CredentialRef = selected.CredentialRef
-		credentialID = &selected.ID
-		selectedCredentialName = selected.Name
-		selectedCredential = selected
+		plan.definition.CredentialRef = selected.CredentialRef
+		plan.selected = selected
 	}
-	var writtenEndpoint string
-	projectAttribution := false
 	if via {
 		wrapperURL := ""
 		if name == OfficialProviderName {
 			officialWrapper, wrapperErr := s.Store.OfficialWrapperURL(ctx)
 			if wrapperErr != nil {
-				return wrapperErr
+				return plan, wrapperErr
 			}
 			wrapperKind, wrapperErr := s.Store.OfficialWrapperKind(ctx)
 			if wrapperErr != nil {
-				return wrapperErr
+				return plan, wrapperErr
 			}
 			wrapperURL = officialWrapper
-			projectAttribution = wrapperKind == WrapperKindHeadroom
+			plan.projectAttribution = wrapperKind == WrapperKindHeadroom
 		} else {
-			wrapperURL = definition.WrapperURL
-			projectAttribution = definition.WrapperKind == WrapperKindHeadroom
+			wrapperURL = plan.definition.WrapperURL
+			plan.projectAttribution = plan.definition.WrapperKind == WrapperKindHeadroom
 		}
 		if wrapperURL == "" {
-			return fmt.Errorf("%w: provider has no configured wrapper", ErrInvalidProvider)
+			return plan, fmt.Errorf("%w: provider has no configured wrapper", ErrInvalidProvider)
 		}
-		writtenEndpoint = wrapperURL
-	} else if definition != nil {
-		writtenEndpoint = selectedCredential.Endpoint
+		plan.endpoint = wrapperURL
+	} else if plan.definition != nil {
+		plan.endpoint = plan.selected.Endpoint
 	}
 	// A custom provider must supply both owned fields. The writers read an
 	// empty ClientConfig field as "remove this owned key", so an endpoint or
@@ -950,22 +959,58 @@ func (s Service) UseCredential(ctx context.Context, name string, client Client, 
 	// reject both (AddProviderWithCredential, UpdateNamedCredential), so this
 	// only fires on a row that reached the database another way — but it fires
 	// before any operation, backup, or client write, not after.
-	if definition != nil && (writtenEndpoint == "" || credential == "") {
-		return fmt.Errorf("%w: credential is missing an endpoint or secret", ErrInvalidProvider)
+	if plan.definition != nil && (plan.endpoint == "" || plan.credential == "") {
+		return plan, fmt.Errorf("%w: credential is missing an endpoint or secret", ErrInvalidProvider)
 	}
-	opID, err := operationID()
-	if err != nil {
-		return err
-	}
+	var err error
 	if configPath == "" {
-		configPath, err = defaultConfigPath(s.Home, client)
-		if err != nil {
-			return err
+		if configPath, err = defaultConfigPath(s.Home, client); err != nil {
+			return plan, err
 		}
 	}
 	// Refuse before the backup or operation record exists; the writer
 	// checks again at the replacement itself.
-	if _, err := platform.GuardClientWrite(configPath); err != nil {
+	if _, err = platform.GuardClientWrite(configPath); err != nil {
+		return plan, err
+	}
+	plan.configPath = configPath
+	if plan.fingerprint, err = ConfigFingerprint(configPath); err != nil {
+		return plan, err
+	}
+	// Read the prior credential state here, while the file still holds it. The
+	// redacted backup written next deliberately drops the token, so afterwards
+	// nothing on disk can answer whether this selection reached a keyless
+	// client -- which is the one transition a running process adopts.
+	if client == ClientClaude {
+		keyed, err := ClaudeConfigIsKeyed(configPath)
+		if err != nil {
+			return plan, err
+		}
+		plan.priorKeyed = &keyed
+	}
+	return plan, nil
+}
+
+// UseCredential switches a client's configuration. via chooses the route: the
+// selected provider's wrapper URL becomes the written endpoint field when
+// true, the credential's own endpoint (or, for official, no endpoint at all)
+// otherwise. The selected credential alone decides the credential field in
+// both cases; a wrapper never changes which secret is written.
+func (s Service) UseCredential(ctx context.Context, name string, client Client, credentialName, configPath, backupPath string, via bool) error {
+	if s.StateRoot != "" {
+		root, err := platform.GuardStateRoot(s.StateRoot)
+		if err != nil {
+			return err
+		}
+		s.StateRoot = root
+	}
+	plan, err := s.planUse(ctx, name, client, credentialName, configPath, via)
+	if err != nil {
+		return err
+	}
+	definition, configPath := plan.definition, plan.configPath
+	opID, err := operationID()
+	if err != nil {
 		return err
 	}
 	// A caller-chosen backup destination is a client-side write and is
@@ -980,22 +1025,6 @@ func (s Service) UseCredential(ctx context.Context, name string, client Client, 
 			return err
 		}
 	}
-	fingerprint, err := ConfigFingerprint(configPath)
-	if err != nil {
-		return err
-	}
-	// Read the prior credential state here, while the file still holds it. The
-	// redacted backup written next deliberately drops the token, so afterwards
-	// nothing on disk can answer whether this selection reached a keyless
-	// client -- which is the one transition a running process adopts.
-	var priorKeyed *bool
-	if client == ClientClaude {
-		keyed, keyedErr := ClaudeConfigIsKeyed(configPath)
-		if keyedErr != nil {
-			return keyedErr
-		}
-		priorKeyed = &keyed
-	}
 	if err := writeRedactedBackup(client, configPath, backupPath); err != nil {
 		return err
 	}
@@ -1007,26 +1036,26 @@ func (s Service) UseCredential(ctx context.Context, name string, client Client, 
 	if err != nil {
 		return err
 	}
-	if err := s.Store.CreateOperation(ctx, store.Operation{ID: opID, Kind: "provider.use", State: "prepared", ProviderID: providerID, Client: string(client), RedactedBackupPath: backupPath, ConfigFingerprint: fingerprint, ResourceName: name, DetailsJSON: string(useDetails)}); err != nil {
+	if err := s.Store.CreateOperation(ctx, store.Operation{ID: opID, Kind: "provider.use", State: "prepared", ProviderID: providerID, Client: string(client), RedactedBackupPath: backupPath, ConfigFingerprint: plan.fingerprint, ResourceName: name, DetailsJSON: string(useDetails)}); err != nil {
 		return err
 	}
 	currentFingerprint, err := ConfigFingerprint(configPath)
 	if err != nil {
 		return err
 	}
-	if currentFingerprint != fingerprint {
+	if currentFingerprint != plan.fingerprint {
 		return s.failOperation(ctx, opID, "config_fingerprint_conflict", fmt.Errorf("config_fingerprint_conflict"))
 	}
 	if name == OfficialProviderName {
 		if client == ClientCodex {
 			if via {
-				err = WriteCodexWrapperConfig(configPath, OfficialProviderName, writtenEndpoint, projectAttribution)
+				err = WriteCodexWrapperConfig(configPath, OfficialProviderName, plan.endpoint, plan.projectAttribution)
 			} else {
 				err = WriteOfficialCodexConfig(configPath)
 			}
 		} else if client == ClientClaude {
 			if via {
-				err = WriteClaudeConfig(configPath, ClientConfig{Endpoint: writtenEndpoint})
+				err = WriteClaudeConfig(configPath, ClientConfig{Endpoint: plan.endpoint})
 			} else {
 				err = WriteClaudeConfig(configPath, ClientConfig{})
 			}
@@ -1034,7 +1063,7 @@ func (s Service) UseCredential(ctx context.Context, name string, client Client, 
 			err = fmt.Errorf("%w: client", ErrInvalidProvider)
 		}
 	} else {
-		config := ClientConfig{Name: definition.Name, Endpoint: writtenEndpoint, Credential: credential, ProjectAttribution: projectAttribution}
+		config := ClientConfig{Name: definition.Name, Endpoint: plan.endpoint, Credential: plan.credential, ProjectAttribution: plan.projectAttribution}
 		if client == ClientCodex {
 			err = WriteCodexConfig(configPath, config)
 		} else if client == ClientClaude {
@@ -1049,10 +1078,11 @@ func (s Service) UseCredential(ctx context.Context, name string, client Client, 
 	if err := s.Store.UpdateOperation(ctx, opID, "external_written", ""); err != nil {
 		return s.failOperation(ctx, opID, "external_written_transition_failed", err)
 	}
-	selection := store.Selection{Client: string(client), ProviderName: name, MultiplierSnapshot: "1", CredentialID: credentialID, CredentialName: selectedCredentialName, OperationID: opID, EndpointSnapshot: writtenEndpoint, ViaWrapper: via, PriorKeyed: priorKeyed}
+	selection := store.Selection{Client: string(client), ProviderName: name, MultiplierSnapshot: "1", OperationID: opID, EndpointSnapshot: plan.endpoint, ViaWrapper: via, PriorKeyed: plan.priorKeyed}
 	if definition != nil {
 		selection.ProviderID = definition.ID
-		selection.MultiplierSnapshot = selectedCredential.Multiplier
+		selection.MultiplierSnapshot = plan.selected.Multiplier
+		selection.CredentialID, selection.CredentialName = &plan.selected.ID, plan.selected.Name
 	}
 	if err := s.Store.CompleteProviderUse(ctx, opID, selection); err != nil {
 		return s.failOperation(ctx, opID, "selection_commit_failed", err)
@@ -1206,11 +1236,16 @@ func (s Service) storedKeysMatchVault(ctx context.Context) (bool, error) {
 // CanStoreCredential reports whether a new credential value could be saved
 // now, without writing anything or creating a key.
 func (s Service) CanStoreCredential(ctx context.Context) bool {
+	return s.CheckCredentialStorage(ctx) == nil
+}
+
+// CheckCredentialStorage is CanStoreCredential with the reason.
+func (s Service) CheckCredentialStorage(ctx context.Context) error {
 	if s.Vault == nil {
-		return false
+		return errors.New("credential vault is unavailable")
 	}
 	_, err := s.storedKeysMatchVault(ctx)
-	return err == nil
+	return err
 }
 
 func mappings(definition Definition) []store.ClientMapping {

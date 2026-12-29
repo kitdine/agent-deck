@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/platform"
 )
 
 func TestAntigravityProofCoordinationLocalPublication(t *testing.T) {
@@ -271,4 +272,50 @@ func TestAntigravityProofCoordinationLocalCommit(t *testing.T) {
 		t.Fatal("cannot bind local writer")
 	}
 	testOrdinaryCommit(t, f, false)
+}
+
+func TestReserveLocalAntigravityProofRoundGuardsStateRoot(t *testing.T) {
+	ctx := t.Context()
+	account, err := platform.AccountHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	physicalAccount, err := filepath.EvalSymlinks(account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	protected := filepath.Join(physicalAccount, ".agentdeck")
+	if err := os.MkdirAll(protected, platform.DirectoryMode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(protected) })
+
+	var refused *platform.ErrStateOwnershipRefused
+	if _, err := platform.GuardStateRoot(protected); !errors.As(err, &refused) {
+		t.Fatalf("expected protected root to be refused, got %v", err)
+	}
+
+	token, err := newLockToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := createLockEntry(filepath.Join(protected, "scan.lock"), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+
+	alias := filepath.Join(physicalTempDir(t), "alias")
+	if err := os.Symlink(protected, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	if r := ReserveLocalAntigravityProofRound(ctx, protected, ingest.AntigravityProofUsage); r != nil {
+		r.Close()
+		t.Fatal("reserved protected state root without ownership guard")
+	}
+	if r := ReserveLocalAntigravityProofRound(ctx, alias, ingest.AntigravityProofSession); r != nil {
+		r.Close()
+		t.Fatal("reserved symlink to protected state root without ownership guard")
+	}
 }

@@ -6,6 +6,7 @@ import (
 )
 
 const clientConfigRefusedMessage = "This AgentDeck is not the installed program and cannot change client configuration in your home directory."
+const clientConfigBusyMessage = "Another AgentDeck program is upgrading or using AgentDeck data, so client configuration was not changed. Try again shortly."
 
 func clientRefused(reason string) error {
 	return &ErrStateOwnershipRefused{Resource: "client_config", Reason: reason}

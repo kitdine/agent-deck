@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -106,7 +107,7 @@ func (s *Service) assessSourceIdentity(source store.UnassessedSource) (string, b
 			return "", false
 		}
 		defer closeHandle()
-		head, err := io.ReadAll(io.LimitReader(handle, sourceIdentityHeadBytes+1))
+		head, err := io.ReadAll(readset.Reader(io.LimitReader(handle, sourceIdentityHeadBytes+1), "usage", source.Path, "discovery", "identity_head"))
 		if err != nil || ingest.Validate(observed) != nil {
 			return "", false
 		}
@@ -117,7 +118,7 @@ func (s *Service) assessSourceIdentity(source store.UnassessedSource) (string, b
 		return "", false
 	}
 	defer file.Close()
-	head, err := io.ReadAll(io.NewSectionReader(file, 0, min(info.Size(), int64(sourceIdentityHeadBytes))))
+	head, err := io.ReadAll(readset.Reader(io.NewSectionReader(file, 0, min(info.Size(), int64(sourceIdentityHeadBytes))), "usage", source.Path, "discovery", "identity_head"))
 	if err != nil {
 		return "", false
 	}

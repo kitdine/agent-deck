@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
+	"github.com/kitdine/agent-deck/internal/readset"
 )
 
 func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src source, state sourceState, found bool) (sourceUpdate, bool, error) {
@@ -17,7 +18,9 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 	if found && state.path != src.path {
 		update.movedFrom = state.path
 	}
-	if found && update.movedFrom == "" && state.identity == src.identity && src.stable && state.size == src.size &&
+	// A pending session replay reads the whole generation again: neither an
+	// unchanged checkpoint nor its prefix may acknowledge it.
+	if !src.replay && found && update.movedFrom == "" && state.identity == src.identity && src.stable && state.size == src.size &&
 		state.modifiedAt == src.modifiedAt && state.changedAt == src.changedAt &&
 		state.priority == int64(src.priority) && state.parserVersion == sourceParserVersion(src.client) {
 		if err := ingest.Validate(observation); err != nil {
@@ -35,15 +38,21 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 			consume = reducer.consume
 		}
 		var err error
-		capture, err = ingest.ReadRollout(ctx, observation, func(path string) (io.ReadCloser, error) {
+		readCtx := ctx
+		if readset.Enabled {
+			readCtx = readset.With(ctx, "session", src.path, readset.SessionReason(src.rebuild, found, state.parserVersion != sourceParserVersion(src.client), prior))
+		}
+		// The metrics count the compressed input and its decoded output, and
+		// the separate validation read capture.Validate performs later.
+		capture, err = ingest.ReadRolloutWithMetrics(readCtx, observation, func(path string) (io.ReadCloser, error) {
 			return os.Open(path)
-		}, prior, partial, verify, consume)
+		}, prior, partial, verify, consume, src.metrics)
 		if err == nil {
 			update.results = reducer.results(&meta)
 		}
 		return err
 	}
-	if found && state.parserVersion == sourceParserVersion(src.client) {
+	if !src.replay && found && state.parserVersion == sourceParserVersion(src.client) {
 		update.appendOnly, err = canAppendSession(ctx, executor, state, src.client)
 		if err != nil {
 			return sourceUpdate{}, false, err
@@ -97,6 +106,10 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 	if err != nil {
 		return sourceUpdate{}, false, err
 	}
+	undecided := undecidedGeneration(update.appendOnly, formatID, capture.Partial)
+	if undecided {
+		meta = Metadata{}
+	}
 	multi := len(update.results) > 1
 	if update.appendOnly {
 		multi = parserContextMulti(state.parserContext)
@@ -116,7 +129,7 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 	}
 	cursor := capture.Cursor + int64(len(partial))
 	tail = packTail(cursor, tail)
-	if !update.sameGeneration && found && state.parserVersion != sourceParserVersion(src.client) {
+	if !update.sameGeneration && found && (src.replay || state.parserVersion != sourceParserVersion(src.client)) {
 		current := sourceState{identity: src.identity, cursor: cursor, size: src.size, prefixHash: head, tailHash: tail}
 		update.sameGeneration = src.size >= state.size && continues(ctx, src.path, state, current)
 	}
@@ -128,5 +141,8 @@ func prepareRolloutUpdate(ctx context.Context, executor sessionExecutor, src sou
 		prefixHash: ingest.PackSessionPrefix(ingest.PackPrefix(head, capture.Complete.Digest, capture.Incomplete),
 			src.identity, state.prefixHash, state.identity, update.appendOnly),
 		tailHash: tail, partial: partial, parserContext: string(encoded)}
+	if undecided {
+		update.withhold()
+	}
 	return update, true, nil
 }

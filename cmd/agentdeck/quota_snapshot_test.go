@@ -16,6 +16,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/desktop"
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/store/storetest"
 	"golang.org/x/sys/unix"
 )
 
@@ -178,6 +179,38 @@ func TestDesktopQuotaSnapshotTransport(t *testing.T) {
 		}
 		return
 	}
+	t.Run("idle refresh before quota retention", func(t *testing.T) {
+		r := newQuotaSnapshotRig(t)
+		if err := quota.SaveSettings(t.Context(), r.core, quota.DefaultSettings()); err != nil {
+			t.Fatal(err)
+		}
+		r.sql(storetest.CoreSchema45)
+		before := stateContents(t, r.state)
+		result := r.refresh("--manual")
+		gates, _ := result["gate_reasons"].(map[string]any)
+		if gates["claude"] != "probe_disabled" || gates["codex"] != "probe_disabled" || r.proseCalls != 0 {
+			t.Fatalf("idle refresh gates %v, calls=%d", gates, r.proseCalls)
+		}
+		if changed := changedTables(before, stateContents(t, r.state)); len(changed) != 0 {
+			t.Fatalf("idle refresh changed schema 45: %v", changed)
+		}
+	})
+	t.Run("read before quota retention", func(t *testing.T) {
+		r := newQuotaSnapshotRig(t)
+		r.sql(storetest.CoreSchema45)
+		before := stateContents(t, r.state)
+		p := r.snapshot("--request-id", "before-retention")
+		if p.RequestID == nil || *p.RequestID != "before-retention" || p.Root == nil || r.proseCalls != 0 {
+			t.Fatalf("old-core read lost its request or probed: %+v, calls=%d", p, r.proseCalls)
+		}
+		if changed := changedTables(before, stateContents(t, r.state)); len(changed) != 0 {
+			t.Fatalf("quota-snapshot changed schema 45: %v", changed)
+		}
+		r.commit("fixture", r.now.Add(-time.Minute), 40)
+		if version, err := r.core.SchemaVersion(t.Context()); err != nil || version != store.QuotaRetentionSchemaVersion {
+			t.Fatalf("local refresh left schema %d: %v", version, err)
+		}
+	})
 	t.Run("read only", func(t *testing.T) {
 		r := newQuotaSnapshotRig(t)
 		read := r.now.Add(-time.Minute)

@@ -141,6 +141,17 @@ jobs:
         run: GOCACHE="$(go env GOCACHE)" make test
       - name: Go vet
         run: GOCACHE="$(go env GOCACHE)" make vet
+      - name: Check ownership package entrypoint inventory
+        run: |
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          GOCACHE="$(go env GOCACHE)" AGENTDECK_GO_TEST_LOG="$log" \
+            scripts/run-go-test.sh -tags agentdeck_acceptance -run '^TestOwnershipPackageEntrypointInventory$' ./cmd/agentdeck
+          if ! grep -Eq -- '^--- PASS: TestOwnershipPackageEntrypointInventory \([^)]+\)$' "$log"; then
+            echo "expected TestOwnershipPackageEntrypointInventory to run and pass" >&2
+            cat "$log" >&2
+            exit 1
+          fi
       - name: Run native macOS race tests
         id: mac_race
         run: GOCACHE="$(go env GOCACHE)" python3 scripts/ci/go_race_packages.py mac

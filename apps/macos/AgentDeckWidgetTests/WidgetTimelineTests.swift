@@ -304,6 +304,119 @@ final class WidgetTimelineTests: XCTestCase {
 		}
 	}
 
+	/// After an update installs on quit, the new extension reads what the old
+	/// version last published until the App is opened again.
+	func testReadsTheSnapshotPublishedByV0100WithItsValuesAndState() throws {
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+		try v0100PublishedSnapshotFile().write(to: directory.appendingPathComponent(WidgetSnapshotReader.fileName))
+		let loader = WidgetSnapshotLoader(reader: WidgetSnapshotReader(directoryURL: directory))
+		let published = try XCTUnwrap(WidgetTimelinePolicy.date("2026-08-13T10:00:05Z"))
+		func model(
+			_ kind: AgentDeckWidgetKind, _ client: WidgetClient, _ period: WidgetPeriod, after seconds: TimeInterval = 0
+		) -> WidgetSurfaceModel {
+			loader.entry(kind: kind, client: client, period: period, now: published.addingTimeInterval(seconds)).surfaceModel
+		}
+
+		let quota = QuotaTimelineProvider(loader: loader, now: { published })
+			.entry(configuration: quotaIntent(.codex, .some(.none))).surfaceModel
+		for kind in [AgentDeckWidgetKind.magnitude, .composition, .trust, .rhythm, .quota, .clientComparison] {
+			let surface = kind == .quota ? quota : model(kind, .codex, .today)
+			XCTAssertNil(surface.loadFailure, "\(kind)")
+			XCTAssertEqual(surface.surface, .data, "\(kind)")
+		}
+
+		let today = try XCTUnwrap(model(.magnitude, .codex, .today).period?.totals)
+		XCTAssertEqual([today.tokens, today.inputTokens, today.outputTokens, today.sessions], [1440, 1200, 240, 1])
+		XCTAssertEqual(WidgetMagnitudePrice(today).qualifier, .noEstimate)
+		let week = try XCTUnwrap(model(.composition, .all, .sevenDays).period)
+		XCTAssertEqual(week.totals.tokens, 2940)
+		XCTAssertEqual(week.models.first?.model, "gpt-5")
+		XCTAssertEqual(week.models.first?.share, "81.63")
+		XCTAssertEqual(model(.rhythm, .codex, .thirtyDays).scope?.rhythm.activeDays, 3)
+
+		XCTAssertEqual(
+			model(.magnitude, .all, .today).sessionScopeRow,
+			.value(scope: .work, count: 4, unknownCount: 1, retainedAt: nil)
+		)
+		XCTAssertEqual(
+			model(.magnitude, .codex, .sevenDays).sessionScopeRow,
+			.value(scope: .work, count: 3, unknownCount: nil, retainedAt: nil)
+		)
+		XCTAssertEqual(model(.magnitude, .claude, .today).sessionScopeRow, .unavailable)
+
+		let slot = try XCTUnwrap(quota.presentedQuotaClients(family: .systemLarge).first)
+		XCTAssertEqual(slot.windows.map(\.key), ["codex", "codex_bengalfox"])
+		XCTAssertEqual(slot.windows.map(\.usedPercent), [79, 12])
+		// The old file's plan decodes. Its last-read sign-in leaves the
+		// carried-over figures unattributed in the current Widget.
+		XCTAssertEqual(slot.record?.planName, "Pro 100")
+		XCTAssertNil(quota.quotaPlan(slot, family: .systemLarge))
+		XCTAssertTrue(quota.quotaNeedsAttribution(slot))
+		XCTAssertEqual(quota.qualifiers(family: .systemLarge), [])
+
+		// The old data keeps ageing by its own publication time.
+		XCTAssertFalse(model(.magnitude, .codex, .today).qualifiers.contains { $0 == .aging || $0 == .old })
+		XCTAssertTrue(model(.magnitude, .codex, .today, after: 60 * 60).qualifiers.contains(.aging))
+		XCTAssertTrue(model(.magnitude, .codex, .today, after: 24 * 60 * 60).qualifiers.contains(.old))
+	}
+
+	// The public batch stays at version 1 whatever storage its host reads from.
+	// "snapshot-partial" is unchanged since hosts read storage version 1.
+	func testPublicV1BatchesFromBothServingStorageVersions() throws {
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let reader = WidgetSnapshotReader(directoryURL: directory)
+		let url = directory.appendingPathComponent(WidgetSnapshotReader.fileName)
+		XCTAssertThrowsError(try reader.read()) { XCTAssertEqual($0 as? WidgetLoadFailure, .missing) }
+
+		// Both orders: an upgrade, and an older host after a restored backup.
+		for name in ["snapshot-partial", "snapshot-complete", "snapshot-partial"] {
+			let batch = AppGroupDesktopSnapshotV1(envelope: try widgetEnvelopeFixture(name))
+			try store.write(batch)
+			let (stored, quota) = (try store.read(), batch.subscription)
+			XCTAssertEqual(stored, batch.replacingSubscription(stored.subscription), "\(name): every other domain")
+			XCTAssertEqual(stored.subscription.reading, quota.reading, "\(name): the reading setting is kept")
+			XCTAssertEqual(stored.subscription.selectedClients, quota.selectedClients, "\(name): the selection is kept")
+			if name == "snapshot-complete" {
+				XCTAssertTrue(quota.available)
+				XCTAssertEqual(quota.selectedClients, ["codex", "claude"])
+				XCTAssertEqual(quota.clients.map(\.client), ["codex", "claude"], "the batch has quota to keep out")
+				XCTAssertFalse(stored.subscription.available, "\(name): the shared file offers no quota")
+				XCTAssertEqual(stored.subscription.clients, [], "\(name): quota that can be withdrawn stays out of the shared file")
+			} else {
+				XCTAssertEqual(stored.subscription, quota, "\(name): without quota there is nothing to clear")
+			}
+			let shown = try reader.read()
+			XCTAssertEqual(shown.schemaVersion, 1, name)
+			XCTAssertEqual(shown.generatedAt, batch.generatedAt, name)
+			XCTAssertEqual(shown.subscription, .unavailable, name)
+			XCTAssertEqual(shown, try widgetFixture(name).withoutQuota(), name)
+			let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+			XCTAssertNil(raw["header"], "the private serving generation leaked into the public batch")
+			let slot = try XCTUnwrap(raw["subscription"] as? [String: Any])
+			XCTAssertEqual(Set(slot.keys), Set(["available", "reading", "clients"] + (quota.selectedClients == nil ? [] : ["selected_clients"])), name)
+		}
+
+		var future = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+		future["schema_version"] = 2
+		try JSONSerialization.data(withJSONObject: future).write(to: url)
+		XCTAssertThrowsError(try reader.read()) {
+			XCTAssertEqual($0 as? WidgetLoadFailure, .unsupportedSchemaVersion(found: 2))
+		}
+		// A private serving publication is no public batch, whatever its pair.
+		for session in [1, DesktopServingGenerationV2.supportedSessionSchema] {
+			let generation = ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema, "session_schema": session]
+			try JSONSerialization.data(withJSONObject: ["header": ["format_version": 1, "generation": generation], "payload": ["schema_version": 1]]).write(to: url)
+			XCTAssertThrowsError(try reader.read()) {
+				XCTAssertEqual($0 as? WidgetLoadFailure, .unreadable(category: .decode))
+			}
+		}
+	}
+
 	func testAllProviderFamiliesUseInjectedInvocationTime() {
 		let invocation = Date(timeIntervalSince1970: 42_000)
 		let loader = WidgetSnapshotLoader(loadOutcome: { .failed(.missing) })

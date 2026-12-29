@@ -206,6 +206,9 @@ type codexSourceReducer struct {
 	intervalStart         int
 	localStarts           map[string]codexLocalStart
 	legacyExecutionStarts map[string]int64
+	// sessions holds the session every session_meta of this capture names,
+	// copied ones included. Older revisions charged later records to it.
+	sessions map[string]bool
 }
 
 // A reread of the whole source starts from what the abandoned pass learned.
@@ -278,6 +281,14 @@ func (c *codexSourceReducer) accept(v map[string]any, offset int64, emit func(ma
 		c.intervalBase = nil
 	}
 	if typ == "session_meta" {
+		if c.sessions == nil {
+			c.sessions = make(map[string]bool)
+		}
+		session := stringValue(p, "session_id")
+		if session == "" {
+			session = stringValue(p, "id")
+		}
+		c.sessions[session] = true
 		if cursor.Meta.Owner == "" {
 			meta := ingest.ReadCodexRolloutMeta(p)
 			if meta.Owner != "" {

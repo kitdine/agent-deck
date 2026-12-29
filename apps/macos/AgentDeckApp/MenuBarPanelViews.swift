@@ -214,12 +214,12 @@ struct BreakdownPanelView: View {
 		case .ready:
 			VStack(alignment: .leading, spacing: 8) {
 				PanelCard(title: t(DesktopCopy.modelsTitle)) {
-					PanelRows(rows: panel.models, limit: 4, hintPrefix: "bd", showsShare: !MenuBarGeometry.isNarrow, isExpanded: $showsAllModels)
+					PanelRows(rows: panel.models, limit: 4, hintPrefix: "bd", showsShare: true, isExpanded: $showsAllModels)
 				}
 				PanelCard(title: t(DesktopCopy.tokenMixTitle)) { tokenMix }
 				if !panel.clientRows.isEmpty {
 					PanelCard(title: t(DesktopCopy.perClientTitle)) {
-						PanelRows(rows: panel.clientRows, hintPrefix: "bd-client", showsShare: !MenuBarGeometry.isNarrow, prefersHintAbove: true)
+						PanelRows(rows: panel.clientRows, hintPrefix: "bd-client", showsShare: true, prefersHintAbove: true)
 					}
 				}
 			}
@@ -332,7 +332,6 @@ struct AttributionPanelView: View {
 		case .unavailable: DomainMissingCard(title: t(DesktopCopy.partial), label: t(DesktopCopy.qualityTitle))
 		case .empty: PanelNote(text: t(DesktopCopy.attributionEmpty))
 		case .ready:
-			let narrow = MenuBarGeometry.isNarrow
 			VStack(alignment: .leading, spacing: 8) {
 				PanelCard(title: t(DesktopCopy.qualityTitle)) {
 					let shared = panel.tiers.contains { $0.share != nil }
@@ -340,11 +339,11 @@ struct AttributionPanelView: View {
 				}
 				if !panel.providers.isEmpty {
 					PanelCard(title: t(DesktopCopy.qualityByProvider)) {
-						PanelRows(rows: panel.providers, hintPrefix: "at-provider", dots: false, showsShare: !narrow && panel.providersShared)
+						PanelRows(rows: panel.providers, hintPrefix: "at-provider", dots: false, showsShare: panel.providersShared)
 					}
 				}
 				PanelCard(title: t(DesktopCopy.qualityByModel)) {
-					PanelRows(rows: panel.models, limit: 4, hintPrefix: "at", showsShare: !narrow && panel.modelsShared, showsBars: panel.modelsShared,
+					PanelRows(rows: panel.models, limit: 4, hintPrefix: "at", showsShare: panel.modelsShared, showsBars: panel.modelsShared,
 						isExpanded: $showsAllModels)
 				}
 				if !panel.executionTiers.isEmpty {
@@ -659,8 +658,7 @@ struct SessionsPanelView: View {
 	}
 
 	private var signalCards: some View {
-		let layout = MenuBarGeometry.isNarrow ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
-		return layout {
+		HStack(spacing: 6) {
 			ForEach(panel.workSignals.summaries) { summary in
 				Button {
 					signalNavigation.open(summary.id)
@@ -959,9 +957,8 @@ private struct SessionProjectLine: View {
 	let hintID: String
 
 	var body: some View {
-		let narrow = MenuBarGeometry.isNarrow
-		let spacing: CGFloat = narrow ? 8 : 12
-		let duration: CGFloat = narrow ? max(44, TextWidth.of(project.duration, size: 12, weight: .semibold)) : 60
+		let spacing: CGFloat = 12
+		let duration: CGFloat = 60
 		HStack(spacing: spacing) {
 			Text(verbatim: project.label)
 				.font(.system(size: 12, weight: .medium))
@@ -1223,23 +1220,18 @@ private struct WorkSignalSummaryCard: View {
 	let summary: WorkSignalSummary
 
 	var body: some View {
-		let narrow = MenuBarGeometry.isNarrow
-		let layout = narrow ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 5))
-		layout {
+		VStack(alignment: .leading, spacing: 5) {
 			HStack(spacing: 5) {
 				Image(systemName: summary.id.symbol)
 					.font(.system(size: 11, weight: .semibold))
 					.foregroundStyle(summary.id.tint)
 					.frame(width: 14)
 				Text(summary.title).foregroundStyle(DesktopVisualTheme.muted)
-				if !narrow {
-					Spacer(minLength: 0)
-					Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(DesktopVisualTheme.dim)
-				}
+				Spacer(minLength: 0)
+				Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(DesktopVisualTheme.dim)
 			}
 			.font(.system(size: 11))
 			.frame(minHeight: MenuBarGeometry.line(14))
-			if narrow { Spacer(minLength: 0) }
 			Text(verbatim: summary.value ?? t(DesktopCopy.notCapturedYet))
 				.font(.system(size: 12, weight: summary.value == nil ? .medium : .semibold))
 				.foregroundStyle(summary.value == nil ? DesktopVisualTheme.dim : DesktopVisualTheme.text)
@@ -1247,8 +1239,8 @@ private struct WorkSignalSummaryCard: View {
 				.frame(minHeight: MenuBarGeometry.line(15))
 		}
 		.lineLimit(1)
-		.padding(.horizontal, narrow ? 11 : 10)
-		.padding(.vertical, narrow ? 9 : 10)
+		.padding(.horizontal, 10)
+		.padding(.vertical, 10)
 		.frame(maxWidth: .infinity, alignment: .leading)
 		.background(DesktopVisualTheme.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 		.overlay { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DesktopVisualTheme.lineSoft, lineWidth: 1) }
@@ -1511,7 +1503,7 @@ struct RhythmBlockView: View {
 			}
 			.padding(.bottom, 4)
 			// The wide row shares its remaining width after the English time range fits.
-			let fitPeak = !MenuBarGeometry.isNarrow && !QuotaIdentityPunctuation.isChinese
+			let fitPeak = !QuotaIdentityPunctuation.isChinese
 			StatGrid(chips: block.figures, fixedWidthChip: fitPeak ? "peak-window" : nil)
 			card("rhythm.hour-of-week", title: t(DesktopCopy.rhythmHourOfWeek), note: hoveredHourReadout) {
 				hourAxis
@@ -2477,7 +2469,7 @@ struct QuotaIdentityView: View {
 							.lineLimit(1).fixedSize().layoutPriority(2)
 						Spacer(minLength: 3)
 						// Middle truncation keeps both the mailbox start and the
-						// top-level domain visible at 280 pt.
+						// top-level domain visible when space is limited.
 						Text(verbatim: masked)
 							.fontWeight(lastKnown ? .regular : .semibold)
 							.foregroundStyle(lastKnown ? DesktopVisualTheme.muted : DesktopVisualTheme.text)

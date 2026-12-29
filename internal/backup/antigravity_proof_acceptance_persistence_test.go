@@ -100,7 +100,7 @@ func newPersistenceFixture(t *testing.T, oldCLI string) *persistenceFixture {
 	}
 	t.Cleanup(func() { _ = f.index.Close() })
 	if v, err := f.core.SchemaVersion(ctx); err != nil || v != store.CurrentSchemaVersion {
-		t.Fatalf("core schema %d, want current: %v", v, err)
+		t.Fatalf("core schema %d, want %d: %v", v, store.CurrentSchemaVersion, err)
 	}
 	if oldCLI != "" {
 		if prior[0] != f.row(t, persistUsage) || prior[1] != f.row(t, persistSession) {
@@ -613,7 +613,7 @@ func TestAntigravityProofAcceptancePersistenceBackup(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if manifest.DatabaseSchemas[coreName] != store.CurrentSchemaVersion || tc.both && manifest.DatabaseSchemas[sessionsName] != 1 {
+			if manifest.DatabaseSchemas[coreName] != store.CurrentSchemaVersion || tc.both && manifest.DatabaseSchemas[sessionsName] != store.ServingStorageVersion {
 				t.Fatalf("unexpected schemas: %v", manifest.DatabaseSchemas)
 			}
 			export := t.TempDir()

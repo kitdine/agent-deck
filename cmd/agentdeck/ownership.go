@@ -17,6 +17,8 @@ import (
 const isolatedStateNext = "Expected for development builds. If this should be your installation, reinstall it with Homebrew, make install, or make install-macos-app."
 const refusedClientConfigNext = "Run the installed agentdeck, or run this build with a temporary HOME for development."
 const refusedStateNext = "Omit --state-dir to use the isolated state, or run the installed agentdeck."
+const lockUnavailableNext = "Check that your account can read and write ~/Library/Application Support/AgentDeck/ownership.lock, then retry."
+const busyStateNext = "Wait for the other program to finish, then retry. If it stays busy, quit AgentDeck.app and stop any agentdeck watch or telemetry listener."
 
 func ownershipSilentCommand(command *cobra.Command) bool {
 	path := command.CommandPath()
@@ -62,7 +64,11 @@ func prepareOwnershipCommand(opts *commandOptions, command *cobra.Command) error
 
 func renderStateOwnershipRefusal(w io.Writer, refused *platform.ErrStateOwnershipRefused) {
 	fmt.Fprintf(w, "state_ownership_refused: %s\n  resource: %s\n  reason: %s\n", refused.Error(), refused.Resource, refused.Reason)
-	if refused.Resource == "client_config" {
+	if refused.LockUnavailable() {
+		fmt.Fprintln(w, "  next: "+lockUnavailableNext)
+	} else if refused.Busy() {
+		fmt.Fprintln(w, "  next: "+busyStateNext)
+	} else if refused.Resource == "client_config" {
 		fmt.Fprintln(w, "  next: "+refusedClientConfigNext)
 	} else if refused.Revoked {
 		fmt.Fprintln(w, "  next: Another installation now owns AgentDeck state. Run that installation's agentdeck.")
@@ -89,7 +95,11 @@ func renderOwnershipCheck(w io.Writer, check doctor.Check, explicitStateDir bool
 	}
 	if check.Name == "state" && check.Code == "state_ownership_refused" {
 		next := refusedStateNext
-		if explicitStateDir {
+		if check.Reason == "ownership_lock_unavailable" {
+			next = lockUnavailableNext
+		} else if check.Reason == "ownership_busy" {
+			next = busyStateNext
+		} else if explicitStateDir {
 			next = "Run the installed agentdeck to diagnose this directory, passing the same --state-dir."
 		}
 		_, err := fmt.Fprintf(w, "  reason: %s\n  next: %s\n", check.Reason, next)

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
@@ -34,14 +35,23 @@ func TestAntigravityProofServingGenerationBoundaries(t *testing.T) {
 	ctx := t.Context()
 	root, core, sessions := servingTestStores(t)
 	initial, err := ReadServingGeneration(ctx, root)
-	if err != nil || initial.CoreSchema != CurrentSchemaVersion || initial.SessionSchema != 1 {
+	if err != nil || initial.CoreSchema != CurrentSchemaVersion || initial.SessionSchema != ServingStorageVersion {
 		t.Fatalf("current generation: %+v, %v", initial, err)
 	}
-	ownershipExec(t, sessions.DB, "UPDATE serving_generation SET schema_version=2")
-	if _, err := ReadServingGeneration(ctx, root); err == nil {
-		t.Fatal("accepted unsupported session schema")
+	for _, db := range []*Store{core, sessions} {
+		var ahead *SchemaAhead
+		ownershipExec(t, db.DB, "UPDATE serving_generation SET schema_version=3")
+		if _, err := ReadServingGeneration(ctx, root); !errors.As(err, &ahead) || ahead.Stored != 3 || ahead.Supported != 2 {
+			t.Fatalf("expected storage 3 ahead of 2, got %v", err)
+		}
+		ownershipExec(t, db.DB, "UPDATE serving_generation SET schema_version=1")
+		if _, err := ReadServingGeneration(ctx, root); err == nil {
+			t.Fatal("accepted a mixed pair")
+		} else if db == sessions && !errors.Is(err, ErrMigrationRequired) {
+			t.Fatalf("mixed pair: %v", err)
+		}
+		ownershipExec(t, db.DB, "UPDATE serving_generation SET schema_version=2")
 	}
-	ownershipExec(t, sessions.DB, "UPDATE serving_generation SET schema_version=1")
 	ownershipExec(t, core.DB, "UPDATE schema_metadata SET version=?", CurrentSchemaVersion+1)
 	for _, read := range []func(context.Context, string) (ServingGeneration, error){ReadServingGeneration, VerifyServingGeneration} {
 		var ahead *SchemaAhead
@@ -253,6 +263,62 @@ func TestServingGenerationReaderBudgetAndCancellation(t *testing.T) {
 	}
 }
 
+func TestServingGenerationReaderBudgetOverride(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(func() { _ = CloseReadPools() })
+		root, _, _ := servingTestStores(t)
+		start := time.Now()
+		defaultReader, err := OpenServingGenerationReader(t.Context(), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer defaultReader.Close()
+		deadline, ok := defaultReader.ctx.Deadline()
+		if !ok || deadline.Sub(start) != 200*time.Millisecond {
+			t.Fatalf("default identity budget = %v, want 200ms", deadline.Sub(start))
+		}
+
+		ctx := WithServingIdentityBudget(t.Context(), time.Second)
+		slowReader, err := OpenServingGenerationReader(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer slowReader.Close()
+
+		// One identity observation arrives 300 ms after opening both readers.
+		// The duration is virtual, so scheduler load cannot change the outcome.
+		<-time.After(300 * time.Millisecond)
+		if _, err := defaultReader.Read(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("default reader survived past 200ms: %v", err)
+		}
+		want, err := slowReader.Read()
+		if err != nil || want.StateIdentity == "" {
+			t.Fatalf("injected budget did not permit the slow read: %+v, %v", want, err)
+		}
+
+		// Make the one-shot entry point wait inside its own identity budget.
+		db, free := holdIdentityConnection(t, root)
+		waits := db.Stats().WaitCount
+		var got ServingGeneration
+		var readErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			got, readErr = ReadServingGeneration(ctx, root)
+		}()
+		synctest.Wait()
+		if db.Stats().WaitCount <= waits {
+			t.Fatal("ReadServingGeneration did not wait for the identity connection")
+		}
+		<-time.After(300 * time.Millisecond)
+		free()
+		<-done
+		if readErr != nil || got != want {
+			t.Fatalf("injected budget did not permit ReadServingGeneration after 300ms: got %+v, want %+v, %v", got, want, readErr)
+		}
+	})
+}
+
 // holdIdentityConnection occupies the process identity pool's only connection
 // to the core database until the returned release runs. Readers on that pool
 // then wait inside the serving reader exactly as they do when the process is
@@ -452,8 +518,8 @@ func TestServingGenerationVerifyKeepsGenuineFailures(t *testing.T) {
 	if _, err := sessionStore.DB.Exec(`UPDATE serving_generation SET schema_version=schema_version+1`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyServingGeneration(ctx, root); err == nil || err.Error() != "invalid serving generation" {
-		t.Fatalf("invalid generation verified: %v", err)
+	if _, err := VerifyServingGeneration(ctx, root); !errors.As(err, &ahead) || ahead.Stored != ServingStorageVersion+1 {
+		t.Fatalf("newer session storage verified: %v", err)
 	}
 
 	// Move the WAL with the database: it still holds the old pages.

@@ -32,19 +32,22 @@ created: 2026-12-19
 | 7. `format-recognition` | [x] | [x] |
 | 8. `health-unrecognized-copy` | [x] | [x] |
 | 9. `adapter-conformance` | [x] | [x] |
-| 10. `corpus-reconciliation` | [ ] | [ ] |
-| 11. `contract-reconciliation` | [ ] | [ ] |
+| 9a. `opencode-conformance` | [x] | [x] |
+| 10. `corpus-reconciliation` | [x] | [x] |
+| 11. `contract-reconciliation` | [x] | [x] |
 
 ## 顺序与并行
 
 ```text
 1 ──┬── 2 ── 3 ── 4 ── 5 ── 7 ──┬── 8
-    └── 6                       └── 9 ── 10 ── 11
+    └── 6                       └── 9 ──┬── 10 ──┐
+                                      └── 9a ──┴── 11
 ```
 
 - 任务 2、3、4、5、7 都要改 `internal/usage/usage.go`，按上面的顺序串行，同一时间只有一位写入者。
 - 任务 6 只动额度包，任务 1 完成后可与主线并行。
 - 任务 8 对照已评审原型改原生代码，任务 7 完成后可与任务 9 并行。
+- 任务 9a 依赖 9，可与任务 10 并行并在任务 11 前完成。
 - 下游专题在[架构](architecture.md)评审通过后即可按文档里的接口开始设计和实现。它们在代码上依赖任务 1 至 3 落地的包、登记和新列。
 
 ## 决定与装配
@@ -205,6 +208,26 @@ scripts/run-go-test.sh -race ./internal/ingest/adaptertest/...
 make vet
 ```
 
+## 9a. `opencode-conformance`
+
+- **内容。** 按[OpenCode 的单槽登记与两条轴](architecture.md#opencode-的单槽登记与两条轴)补公共注释和替身契约。
+  通用接口、键编码、其他数据库适配器和已完成任务 9 的验收保持不变。T3 任务 3 交付实际准入，T3 3a
+  交付实际历史页、历史成员完成及当前定稿类型和接线；T2 6a/6b 交付持久写入口。本项不更改其实现。
+- **文件。** `internal/ingest/logical_snapshot.go`、`internal/sourceid/key.go` 的相关注释；
+  `internal/ingest/adaptertest/contract_test.go` 与同目录的独立 OpenCode 合同夹具。不改通用签名或键校验。
+- **依赖。** 任务 9。用假结果和事务替身验收，不等 T2 6a、6b、T3 3a 或任务 10。
+- **验收。** 保留不同定位段的通用键编码判断，不把它当 OpenCode 换库应换键的证据。用固定槽 `L` 的
+  A→可读 B→A 夹具证明同原生 ID 的来源、会话和记录键不变，同键只计一次，独有键正常入账。轮内换对象
+  拒绝、跨轮可读替换正常准入、不完整当前名单不判缺席；无成员时独立复验容器，且会话域零占位。
+  单独断言历史页只提交事实和位置、旧轮收据只有经新轮令牌条件才可确认历史成员、当前定稿校验同一读视图
+  与前态指针后切换。三种结果不得彼此冒用，也不得当作通用整成员完成。
+- **验证级别。** L2，按假适配器检查公共类型及集成接缝。
+
+```sh
+scripts/run-go-test.sh ./internal/sourceid ./internal/ingest/adaptertest -run 'LogicalKey|DBSessionInterfaceConformance|OpenCodeContract'
+scripts/run-go-test.sh -race ./internal/ingest/adaptertest -run 'DBSessionInterfaceConformance|OpenCodeContract'
+```
+
 ## 10. `corpus-reconciliation`
 
 - **内容。** 验证 AC1、AC2，复用任务 7 未变输入的 AC4 证据。仅在冻结快照 `20261210T042849` 克隆上执行。主控将构建 SHA、语料摘要、各路径计数和差异依据记入本专题评审记录，不记录正文或本机路径。
@@ -231,7 +254,7 @@ scripts/real-corpus.sh clone 20261210T042849 "$DEST"
 
 - **内容。** 专题收尾时把已交付的规则写回稳定契约：来源身份与格式登记、按格式的修订、无法识别来源的原因与处理、不撤回与脱离、归属带客户端，明确以逐观测替代取代按会话整批撤出的旧口径。更新使用手册里来源问题原因的说明。
 - **文件。** `docs/specs/cli-design.md`、`docs/specs/cli-manual.md`。`docs/status.md` 与 `docs/README.md` 在获授权的集成时由版本契约同步，不在本任务内。
-- **依赖。** 任务 10，以及任务 1 至 9 的评审和证据门禁。
+- **依赖。** 任务 10、任务 9a，以及任务 1 至 9、9a 的评审和证据门禁。
 - **验证级别。** L0。
 
 ```sh
@@ -244,14 +267,14 @@ git diff --check
 
 | 需求 | 任务 |
 | --- | --- |
-| G1 来源身份 | 1、3、4 |
+| G1 来源身份 | 1、3、4、9a |
 | G2 格式登记 | 2、7 |
-| G3 游标 | 2、3、9 |
-| G4 重放 | 2、5、9 |
-| G5 去重边界 | 4、5、9 |
+| G3 游标 | 2、3、9、9a |
+| G4 重放 | 2、5、9、9a |
+| G5 去重边界 | 4、5、9、9a |
 | G6 未知格式 | 7、8 |
 | G7 额度登记 | 6 |
-| G8 下游接口 | 1、2、3、4、5、9 |
+| G8 下游接口 | 1、2、3、4、5、9、9a |
 | AC1、AC2 | 10 |
 | AC3 | 4、9 |
 | AC4 | 7、9 |

@@ -37,7 +37,7 @@ func crashedAcceptance(t *testing.T, home, root, id string) {
 		db      *store.Store
 		session bool
 	}{{core, false}, {sessions, true}} {
-		if err := acceptDomainInventory(ctx, domain.db, id, sources, domain.session, time.Now()); err != nil {
+		if err := (&round{inventoryID: id}).acceptDomainInventory(ctx, domain.db, sources, nil, domain.session, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}

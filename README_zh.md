@@ -345,7 +345,8 @@ project-scope extension 发现上下文；运行时不会使用安装目录，�
 - 清除会话索引不会删除客户端源日志；它只清除 session watch checkpoint，下次 session
   watch 会 bootstrap 重建索引。
 - Usage/watch inventory 只处理 added、appended、mutated 或 removed source；
-  `watch --domains usage` 不打开 session store。
+  `watch --domains usage` 的各轮扫描不打开或创建 session store。遇到旧版状态时，它会在
+  首轮之前先升级，只有这时才可能触及 session store。
 - 默认 text 使用显式人类可读 renderer；`--quiet` 只抑制成功的非必要 text 输出，
   不抑制 JSON 或错误。
 - 常规命令不会探测 provider host，也不会访问网络。

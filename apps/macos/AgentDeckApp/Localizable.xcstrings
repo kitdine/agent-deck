@@ -3185,22 +3185,6 @@
       }
     }
   },
-  "Unavailable · app is older": {
-    "localizations": {
-      "en": {
-        "stringUnit": {
-          "state": "translated",
-          "value": "Unavailable · app is older"
-        }
-      },
-      "zh-Hans": {
-        "stringUnit": {
-          "state": "translated",
-          "value": "不可用 · 应用版本过旧"
-        }
-      }
-    }
-  },
   "Switching is unavailable while AgentDeck is older than its database": {
     "localizations": {
       "en": {
@@ -4933,22 +4917,6 @@
         }
       }
     },
-    "Providers": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Providers"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "服务商"
-          }
-        }
-      }
-    },
     "Quit AgentDeck": {
       "localizations": {
         "en": {
@@ -4966,6 +4934,9 @@
       }
     },
     "First refresh failed · no data is available yet": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"First refresh failed · no data is available yet"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"首次刷新失败 · 还没有可显示的数据"}}}},
+    "AgentDeck data is in use · showing previous data": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"AgentDeck data is in use · showing previous data"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"AgentDeck 数据正在使用中 · 正在显示上次数据"}}}},
+    "AgentDeck data is in use · no data is available yet": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"AgentDeck data is in use · no data is available yet"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"AgentDeck 数据正在使用中 · 还没有可显示的数据"}}}},
+    "Another AgentDeck program is upgrading or using AgentDeck data. Try again shortly.": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Another AgentDeck program is upgrading or using AgentDeck data. Try again shortly."}},"zh-Hans":{"stringUnit":{"state":"translated","value":"另一个 AgentDeck 程序正在升级或使用数据，请稍后重试。"}}}},
     "Menu-bar data is current · Widgets may be out of date": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Menu-bar data is current · Widgets may be out of date"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"菜单栏数据已更新 · 小组件可能仍是旧数据"}}}},
     "No data available yet": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"No data available yet"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"还没有可显示的数据"}}}},
     "Refresh": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Refresh"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"刷新"}}}},
@@ -5133,6 +5104,166 @@
         }
       }
     },
+    "App Updates": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App Updates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "应用更新"
+          }
+        }
+      }
+    },
+    "Automatically check for updates": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically check for updates"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动检查更新"
+          }
+        }
+      }
+    },
+    "Checks GitHub for a new release once a day. Requests contain no usage or account data.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks GitHub for a new release once a day. Requests contain no usage or account data."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每天向 GitHub 检查一次新的正式版。请求不含本机用量或账号数据。"
+          }
+        }
+      }
+    },
+    "Automatically download and install": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically download and install"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动下载并安装"
+          }
+        }
+      }
+    },
+    "Downloads new versions and installs them when AgentDeck quits.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloads new versions and installs them when AgentDeck quits."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载新版本，在退出 AgentDeck 时安装。"
+          }
+        }
+      }
+    },
+    "Version %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Version %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前版本 %@"
+          }
+        }
+      }
+    },
+    "Last checked: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last checked: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次检查：%@"
+          }
+        }
+      }
+    },
+    "Not checked yet": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not checked yet"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未检查"
+          }
+        }
+      }
+    },
+    "Check for Updates…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check for Updates…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "检查更新…"
+          }
+        }
+      }
+    },
+    "Update Available…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Available…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "有可用更新…"
+          }
+        }
+      }
+    },
     "Shows": {
       "localizations": {
         "en": {
@@ -5273,22 +5404,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "切换失败 · %@"
-          }
-        }
-      }
-    },
-    "Switch in progress": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch in progress"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在切换"
           }
         }
       }

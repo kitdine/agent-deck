@@ -204,7 +204,7 @@ func (f FailedGeneration) matches(src Source) bool {
 		if f.Domain != DomainUsage && f.Domain != DomainSession {
 			return false
 		}
-		generation += "\x00" + DefaultRegistry().recognitionKey(src.Client, f.Domain)
+		generation += "\x00" + DefaultRegistry().recognitionKey(src, f.Domain)
 	}
 	return f.Generation == generation
 }
@@ -246,7 +246,7 @@ func (c *FailureCache) Remember(src Source, err error, home string, replay bool)
 	generation := failureGeneration(src)
 	var format formatFailure
 	if errors.As(failure.Err, &format) {
-		generation += "\x00" + DefaultRegistry().recognitionKey(src.Client, format.domain)
+		generation += "\x00" + DefaultRegistry().recognitionKey(src, format.domain)
 	}
 	c.byPath[src.Path] = FailedGeneration{Generation: generation, Domain: format.domain, Issue: failure.Issue(home), Replay: replay || c.byPath[src.Path].Replay, Retry: retry}
 	delete(c.unconfirmedRemovals, src.Path)

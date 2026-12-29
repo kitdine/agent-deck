@@ -164,7 +164,7 @@ func TestUnreadableRolloutRoundKeepsOwnedOTelUsage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := acceptDomainInventory(ctx, core, "accepted", sources, false, time.Now()); err != nil {
+			if err := (&round{inventoryID: "accepted"}).acceptDomainInventory(ctx, core, sources, nil, false, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			settle()

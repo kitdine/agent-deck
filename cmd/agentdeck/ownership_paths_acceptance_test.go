@@ -4,9 +4,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -179,6 +183,80 @@ func TestOwnershipDoctorAndRefusalGoldenBehindBarrier(t *testing.T) {
 	}
 }
 
+// The installed program meets a held lock: nothing it says may send the user to
+// another program or to the isolated state.
+func TestOwnershipBusyGoldenWhileAnotherProgramHoldsTheLock(t *testing.T) {
+	goldens := ownershipGoldens(t)
+	f := ownershiptest.New(t)
+	owner := ownershipExecutable(t, f, "owner/agentdeck")
+	registerOwnershipFixture(t, f, owner, "make")
+	lock, err := platform.AcquireOwnershipLock(context.Background(), f.Account, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	type result struct {
+		name           string
+		golden         ownershipGolden
+		text           bool
+		command        *exec.Cmd
+		stdout, stderr bytes.Buffer
+	}
+	var results []*result
+	for _, name := range []string{"busy_state", "doctor_busy"} {
+		for _, format := range []string{"text", "json"} {
+			for _, explicit := range []bool{false, true} {
+				args := []string{"--format", format, map[string]string{"busy_state": "scan", "doctor_busy": "doctor"}[name]}
+				child := f
+				if explicit {
+					args = append([]string{"--state-dir", f.Real}, args...)
+				} else {
+					child.Home = f.Account
+				}
+				r := &result{name: fmt.Sprintf("%s/%s/explicit=%t", name, format, explicit), golden: goldens[name], text: format == "text"}
+				r.command = ownershipChild(child, args, false)
+				r.command.Path = owner
+				r.command.Args[0] = owner
+				r.command.Stdout, r.command.Stderr = &r.stdout, &r.stderr
+				if err := r.command.Start(); err != nil {
+					t.Fatal(err)
+				}
+				results = append(results, r)
+			}
+		}
+	}
+	for _, r := range results {
+		_ = r.command.Wait()
+		if r.command.ProcessState == nil || r.command.ProcessState.ExitCode() != r.golden.Exit {
+			t.Errorf("%s: exit %v: %s %s", r.name, r.command.ProcessState, r.stdout.String(), r.stderr.String())
+			continue
+		}
+		if r.text {
+			if r.stdout.String() != r.golden.Stdout || r.stderr.String() != r.golden.Stderr {
+				t.Errorf("%s:\nstdout=%q\nwant=%q\nstderr=%q\nwant=%q", r.name, r.stdout.String(), r.golden.Stdout, r.stderr.String(), r.golden.Stderr)
+			}
+			continue
+		}
+		actual := r.stdout.Bytes()
+		if r.golden.Exit != 0 {
+			actual = r.stderr.Bytes()
+		}
+		var got, want map[string]any
+		if err := errors.Join(json.Unmarshal(actual, &got), json.Unmarshal([]byte(r.golden.JSON), &want)); err != nil {
+			t.Errorf("%s: %v: %s", r.name, err, actual)
+			continue
+		}
+		delete(got, "generated_at")
+		delete(want, "generated_at")
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: JSON = %s, want %s", r.name, actual, r.golden.JSON)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.Account, ".agentdeck-dev")); !os.IsNotExist(err) {
+		t.Fatalf("a busy program fell back to the isolated root: %v", err)
+	}
+}
+
 func TestOwnershipNoticeOnlyOnceOnTextTTY(t *testing.T) {
 	f := ownershiptest.New(t)
 	golden := ownershipGoldens(t)["notice"]
@@ -226,6 +304,80 @@ func TestOwnershipNoticeOnlyOnceOnTextTTY(t *testing.T) {
 				}
 			} else if strings.Contains(got, "note: not the installed") {
 				t.Fatalf("unexpected notice: %q", got)
+			}
+		})
+	}
+}
+
+// The installed program meets an ownership.lock it cannot open and nobody
+// holds. No entry may call that busy: each names the lock file instead, with
+// the usual code, details shape and exit status.
+func TestUnusableOwnershipLockIsNotReportedAsBusy(t *testing.T) {
+	f := ownershiptest.New(t)
+	owner := ownershipExecutable(t, f, "owner/agentdeck")
+	registerOwnershipFixture(t, f, owner, "make")
+	path := filepath.Join(f.Account, "Library", "Application Support", "AgentDeck", "ownership.lock")
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		exit int
+	}{
+		{[]string{"--format", "json", "--state-dir", f.Real, "scan"}, 1},
+		{[]string{"--format", "json", "--state-dir", f.Real, "doctor"}, 0},
+		{[]string{"--format", "json", "desktop", "state-location"}, 1},
+		{[]string{"--state-dir", f.Real, "scan"}, 1},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			child := f
+			child.Home = f.Account
+			cmd := ownershipChild(child, tc.args, false)
+			cmd.Path, cmd.Args[0] = owner, owner
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			_ = cmd.Run()
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.exit {
+				t.Fatalf("exit %v: %s %s", cmd.ProcessState, stdout.String(), stderr.String())
+			}
+			if tc.args[0] != "--format" {
+				if !strings.Contains(stderr.String(), "reason: ownership_lock_unavailable\n") || strings.Contains(stderr.String(), "ownership_busy") ||
+					strings.Contains(stderr.String(), "Another AgentDeck program") || strings.Contains(stderr.String(), "not the installed program") {
+					t.Fatalf("text refusal: %q", stderr.String())
+				}
+				return
+			}
+			var envelope struct {
+				Error *struct {
+					Code, Message string
+					Details       map[string]string
+				}
+				Data struct {
+					Checks []struct{ Name, Code, Reason string }
+				}
+			}
+			body := stderr.Bytes()
+			if tc.exit == 0 {
+				body = stdout.Bytes()
+			}
+			if err := json.Unmarshal(body, &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if tc.exit == 0 {
+				var state string
+				for _, check := range envelope.Data.Checks {
+					if check.Name == "state" && check.Code == "state_ownership_refused" {
+						state = check.Reason
+					}
+				}
+				if state != "ownership_lock_unavailable" {
+					t.Fatalf("doctor checks %+v", envelope.Data.Checks)
+				}
+				return
+			}
+			if envelope.Error == nil || envelope.Error.Code != "state_ownership_refused" ||
+				!reflect.DeepEqual(envelope.Error.Details, map[string]string{"resource": "state_root", "reason": "ownership_lock_unavailable"}) {
+				t.Fatalf("envelope %s", body)
 			}
 		})
 	}

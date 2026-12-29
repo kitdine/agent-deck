@@ -12,10 +12,11 @@ import { SETTINGS_SCENARIOS, initialAuxSettings, auxiliarySettingsTransition } f
 import { ServingStageControls, useServingScenario } from "./ServingSnapshot.jsx";
 import { TELEMETRY_SCENARIOS, TelemetryStageControls } from "./TelemetrySettings.jsx";
 import { agyScenario, agySettingsState } from "./antigravity.js";
+import { appUpdateScenario, menuUpdateLabel } from "./appUpdate.js";
 
 // 菜单栏图标：左键开关 popover，右键或双击弹出原生风格菜单。
 // 设置 / 检查更新 / 关于 / 退出 都在这个菜单里，所以 popover 底部不必再堆入口。
-function MenuBarMenu({ lang, prefs, onPrefs, onSettings, onClose }) {
+function MenuBarMenu({ lang, prefs, onPrefs, onSettings, onClose, appUpdate = null }) {
   const dict = catalogs[lang];
   const ref = useRef(null);
   const [submenu, setSubmenu] = useState(false);
@@ -73,6 +74,17 @@ function MenuBarMenu({ lang, prefs, onPrefs, onSettings, onClose }) {
         {dict.menu.settings}
         <small>⌘,</small>
       </button>
+      {/* 只有带 Sparkle feed 的发布构建才有这一项；后台发现更新时标题改为「有可用更新…」，检查进行中禁用。 */}
+      {appUpdate && (
+        <button
+          type="button"
+          role="menuitem"
+          disabled={!appUpdate.canCheck}
+          data-update-menu={!appUpdate.canCheck ? "checking" : appUpdate.pending ? "available" : "check"}
+        >
+          {menuUpdateLabel(lang, appUpdate)}
+        </button>
+      )}
       <button type="button" role="menuitem">
         {dict.menu.about}
       </button>
@@ -89,10 +101,11 @@ export function App() {
   const stage = useStagePrefs();
   const scan = useScanScenario();
   const serving = useServingScenario();
-  const { lang, theme, state, width, quota, money, refresh, health, anchor } = stage;
+  const { lang, theme, state, quota, money, refresh, health, anchor } = stage;
   const dict = catalogs[lang];
   const params = new URLSearchParams(window.location.search);
   const agy = agyScenario();
+  const appUpdate = appUpdateScenario(params.get("appUpdate"));
   const providerSwitch = useProviderSwitchSession(params.get("providerSwitch"));
   const [open, setOpen] = useState(true);
   const [menu, setMenu] = useState(false);
@@ -182,6 +195,7 @@ export function App() {
                   setSettings(true);
                 }}
                 onClose={() => setMenu(false)}
+                appUpdate={appUpdate}
               />
             )}
           </div>
@@ -195,7 +209,6 @@ export function App() {
             money={money}
             refreshScenario={refresh}
             healthRecovery={health}
-            width={width}
             scan={scan.enabled && !serving.enabled ? scan : null}
             serving={serving.enabled ? serving : null}
             onClientChange={setClient}
@@ -211,7 +224,7 @@ export function App() {
           <div onMouseDown={(event) => event.stopPropagation()}>
             {params.has("auxSettings") && auxStage}
             {!auxSettingsEnabled && <TelemetryStageControls lang={lang} scenario={telemetryScenario} onScenario={setTelemetryScenario} />}
-            <SettingsWindow lang={lang} prefs={prefs} onChange={setPrefs} onClose={() => setSettings(false)} telemetryScenario={telemetryScenario} eventDriven={serving.enabled} auxSettings={auxSettingsEnabled ? {model:auxSettingsModel,dispatch:auxDispatch} : null} tabbed={params.get("settingsTabs") !== "0"} initialPane={params.get("settingsPane")} agy={agy} />
+            <SettingsWindow lang={lang} prefs={prefs} onChange={setPrefs} onClose={() => setSettings(false)} telemetryScenario={telemetryScenario} eventDriven={serving.enabled} auxSettings={auxSettingsEnabled ? {model:auxSettingsModel,dispatch:auxDispatch} : null} tabbed={params.get("settingsTabs") !== "0"} initialPane={params.get("settingsPane")} agy={agy} appUpdate={appUpdate} />
           </div>
         </div>
       )}

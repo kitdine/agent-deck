@@ -123,7 +123,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			"data_observed_through": "2026-08-13T10:00:00Z", "freshness": "current",
 			"usage_coverage": coverage, "session_coverage": coverage,
 			"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-				"core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+				"core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4],
 		]]
 		let publication = try decodeDesktopServingSnapshotV2(JSONSerialization.data(withJSONObject: body))
 		let host = DateWindowServingHost(publication)
@@ -223,7 +223,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			"data_observed_through": "2026-08-13T10:00:00Z", "freshness": "current",
 			"usage_coverage": coverage, "session_coverage": coverage,
 			"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-				"core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+				"core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4],
 		]]
 		let publication = try decodeDesktopServingSnapshotV2(JSONSerialization.data(withJSONObject: body))
 		let host = DateWindowServingHost(publication)
@@ -372,7 +372,12 @@ final class MenuBarViewModelTests: XCTestCase {
 				XCTAssertTrue(model.menuBarBadged)
 				XCTAssertFalse(model.presentation.isBadged)
 				XCTAssertEqual(model.menuBarAccessibilityLabel, t(DesktopCopy.badgedSchemaSignal))
-				XCTAssertEqual(model.footer.routesText, t(DesktopCopy.schemaSignalFooter))
+				XCTAssertEqual(model.notices.first?.text, t(DesktopCopy.schemaSignalNotice))
+				model.showProviderPicker()
+				let picker = try XCTUnwrap(model.providerPicker)
+				XCTAssertTrue(picker.hasSchemaSignal)
+				XCTAssertFalse(picker.allowsChoosing)
+				XCTAssertNil(picker.currentRoute)
 				XCTAssertEqual(model.sectionUnavailableText, t(DesktopCopy.schemaSignalSectionUnavailable))
 				XCTAssertEqual(model.switchingUnavailableText, t(DesktopCopy.schemaSignalSwitchUnavailable))
 				let row = try XCTUnwrap(model.healthDetail.rows.first)
@@ -552,7 +557,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			"data_observed_through": envelope.generatedAt, "freshness": "current",
 			"usage_coverage": usageCoverage, "session_coverage": coverage,
 			"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-				"core_schema": 31, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+				"core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4],
 		]
 		return try decodeDesktopServingSnapshotV2(JSONSerialization.data(withJSONObject: ["header": header, "payload": payload]))
 	}
@@ -880,7 +885,7 @@ final class MenuBarViewModelTests: XCTestCase {
 
 		if let output = ProcessInfo.processInfo.environment["AGENTDECK_WITHHELD_USAGE_RENDER_DIR"] {
 			let environment = ProcessInfo.processInfo.environment
-			let overrides = ["AGENTDECK_TEST_WIDTH": "420", "AGENTDECK_TEST_LOCALE": "zh-Hans", "AGENTDECK_TEST_APPEARANCE": "light"]
+			let overrides = ["AGENTDECK_TEST_LOCALE": "zh-Hans", "AGENTDECK_TEST_APPEARANCE": "light"]
 			for (key, value) in overrides { setenv(key, value, 1) }
 			defer {
 				for key in overrides.keys {
@@ -1002,7 +1007,7 @@ final class MenuBarViewModelTests: XCTestCase {
 	}
 
 	func testHistoryPreparationRendersWholeCountInBothLanguages() async throws {
-		let environmentNames = ["AGENTDECK_TEST_WIDTH", "AGENTDECK_TEST_LOCALE", "AGENTDECK_TEST_APPEARANCE"]
+		let environmentNames = ["AGENTDECK_TEST_LOCALE", "AGENTDECK_TEST_APPEARANCE"]
 		let oldEnvironment = ProcessInfo.processInfo.environment
 		defer {
 			for name in environmentNames {
@@ -1025,21 +1030,19 @@ final class MenuBarViewModelTests: XCTestCase {
 				coordinator.scanProgress?.sequence == 1 && coordinator.servingHeader?.publicationID == today.header.publicationID
 			}
 			model.selectPanel(.usage)
-			let cases = [280, 420].flatMap { width in
-				["zh-Hans", "en"].flatMap { language in
-					["light", "dark"].map { (width, language, $0, width == 280 ? "30d" : "today") }
-				}
-			} + [(420, "zh-Hans", "light", "30d")]
-			for (width, language, theme, period) in cases {
-				setenv("AGENTDECK_TEST_WIDTH", String(width), 1)
+			let width = 420
+			let cases = ["zh-Hans", "en"].flatMap { language in
+				["light", "dark"].map { (language, $0, "today") }
+			} + [("zh-Hans", "light", "30d"), ("en", "dark", "30d")]
+			for (language, theme, period) in cases {
 				setenv("AGENTDECK_TEST_LOCALE", language, 1)
 				setenv("AGENTDECK_TEST_APPEARANCE", theme, 1)
 				model.selectedPeriod = period
 				let expected = language == "zh-Hans" ? "正在后台整理历史记录 · 5,210\u{00A0}/\u{00A0}7,547，可以继续使用"
 					: "Organizing history in the background · 5,210\u{00A0}/\u{00A0}7,547. You can keep using AgentDeck."
 				XCTAssertEqual(model.historyPreparationText, expected)
-				let specimen = (width == 420 && language == "zh-Hans" && theme == "light")
-					|| (width == 280 && language == "en" && theme == "dark")
+				let specimen = (language == "zh-Hans" && theme == "light")
+					|| (language == "en" && theme == "dark")
 				for picker in specimen ? [false, true] : [false] {
 					if picker { model.showProviderPicker() } else { model.hideProviderPicker() }
 					XCTAssertEqual(model.providerPicker != nil, picker)
@@ -1054,7 +1057,7 @@ final class MenuBarViewModelTests: XCTestCase {
 					XCTAssertTrue(lines.contains { $0.filter(\.isNumber).contains("52107547") },
 						"history count must fit on one line at \(width), picker \(picker): \(lines)")
 					if specimen, !picker, let directory = oldEnvironment["AGENTDECK_HISTORY_RENDER_DIR"] {
-						let suffix = width == 420 && period == "30d" ? "-30d" : ""
+						let suffix = period == "30d" ? "-30d" : ""
 						let name = "native-history-\(width)-\(language)-\(theme)\(suffix).png"
 						try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
 							.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name))
@@ -1114,6 +1117,27 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertTrue(model.scanProgressCounts?.contains { $0.value == t(DesktopCopy.failing) } == true)
 	}
 
+	// Only a state another program holds is described as in use.
+	func testBusyStateNamesItsCauseAndOtherFailuresDoNot() async {
+		for (error, busy) in [(HelperExecutionError.stateBusy, true), (.timedOut, false), (.nonZeroExit(1), false)] {
+			let first = await makeModel(host: StubDesktopHost(behavior: .failure(error)))
+			await first.coordinator.refresh()
+			XCTAssertEqual(first.surface, .errorSurface)
+			XCTAssertEqual(first.notices.map(\.text), [t(busy ? DesktopCopy.stateBusyNoData : DesktopCopy.firstRefreshFailed)], "\(error)")
+			XCTAssertEqual(first.errorBodyCopy, t(busy ? DesktopCopy.stateBusyDetail : DesktopCopy.firstRefreshEmpty), "\(error)")
+
+			let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+			let retained = await makeModel(host: host)
+			await retained.coordinator.refresh()
+			host.behavior = .failure(error)
+			await retained.coordinator.refresh()
+			XCTAssertEqual(retained.surface, .dataSurface)
+			XCTAssertEqual(retained.refreshActionText, t(DesktopCopy.retry))
+			XCTAssertEqual(retained.notices.first?.text, t(busy ? DesktopCopy.stateBusyShowingPrevious : DesktopCopy.refreshFailedShowingPrevious), "\(error)")
+			XCTAssertNil(retained.errorBodyCopy)
+		}
+	}
+
 	func testDegradedDataSurfaceShowsRetainedTerminalDomainOutcome() async {
 		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
 		let model = await makeModel(host: host)
@@ -1167,7 +1191,7 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(firstFailure.errorBodyCopy, t(DesktopCopy.firstRefreshEmpty))
 	}
 
-	private func roundModel() throws -> (MenuBarViewModel, AsyncStream<HelperProcessLinesOutput>.Continuation) {
+	private func roundModel(snapshotStore: AppGroupSnapshotStore? = nil) throws -> (MenuBarViewModel, AsyncStream<HelperProcessLinesOutput>.Continuation) {
 		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 		try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
 		addTeardownBlock { try? FileManager.default.removeItem(at: home) }
@@ -1176,7 +1200,7 @@ final class MenuBarViewModelTests: XCTestCase {
 			environment: ["HOME": home.path], ownershipSession: NativeOwnershipSession(accountHome: { home }),
 			pairedUsageHelper: true)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:05:00Z"))
-		let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: nil, wallNow: { now })
+		let coordinator = DesktopRefreshCoordinator(host: DesktopHost(runner: runner), snapshotStore: snapshotStore, wallNow: { now })
 		let model = MenuBarViewModel(coordinator: coordinator,
 			switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
 			preferences: DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()), now: { now })
@@ -1184,7 +1208,8 @@ final class MenuBarViewModelTests: XCTestCase {
 	}
 
 	private func roundReply(_ id: String, count: Int64 = 3, partial: Bool = false, sessionFailed: Bool = false,
-		generatedAt: String? = nil, envelope: DesktopWireEnvelopeV1? = nil) throws -> HelperProcessLinesOutput {
+		generatedAt: String? = nil, envelope: DesktopWireEnvelopeV1? = nil,
+		sessionSchema: Int = DesktopServingGenerationV2.supportedSessionSchema) throws -> HelperProcessLinesOutput {
 		func event(_ type: String, _ data: [String: Any]) throws -> Data {
 			try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": "desktop.bootstrap",
 				"type": type, "data": data])
@@ -1203,7 +1228,7 @@ final class MenuBarViewModelTests: XCTestCase {
 				"data_observed_through": generatedAt, "freshness": "current",
 				"usage_coverage": coverage, "session_coverage": coverage,
 				"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-					"core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema, "session_schema": 1, "usage_revision": 3, "session_revision": 4],
+					"core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema, "session_schema": sessionSchema, "usage_revision": 3, "session_revision": 4],
 			]
 			lines.append(try event("publication", ["payload": payload, "header": header]))
 		}
@@ -1216,6 +1241,40 @@ final class MenuBarViewModelTests: XCTestCase {
 		let error = Data(#"{"schema_version":1,"command":"desktop.bootstrap","error":{"code":"runtime_error"}}"#.utf8)
 		return HelperProcessLinesOutput(exitStatus: sessionFailed ? 1 : 0, stdoutLines: lines,
 			stdoutBytes: lines.reduce(0) { $0 + $1.count + 1 }, stderr: sessionFailed ? error : Data())
+	}
+
+	// While only one state database is upgraded, no answer of the helper may
+	// replace the public batch that the Widget reads.
+	func testMixedServingStorageKeepsLastValidWidgetBatch() async throws {
+		let store = healthySnapshotStore()
+		let (model, sender) = try roundModel(snapshotStore: store)
+		defer { sender.finish() }
+		sender.yield(try roundReply("valid", generatedAt: "2026-08-13T10:00:00Z"))
+		await model.coordinator.requestExplicitManualRefresh()
+		let batch = try store.read()
+		let shown = model.coordinator.latestSnapshot
+		XCTAssertEqual(batch.generatedAt, "2026-08-13T10:00:00Z")
+		XCTAssertEqual(model.coordinator.servingHeader?.publicationID, "valid")
+
+		for (id, reply) in [
+			("sessions-behind", try roundReply("sessions-behind", generatedAt: "2026-08-13T10:01:00Z", sessionSchema: 1)),
+			("sessions-ahead", try roundReply("sessions-ahead", generatedAt: "2026-08-13T10:02:00Z", sessionSchema: 3)),
+			// The helper itself refuses a half upgraded pair.
+			("half-upgraded", HelperProcessLinesOutput(exitStatus: 1, stdoutLines: [], stdoutBytes: 0,
+				stderr: Data(#"{"schema_version":1,"command":"desktop.bootstrap","error":{"code":"state_busy"}}"#.utf8))),
+		] {
+			sender.yield(reply)
+			await model.coordinator.requestExplicitManualRefresh()
+			XCTAssertEqual(try store.read(), batch, id)
+			XCTAssertEqual(model.coordinator.latestSnapshot, shown, id)
+			XCTAssertEqual(model.coordinator.servingHeader?.publicationID, "valid", id)
+			if case .degraded = model.coordinator.state {} else { XCTFail("\(id) counted as a successful refresh") }
+		}
+
+		sender.yield(try roundReply("upgraded", generatedAt: "2026-08-13T10:03:00Z"))
+		await model.coordinator.requestExplicitManualRefresh()
+		XCTAssertEqual(try store.read().generatedAt, "2026-08-13T10:03:00Z")
+		XCTAssertEqual(model.coordinator.servingHeader?.publicationID, "upgraded")
 	}
 
 	func testUsageRoundSurvivesFiltersAndReopenAndAnnouncesOncePerCompletion() async throws {
@@ -1269,112 +1328,111 @@ final class MenuBarViewModelTests: XCTestCase {
 			scopes: ["all", "codex", "claude"].map { WireFixture.scope(client: $0, rhythmAvailable: false) },
 			generatedAt: date)
 		for locale in ["en", "zh-Hans"] {
-			for width in [280, 420] {
-				try await withUsageRoundWindow(width: width, locale: locale) { model, sender, host, window in
-					let name = "\(locale) \(width)pt"
-					model.selectPanel(.sessions)
-					sender.yield(try roundReply("failed", count: .max, partial: true, sessionFailed: true,
-						generatedAt: date, envelope: envelope))
-					await model.coordinator.requestExplicitManualRefresh()
+			let width = 420
+			try await withUsageRoundWindow(width: width, locale: locale) { model, sender, host, window in
+				let name = "\(locale) \(width)pt"
+				model.selectPanel(.sessions)
+				sender.yield(try roundReply("failed", count: .max, partial: true, sessionFailed: true,
+					generatedAt: date, envelope: envelope))
+				await model.coordinator.requestExplicitManualRefresh()
 
-					XCTAssertEqual(model.sessionsPanel.scope.rows.last?.title, lastTitle, name)
-					let subtitle = try XCTUnwrap(model.sessionsPanel.scope.rows.last?.session.subtitle, name)
-					XCTAssertEqual(host.bounds.width, CGFloat(width), name)
-					let notice = try XCTUnwrap(model.usageRoundNotice, name)
-					XCTAssertEqual(notice, DesktopCopy.UsageRoundNotice(malformed: .max, hasSourceIssues: true), name)
-					let detail = try XCTUnwrap(notice.detail, name)
-					let failure = try XCTUnwrap(model.pinnedRefreshFailure, name)
-					let expectedStatus = [notice.scope, notice.result, detail, failure]
-					var rendered: [UsageRoundTextLine] = []
-					let diagnostics: () -> String = {
-						rendered.map { "\($0.text) @ \($0.frame)" }.joined(separator: " | ")
-					}
-					let frameEvidence = { "\(name)\nRendered: \(diagnostics())" }
-					let scroll: NSScrollView = try await waitForUsageRoundLayout(host, "failure and scroll viewport render at \(name)", diagnostics: diagnostics) {
-						rendered = try usageRoundRenderedText(in: host, locale: locale)
-						guard let scroll = hostedSubview(in: host, matching: { $0 is NSScrollView }) as? NSScrollView,
-							scroll.documentView != nil,
-							usageRoundRefreshButton(in: host)?.accessibilityLabel() == t(DesktopCopy.refreshFailedAction)
-						else { return nil }
-						guard expectedStatus.allSatisfy({ usageRoundFrame(of: $0, in: rendered) != nil }) else { return nil }
-						return scroll
-					}
-					let clip = scroll.contentView
-					let document = try XCTUnwrap(scroll.documentView, name)
-					let documentSize = document.frame.size
-					let bottom = document.frame.maxY - clip.bounds.height
-					let origin = clip.bounds.origin
-					let viewport = clip.convert(clip.bounds, to: nil)
-					// One point allows small OCR edge shifts in the 3x bitmap.
-					let tolerance: CGFloat = 1
-					let paddedViewport = viewport.insetBy(dx: -tolerance, dy: -tolerance)
-					XCTAssertGreaterThan(bottom, origin.y + 20, frameEvidence())
-					let status = try expectedStatus.map { text in
-						try XCTUnwrap(usageRoundFrame(of: text, in: rendered), frameEvidence())
-					}
-					for frame in status {
-						XCTAssertGreaterThanOrEqual(frame.minY, viewport.maxY - tolerance,
-							"the failure notice stays above the viewport at \(frameEvidence())")
-					}
+				XCTAssertEqual(model.sessionsPanel.scope.rows.last?.title, lastTitle, name)
+				let subtitle = try XCTUnwrap(model.sessionsPanel.scope.rows.last?.session.subtitle, name)
+				XCTAssertEqual(host.bounds.width, CGFloat(width), name)
+				let notice = try XCTUnwrap(model.usageRoundNotice, name)
+				XCTAssertEqual(notice, DesktopCopy.UsageRoundNotice(malformed: .max, hasSourceIssues: true), name)
+				let detail = try XCTUnwrap(notice.detail, name)
+				let failure = try XCTUnwrap(model.pinnedRefreshFailure, name)
+				let expectedStatus = [notice.scope, notice.result, detail, failure]
+				var rendered: [UsageRoundTextLine] = []
+				let diagnostics: () -> String = {
+					rendered.map { "\($0.text) @ \($0.frame)" }.joined(separator: " | ")
+				}
+				let frameEvidence = { "\(name)\nRendered: \(diagnostics())" }
+				let scroll: NSScrollView = try await waitForUsageRoundLayout(host, "failure and scroll viewport render at \(name)", diagnostics: diagnostics) {
+					rendered = try usageRoundRenderedText(in: host, locale: locale)
+					guard let scroll = hostedSubview(in: host, matching: { $0 is NSScrollView }) as? NSScrollView,
+						scroll.documentView != nil,
+						usageRoundRefreshButton(in: host)?.accessibilityLabel() == t(DesktopCopy.refreshFailedAction)
+					else { return nil }
+					guard expectedStatus.allSatisfy({ usageRoundFrame(of: $0, in: rendered) != nil }) else { return nil }
+					return scroll
+				}
+				let clip = scroll.contentView
+				let document = try XCTUnwrap(scroll.documentView, name)
+				let documentSize = document.frame.size
+				let bottom = document.frame.maxY - clip.bounds.height
+				let origin = clip.bounds.origin
+				let viewport = clip.convert(clip.bounds, to: nil)
+				// One point allows small OCR edge shifts in the 3x bitmap.
+				let tolerance: CGFloat = 1
+				let paddedViewport = viewport.insetBy(dx: -tolerance, dy: -tolerance)
+				XCTAssertGreaterThan(bottom, origin.y + 20, frameEvidence())
+				let status = try expectedStatus.map { text in
+					try XCTUnwrap(usageRoundFrame(of: text, in: rendered), frameEvidence())
+				}
+				for frame in status {
+					XCTAssertGreaterThanOrEqual(frame.minY, viewport.maxY - tolerance,
+						"the failure notice stays above the viewport at \(frameEvidence())")
+				}
 
-					clip.scroll(to: CGPoint(x: origin.x, y: bottom))
-					scroll.reflectScrolledClipView(clip)
-					let scrolled: (row: CGRect, project: CGRect, status: [CGRect]) = try await waitForUsageRoundLayout(
-						host, "the last session and the failure notice render together after scrolling at \(name)", diagnostics: diagnostics
-					) {
-						rendered = try usageRoundRenderedText(in: host, locale: locale)
-						let pinned = expectedStatus.compactMap { usageRoundFrame(of: $0, in: rendered) }
-						guard let row = usageRoundFrame(of: lastTitle, in: rendered),
-							let project = usageRoundFrame(of: lastProject, in: rendered),
-							pinned.count == expectedStatus.count
-						else { return nil }
-						return (row, project, pinned)
-					}
-					let scrolledOrigin = clip.bounds.origin
-					XCTAssertGreaterThan(scrolledOrigin.y, origin.y, frameEvidence())
-					XCTAssertEqual(scrolledOrigin.y, bottom, accuracy: tolerance, frameEvidence())
-					XCTAssertEqual(scrolledOrigin.x, origin.x, accuracy: tolerance, frameEvidence())
-					XCTAssertIdentical(scroll.documentView, document, frameEvidence())
-					XCTAssertEqual(document.frame.size, documentSize, frameEvidence())
-					XCTAssertEqual(clip.convert(clip.bounds, to: nil), viewport, frameEvidence())
-					XCTAssertFalse(scrolled.row.isEmpty, frameEvidence())
-					XCTAssertFalse(scrolled.project.isEmpty, frameEvidence())
-					XCTAssertLessThan(scrolled.project.midY, scrolled.row.midY, frameEvidence())
-					let rowText = scrolled.row.union(scrolled.project)
-					XCTAssertTrue(paddedViewport.contains(rowText), frameEvidence())
+				clip.scroll(to: CGPoint(x: origin.x, y: bottom))
+				scroll.reflectScrolledClipView(clip)
+				let scrolled: (row: CGRect, project: CGRect, status: [CGRect]) = try await waitForUsageRoundLayout(
+					host, "the last session and the failure notice render together after scrolling at \(name)", diagnostics: diagnostics
+				) {
+					rendered = try usageRoundRenderedText(in: host, locale: locale)
+					let pinned = expectedStatus.compactMap { usageRoundFrame(of: $0, in: rendered) }
+					guard let row = usageRoundFrame(of: lastTitle, in: rendered),
+						let project = usageRoundFrame(of: lastProject, in: rendered),
+						pinned.count == expectedStatus.count
+					else { return nil }
+					return (row, project, pinned)
+				}
+				let scrolledOrigin = clip.bounds.origin
+				XCTAssertGreaterThan(scrolledOrigin.y, origin.y, frameEvidence())
+				XCTAssertEqual(scrolledOrigin.y, bottom, accuracy: tolerance, frameEvidence())
+				XCTAssertEqual(scrolledOrigin.x, origin.x, accuracy: tolerance, frameEvidence())
+				XCTAssertIdentical(scroll.documentView, document, frameEvidence())
+				XCTAssertEqual(document.frame.size, documentSize, frameEvidence())
+				XCTAssertEqual(clip.convert(clip.bounds, to: nil), viewport, frameEvidence())
+				XCTAssertFalse(scrolled.row.isEmpty, frameEvidence())
+				XCTAssertFalse(scrolled.project.isEmpty, frameEvidence())
+				XCTAssertLessThan(scrolled.project.midY, scrolled.row.midY, frameEvidence())
+				let rowText = scrolled.row.union(scrolled.project)
+				XCTAssertTrue(paddedViewport.contains(rowText), frameEvidence())
 
-					// Convert the observed offset back to window coordinates, including the clip view's orientation.
-					let shift = clip.convert(scrolledOrigin, to: nil).y - clip.convert(origin, to: nil).y
-					let initialRowText = rowText.offsetBy(dx: 0, dy: shift)
-					XCTAssertLessThanOrEqual(initialRowText.maxY, viewport.minY - tolerance,
-						"the last session's text starts below the viewport at \(frameEvidence())")
-					for (before, after) in zip(status, scrolled.status) {
-						XCTAssertTrue(before.insetBy(dx: -tolerance, dy: -tolerance).contains(after)
-							&& after.insetBy(dx: -tolerance, dy: -tolerance).contains(before),
-							"the failure notice stays in place at \(frameEvidence())\n\(before) -> \(after)")
-					}
-					XCTAssertNil(usageRoundFrame(of: subtitle, in: rendered),
-						"the detail subtitle is absent before clicking at \(frameEvidence())")
+				// Convert the observed offset back to window coordinates, including the clip view's orientation.
+				let shift = clip.convert(scrolledOrigin, to: nil).y - clip.convert(origin, to: nil).y
+				let initialRowText = rowText.offsetBy(dx: 0, dy: shift)
+				XCTAssertLessThanOrEqual(initialRowText.maxY, viewport.minY - tolerance,
+					"the last session's text starts below the viewport at \(frameEvidence())")
+				for (before, after) in zip(status, scrolled.status) {
+					XCTAssertTrue(before.insetBy(dx: -tolerance, dy: -tolerance).contains(after)
+						&& after.insetBy(dx: -tolerance, dy: -tolerance).contains(before),
+						"the failure notice stays in place at \(frameEvidence())\n\(before) -> \(after)")
+				}
+				XCTAssertNil(usageRoundFrame(of: subtitle, in: rendered),
+					"the detail subtitle is absent before clicking at \(frameEvidence())")
 
-					// Order the test window offscreen for local mouse event delivery.
-					window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
-					window.orderFrontRegardless()
-					XCTAssertFalse(window.isKeyWindow, name)
-					let center = CGPoint(x: scrolled.row.midX, y: scrolled.row.midY)
-					for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-						let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: center, modifierFlags: [],
-							timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-							context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
-						NSApp.sendEvent(try XCTUnwrap(event.window === window ? event : nil, name))
-					}
-					let _: CGRect = try await waitForUsageRoundLayout(host, "clicking the last session opens its detail at \(name)", diagnostics: diagnostics) {
-						rendered = try usageRoundRenderedText(in: host, locale: locale)
-						guard let heading = usageRoundFrame(of: lastTitle, in: rendered),
-							let detail = usageRoundFrame(of: subtitle, in: rendered),
-							paddedViewport.contains(heading.union(detail))
-						else { return nil }
-						return detail
-					}
+				// Order the test window offscreen for local mouse event delivery.
+				window.setFrameOrigin(CGPoint(x: -10_000, y: -10_000))
+				window.orderFrontRegardless()
+				XCTAssertFalse(window.isKeyWindow, name)
+				let center = CGPoint(x: scrolled.row.midX, y: scrolled.row.midY)
+				for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+					let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: center, modifierFlags: [],
+						timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+						context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+					NSApp.sendEvent(try XCTUnwrap(event.window === window ? event : nil, name))
+				}
+				let _: CGRect = try await waitForUsageRoundLayout(host, "clicking the last session opens its detail at \(name)", diagnostics: diagnostics) {
+					rendered = try usageRoundRenderedText(in: host, locale: locale)
+					guard let heading = usageRoundFrame(of: lastTitle, in: rendered),
+						let detail = usageRoundFrame(of: subtitle, in: rendered),
+						paddedViewport.contains(heading.union(detail))
+					else { return nil }
+					return detail
 				}
 			}
 		}
@@ -1383,7 +1441,7 @@ final class MenuBarViewModelTests: XCTestCase {
 	private func withUsageRoundWindow(width: Int, locale: String,
 		test: (MenuBarViewModel, AsyncStream<HelperProcessLinesOutput>.Continuation, NSView, NSWindow) async throws -> Void
 	) async throws {
-		let env = ["AGENTDECK_TEST_WIDTH": String(width), "AGENTDECK_TEST_LOCALE": locale]
+		let env = ["AGENTDECK_TEST_LOCALE": locale]
 		let original = ProcessInfo.processInfo.environment
 		for (key, value) in env { setenv(key, value, 1) }
 		defer {
@@ -2024,31 +2082,38 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(model.usagePanel.buckets.count, 3, "the host never invents absent daily buckets")
 	}
 
-	func testProviderSelectorIsGroupedAndCarriesOneStatusPerRow() async {
+	func testProviderSelectorIsGroupedAndCarriesOneStatusPerRow() async throws {
 		let model = await readyModel()
-		let footer = model.footer
-
-		XCTAssertEqual(footer.sections.map(\.id), ["codex", "claude"])
-		XCTAssertEqual(footer.sections.map(\.title), ["Codex", "Claude"])
-		XCTAssertEqual(footer.sections[0].rows.map(\.label), ["official", "aigocode"])
-		XCTAssertTrue(footer.sections[0].rows[0].isCurrent)
-		XCTAssertEqual(footer.sections[0].rows[1].target?.provider, "aigocode")
-		XCTAssertTrue(footer.sections[1].rows.isEmpty, "an empty client group stays visible instead of borrowing another client's options")
-		for row in footer.sections.flatMap(\.rows) {
-			XCTAssertFalse(row.isCurrent && row.enabled, "a current route is status, not another mutation target")
-			XCTAssertEqual(row.enabled, row.target != nil || !row.choices.isEmpty)
-			XCTAssertTrue(row.isCurrent || row.enabled || row.detail != nil)
-		}
+		let clients = ProviderSwitchPickerModel.Client.allCases
+		XCTAssertEqual(clients.map(\.rawValue), ["codex", "claude"])
+		XCTAssertEqual(clients.map(\.label), ["Codex", "Claude"])
+		model.showProviderPicker()
+		let picker = try XCTUnwrap(model.providerPicker)
+		XCTAssertEqual(picker.currentRoute?.provider, "official")
+		XCTAssertEqual(picker.groups.map(\.provider), ["aigocode"])
+		let group = try XCTUnwrap(picker.groups.first)
+		XCTAssertEqual(group.directOption?.provider, "aigocode")
+		XCTAssertEqual(group.disclosedOptions.map(\.reasonCode), ["wrapper_not_configured"])
+		XCTAssertFalse(group.disclosedOptions.contains(where: \.ready))
+		XCTAssertTrue(picker.allowsChoosing)
+		model.selectProviderPickerClient(.claude)
+		let claude = try XCTUnwrap(model.providerPicker)
+		XCTAssertEqual(claude.client, .claude)
+		XCTAssertNil(claude.currentRoute)
+		XCTAssertTrue(claude.groups.isEmpty)
 	}
 
-	func testProviderWithMultipleReadyTargetsUsesOneRowAndASecondLevel() async {
+	func testProviderWithMultipleReadyTargetsUsesOneRowAndASecondLevel() async throws {
 		let model = await readyModel(envelope: WireFixture.envelope(candidates: [WireFixture.multiTargetCandidate]))
-		let rows = model.footer.sections.first(where: { $0.id == "codex" })?.rows ?? []
-		let provider = try! XCTUnwrap(rows.first(where: { $0.label == "aigocode" }))
-
-		XCTAssertNil(provider.target)
-		XCTAssertEqual(provider.choices.map(\.label), ["work · \(t(DesktopCopy.switchWrapper))", "work · \(t(DesktopCopy.switchDirect))"])
-		XCTAssertEqual(provider.detail, t(DesktopCopy.switchChooseTarget, Int64(2)))
+		model.showProviderPicker()
+		let picker = try XCTUnwrap(model.providerPicker)
+		XCTAssertEqual(picker.groups.map(\.provider), ["aigocode"])
+		let group = try XCTUnwrap(picker.groups.first)
+		XCTAssertNil(group.directOption)
+		XCTAssertEqual(group.readyOptions.count, 2)
+		XCTAssertEqual(group.disclosedOptions.map(ProviderSwitchTarget.init), [true, false].map {
+			ProviderSwitchTarget(client: "codex", provider: "aigocode", credential: "work", viaWrapper: $0)
+		})
 	}
 
 	// MARK: Accessibility and privacy

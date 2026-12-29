@@ -14,6 +14,7 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
+	"github.com/kitdine/agent-deck/internal/store/storetest"
 )
 
 // All databases below are isolated fixtures under t.TempDir().
@@ -550,14 +551,17 @@ func TestIncrementalSelectionEqualsAFullRebuild(t *testing.T) {
 func TestUnreadableStoresAreUnavailableNotUnknown(t *testing.T) {
 	s := mixedFixture(t)
 	// A core that predates origin storage holds no origin fact: all unknown.
-	if _, err := s.core.DB.Exec(`UPDATE schema_metadata SET version=?`, store.OriginSchemaVersion-1); err != nil {
+	if _, err := s.core.DB.Exec(storetest.CoreSchema42+`UPDATE schema_metadata SET version=?`, store.OriginSchemaVersion-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.sessions.DB.Exec(storetest.SessionStorage1); err != nil {
 		t.Fatal(err)
 	}
 	old := s.selectScope(t, Selection{Scope: ScopeWork})
 	if old.Counts.Sessions != len(mixedEffective) || old.UnknownCount != len(mixedEffective) {
 		t.Fatalf("pre-origin core %+v unknown=%d", old.Counts, old.UnknownCount)
 	}
-	if _, err := s.core.DB.Exec(`UPDATE schema_metadata SET version=?`, store.CurrentSchemaVersion); err != nil {
+	if _, err := s.core.DB.Exec(`UPDATE schema_metadata SET version=?`, store.SourceRowIdentitySchemaVersion); err != nil {
 		t.Fatal(err)
 	}
 	closedCore, err := store.Open(context.Background(), s.root)
@@ -821,14 +825,17 @@ func TestSchema34ReadOnlyKeepsLegacyOriginUntilNormalUpgrade(t *testing.T) {
 	if _, err = s.core.DB.Exec(`UPDATE session_origins SET automatic='auxiliary',reason_code='maintenance_origin',rule_version='codex-otel-background-v1',input_token=?`, token); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.core.DB.Exec(`
+	if _, err = s.sessions.DB.Exec(storetest.SessionStorage1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.core.DB.Exec(storetest.CoreSchema42 + `
+         ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
          DROP TABLE usage_correction_evidence;
          DROP TABLE usage_replay_pending;
          ALTER TABLE usage_source_files DROP COLUMN client;
          ALTER TABLE usage_source_files DROP COLUMN source_kind;
          ALTER TABLE usage_source_files DROP COLUMN format_id;
          ALTER TABLE usage_source_files DROP COLUMN adapter_cursor;
-         ALTER TABLE usage_source_files DROP COLUMN antigravity_proof;
          DROP TRIGGER quota_antigravity_samples_on_session_delete;
          DROP TABLE quota_antigravity_samples;
          ALTER TABLE quota_envelopes_v2 DROP COLUMN credits_account_evidence;
@@ -857,19 +864,38 @@ func TestSchema34ReadOnlyKeepsLegacyOriginUntilNormalUpgrade(t *testing.T) {
         UPDATE schema_metadata SET version=34`); err != nil {
 		t.Fatal(err)
 	}
-	s.core.Close()
+	if err := errors.Join(s.core.Close(), s.sessions.Close()); err != nil {
+		t.Fatal(err)
+	}
 	legacy, err := store.OpenReadOnly(ctx, s.root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	selected, err := (Reader{Core: legacy, Sessions: s.sessions, StateRoot: s.root}).Select(ctx, Selection{Scope: ScopeAuxiliary}, nil)
+	defer legacy.Close()
+	legacySessions, err := store.OpenSessionsReadOnly(ctx, s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacySessions.Close()
+	selected, err := (Reader{Core: legacy, Sessions: legacySessions, StateRoot: s.root}).Select(ctx, Selection{Scope: ScopeAuxiliary}, nil)
 	if err != nil || len(selected.Sessions) != 1 || selected.Sessions[0].Origin.RuleVersion != RuleCodexOTelBackgroundV1 {
 		t.Fatalf("legacy read %+v %v", selected, err)
 	}
 	if version, err := legacy.SchemaVersion(ctx); err != nil || version != 34 {
 		t.Fatalf("readonly migrated %d %v", version, err)
 	}
-	legacy.Close()
+	if version, err := legacySessions.StorageVersion(ctx); err != nil || version != 1 {
+		t.Fatalf("readonly migrated session storage to %d: %v", version, err)
+	}
+	if err := errors.Join(legacy.Close(), legacySessions.Close(), store.CloseReadPools()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MigrateState(ctx, s.root); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := store.StateMigrationPending(ctx, s.root); err != nil || pending {
+		t.Fatalf("paired migration left pending work: %t, %v", pending, err)
+	}
 	upgraded, err := store.Open(ctx, s.root)
 	if err != nil {
 		t.Fatal(err)
@@ -883,7 +909,12 @@ func TestSchema34ReadOnlyKeepsLegacyOriginUntilNormalUpgrade(t *testing.T) {
 		SELECT 1 FROM sqlite_schema WHERE type='table' AND name='quota_session_samples')`).Scan(&quotaSamples); err != nil || !quotaSamples {
 		t.Fatalf("upgraded quota samples table=%t: %v", quotaSamples, err)
 	}
-	s.core = upgraded
+	upgradedSessions, err := store.OpenSessions(ctx, s.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgradedSessions.Close()
+	s.core, s.sessions = upgraded, upgradedSessions
 	s.reconcile(t, ReconcileOptions{})
 	s.wantOrigin(t, "codex", "legacy-exec", ClassWork, ReasonDefaultWork, RuleCodexOTelExecWorkV1)
 }

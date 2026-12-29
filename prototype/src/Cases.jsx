@@ -18,7 +18,7 @@ export function Cases() {
   const src = `${window.location.pathname}${caseQuery(item)}`;
   return (
     <main className="cases" data-theme={prefs.theme}>
-      <StageControls prefs={prefs} showState={false} showWidth={false} showQuota={false} />
+      <StageControls prefs={prefs} showState={false} showQuota={false} />
       <div className="cases-body">
         <nav aria-label="条件">
           {MENUBAR_PAGES.map((page) => (
@@ -47,7 +47,7 @@ export function Cases() {
               单独打开
             </a>
           </header>
-          <iframe key={id} title={item.id} src={`${src}&embed=1`} />
+          <iframe key={id} title={item.id} style={{ maxWidth: item.viewportWidth }} src={`${src}&embed=1`} />
         </section>
       </div>
     </main>

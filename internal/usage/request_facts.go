@@ -33,6 +33,36 @@ type RequestFacts struct {
 	// Request facts are also marshalled for pricing and diagnostics. Keep
 	// rollout locators and response linkage private to the storage encoding.
 	codexResponse *codexResponseEvidence
+	// logicalRevision is what a database adapter last counted for the record,
+	// and logicalSuperseded every revision a later one replaced. They live with
+	// the record's key, whichever source holds it.
+	logicalRevision   string
+	logicalSuperseded []string
+	// openCode is what a history page keeps of an OpenCode record beside what
+	// it counts.
+	openCode *openCodeFacts
+}
+
+// openCodeFacts holds the source revision a history page last compared: the
+// time the client last updated the record and the digest of its values. Only a
+// strictly later time with another digest corrects what is counted. Provider
+// and the native counts are those of the counted revision. Reasoning is
+// evidence only: the counted output already includes what is metered.
+type openCodeFacts struct {
+	RevisionAt string `json:"revision_at"`
+	Digest     string `json:"digest"`
+	Provider   string `json:"provider_id,omitempty"`
+	NativeTokens
+}
+
+// NativeTokens are the five counts OpenCode records, before any mapping. A nil
+// count is one the client did not record.
+type NativeTokens struct {
+	Input      *int64 `json:"input,omitempty"`
+	Output     *int64 `json:"output,omitempty"`
+	Reasoning  *int64 `json:"reasoning,omitempty"`
+	CacheRead  *int64 `json:"cache_read,omitempty"`
+	CacheWrite *int64 `json:"cache_write,omitempty"`
 }
 
 var producerVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[-+](?:alpha|beta|rc|dev)(?:[.-]?[0-9]+)?)?$`)
@@ -151,6 +181,23 @@ func claudeRequestFacts(usage, creation map[string]any, at, version string) *Req
 	return facts
 }
 
+// fillsClaudeCacheSplit accepts more detail from a stable continuation of the
+// same message. The newly known durations must account for the same total
+// and agree with every duration already reported.
+func fillsClaudeCacheSplit(stored sql.NullString, next *RequestFacts) bool {
+	if !stored.Valid || claudeCacheSplit(next) != claudeCacheSplitBoth || next.CacheWriteTokens == nil {
+		return false
+	}
+	var prior RequestFacts
+	if err := prior.Scan(stored.String); err != nil || claudeCacheSplit(&prior) == claudeCacheSplitBoth ||
+		prior.CacheWriteTokens == nil || *prior.CacheWriteTokens != *next.CacheWriteTokens {
+		return false
+	}
+	return *next.CacheWrite5m+*next.CacheWrite1h == *next.CacheWriteTokens &&
+		(prior.CacheWrite5m == nil || *prior.CacheWrite5m == *next.CacheWrite5m) &&
+		(prior.CacheWrite1h == nil || *prior.CacheWrite1h == *next.CacheWrite1h)
+}
+
 func encodeRequestFacts(event Event) (sql.NullString, error) {
 	if event.Facts == nil {
 		return sql.NullString{}, nil
@@ -164,8 +211,11 @@ func encodeRequestFacts(event Event) (sql.NullString, error) {
 	}
 	raw, err := json.Marshal(struct {
 		RequestFacts
-		CodexRollout *codexResponseEvidence `json:"codex_rollout,omitempty"`
-	}{facts, facts.codexResponse})
+		CodexRollout      *codexResponseEvidence `json:"codex_rollout,omitempty"`
+		LogicalRevision   string                 `json:"logical_revision,omitempty"`
+		LogicalSuperseded []string               `json:"logical_superseded,omitempty"`
+		OpenCode          *openCodeFacts         `json:"opencode,omitempty"`
+	}{facts, facts.codexResponse, facts.logicalRevision, facts.logicalSuperseded, facts.openCode})
 	return sql.NullString{String: string(raw), Valid: err == nil}, err
 }
 
@@ -180,13 +230,17 @@ func (f *RequestFacts) Scan(value any) error {
 	}
 	var stored struct {
 		RequestFacts
-		CodexRollout *codexResponseEvidence `json:"codex_rollout,omitempty"`
+		CodexRollout      *codexResponseEvidence `json:"codex_rollout,omitempty"`
+		LogicalRevision   string                 `json:"logical_revision"`
+		LogicalSuperseded []string               `json:"logical_superseded"`
+		OpenCode          *openCodeFacts         `json:"opencode"`
 	}
 	if err := json.Unmarshal([]byte(raw.String), &stored); err != nil {
 		return err
 	}
 	*f = stored.RequestFacts
 	f.codexResponse = stored.CodexRollout
+	f.logicalRevision, f.logicalSuperseded, f.openCode = stored.LogicalRevision, stored.LogicalSuperseded, stored.OpenCode
 	f.ProducerVersion = requestProducerVersion(f.ProducerVersion)
 	return nil
 }
