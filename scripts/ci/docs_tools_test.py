@@ -1704,8 +1704,13 @@ class CIWorkflowPathTest(unittest.TestCase):
         self.assertEqual(inventory['runs-on'], '${{ inputs.runner }}')
         self.assertEqual(tests['runs-on'], '${{ inputs.runner }}')
         self.assertEqual(tests['strategy'], {
-            'fail-fast': 'false', 'matrix': {'shard': '${{ fromJSON(needs.inventory.outputs.indices) }}'},
+            'fail-fast': 'false',
+            'max-parallel': "${{ startsWith(inputs.runner, 'macos-') && 3 || inputs.shards }}",
+            'matrix': {'shard': '${{ fromJSON(needs.inventory.outputs.indices) }}'},
         })
+        self.assertEqual(evaluate_github_expression(
+            tests['strategy']['max-parallel'], contexts={'inputs': {'runner': 'ubuntu-latest', 'shards': 8}},
+        ), 8)
         for item in (inventory, tests):
             checkout = named_step(item, 'Check out exact target')
             self.assertEqual(checkout['uses'], 'actions/checkout@v4')
@@ -1857,13 +1862,19 @@ class CIWorkflowPathTest(unittest.TestCase):
             )
             self.assertEqual(checked.returncode, 0, checked.stderr)
 
-    def test_release_evidence_requires_all_three_race_shards_and_both_preflight_jobs(self):
+    def test_release_evidence_requires_all_five_race_shards_and_both_preflight_jobs(self):
         filename = 'release-preflight.yml'
         jobs = parsed_workflow(filename)['jobs']
         self.assertEqual(jobs['race'], {
             'name': 'Release race', 'uses': './.github/workflows/go-race.yml',
-            'with': {'runner': 'macos-26', 'target_sha': '${{ inputs.target_sha }}', 'shards': '3', 'workers': '2'},
+            'with': {'runner': 'macos-26', 'target_sha': '${{ inputs.target_sha }}', 'shards': '5', 'workers': '2'},
         })
+        shared = parsed_workflow('go-race.yml')['jobs']['tests']
+        self.assertEqual(evaluate_github_expression(
+            shared['strategy']['max-parallel'], contexts={'inputs': {
+                'runner': jobs['race']['with']['runner'], 'shards': int(jobs['race']['with']['shards']),
+            }},
+        ), 3)
         self.assertEqual(named_step(jobs['preflight'], 'Run technical preflight')['run'],
                          'make release-verify-without-race')
         evidence = jobs['evidence']
@@ -1888,9 +1899,9 @@ class CIWorkflowPathTest(unittest.TestCase):
             'PREFLIGHT_RESULT': '${{ needs.preflight.result }}',
             'DESKTOP_RESULT': '${{ needs.desktop.result }}',
             'RACE_RESULT': '${{ needs.race.result }}',
-            **{f'RACE_SHARD_{i}': f'${{{{ needs.race.outputs.shard_{i} }}}}' for i in range(3)},
+            **{f'RACE_SHARD_{i}': f'${{{{ needs.race.outputs.shard_{i} }}}}' for i in range(5)},
         })
-        markers = {f'shard_{i}': 'success' for i in range(3)}
+        markers = {f'shard_{i}': 'success' for i in range(5)}
         needs = {'preflight': {'result': 'success'}, 'desktop': {'result': 'success'},
                  'race': {'result': 'success', 'outputs': markers}}
 
