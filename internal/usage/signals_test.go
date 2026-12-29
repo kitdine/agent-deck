@@ -179,7 +179,7 @@ func TestParserVersionSixBackfillsActivityClassification(t *testing.T) {
 	if err = database.DB.QueryRowContext(ctx, `SELECT parser_version FROM usage_source_files WHERE path=?`, source).Scan(&parserVersion); err != nil {
 		t.Fatal(err)
 	}
-	if state != signalStateClassified || kind != "coding" || sub != "feature" || parserVersion != usageParserVersion || result["replaced"] == 0 {
+	if state != signalStateClassified || kind != "coding" || sub != "feature" || parserVersion != currentUsageRevision("claude") || result["replaced"] == 0 {
 		t.Fatalf("state=%q kind=%q sub=%q parser=%d result=%v", state, kind, sub, parserVersion, result)
 	}
 }

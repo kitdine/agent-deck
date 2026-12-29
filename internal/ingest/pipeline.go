@@ -72,7 +72,7 @@ func (r Reduced[T]) discard() {
 // that groups several sources into one transaction never holds it open while
 // waiting for a reduce. It reports whether its call committed everything
 // written so far; the weights of committed results are then released. flush commits any
-// remainder and is called before Ordered returns, also after an error, so
+// remainder unless canceled. It also runs after a source error, so
 // results written before the first failure stay committed as they would be
 // serially. A reduce error is returned when the writer reaches its index;
 // later results are discarded after their workers finish.
@@ -103,7 +103,7 @@ func Ordered[T any](ctx context.Context, n int, options OrderedOptions, reduce f
 				for !stopped && next < n && next >= written+window {
 					cond.Wait()
 				}
-				if stopped || next >= n {
+				if stopped || next >= n || ctx.Err() != nil {
 					mu.Unlock()
 					return
 				}
@@ -149,7 +149,19 @@ func Ordered[T any](ctx context.Context, n int, options OrderedOptions, reduce f
 	}
 	var failure error
 	for index := 0; index < n; index++ {
-		result := <-slots[index]
+		var result Reduced[T]
+		select {
+		case <-ctx.Done():
+			failure = ctx.Err()
+		case result = <-slots[index]:
+			if failure = ctx.Err(); failure != nil {
+				result.discard()
+				held += result.Weight
+			}
+		}
+		if failure != nil {
+			break
+		}
 		err := result.Err
 		if err == nil {
 			held += result.Weight
@@ -178,7 +190,9 @@ func Ordered[T any](ctx context.Context, n int, options OrderedOptions, reduce f
 			options.Budget.Wake()
 		}
 	}
-	if err := flush(); failure == nil {
+	if ctx.Err() != nil {
+		failure = ctx.Err()
+	} else if err := flush(); failure == nil {
 		failure = err
 	}
 	release()

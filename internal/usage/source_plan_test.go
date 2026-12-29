@@ -208,7 +208,7 @@ func TestUsagePlanForcedReplayAndDomainRevision(t *testing.T) {
 	if _, err := s.ScanInventory(ctx, p.Inventory); err != nil {
 		t.Fatal(err)
 	}
-	if identityCount(t, s, "SELECT count(*) FROM usage_source_files WHERE format_id=? AND parser_version=?", ingest.FormatClaudeProjectJSONL, ParserVersion) != 1 {
+	if identityCount(t, s, "SELECT count(*) FROM usage_source_files WHERE format_id=? AND parser_version=?", ingest.FormatClaudeProjectJSONL, currentUsageRevision("claude")) != 1 {
 		t.Fatal("recognition did not replace unresolved format")
 	}
 }

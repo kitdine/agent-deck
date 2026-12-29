@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/kitdine/agent-deck/internal/sourceid"
 )
@@ -94,8 +96,26 @@ func codexUsageFamily(fact FactIdentity) RecordFamily {
 	return RecordFamily{}
 }
 
+// ClaudeCallKeyPrefix is the record namespace of Claude model calls. It is
+// apart from "claude:" because a message ID may itself contain a colon.
+const ClaudeCallKeyPrefix = "claude-call:"
+
+// ClaudeCallKey is the record key of one Claude model call. Every reader and
+// writer of such a key uses it, so that they agree byte for byte. It reports
+// false for an empty or invalid session or request ID.
+func ClaudeCallKey(sessionID, requestID string) (string, bool) {
+	if sessionID == "" || requestID == "" || !utf8.ValidString(sessionID) || !utf8.ValidString(requestID) {
+		return "", false
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	return ClaudeCallKeyPrefix + encode([]byte(sessionID)) + ":" + encode([]byte(requestID)), true
+}
+
 func claudeUsageFamily(fact FactIdentity) RecordFamily {
-	if strings.HasPrefix(fact.EventKey, "claude:") {
+	switch {
+	case strings.HasPrefix(fact.EventKey, ClaudeCallKeyPrefix):
+		return RecordFamily{Name: "claude-call", Stability: StableKey, Locator: locatorOf(fact)}
+	case strings.HasPrefix(fact.EventKey, "claude:"):
 		return RecordFamily{Name: "claude-message", Stability: StableKey, Locator: locatorOf(fact)}
 	}
 	return RecordFamily{}

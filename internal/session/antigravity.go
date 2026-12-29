@@ -150,6 +150,15 @@ func prepareAntigravity(ctx context.Context, executor sessionExecutor, src sourc
 	if _, err = capture.Recognize(observation, ingest.DomainSession); err != nil {
 		return sourceUpdate{}, false, err
 	}
+	if (found || src.rebuild) && !capture.Append && capture.Undecided() {
+		// The rewritten log holds no native record yet. Keep the published
+		// index and its proof until the log can be recognized.
+		validate := capture.Validate
+		update.publication, update.undecided = nil, true
+		update.validateRollout = func() error { return ingest.SourceFailure(observation, validate()) }
+		update.state.cursor = capture.Cursor
+		return update, true, nil
+	}
 	if p := update.publication; p != nil {
 		p.change = capture.ProofChange
 		if capture.ProofPeer == nil {

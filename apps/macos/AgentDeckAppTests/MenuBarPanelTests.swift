@@ -7,7 +7,7 @@ import XCTest
 
 @MainActor
 final class MenuBarPanelTests: XCTestCase {
-	private let environment = ["AGENTDECK_TEST_WIDTH", "AGENTDECK_TEST_LOCALE", "AGENTDECK_TEST_APPEARANCE"]
+	private let environment = ["AGENTDECK_TEST_LOCALE", "AGENTDECK_TEST_APPEARANCE"]
 	private var saved = [String: String]()
 
 	override func setUp() async throws {
@@ -192,17 +192,16 @@ final class MenuBarPanelTests: XCTestCase {
 
 	func testAHintStaysInsideThePanel() {
 		let size = CGSize(width: 200, height: 40)
-		for width in [CGFloat(280), 420] {
-			let panel = CGSize(width: width, height: 500)
-			let below = HintPlacement.origin(anchor: CGRect(x: width / 2 - 10, y: 100, width: 20, height: 20), size: size, panel: panel)
-			XCTAssertEqual(below, CGPoint(x: width / 2 - 100, y: 126))
-			let above = HintPlacement.origin(anchor: CGRect(x: 0, y: 460, width: 20, height: 20), size: size, panel: panel)
-			XCTAssertEqual(above, CGPoint(x: 12, y: 414))
-			let right = HintPlacement.origin(anchor: CGRect(x: width - 20, y: 0, width: 20, height: 20), size: size, panel: panel)
-			XCTAssertEqual(right.x, width - 214)
-			XCTAssertEqual(HintPlacement.origin(anchor: CGRect(x: 0, y: 40, width: 1, height: 455), size: CGSize(width: 200, height: 100), panel: panel).y, 8)
-			XCTAssertEqual(HintPlacement.maximumWidth(panel: width), width == 280 ? 250 : 250)
-		}
+		let width = CGFloat(420)
+		let panel = CGSize(width: width, height: 500)
+		let below = HintPlacement.origin(anchor: CGRect(x: width / 2 - 10, y: 100, width: 20, height: 20), size: size, panel: panel)
+		XCTAssertEqual(below, CGPoint(x: width / 2 - 100, y: 126))
+		let above = HintPlacement.origin(anchor: CGRect(x: 0, y: 460, width: 20, height: 20), size: size, panel: panel)
+		XCTAssertEqual(above, CGPoint(x: 12, y: 414))
+		let right = HintPlacement.origin(anchor: CGRect(x: width - 20, y: 0, width: 20, height: 20), size: size, panel: panel)
+		XCTAssertEqual(right.x, width - 214)
+		XCTAssertEqual(HintPlacement.origin(anchor: CGRect(x: 0, y: 40, width: 1, height: 455), size: CGSize(width: 200, height: 100), panel: panel).y, 8)
+		XCTAssertEqual(HintPlacement.maximumWidth(panel: width), 250)
 		XCTAssertEqual(HintPlacement.maximumWidth(panel: 200), 176)
 	}
 
@@ -217,10 +216,10 @@ final class MenuBarPanelTests: XCTestCase {
 			("sessions-all-tags", "duration", { $0.sessionsPanel.scope.stats.last?.hint }),
 		]
 		for (name, hint, expected) in hints {
-			for (language, width) in [("zh", "280"), ("en", "420")] {
+			for language in ["zh", "en"] {
 				do {
-					let label = "\(name) \(hint) \(language) \(width)"
-					let q = ["lang": language, "width": width, "theme": "dark"]
+					let label = "\(name) \(hint) \(language) 420"
+					let q = ["lang": language, "theme": "dark"]
 					let plain = try await render(name, q, hint: nil)
 					let before = plain.elements
 					let plainSeen = compact(try text(plain.view, language).map(\.string).joined())
@@ -575,27 +574,25 @@ final class MenuBarPanelTests: XCTestCase {
 	}
 
 	/// Neighbouring names stay apart, and the outer ones off the row's edges.
-	func testTabNamesKeepTheirDistanceInEveryLanguageAndWidth() async throws {
+	func testTabNamesKeepTheirDistanceInEveryLanguageAt420Points() async throws {
 		for language in ["zh", "en"] {
-			for width in ["280", "420"] {
-				for tab in ["quota", "usage", "breakdown", "attribution", "sessions"] {
-					let label = "\(language) \(width) \(tab)"
-					let rendered = try await render("usage-all-today", ["lang": language, "width": width, "theme": "dark", "tab": tab], hint: nil)
-					defer { rendered.close() }
-					let titles = rendered.model.panelTabs.map(\.title)
-					let frames = titles.compactMap { title in rendered.elements.first { $0.text.hasPrefix(title) }?.frame }
-					XCTAssertEqual(frames.count, 5, label)
-					let row = frames.dropFirst().reduce(frames[0]) { $0.union($1) }
-					let image = try bitmap(rendered.view)
-					let ink = inkColumns(image, in: row)
-					var runs = [(Int, Int)]()
-					for column in ink {
-						if let last = runs.last, column - last.1 <= 18 { runs[runs.count - 1].1 = column } else { runs.append((column, column)) }
-					}
-					XCTAssertEqual(runs.count, 5, "\(label): \(runs)")
-					XCTAssertGreaterThanOrEqual(CGFloat(runs[0].0) / 2 - row.minX, 5, label)
-					XCTAssertGreaterThanOrEqual(row.maxX - CGFloat(runs[runs.count - 1].1) / 2, 5, label)
+			for tab in ["quota", "usage", "breakdown", "attribution", "sessions"] {
+				let label = "\(language) 420 \(tab)"
+				let rendered = try await render("usage-all-today", ["lang": language, "theme": "dark", "tab": tab], hint: nil)
+				defer { rendered.close() }
+				let titles = rendered.model.panelTabs.map(\.title)
+				let frames = titles.compactMap { title in rendered.elements.first { $0.text.hasPrefix(title) }?.frame }
+				XCTAssertEqual(frames.count, 5, label)
+				let row = frames.dropFirst().reduce(frames[0]) { $0.union($1) }
+				let image = try bitmap(rendered.view)
+				let ink = inkColumns(image, in: row)
+				var runs = [(Int, Int)]()
+				for column in ink {
+					if let last = runs.last, column - last.1 <= 18 { runs[runs.count - 1].1 = column } else { runs.append((column, column)) }
 				}
+				XCTAssertEqual(runs.count, 5, "\(label): \(runs)")
+				XCTAssertGreaterThanOrEqual(CGFloat(runs[0].0) / 2 - row.minX, 5, label)
+				XCTAssertGreaterThanOrEqual(row.maxX - CGFloat(runs[runs.count - 1].1) / 2, 5, label)
 			}
 		}
 	}
@@ -613,7 +610,7 @@ final class MenuBarPanelTests: XCTestCase {
 		}
 	}
 
-	func testEveryPageShowsItsTextUnclippedInEveryLanguageAppearanceAndWidth() async throws {
+	func testEveryPageShowsItsTextUnclippedInEveryLanguageAppearanceAt420Points() async throws {
 		let pages: [(String, (MenuBarViewModel) -> [String])] = [
 			("usage-all-today", { $0.usagePanel.chips.flatMap { [$0.label, $0.value] } }),
 			("breakdown-hover-write", { model in
@@ -636,26 +633,24 @@ final class MenuBarPanelTests: XCTestCase {
 		for (name, expected) in pages {
 			for language in ["zh", "en"] {
 				for theme in ["dark", "light"] {
-					for width in ["280", "420"] {
-						let label = "\(name) \(language) \(theme) \(width)"
-						let rendered = try await render(name, ["lang": language, "theme": theme, "width": width], hint: nil)
-						defer { rendered.close() }
-						let model = rendered.model
-						let spoken = rendered.elements.map(\.text).joined(separator: "\n")
-						let shared = [model.hero.amount.text, model.hero.tokens] + model.clientTabs.map(\.label) + model.periodOptions.map(\.label)
-						for text in shared + expected(model) where text != "—" {
-							XCTAssertTrue(spoken.contains(text), "\(label): \(text) not in \(spoken)")
-						}
-						let document = try XCTUnwrap(rendered.scroll?.documentView, label)
-						XCTAssertEqual(document.frame.width, CGFloat(Int(width)!), accuracy: 0.5, label)
-						XCTAssertLessThanOrEqual(document.frame.height, rendered.scroll!.contentView.bounds.height + 0.5, "\(label): the rendering holds the whole page")
-						let seen = try text(rendered.view, language)
-						try checkGeometry(seen, in: rendered.view, language, label)
-						let joined = compact(seen.map(\.string).joined())
-						let wanted = ([model.hero.amount.text] + expected(model)).flatMap(numbers)
-						let missing = try wanted.filter { try !joined.contains($0) && !readsInPlace($0, rendered, language) }
-						XCTAssertLessThanOrEqual(Double(missing.count), 0.1 * Double(wanted.count), "\(label): \(missing) not in \(joined)")
+							let label = "\(name) \(language) \(theme) 420"
+					let rendered = try await render(name, ["lang": language, "theme": theme], hint: nil)
+					defer { rendered.close() }
+					let model = rendered.model
+					let spoken = rendered.elements.map(\.text).joined(separator: "\n")
+					let shared = [model.hero.amount.text, model.hero.tokens] + model.clientTabs.map(\.label) + model.periodOptions.map(\.label)
+					for text in shared + expected(model) where text != "—" {
+						XCTAssertTrue(spoken.contains(text), "\(label): \(text) not in \(spoken)")
 					}
+					let document = try XCTUnwrap(rendered.scroll?.documentView, label)
+					XCTAssertEqual(document.frame.width, 420, accuracy: 0.5, label)
+					XCTAssertLessThanOrEqual(document.frame.height, rendered.scroll!.contentView.bounds.height + 0.5, "\(label): the rendering holds the whole page")
+					let seen = try text(rendered.view, language)
+					try checkGeometry(seen, in: rendered.view, language, label)
+					let joined = compact(seen.map(\.string).joined())
+					let wanted = ([model.hero.amount.text] + expected(model)).flatMap(numbers)
+					let missing = try wanted.filter { try !joined.contains($0) && !readsInPlace($0, rendered, language) }
+					XCTAssertLessThanOrEqual(Double(missing.count), 0.1 * Double(wanted.count), "\(label): \(missing) not in \(joined)")
 				}
 			}
 		}
@@ -815,14 +810,13 @@ final class MenuBarPanelTests: XCTestCase {
 		}
 	}
 
-	func testAProviderKeepsThreeVisiblePartsAtBothPanelWidths() {
-		for track in [CGFloat(236), 376] {
-			let widths = RowBarView.segmentWidths(share: 0.001, shares: [0.98, 0.01, 0.01], track: track)
-			XCTAssertEqual(widths, [2, 2, 2])
-			let longer = RowBarView.segmentWidths(share: 0.04, shares: [0.98, 0.01, 0.01], track: track)
-			XCTAssertEqual(longer.reduce(0, +), track * 0.04, accuracy: 0.001)
-			XCTAssertEqual(Array(longer.suffix(2)), [2, 2])
-		}
+	func testAProviderKeepsThreeVisiblePartsAt420Points() {
+		let track = CGFloat(376)
+		let widths = RowBarView.segmentWidths(share: 0.001, shares: [0.98, 0.01, 0.01], track: track)
+		XCTAssertEqual(widths, [2, 2, 2])
+		let longer = RowBarView.segmentWidths(share: 0.04, shares: [0.98, 0.01, 0.01], track: track)
+		XCTAssertEqual(longer.reduce(0, +), track * 0.04, accuracy: 0.001)
+		XCTAssertEqual(Array(longer.suffix(2)), [2, 2])
 	}
 
 	func testOnlyMultipleExecutionTiersMakeACard() async throws {
@@ -990,49 +984,45 @@ final class MenuBarPanelTests: XCTestCase {
 	}
 
 	func testSessionMouseFocusDoesNotDrawOutlines() async throws {
-		for width in ["280", "420"] {
-			let panel = try await openSessionInputWindow(width: width)
-			defer { panel.close() }
-			let auxiliary = t(DesktopCopy.sessionScopeAuxiliary)
-			try await click(try XCTUnwrap(panel.elements.first { $0.text == auxiliary }), in: panel)
-			XCTAssertTrue(panel.model.sessionsPanel.scope.choices.contains { $0.id == .auxiliary && $0.pressed })
-			try assertSessionFocus(in: panel, outline: false) { $0.text == auxiliary }
+		let panel = try await openSessionInputWindow()
+		defer { panel.close() }
+		let auxiliary = t(DesktopCopy.sessionScopeAuxiliary)
+		try await click(try XCTUnwrap(panel.elements.first { $0.text == auxiliary }), in: panel)
+		XCTAssertTrue(panel.model.sessionsPanel.scope.choices.contains { $0.id == .auxiliary && $0.pressed })
+		try assertSessionFocus(in: panel, outline: false) { $0.text == auxiliary }
 
-			panel.scrollTo(try XCTUnwrap(panel.recentRow(0)), inset: 24)
-			try await panel.settle()
-			try await click(try XCTUnwrap(panel.recentRow(0)), in: panel)
-			try assertSessionFocus(in: panel, outline: false) { $0.text == t(DesktopCopy.sessionOriginBack) }
+		panel.scrollTo(try XCTUnwrap(panel.recentRow(0)), inset: 24)
+		try await panel.settle()
+		try await click(try XCTUnwrap(panel.recentRow(0)), in: panel)
+		try assertSessionFocus(in: panel, outline: false) { $0.text == t(DesktopCopy.sessionOriginBack) }
 
-			let back = try XCTUnwrap(panel.elements.first { $0.text == t(DesktopCopy.sessionOriginBack) })
-			try await click(back, in: panel)
-			let restored = try XCTUnwrap(panel.recentRow(0))
-			try assertSessionFocus(in: panel, outline: false) { $0.text == restored.text }
-		}
+		let back = try XCTUnwrap(panel.elements.first { $0.text == t(DesktopCopy.sessionOriginBack) })
+		try await click(back, in: panel)
+		let restored = try XCTUnwrap(panel.recentRow(0))
+		try assertSessionFocus(in: panel, outline: false) { $0.text == restored.text }
 	}
 
 	func testSessionKeyboardFocusDrawsOutlinesAfterMouseInput() async throws {
-		for width in ["280", "420"] {
-			let panel = try await openSessionInputWindow(width: width)
-			defer { panel.close() }
-			let backLabel = t(DesktopCopy.sessionOriginBack)
-			panel.scrollTo(try XCTUnwrap(panel.recentRow(1)), inset: 24)
-			try await panel.settle()
-			try await click(try XCTUnwrap(panel.recentRow(1)), in: panel)
-			try assertSessionFocus(in: panel, outline: false) { $0.text == backLabel }
+		let panel = try await openSessionInputWindow()
+		defer { panel.close() }
+		let backLabel = t(DesktopCopy.sessionOriginBack)
+		panel.scrollTo(try XCTUnwrap(panel.recentRow(1)), inset: 24)
+		try await panel.settle()
+		try await click(try XCTUnwrap(panel.recentRow(1)), in: panel)
+		try assertSessionFocus(in: panel, outline: false) { $0.text == backLabel }
 
-			try await panel.post(try XCTUnwrap(panel.key("\r", code: 36)))
-			let row = try XCTUnwrap(panel.recentRow(1))
-			try assertSessionFocus(in: panel, outline: true) { $0.text == row.text }
-			try await panel.post(try XCTUnwrap(panel.key(" ", code: 49)))
-			try assertSessionFocus(in: panel, outline: true) { $0.text == backLabel }
+		try await panel.post(try XCTUnwrap(panel.key("\r", code: 36)))
+		let row = try XCTUnwrap(panel.recentRow(1))
+		try assertSessionFocus(in: panel, outline: true) { $0.text == row.text }
+		try await panel.post(try XCTUnwrap(panel.key(" ", code: 49)))
+		try assertSessionFocus(in: panel, outline: true) { $0.text == backLabel }
 
-			try await click(try XCTUnwrap(panel.elements.first { $0.text == backLabel }), in: panel)
-			try assertSessionFocus(in: panel, outline: false) { $0.text == row.text }
-			try await panel.post(try XCTUnwrap(panel.key("\r", code: 36)))
-			try assertSessionFocus(in: panel, outline: true) { $0.text == backLabel }
-			try await panel.post(try XCTUnwrap(panel.key("\u{1b}", code: 53)))
-			try assertSessionFocus(in: panel, outline: true) { $0.text == row.text }
-		}
+		try await click(try XCTUnwrap(panel.elements.first { $0.text == backLabel }), in: panel)
+		try assertSessionFocus(in: panel, outline: false) { $0.text == row.text }
+		try await panel.post(try XCTUnwrap(panel.key("\r", code: 36)))
+		try assertSessionFocus(in: panel, outline: true) { $0.text == backLabel }
+		try await panel.post(try XCTUnwrap(panel.key("\u{1b}", code: 53)))
+		try assertSessionFocus(in: panel, outline: true) { $0.text == row.text }
 	}
 
 	func testEachSessionFocusKeyShowsTheOutlineAfterMouseInput() async throws {
@@ -1047,71 +1037,65 @@ final class MenuBarPanelTests: XCTestCase {
 			("Down", "\u{F701}", 125),
 			("Up", "\u{F700}", 126),
 		]
-		for width in ["280", "420"] {
-			let panel = try await openSessionInputWindow(width: width)
-			defer { panel.close() }
-			for key in keys {
-				try await mouseFocusAuxiliaryScope(in: panel)
-				try await panel.post(try XCTUnwrap(panel.key(key.character, code: key.code)))
-				let context = "\(key.name) at width \(width)"
-				guard let focused = panel.elements.first(where: { panel.isFocused($0) }) else {
-					XCTFail("\(context) must leave a focused control")
-					continue
-				}
-				XCTAssertTrue(try hasBlueOutline(in: panel.view, around: focused.frame),
-					"\(context) must draw the outline around \(focused.text)")
+		let panel = try await openSessionInputWindow()
+		defer { panel.close() }
+		for key in keys {
+			try await mouseFocusAuxiliaryScope(in: panel)
+			try await panel.post(try XCTUnwrap(panel.key(key.character, code: key.code)))
+			let context = "\(key.name) at width 420"
+			guard let focused = panel.elements.first(where: { panel.isFocused($0) }) else {
+				XCTFail("\(context) must leave a focused control")
+				continue
 			}
+			XCTAssertTrue(try hasBlueOutline(in: panel.view, around: focused.frame),
+				"\(context) must draw the outline around \(focused.text)")
 		}
 	}
 
 	func testForeignWindowReturnDoesNotShowTheSessionFocusOutline() async throws {
-		for width in ["280", "420"] {
-			let panel = try await openSessionInputWindow(width: width)
-			defer { panel.close() }
-			try await mouseFocusAuxiliaryScope(in: panel)
+		let panel = try await openSessionInputWindow()
+		defer { panel.close() }
+		try await mouseFocusAuxiliaryScope(in: panel)
 
-			let other = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 100, height: 100),
-				styleMask: [.titled], backing: .buffered, defer: false)
-			other.isReleasedWhenClosed = false
-			defer { other.close() }
-			other.makeKeyAndOrderFront(nil)
-			try await waitForKeyWindow(other)
-			XCTAssertFalse(panel.window.isKeyWindow)
+		let other = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 100, height: 100),
+			styleMask: [.titled], backing: .buffered, defer: false)
+		other.isReleasedWhenClosed = false
+		defer { other.close() }
+		other.makeKeyAndOrderFront(nil)
+		try await waitForKeyWindow(other)
+		XCTAssertFalse(panel.window.isKeyWindow)
 
-			var sawReturnInOtherWindow = false
-			let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-				if event.window === other && event.keyCode == 36 { sawReturnInOtherWindow = true }
-				return event
-			}
-			defer { monitor.map(NSEvent.removeMonitor) }
-			// Return stays in the focus-key set of the combined mutation.
-			let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-				timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: other.windowNumber, context: nil,
-				characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
-			try await panel.post(key)
-			XCTAssertTrue(sawReturnInOtherWindow, "Return must reach the other window at width \(width)")
-
-			panel.window.makeKeyAndOrderFront(nil)
-			try await waitForKeyWindow(panel.window)
-			try await panel.settle()
-			try assertSessionFocus(in: panel, outline: false) { $0.text == t(DesktopCopy.sessionScopeAuxiliary) }
+		var sawReturnInOtherWindow = false
+		let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+			if event.window === other && event.keyCode == 36 { sawReturnInOtherWindow = true }
+			return event
 		}
+		defer { monitor.map(NSEvent.removeMonitor) }
+		// Return stays in the focus-key set of the combined mutation.
+		let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+			timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: other.windowNumber, context: nil,
+			characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+		try await panel.post(key)
+		XCTAssertTrue(sawReturnInOtherWindow, "Return must reach the other window at width 420")
+
+		panel.window.makeKeyAndOrderFront(nil)
+		try await waitForKeyWindow(panel.window)
+		try await panel.settle()
+		try assertSessionFocus(in: panel, outline: false) { $0.text == t(DesktopCopy.sessionScopeAuxiliary) }
 	}
 
 	func testClosingPopoverResetsTheSessionFocusOutline() async throws {
-		for width in ["280", "420"] {
-			let panel = try await openSessionInputWindow(width: width)
-			defer { panel.close() }
-			try await mouseFocusAuxiliaryScope(in: panel)
-			let auxiliary = t(DesktopCopy.sessionScopeAuxiliary)
+		let panel = try await openSessionInputWindow()
+		defer { panel.close() }
+		try await mouseFocusAuxiliaryScope(in: panel)
+		let auxiliary = t(DesktopCopy.sessionScopeAuxiliary)
 
-			// Seed the outline with a key the other mutations still recognize.
-			try await panel.post(try XCTUnwrap(panel.key("\r", code: 36)))
-			try assertSessionFocus(in: panel, outline: true) { $0.text == auxiliary }
-			NotificationCenter.default.post(name: NSPopover.didCloseNotification, object: nil)
-			try await panel.settle()
-			try assertSessionFocus(in: panel, outline: false) { $0.text == auxiliary }
-		}
+		// Seed the outline with a key the other mutations still recognize.
+		try await panel.post(try XCTUnwrap(panel.key("\r", code: 36)))
+		try assertSessionFocus(in: panel, outline: true) { $0.text == auxiliary }
+		NotificationCenter.default.post(name: NSPopover.didCloseNotification, object: nil)
+		try await panel.settle()
+		try assertSessionFocus(in: panel, outline: false) { $0.text == auxiliary }
 	}
 
 	private func mouseFocusAuxiliaryScope(in panel: MenuBarCase.Rendered) async throws {
@@ -1123,8 +1107,8 @@ final class MenuBarPanelTests: XCTestCase {
 		try assertSessionFocus(in: panel, outline: false) { $0.text == auxiliary }
 	}
 
-	private func openSessionInputWindow(width: String) async throws -> MenuBarCase.Rendered {
-		let panel = try await sessionCase(width: width).rendered(height: 700)
+	private func openSessionInputWindow() async throws -> MenuBarCase.Rendered {
+		let panel = try await sessionCase().rendered(height: 700)
 		panel.makeKeyboardWindow()
 		do {
 			try await waitForKeyWindow(panel.window)
@@ -1213,65 +1197,63 @@ final class MenuBarPanelTests: XCTestCase {
 	}
 
 	private func exerciseRecentRow(keyboard: Bool, title: String? = nil) async throws {
-		for width in ["280", "420"] {
-			let item = try sessionCase(width: width) { rows in
-				if let title { rows[1]["title"] = title }
-			}
-			let opened = try await item.rendered(height: keyboard ? 620 : 520)
-			defer { opened.close() }
-			if keyboard {
-				opened.makeKeyboardWindow()
-				try await opened.settle()
-				XCTAssertTrue(opened.window.isKeyWindow)
-			}
-			let rowIndex = 1
-			let row = try XCTUnwrap(opened.model.sessionsPanel.scope.rows.dropFirst().first)
-			opened.scrollTo(try XCTUnwrap(opened.recentRow(rowIndex)), inset: 10)
-			try await opened.settle()
-			let originalOffset = opened.scrollOffset
-			XCTAssertGreaterThan(originalOffset, 0)
-			XCTAssertTrue(opened.press(try XCTUnwrap(opened.recentRow(rowIndex))))
-			try await opened.settle()
-
-			let backLabel = t(DesktopCopy.sessionOriginBack)
-			func showsAnyDetail() -> Bool { opened.elements.contains { $0.text == backLabel } }
-			func showsOpenedRow() -> Bool {
-				let elements = opened.elements
-				return elements.contains { $0.text == backLabel } && elements.contains { $0.text == row.session.title }
-			}
-			XCTAssertTrue(showsOpenedRow(), "the real row opens its own detail at width \(width)")
-			XCTAssertNotEqual(opened.scrollOffset, originalOffset, "the new detail changes how much of the card fits")
-			let viewport = try XCTUnwrap(opened.viewport)
-			let copy = try XCTUnwrap(opened.elements.first { $0.text.contains(t(DesktopCopy.sessionOriginCopyCommand)) })
-			XCTAssertLessThanOrEqual(copy.frame.maxY, viewport.maxY, "the detail fits at width \(width)")
-			XCTAssertTrue(opened.elements.contains { $0.text.contains(t(DesktopCopy.sessionsProjectRows)) })
-			let escape = try XCTUnwrap(opened.key("\u{1b}", code: 53))
-
-			if keyboard {
-				for (character, code) in [("\r", UInt16(36)), (" ", UInt16(49))] {
-					let back = try XCTUnwrap(opened.elements.first { $0.text == backLabel })
-					XCTAssertTrue(opened.isFocused(back), "opening the detail puts keyboard focus on Back")
-					let key = try XCTUnwrap(opened.key(character, code: code))
-					opened.window.sendEvent(key)
-					try await opened.settle()
-					XCTAssertFalse(showsAnyDetail(), "the focused Back control accepts key \(code) at width \(width)")
-					XCTAssertEqual(opened.scrollOffset, originalOffset, accuracy: 1)
-					opened.window.sendEvent(key)
-					try await opened.settle()
-					XCTAssertTrue(showsOpenedRow(), "the returned row accepts key \(code) at width \(width)")
-				}
-			}
-			XCTAssertTrue(opened.view.performKeyEquivalent(with: escape))
-			try await opened.settle()
-			XCTAssertFalse(showsAnyDetail())
-			XCTAssertEqual(opened.scrollOffset, originalOffset, accuracy: 1)
-			XCTAssertFalse(opened.view.performKeyEquivalent(with: escape), "the next Escape is handled by the popover")
+		let item = try sessionCase() { rows in
+			if let title { rows[1]["title"] = title }
 		}
+		let opened = try await item.rendered(height: keyboard ? 620 : 520)
+		defer { opened.close() }
+		if keyboard {
+			opened.makeKeyboardWindow()
+			try await opened.settle()
+			XCTAssertTrue(opened.window.isKeyWindow)
+		}
+		let rowIndex = 1
+		let row = try XCTUnwrap(opened.model.sessionsPanel.scope.rows.dropFirst().first)
+		opened.scrollTo(try XCTUnwrap(opened.recentRow(rowIndex)), inset: 10)
+		try await opened.settle()
+		let originalOffset = opened.scrollOffset
+		XCTAssertGreaterThan(originalOffset, 0)
+		XCTAssertTrue(opened.press(try XCTUnwrap(opened.recentRow(rowIndex))))
+		try await opened.settle()
+
+		let backLabel = t(DesktopCopy.sessionOriginBack)
+		func showsAnyDetail() -> Bool { opened.elements.contains { $0.text == backLabel } }
+		func showsOpenedRow() -> Bool {
+			let elements = opened.elements
+			return elements.contains { $0.text == backLabel } && elements.contains { $0.text == row.session.title }
+		}
+		XCTAssertTrue(showsOpenedRow(), "the real row opens its own detail at width 420")
+		XCTAssertNotEqual(opened.scrollOffset, originalOffset, "the new detail changes how much of the card fits")
+		let viewport = try XCTUnwrap(opened.viewport)
+		let copy = try XCTUnwrap(opened.elements.first { $0.text.contains(t(DesktopCopy.sessionOriginCopyCommand)) })
+		XCTAssertLessThanOrEqual(copy.frame.maxY, viewport.maxY, "the detail fits at width 420")
+		XCTAssertTrue(opened.elements.contains { $0.text.contains(t(DesktopCopy.sessionsProjectRows)) })
+		let escape = try XCTUnwrap(opened.key("\u{1b}", code: 53))
+
+		if keyboard {
+			for (character, code) in [("\r", UInt16(36)), (" ", UInt16(49))] {
+				let back = try XCTUnwrap(opened.elements.first { $0.text == backLabel })
+				XCTAssertTrue(opened.isFocused(back), "opening the detail puts keyboard focus on Back")
+				let key = try XCTUnwrap(opened.key(character, code: code))
+				opened.window.sendEvent(key)
+				try await opened.settle()
+				XCTAssertFalse(showsAnyDetail(), "the focused Back control accepts key \(code) at width 420")
+				XCTAssertEqual(opened.scrollOffset, originalOffset, accuracy: 1)
+				opened.window.sendEvent(key)
+				try await opened.settle()
+				XCTAssertTrue(showsOpenedRow(), "the returned row accepts key \(code) at width 420")
+			}
+		}
+		XCTAssertTrue(opened.view.performKeyEquivalent(with: escape))
+		try await opened.settle()
+		XCTAssertFalse(showsAnyDetail())
+		XCTAssertEqual(opened.scrollOffset, originalOffset, accuracy: 1)
+		XCTAssertFalse(opened.view.performKeyEquivalent(with: escape), "the next Escape is handled by the popover")
 	}
 
-	private func sessionCase(width: String = "420", stamp: String? = nil,
+	private func sessionCase(stamp: String? = nil,
 		editRows: (inout [[String: Any]]) -> Void = { _ in }) throws -> MenuBarCase {
-		try MenuBarCase(url("sessions-all-tags"), ["lang": "zh", "width": width]) { wire in
+		try MenuBarCase(url("sessions-all-tags"), ["lang": "zh"]) { wire in
 			Self.edit(&wire, ["data", "session_scope_view"]) { view in
 				var rows = view["recent"] as! [[String: Any]]
 				editRows(&rows)

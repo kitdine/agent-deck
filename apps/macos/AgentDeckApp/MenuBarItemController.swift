@@ -29,7 +29,7 @@ final class FirstRefreshTarget: NSObject {
 /// a right-click menu, and the contract puts the application's exits there
 /// rather than in the popover, so the item is managed directly.
 @MainActor
-final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
+final class MenuBarItemController: NSObject, NSMenuDelegate, NSMenuItemValidation, NSPopoverDelegate {
 	struct ItemScreen: Equatable {
 		let id: CGDirectDisplayID
 		let frame: NSRect
@@ -47,6 +47,8 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 	private let popover: NSPopover
 	private let events: PopoverEvents
 	private let openSettings: () -> Void
+	private let appUpdaterProvider: @MainActor () -> AppUpdater?
+	private let activateApp: @MainActor () -> Void
 	private var preparedHeight = MenuBarGeometry.maximumHeight
 	private var hasPresentedPopover = false
     private(set) var presentationPreparationWindow: NSWindow?
@@ -96,11 +98,22 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 		popoverAnchorWindow?.close()
 	}
 
+	private static func defaultAppUpdater() -> AppUpdater? {
+		(NSApp.delegate as? AgentDeckApplicationDelegate)?.appUpdater
+	}
+
+	private static func defaultActivateApp() {
+		NSApp.activate(ignoringOtherApps: true)
+	}
+
 	convenience init(model: MenuBarViewModel, openSettings: @escaping () -> Void,
+		appUpdater: @escaping @MainActor () -> AppUpdater? = MenuBarItemController.defaultAppUpdater,
+		activateApp: @escaping @MainActor () -> Void = MenuBarItemController.defaultActivateApp,
 		dateNotificationCenter: NotificationCenter = .default,
 		wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
 		itemScreens: @escaping @MainActor () -> [ItemScreen] = MenuBarItemController.currentItemScreens) {
 		self.init(model: model, openSettings: openSettings, popover: NSPopover(), events: PopoverEvents(),
+			appUpdater: appUpdater, activateApp: activateApp,
 			dateNotificationCenter: dateNotificationCenter, wakeNotificationCenter: wakeNotificationCenter,
 			itemScreens: itemScreens)
 		if let button = statusItem.button {
@@ -117,11 +130,15 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 
 	/// A presentation can be driven without publishing a system status item.
 	init(model: MenuBarViewModel, openSettings: @escaping () -> Void, popover: NSPopover, events: PopoverEvents,
+		appUpdater: @escaping @MainActor () -> AppUpdater? = MenuBarItemController.defaultAppUpdater,
+		activateApp: @escaping @MainActor () -> Void = MenuBarItemController.defaultActivateApp,
 		dateNotificationCenter: NotificationCenter = .default,
 		wakeNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
 		itemScreens: @escaping @MainActor () -> [ItemScreen]) {
 		self.model = model
 		self.openSettings = openSettings
+		self.appUpdaterProvider = appUpdater
+		self.activateApp = activateApp
 		self.popover = popover
 		self.events = events
 		self.dateNotificationCenter = dateNotificationCenter
@@ -815,8 +832,9 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 		model.endProviderPickerPresentation()
 	}
 
-	/// Menu-bar value, Settings, About, and Quit. The popover carries no exits.
-	private func presentMenu() {
+	/// Menu-bar value, Settings, optional Updates, About, and Quit. The popover
+	/// carries no exits.
+	func buildMenu() -> NSMenu {
 		let menu = NSMenu()
 		let shows = NSMenuItem(title: t(DesktopCopy.menuShows), action: nil, keyEquivalent: "")
 		let showsMenu = NSMenu()
@@ -833,6 +851,13 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 		let settings = NSMenuItem(title: t(DesktopCopy.menuSettings), action: #selector(showSettings), keyEquivalent: ",")
 		settings.target = self
 		menu.addItem(settings)
+		if let updater = appUpdaterProvider(), updater.isAvailable {
+			let titleKey = updater.hasPendingUpdate ? DesktopCopy.menuUpdateAvailable : DesktopCopy.menuCheckForUpdates
+			let updates = NSMenuItem(title: t(titleKey), action: #selector(checkForUpdates), keyEquivalent: "")
+			updates.target = self
+			updates.isEnabled = updater.canCheckForUpdates
+			menu.addItem(updates)
+		}
 		let about = NSMenuItem(title: t(DesktopCopy.menuAbout), action: #selector(showAbout), keyEquivalent: "")
 		about.target = self
 		menu.addItem(about)
@@ -840,10 +865,22 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 		let quit = NSMenuItem(title: t(DesktopCopy.menuQuit), action: #selector(quit), keyEquivalent: "q")
 		quit.target = self
 		menu.addItem(quit)
+		return menu
+	}
 
+	private func presentMenu() {
+		let menu = buildMenu()
 		statusItem.menu = menu
 		statusItem.button?.performClick(nil)
 		statusItem.menu = nil
+	}
+
+	func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+		if menuItem.action == #selector(checkForUpdates) {
+			guard let updater = appUpdaterProvider(), updater.isAvailable else { return false }
+			return updater.canCheckForUpdates
+		}
+		return true
 	}
 
 	@objc private func selectValueMode(_ sender: NSMenuItem) {
@@ -853,6 +890,12 @@ final class MenuBarItemController: NSObject, NSMenuDelegate, NSPopoverDelegate {
 
 	@objc private func showSettings() {
 		openSettings()
+	}
+
+	@objc private func checkForUpdates() {
+		guard let updater = appUpdaterProvider(), updater.isAvailable, updater.canCheckForUpdates else { return }
+		activateApp()
+		updater.checkForUpdates()
 	}
 
 	@objc private func showAbout() {

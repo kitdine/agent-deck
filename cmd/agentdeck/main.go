@@ -1834,6 +1834,12 @@ func (o *commandOptions) upgradedStateRoot(ctx context.Context) (string, error) 
 	return o.upgradeState(ctx, store.StateMigrationPending)
 }
 
+// scanStateRoot keeps the command's ownership session and physical-root
+// checks while giving only a scan-triggered upgrade the scanner's lock order.
+func (o *commandOptions) scanStateRoot(ctx context.Context) (string, error) {
+	return o.upgradedStateRoot(scanruntime.WithScanMigration(ctx))
+}
+
 func (o *commandOptions) upgradeState(ctx context.Context, migrationPending func(context.Context, string) (bool, error)) (string, error) {
 	root, err := o.stateRoot()
 	if err != nil {
@@ -1913,7 +1919,7 @@ func requestScanRound(ctx context.Context, opts *commandOptions, scope scanrunti
 }
 
 func requestScanRoundWithProgress(ctx context.Context, opts *commandOptions, scope scanruntime.Scope, onProgress func(scanruntime.Progress)) (scanruntime.Result, error) {
-	stateRoot, err := opts.upgradedStateRoot(ctx)
+	stateRoot, err := opts.scanStateRoot(ctx)
 	if err != nil {
 		return scanruntime.Result{}, err
 	}
@@ -2234,7 +2240,7 @@ func newScanWorkerCommand(opts *commandOptions) *cobra.Command {
 		Annotations: map[string]string{internalRuntimeSurfaceOnlyAnnotation: "true"},
 		Args:        exactArgs(0),
 		RunE: func(command *cobra.Command, _ []string) error {
-			stateRoot, err := opts.upgradedStateRoot(command.Context())
+			stateRoot, err := opts.scanStateRoot(command.Context())
 			if err != nil {
 				return err
 			}
@@ -4975,18 +4981,27 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 				}
 			}
 			storedOnly, _ := command.Flags().GetBool("no-scan")
+			scanning := check != nil && !storedOnly
+			var scanErr error
 			if check != nil {
 				if err := check(args); err != nil {
 					return err
 				}
-				if !storedOnly {
-					if _, err := opts.upgradedStateRoot(command.Context()); err != nil {
-						return err
-					}
-				}
 			}
-			database, err := openUsageReportStore(command.Context(), opts, storedOnly)
+			progress := newUsageProgress(opts.stderr, opts.quiet)
+			if scanning {
+				if _, err := opts.scanStateRoot(command.Context()); err != nil {
+					return err
+				}
+				// Only the admitted scan may initialize a missing core. On
+				// failure an existing report may still show committed data.
+				_, scanErr = runUsageScanRound(command.Context(), opts, progress)
+			}
+			database, err := openUsageReportStore(command.Context(), opts, storedOnly || scanning)
 			if err != nil {
+				if scanErr != nil && errors.Is(err, os.ErrNotExist) {
+					return scanErr
+				}
 				return err
 			}
 			defer database.Close()
@@ -4995,10 +5010,14 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 				return err
 			}
 			service := newUsageService(database, home)
-			service.Progress = newUsageProgress(opts.stderr, opts.quiet)
+			service.Progress = progress
 			data, partial, warnings, err := run(command.Context(), service, database, args)
 			if err != nil {
 				return opts.olderStateError(err)
+			}
+			if scanErr != nil {
+				partial = true
+				warnings = append([]string{"scan_incomplete"}, warnings...)
 			}
 			if opts.format == "text" && !statsInteractive && usageScanIncomplete(commandOutputName(command), partial, warnings) {
 				if _, err = fmt.Fprintln(opts.stderr, "Warning: "+usageWarningScanIncomplete); err != nil {
@@ -5040,7 +5059,6 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 			return writeUsageEnvelope(opts.stdout, opts.format, commandOutputName(command), data, partial, warnings, opts.quiet, renderOptions)
 		}
 	}
-	var summaryNoScan bool
 	summaryPeriods := map[string]string{"daily": "today", "weekly": "week", "monthly": "month"}
 	summary := &cobra.Command{Use: "summary [daily|weekly|monthly]", Args: cobra.MaximumNArgs(1), RunE: withUsage(func(args []string) error {
 		if len(args) > 0 && summaryPeriods[args[0]] == "" {
@@ -5048,10 +5066,6 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		}
 		return nil
 	}, func(ctx context.Context, s *usage.Service, _ *store.Store, args []string) (any, bool, []string, error) {
-		var scanErr error
-		if !summaryNoScan {
-			_, scanErr = runUsageScanRound(ctx, opts, s.Progress)
-		}
 		var from, to time.Time
 		if len(args) > 0 {
 			var err error
@@ -5061,11 +5075,11 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 			}
 		}
 		data, catalog, err := s.SummaryRangeWithPriceCatalog(ctx, from, to)
-		return usageReportWithPriceCatalog{data: data, catalog: catalog}, scanErr != nil, map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil], err
+		return usageReportWithPriceCatalog{data: data, catalog: catalog}, false, nil, err
 	})}
-	summary.Flags().BoolVar(&summaryNoScan, "no-scan", false, "Use stored aggregate without scanning sources")
+	summary.Flags().Bool("no-scan", false, "Use stored aggregate without scanning sources")
 	var statsPeriod, statsFrom, statsTo, statsGroup, statsMetric, statsClient, statsModel, statsProvider string
-	var statsActivity, statsNoScan bool
+	var statsActivity bool
 	var statsTop int
 	var statsScope sessionScopeFlag
 	stats := &cobra.Command{Use: "stats", Args: cobra.NoArgs, RunE: withUsage(func([]string) error {
@@ -5089,10 +5103,6 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		}
 		return nil
 	}, func(ctx context.Context, s *usage.Service, database *store.Store, _ []string) (any, bool, []string, error) {
-		var scanErr error
-		if !statsNoScan {
-			_, scanErr = runUsageScanRound(ctx, opts, s.Progress)
-		}
 		now := commandNow()
 		location := displayLocation()
 		from, to, err := resolveUsageRange(ctx, s, statsPeriod, statsFrom, statsTo, now, location)
@@ -5104,10 +5114,9 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 			group = automaticUsageGroup(from, to)
 		}
 		options := usage.StatsOptions{From: from, To: to, GroupBy: group, Metric: statsMetric, Client: statsClient, Model: statsModel, Provider: statsProvider, Timezone: displayTimezoneName(location, now), Location: location, Activity: statsActivity}
-		warnings := map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil]
 		if statsInteractive {
 			data, err := s.Stats(ctx, options)
-			return data, scanErr != nil, append(warnings, data.Warnings...), err
+			return data, false, data.Warnings, err
 		}
 		data, catalog, err := s.StatsWithPriceCatalog(ctx, options)
 		if err != nil {
@@ -5126,7 +5135,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		}
 		data.Signals = &signals
 		result := usageReportWithPriceCatalog{data: withSessionSelection{data: data, meta: meta}, catalog: catalog}
-		return result, scanErr != nil, append(warnings, data.Warnings...), nil
+		return result, false, data.Warnings, nil
 	})}
 	addSessionScopeFlag(stats, &statsScope)
 	stats.Flags().StringVar(&statsPeriod, "period", "7d", "Range: today, 7d, 30d, week, month, 6m, or all")
@@ -5138,7 +5147,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	stats.Flags().StringVar(&statsModel, "model", "", "Filter by exact model name")
 	stats.Flags().StringVar(&statsProvider, "provider", "", "Open-set exact runtime provider; values are not enumerated; unknown selects unattributed events")
 	stats.Flags().BoolVar(&statsActivity, "activity", false, "Show safe activity and tool summaries for the selected model")
-	stats.Flags().BoolVar(&statsNoScan, "no-scan", false, "Use stored aggregate without scanning sources")
+	stats.Flags().Bool("no-scan", false, "Use stored aggregate without scanning sources")
 	stats.Flags().BoolVar(&statsInteractive, "interactive", false, "Open a read-only terminal usage viewer")
 	stats.Flags().IntVar(&statsTop, "top", 0, "Text-list cap for MODELS/PROVIDERS/UNPRICED MODELS/per-model CACHE/cache sessions: unset keeps each section's default cap, 0 shows every row, N overrides the cap to N. TREND, CLIENTS and the UNPRICED line are unaffected; --format json always has every row.")
 	var signalsPeriod, signalsClient, signalsActivity string
@@ -5159,7 +5168,6 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		}
 		return validateUsageRange(signalsPeriod, "", "")
 	}, func(ctx context.Context, s *usage.Service, database *store.Store, _ []string) (any, bool, []string, error) {
-		_, scanErr := runUsageScanRound(ctx, opts, s.Progress)
 		now := time.Now()
 		from, to, err := resolveUsageRange(ctx, s, signalsPeriod, "", "", now, displayLocation())
 		if err != nil {
@@ -5176,7 +5184,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		if err != nil {
 			return nil, false, nil, err
 		}
-		return withSessionSelection{data: data, meta: meta}, scanErr != nil, map[bool][]string{true: {"scan_incomplete"}}[scanErr != nil], nil
+		return withSessionSelection{data: data, meta: meta}, false, nil, nil
 	})}
 	addSessionScopeFlag(signals, &signalsScope)
 	signals.Flags().StringVar(&signalsPeriod, "period", "7d", "Range: today, 7d, 30d, week, month, 6m, or all")

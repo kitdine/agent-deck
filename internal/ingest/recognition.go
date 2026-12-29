@@ -56,7 +56,12 @@ func recognizeCodex(e StructuralEvidence) Verdict {
 			return Recognized
 		}
 	case "response_item":
-		switch p["type"] {
+		// The document, signal and tool parsers also accept a nested item.
+		item := p
+		if nested, ok := p["item"].(map[string]any); ok {
+			item = nested
+		}
+		switch item["type"] {
 		case "message", "reasoning", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "mcp_tool_call", "mcp_tool_call_output", "web_search_call", "web_search_call_output", "computer_call", "computer_call_output", "compaction", "image_generation_call":
 			return Recognized
 		}
@@ -124,6 +129,16 @@ func recognizeAntigravity(e StructuralEvidence) Verdict {
 	return e.otherwise()
 }
 
+// recognizeClaudeModelCalls accepts any record of a model call. Which calls
+// count is decided by the usage reader.
+func recognizeClaudeModelCalls(e StructuralEvidence) Verdict {
+	attachment, _ := e.Value["attachment"].(map[string]any)
+	if e.Value["type"] == "attachment" && attachment["type"] == "model_call" {
+		return Recognized
+	}
+	return e.otherwise()
+}
+
 func fileKind(client string) sourceid.Kind {
 	if client == Antigravity {
 		return sourceid.Conversation
@@ -131,16 +146,25 @@ func fileKind(client string) sourceid.Kind {
 	return sourceid.Transcript
 }
 
-func (r *Registry) recognitionKey(client string, domain Domain) string {
+// sourceKind is the kind of the formats src can hold.
+func (r *Registry) sourceKind(src Source) sourceid.Kind {
+	if format, ok := r.Format(src.Format); ok {
+		return format.Kind
+	}
+	return fileKind(src.Client)
+}
+
+func (r *Registry) recognitionKey(src Source, domain Domain) string {
+	client, kind := src.Client, r.sourceKind(src)
 	var parts []string
 	for _, f := range r.formats {
-		if string(f.Client) == client && f.Kind == fileKind(client) && f.Serves(domain) {
+		if string(f.Client) == client && f.Kind == kind && f.Serves(domain) {
 			rev := f.Revisions[domain]
 			parts = append(parts, fmt.Sprintf("%q:%d:%d:%d:%d", f.ID, f.RecognizerVersion, len(parts), rev.Current, rev.CompatibleSince))
 		}
 	}
 	sort.Strings(parts)
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q:%q:%q:%q", client, fileKind(client), domain, parts))))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%q:%q:%q:%q", client, kind, domain, parts))))
 }
 
 // Recognition folds complete records as the decoder delivers them. A batch
@@ -148,6 +172,7 @@ func (r *Registry) recognitionKey(client string, domain Domain) string {
 // cost no further probes.
 type Recognition struct {
 	client   string
+	kind     sourceid.Kind
 	domain   Domain
 	registry *Registry
 	complete bool
@@ -155,7 +180,13 @@ type Recognition struct {
 }
 
 func NewRecognition(client string, domain Domain) Recognition {
-	return Recognition{client: client, domain: domain, registry: DefaultRegistry()}
+	return NewSourceRecognition(Source{Client: client}, domain)
+}
+
+// NewSourceRecognition probes only the formats of the kind discovery gave src.
+func NewSourceRecognition(src Source, domain Domain) Recognition {
+	registry := DefaultRegistry()
+	return Recognition{client: src.Client, kind: registry.sourceKind(src), domain: domain, registry: registry}
 }
 
 func (r *Recognition) Observe(v map[string]any) {
@@ -168,7 +199,7 @@ func (r *Recognition) observe(e StructuralEvidence) {
 		if f.ID == r.match {
 			break
 		}
-		if string(f.Client) == r.client && f.Kind == fileKind(r.client) && f.Serves(r.domain) && f.Recognize != nil && f.Recognize(e) == Recognized {
+		if string(f.Client) == r.client && f.Kind == r.kind && f.Serves(r.domain) && f.Recognize != nil && f.Recognize(e) == Recognized {
 			r.match = f.ID
 			break
 		}
@@ -183,13 +214,15 @@ func (r Recognition) Finish(src Source, prefix bool, tail []byte) (string, error
 	return "", &SourceReadError{Path: src.Path, Client: src.Client, Reason: ReasonSourceFormatUnrecognized, Remembered: true, Err: formatFailure{r.domain}}
 }
 
-// FinishAppend checks the whole source only when an ambiguous suffix would
-// condemn a legacy checkpoint. A blank generation also has no format ID, so
-// a nonzero cursor alone cannot establish a recognized prefix. Re-probing
+// FinishAppend checks the whole source when a suffix that ends the source
+// says nothing of its own and the prefix has no format ID. That prefix can be
+// blank, unknown, or recognized by an older checkpoint, so neither accepting
+// nor refusing the suffix alone gives the verdict of a whole read. Re-probing
 // structural evidence must never feed the old records into either reducer.
 func (r Recognition) FinishAppend(ctx context.Context, src Source, prior int64, formatID string, tail []byte) (string, error) {
 	id, err := r.Finish(src, prior > 0 && formatID != "", tail)
-	if err == nil || prior <= 0 {
+	pending := len(bytes.Trim(tail, " \t\r\n")) != 0
+	if prior <= 0 || err == nil && (id != "" || formatID != "" || pending) {
 		return id, err
 	}
 	full := NewRecognition(src.Client, r.domain)
@@ -212,6 +245,12 @@ func (c AntigravityCapture) Recognize(src Source, domain Domain) (string, error)
 	r := NewRecognition(src.Client, domain)
 	r.observe(StructuralEvidence{NativeRecord: c.ProofChange.Recognized, Complete: c.unknownRecord})
 	return r.Finish(src, c.pendingRecord, nil)
+}
+
+// Undecided reports a read without any native record whose unfinished tail
+// may still become one.
+func (c AntigravityCapture) Undecided() bool {
+	return c.pendingRecord && !c.ProofChange.Recognized
 }
 
 // HasRecord excludes blank lines and unfinished tails.

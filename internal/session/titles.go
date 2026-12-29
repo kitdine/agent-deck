@@ -98,7 +98,7 @@ func codexTitles(home string) map[string]string {
 // InventoryFingerprint is the fingerprint of everything a session pass reads:
 // the sources and the Codex title index, which changes on its own.
 func InventoryFingerprint(home string, sources []ingest.Source) string {
-	fingerprint := ingest.FingerprintSources(sources)
+	fingerprint := ingest.FingerprintSources(ingest.SourcesFor(ingest.DomainSession, sources))
 	if info, err := os.Stat(filepath.Join(home, ".codex", "session_index.jsonl")); err == nil && info.Mode().IsRegular() {
 		fingerprint += ":" + fileSignature(info)
 	}

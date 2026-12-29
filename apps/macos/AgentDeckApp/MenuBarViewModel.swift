@@ -268,34 +268,6 @@ struct RhythmBlockModel: Equatable, Sendable {
 	var totals: [StatChip] = []
 }
 
-struct SwitchTargetChoice: Identifiable, Equatable, Sendable {
-	let id: String
-	let label: String
-	let target: ProviderSwitchTarget
-}
-
-struct SwitchOptionRow: Identifiable, Equatable, Sendable {
-	let id: String
-	let label: String
-	let detail: String?
-	let enabled: Bool
-	let isCurrent: Bool
-	let target: ProviderSwitchTarget?
-	let choices: [SwitchTargetChoice]
-}
-
-struct SwitchClientSection: Identifiable, Equatable, Sendable {
-	let id: String
-	let title: String
-	let rows: [SwitchOptionRow]
-}
-
-struct FooterModel: Equatable, Sendable {
-	let routesText: String
-	let sections: [SwitchClientSection]
-	let switchingAvailable: Bool
-}
-
 enum SwitchPresentation: Equatable, Sendable {
 	case none
 	case confirming(target: ProviderSwitchTarget, message: String)
@@ -1675,14 +1647,7 @@ final class MenuBarViewModel {
 		]
 	}
 
-	// MARK: Footer and switching
-
-	var providerRoutesText: String {
-		let routes = snapshot?.provider.routes ?? []
-		return hasSchemaSignal ? t(DesktopCopy.schemaSignalFooter) : routes.isEmpty
-			? t(DesktopCopy.footerProviderUnavailable)
-			: routes.map { "\(clientLabel($0.client)) \($0.provider)" }.joined(separator: " · ")
-	}
+	// MARK: Provider switching
 
 	private func providerPicker(for client: ProviderSwitchPickerModel.Client) -> ProviderSwitchPickerModel {
 		let failedReadback: String?
@@ -1700,62 +1665,6 @@ final class MenuBarViewModel {
 	}
 
 	var canToggleProviderPicker: Bool { providerPicker?.allowsBrowsing ?? (snapshot != nil && !switchController.state.isInFlight) }
-
-	var footer: FooterModel {
-		guard let provider = snapshot?.provider else {
-			return FooterModel(routesText: providerRoutesText, sections: [], switchingAvailable: false)
-		}
-		let blocked = switchController.state.isInFlight
-		let sections = ProviderSwitchPickerModel.Client.allCases.map { client -> SwitchClientSection in
-			let picker = providerPicker(for: client)
-			var rows: [SwitchOptionRow] = []
-			if let current = picker.currentRoute {
-				rows.append(SwitchOptionRow(id: "\(client.rawValue):\(current.provider)", label: current.provider,
-					detail: t(blocked ? DesktopCopy.switchOptionBlocked : DesktopCopy.reasonAlreadySelected),
-					enabled: false, isCurrent: true, target: nil, choices: []))
-			}
-			rows += picker.groups.map { group -> SwitchOptionRow in
-				let ready = blocked ? [] : group.readyOptions
-				let choices = ready.map { option in
-					SwitchTargetChoice(
-						id: option.id,
-						label: targetChoiceLabel(option),
-						target: ProviderSwitchTarget(option)
-					)
-				}
-				let detail: String?
-				if blocked {
-					detail = t(DesktopCopy.switchOptionBlocked)
-				} else if choices.count > 1 {
-					detail = t(DesktopCopy.switchChooseTarget, Int64(choices.count))
-				} else if choices.count == 1 {
-					detail = t(DesktopCopy.switchReady)
-				} else {
-					detail = group.options.compactMap { reasonCopy($0.reasonCode) }.first
-						?? t(DesktopCopy.switchingUnavailable)
-				}
-				return SwitchOptionRow(
-					id: "\(client.rawValue):\(group.provider)",
-					label: group.provider,
-					detail: detail,
-					enabled: !choices.isEmpty,
-					isCurrent: false,
-					target: choices.count == 1 ? choices[0].target : nil,
-					choices: choices.count > 1 ? choices : []
-				)
-			}
-			return SwitchClientSection(
-				id: client.rawValue,
-				title: client.label,
-				rows: rows
-			)
-		}
-		return FooterModel(
-			routesText: providerRoutesText,
-			sections: sections,
-			switchingAvailable: !provider.routes.isEmpty || !provider.candidates.isEmpty
-		)
-	}
 
 	var switchPresentation: SwitchPresentation {
 		switch switchController.state {
@@ -1794,15 +1703,6 @@ final class MenuBarViewModel {
 		case "already_selected": return t(DesktopCopy.reasonAlreadySelected)
 		default: return t(DesktopCopy.reasonUnknown, code)
 		}
-	}
-
-	private func targetChoiceLabel(_ option: DesktopProviderSwitchOptionV1) -> String {
-		var parts = [String]()
-		if let credential = option.credential {
-			parts.append(credential)
-		}
-		parts.append(option.viaWrapper ? t(DesktopCopy.switchWrapper) : t(DesktopCopy.switchDirect))
-		return parts.joined(separator: " · ")
 	}
 
 	// MARK: Health detail

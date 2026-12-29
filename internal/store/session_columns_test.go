@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -91,6 +92,91 @@ func TestConcurrentOpenersAddTheSessionColumnsOnce(t *testing.T) {
 			}
 		}
 	}
+}
+
+// upgradeBetweenReads upgrades the database from another connection just
+// before the layout of inventory_runs is read, after the version was.
+type upgradeBetweenReads struct {
+	*sql.DB
+	sqliteRowQueryer
+	upgrade func()
+}
+
+func (o *upgradeBetweenReads) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if o.upgrade != nil && len(args) > 0 && args[0] == "inventory_runs" {
+		upgrade := o.upgrade
+		o.upgrade = nil
+		upgrade()
+	}
+	return o.sqliteRowQueryer.QueryRowContext(ctx, query, args...)
+}
+
+// An opener that upgrades the index while another one checks it changes the
+// version and the layout together, and the check sees one state of both.
+func TestSessionAdmissionReadsOneStateOfAConcurrentUpgrade(t *testing.T) {
+	open := func(t *testing.T) (*sql.DB, string, func()) {
+		root := oldSessionIndex(t)
+		db, err := sql.Open("sqlite", sqliteFileURI(filepath.Join(root, "sessions.sqlite3"), "mode=ro&_pragma=busy_timeout(5000)"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db, root, func() {
+			index, err := OpenSessions(t.Context(), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := index.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Run("admission", func(t *testing.T) {
+		db, root, upgrade := open(t)
+		if err := admitSessionStorage(t.Context(), &upgradeBetweenReads{db, db, upgrade}, root); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("the check itself", func(t *testing.T) {
+		db, _, upgrade := open(t)
+		var version int
+		read := func(q sqliteRowQueryer) (err error) {
+			version, err = servingStorageVersion(t.Context(), &upgradeBetweenReads{nil, q, upgrade})
+			return err
+		}
+		if err := inReadSnapshot(t.Context(), db, read); err != nil || version != servingStorageV1 {
+			t.Fatalf("version %d: %v", version, err)
+		}
+		// The snapshot is gone, so the upgrade shows.
+		if err := inReadSnapshot(t.Context(), db, read); err != nil || version != ServingStorageVersion {
+			t.Fatalf("version %d after the upgrade: %v", version, err)
+		}
+	})
+	t.Run("damage is still refused", func(t *testing.T) {
+		db, root, _ := open(t)
+		index, err := sql.Open("sqlite", filepath.Join(root, "sessions.sqlite3"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer index.Close()
+		for statement, want := range map[string]error{
+			`ALTER TABLE inventory_runs ADD COLUMN stray TEXT`: ErrUnknownSchema,
+			`UPDATE serving_generation SET schema_version=99`:  ErrSchemaAhead,
+		} {
+			ownershipExec(t, index, statement)
+			if err := admitSessionStorage(t.Context(), db, root); !errors.Is(err, want) {
+				t.Fatalf("%s: %v, want %v", statement, err, want)
+			}
+			if err := admitSessionPeer(t.Context(), root); !errors.Is(err, ErrSessionStorageRefused) || !errors.Is(err, want) {
+				t.Fatalf("%s: peer %v", statement, err)
+			}
+			if want == ErrUnknownSchema {
+				ownershipExec(t, index, `ALTER TABLE inventory_runs DROP COLUMN stray`)
+			} else {
+				ownershipExec(t, index, `UPDATE serving_generation SET schema_version=1`)
+			}
+		}
+	})
 }
 
 // Another program can commit its upgrade between any two reads of an opener.

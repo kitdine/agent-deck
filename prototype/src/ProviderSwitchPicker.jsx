@@ -222,7 +222,7 @@ function Picker({
             onClick={() => { if (value !== filter) { setFilter(value); resetList(); } }}>{label} {count}</button>)}
         {filter === "available" && unavailable > 0 && <span>{copy.hidden(unavailable)}</span>}
       </div>
-      <div className="psp-list" ref={list} role="group" aria-label={dict.footer.providers}>
+      <div className="psp-list" ref={list} role="group" aria-label={copy.providers}>
         {model.available.map(groupRow)}
         {filter === "all" && unavailable > 0 && <>
           <h3>{copy.unavailable}</h3>
@@ -233,9 +233,9 @@ function Picker({
       {refreshFailure && <p className="psp-notice" role="status">{refreshFailure}</p>}
       {confirmingTarget && <div className="psp-feedback" data-picker-confirmation>
         <div className="psp-comparison">
-          <div><small>{dict.footer.current}</small> <b>{currentProvider}</b></div>
+          <div><small>{copy.confirmCurrent}</small> <b>{currentProvider}</b></div>
           <span aria-hidden="true">→</span>
-          <div><small>{dict.footer.switchTo}</small> <b>{confirmingTarget.provider}</b></div>
+          <div><small>{copy.switchTo}</small> <b>{confirmingTarget.provider}</b></div>
         </div>
         <p className="psp-details">{details(confirmingTarget)}</p>
         <div className="psp-actions">

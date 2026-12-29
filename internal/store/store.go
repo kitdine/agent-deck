@@ -35,13 +35,10 @@ const (
 	AntigravityProofSchemaVersion    = AntigravitySchemaVersion + 1
 	SourceRowIdentitySchemaVersion   = AntigravityProofSchemaVersion + 1
 	IncrementalIngestSchemaVersion   = SourceRowIdentitySchemaVersion + 1
-	// reservedCoreSchemaVersion is held for another topic's migration that is
-	// not on this branch. Its step changes nothing; version assembly replaces
-	// it and renumbers LogicalRecordPagesSchemaVersion.
-	reservedCoreSchemaVersion = IncrementalIngestSchemaVersion + 1
+	ClaudeRequestIndexSchemaVersion  = IncrementalIngestSchemaVersion + 1
 	// LogicalRecordPagesSchemaVersion adds the OpenCode history page state:
 	// the slot's history sweep fields and the session and record state tables.
-	LogicalRecordPagesSchemaVersion = reservedCoreSchemaVersion + 1
+	LogicalRecordPagesSchemaVersion = ClaudeRequestIndexSchemaVersion + 1
 	CurrentSchemaVersion            = LogicalRecordPagesSchemaVersion
 	CodeProviderNotFound            = "provider_not_found"
 	CodeCredentialNotFound          = "credential_not_found"
@@ -75,7 +72,7 @@ func OpenSessions(ctx context.Context, stateRoot string) (*Store, error) {
 	if err := preparePrivateSQLiteFiles(path); err != nil {
 		return nil, err
 	}
-	db, err := openWritableSQL(sqliteFileURI(path, "mode=rw&"+writablePragmas), "session")
+	db, err := openScanOrWritableSQL(ctx, sqliteFileURI(path, "mode=rw&"+writablePragmas), "session")
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +225,16 @@ func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 		  AND (SELECT count(*)=3 FROM sqlite_master WHERE type='table' AND name IN ('inventory_containers','logical_container_registrations','logical_container_lineages'))
 		  AND (SELECT count(*)=2 FROM pragma_table_xinfo('source_domain_checkpoints') WHERE name IN ('bound_kind','captured_token'))`, ServingStorageVersion).Scan(&ready); err != nil {
 			return 0, fmt.Errorf("%w: %v", ErrUnknownSchema, err)
+		}
+		if !ready {
+			return 0, ErrUnknownSchema
+		}
+	}
+	if version >= ClaudeRequestIndexSchemaVersion {
+		var ready bool
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('usage_claude_requests','usage_claude_request_sources'))
+		  AND EXISTS (SELECT 1 FROM pragma_table_xinfo('usage_claude_requests') WHERE name='corrections_json')`).Scan(&ready); err != nil {
+			return 0, err
 		}
 		if !ready {
 			return 0, ErrUnknownSchema
@@ -822,7 +829,7 @@ func openAtExistingRootBefore(ctx context.Context, stateRoot string, acquire loc
 		pragmas = strings.Replace(pragmas, "busy_timeout(5000)", fmt.Sprintf("busy_timeout(%d)", min(waitBefore(deadline).Milliseconds(), 5000)), 1)
 	}
 	databasePath := sqliteFileURI(path, "mode=rw&"+pragmas)
-	db, err := openWritableSQL(databasePath, "core")
+	db, err := openScanOrWritableSQL(ctx, databasePath, "core")
 	if err != nil {
 		return nil, err
 	}
@@ -846,14 +853,14 @@ func openAtExistingRootBefore(ctx context.Context, stateRoot string, acquire loc
 // admitSessionStorage runs on a new writable connection before it changes
 // anything. An index with sources but older coverage storage is upgraded only
 // by a process that may migrate this root.
-func admitSessionStorage(ctx context.Context, db *sql.DB, stateRoot string) error {
+func admitSessionStorage(ctx context.Context, db snapshotBeginner, stateRoot string) error {
 	var version int
 	var sources bool
-	err := inReadSnapshot(ctx, db, func(tx *sql.Tx) (err error) {
-		if version, err = servingStorageVersion(ctx, tx); err != nil {
+	err := inReadSnapshot(ctx, db, func(db sqliteRowQueryer) (err error) {
+		if version, err = servingStorageVersion(ctx, db); err != nil {
 			return err
 		}
-		return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_sources')`).Scan(&sources)
+		return db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_sources')`).Scan(&sources)
 	})
 	if err != nil || version == ServingStorageVersion || !sources {
 		return err
@@ -884,10 +891,10 @@ func admitSessionPeer(ctx context.Context, stateRoot string) error {
 		var db *sql.DB
 		if db, err = openPeek(path); err == nil {
 			defer db.Close()
-			err = inReadSnapshot(ctx, db, func(tx *sql.Tx) error {
-				version, err := servingStorageVersion(ctx, tx)
+			err = inReadSnapshot(ctx, db, func(db sqliteRowQueryer) error {
+				version, err := servingStorageVersion(ctx, db)
 				if err == nil && version == ServingStorageVersion {
-					err = validateSessionLogicalStorage(ctx, tx)
+					err = validateSessionLogicalStorage(ctx, db)
 				}
 				return err
 			})
@@ -1087,6 +1094,16 @@ func MigrateState(ctx context.Context, stateRoot string) error {
 	return MigrateStateBefore(ctx, stateRoot, time.Time{})
 }
 
+type scanMigrationElectionKey struct{}
+type scanMigrationElection func(context.Context, string, time.Duration) (*Lock, error)
+
+// WithScanMigrationElection makes a scan-triggered upgrade use the scanner's
+// maintenance-aware election. Only the scan lock step changes: the installation
+// guard still obtains and revalidates exclusive ownership before this runs.
+func WithScanMigrationElection(ctx context.Context, elect func(context.Context, string, time.Duration) (*Lock, error)) context.Context {
+	return context.WithValue(ctx, scanMigrationElectionKey{}, scanMigrationElection(elect))
+}
+
 // MigrateStateBefore is MigrateState with a deadline for the wait for the scan
 // lock and the state lock; see OpenBefore.
 func MigrateStateBefore(ctx context.Context, stateRoot string, deadline time.Time) (err error) {
@@ -1100,11 +1117,24 @@ func MigrateStateBefore(ctx context.Context, stateRoot string, deadline time.Tim
 	if err := platform.EnsureStateRoot(stateRoot); err != nil {
 		return err
 	}
-	lock, err := AcquireScanLock(ctx, stateRoot, waitBefore(deadline))
+	elect, _ := ctx.Value(scanMigrationElectionKey{}).(scanMigrationElection)
+	var lock *Lock
+	if elect != nil {
+		lock, err = elect(ctx, stateRoot, waitBefore(deadline))
+	} else {
+		lock, err = AcquireScanLock(ctx, stateRoot, waitBefore(deadline))
+	}
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, lock.Release()) }()
+	if elect != nil {
+		// An election can change how we wait, never waive the scan lock.
+		entry, _, readErr := readLockFile(filepath.Join(stateRoot, "scan.lock"))
+		if lock == nil || readErr != nil || !entry.owned || entry.token != lock.token {
+			return ErrLockLost
+		}
+	}
 	return migrateStateLocked(ctx, stateRoot, deadline)
 }
 

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/session"
@@ -18,8 +19,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const proofServingIdentityBudget = time.Minute
+
+func proofServingContext(t *testing.T) context.Context {
+	return store.WithServingIdentityBudget(t.Context(), proofServingIdentityBudget)
+}
+
 // predecessorSchema stands for a core schema whose publications the current
-// one may retain. Schema 45 itself retains none.
+// one may retain. Schemas 43 through 45 retain none.
 const predecessorSchema = store.CurrentSchemaVersion - 1
 
 func servingPredecessorFixture(t *testing.T) (Service, *store.Store, *store.Store) {
@@ -36,7 +43,7 @@ func servingPredecessorFixture(t *testing.T) (Service, *store.Store, *store.Stor
 // migration had followed it.
 func publishPredecessor(t *testing.T, s Service) ServingSnapshot {
 	t.Helper()
-	ctx := t.Context()
+	ctx := proofServingContext(t)
 	req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
 	full, err := s.PublishServingSnapshot(ctx, req, false)
 	if err != nil || full.Header.Generation.CoreSchema != store.CurrentSchemaVersion || !full.Header.SessionPrepared ||
@@ -88,7 +95,7 @@ func leaveUnscannedSource(t *testing.T, s Service) {
 }
 
 func TestAntigravityProofServingRetainsFullPublication(t *testing.T) {
-	ctx := t.Context()
+	ctx := proofServingContext(t)
 	s, _, _ := servingPredecessorFixture(t)
 	full := publishPredecessor(t, s)
 	req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
@@ -155,7 +162,7 @@ func withSessionProjectionFailure(t *testing.T, ctx context.Context, root string
 func TestAntigravityProofServingSessionProjectionFailure(t *testing.T) {
 	for _, prior := range []string{"full predecessor", "missing", "invalid predecessor", "full current"} {
 		t.Run(prior, func(t *testing.T) {
-			ctx := t.Context()
+			ctx := proofServingContext(t)
 			s, _, _ := servingPredecessorFixture(t)
 			full := publishPredecessor(t, s)
 			req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
@@ -222,12 +229,14 @@ func TestAntigravityProofServingUncertainPredecessor(t *testing.T) {
 		{"today only", true},
 		{"caller canceled", true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		test := func(t *testing.T) {
+			// Close the process-owned SQLite pools before leaving the virtual clock.
+			t.Cleanup(func() { _ = store.CloseReadPools() })
 			s, _, _ := servingPredecessorFixture(t)
 			full := publishPredecessor(t, s)
 			digest := servingFileDigest(t, s.StateRoot)
 			req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithCancel(proofServingContext(t))
 			defer cancel()
 			later := s.now().Add(time.Minute)
 			s.Now = func() time.Time { return later }
@@ -248,8 +257,8 @@ func TestAntigravityProofServingUncertainPredecessor(t *testing.T) {
 						if tc.name == "caller canceled" {
 							cancel()
 						} else {
-							// Only the 200 ms generation reader expires.
-							time.Sleep(300 * time.Millisecond)
+							// Advance virtual time until only the generation reader expires.
+							<-time.After(proofServingIdentityBudget + time.Millisecond)
 						}
 					}
 					return later
@@ -280,26 +289,28 @@ func TestAntigravityProofServingUncertainPredecessor(t *testing.T) {
 
 			want := full.Header
 			want.Freshness = "stale"
-			got, err := s.ReadOrBootstrapServingSnapshot(t.Context(), req)
+			retryCtx := proofServingContext(t)
+			got, err := s.ReadOrBootstrapServingSnapshot(retryCtx, req)
 			if err != nil || got.Header != want || servingFileDigest(t, s.StateRoot) != digest || got.Payload.Data.Sessions.Total != 1 ||
 				!reflect.DeepEqual(got.Payload.Data.Sessions, full.Payload.Data.Sessions) {
 				t.Fatalf("unverified full lost: schema=%d prepared=%t freshness=%s sessions=%d err=%v",
 					got.Header.Generation.CoreSchema, got.Header.SessionPrepared, got.Header.Freshness, got.Payload.Data.Sessions.Total, err)
 			}
-			retry, err := s.PublishServingSnapshot(t.Context(), req, false)
+			retry, err := s.PublishServingSnapshot(retryCtx, req, false)
 			if err != nil || !retry.Header.SessionPrepared || retry.Header.Generation.CoreSchema != store.CurrentSchemaVersion ||
 				retry.Header.Freshness != "current" || retry.Header.PublicationID == partial.Header.PublicationID {
 				t.Fatalf("full retry: %+v, %v", retry.Header, err)
 			}
-			if got, err := s.ReadServingSnapshot(t.Context()); err != nil || got.Header != retry.Header {
+			if got, err := s.ReadServingSnapshot(retryCtx); err != nil || got.Header != retry.Header {
 				t.Fatalf("retry did not persist: %+v, %v", got.Header, err)
 			}
-		})
+		}
+		t.Run(tc.name, func(t *testing.T) { synctest.Test(t, test) })
 	}
 }
 
 func TestAntigravityProofServingReadDisposition(t *testing.T) {
-	ctx := t.Context()
+	ctx := proofServingContext(t)
 	s, core, _ := newServingFixture(t)
 	check := func(reader Service, want servingReadState, cause error) {
 		t.Helper()
@@ -346,7 +357,7 @@ func TestAntigravityProofServingRechecksGeneration(t *testing.T) {
 		}
 		return s.now()
 	}
-	if _, err := reader.ReadServingSnapshot(t.Context()); !errors.Is(err, ErrServingInvalid) {
+	if _, err := reader.ReadServingSnapshot(proofServingContext(t)); !errors.Is(err, ErrServingInvalid) {
 		t.Fatalf("accepted identity change during read: %v", err)
 	}
 }
@@ -361,13 +372,14 @@ func TestAntigravityProofServingReprojectsSubscription(t *testing.T) {
 	projectionSQL(t, core, "DELETE FROM quota_windows_v2 WHERE client='claude'")
 	want := full.Header
 	want.Freshness = "stale"
-	read, err := s.ReadServingSnapshot(t.Context())
+	ctx := proofServingContext(t)
+	read, err := s.ReadServingSnapshot(ctx)
 	if err != nil || read.Header != want || !read.Payload.Data.Subscription.Available ||
 		len(subscriptionFor(t, read.Payload.Data.Subscription, "claude").Windows) != 0 {
 		t.Fatalf("retained old subscription: %+v, %v", read.Header, err)
 	}
 	projectionSQL(t, core, "UPDATE settings SET value='broken' WHERE key='quota.probe'")
-	failed, err := s.ReadServingSnapshot(t.Context())
+	failed, err := s.ReadServingSnapshot(ctx)
 	if err != nil || failed.Header != want || !reflect.DeepEqual(failed.Payload.Data.Subscription, unavailableSubscription()) {
 		t.Fatalf("failed projection did not isolate subscription: %+v, %v", failed.Header, err)
 	}
@@ -381,15 +393,16 @@ func TestAntigravityProofServingRevisionAndPricing(t *testing.T) {
 	for _, reason := range []string{"usage", "session", "pricing"} {
 		t.Run(reason, func(t *testing.T) {
 			s, core, sessions := newServingFixture(t)
+			ctx := proofServingContext(t)
 			seedServingUsage(t, s, core)
 			now := time.Date(2026, 10, 12, 23, 59, 30, 0, time.UTC)
 			s.Location = time.FixedZone("fixture", -4*60*60)
 			s.Now = func() time.Time { return now }
-			full, err := s.PublishServingSnapshot(t.Context(), Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}, false)
+			full, err := s.PublishServingSnapshot(ctx, Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}, false)
 			if err != nil || full.Header.Freshness != "current" || full.Header.Generation.CoreSchema != store.CurrentSchemaVersion || full.Payload.Data.Pricing == nil {
 				t.Fatalf("initial publication: %+v, %v", full.Header, err)
 			}
-			if got, err := s.ReadServingSnapshot(t.Context()); err != nil || got.Header != full.Header {
+			if got, err := s.ReadServingSnapshot(ctx); err != nil || got.Header != full.Header {
 				t.Fatalf("expected fresh control before %s change: %+v, %v", reason, got.Header, err)
 			}
 			switch reason {
@@ -401,7 +414,7 @@ func TestAntigravityProofServingRevisionAndPricing(t *testing.T) {
 				now = now.Add(time.Minute)
 			}
 			full.Header.Freshness = "stale"
-			if got, err := s.ReadServingSnapshot(t.Context()); err != nil || got.Header != full.Header {
+			if got, err := s.ReadServingSnapshot(ctx); err != nil || got.Header != full.Header {
 				t.Fatalf("changed %s: %+v, %v", reason, got.Header, err)
 			}
 		})
@@ -470,7 +483,7 @@ func TestAntigravityProofServingDoesNotRelaxDerivedCache(t *testing.T) {
 }
 
 func TestAntigravityProofServingRejectsInvalidPredecessors(t *testing.T) {
-	ctx := t.Context()
+	ctx := proofServingContext(t)
 	s, core, _ := servingPredecessorFixture(t)
 	// A committed but unmeasured occurrence exercises the v0.9.0 omission.
 	projectionSQL(t, core, `INSERT INTO usage_events(event_key,client,session_id,event_id,event_at,model,source_path,source_offset)

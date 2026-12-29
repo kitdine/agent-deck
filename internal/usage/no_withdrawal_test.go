@@ -209,7 +209,7 @@ func TestClaudeNoWithdrawalReplayPreservesHistoryAndOriginalKey(t *testing.T) {
 	s := identityService(t)
 	path := filepath.Join(s.Home, ".claude", "projects", "active.jsonl")
 	first := strings.TrimSuffix(claudeUsageLine, "\n")
-	second := strings.NewReplacer("m1", "m2", "input_tokens\":10", "input_tokens\":20").Replace(first)
+	second := strings.Replace(claudeOtherCall(first, "m2"), "input_tokens\":10", "input_tokens\":20", 1)
 	writeSource(t, path, first, second)
 	scanFacts(t, s)
 	before := tableRows(t, s, "SELECT event_key FROM usage_events ORDER BY event_key")
@@ -446,8 +446,8 @@ func TestClaudeReplayUsesFinalMessageRevision(t *testing.T) {
 func TestClaudeReplayReducesStreamedRevisionsBeforeComparison(t *testing.T) {
 	first := strings.TrimSpace(claudeUsageLine)
 	final := strings.NewReplacer("00:00:00Z", "00:00:01Z", `"output_tokens":1`, `"output_tokens":3`).Replace(first)
-	m0 := strings.Replace(first, "m1", "m0", 1)
-	m9 := strings.Replace(first, "m1", "m9", 1)
+	m0 := claudeOtherCall(first, "m0")
+	m9 := claudeOtherCall(first, "m9")
 	for _, tc := range []struct {
 		name           string
 		initial, next  []string
@@ -588,7 +588,7 @@ func TestClaudeReplayReducesRevisionsBeforeFirstImportBlocks(t *testing.T) {
 
 	lines := []string{first}
 	for i := 0; i < writeTxRows; i++ {
-		lines = append(lines, strings.Replace(first, "m1", fmt.Sprintf("other-%d", i), 1))
+		lines = append(lines, claudeOtherCall(first, fmt.Sprintf("other-%d", i)))
 	}
 	lines = append(lines, final)
 	writeSource(t, filepath.Join(filepath.Dir(path), "restored.jsonl"), lines...)
@@ -602,7 +602,7 @@ func TestClaudeReplayReducesRevisionsBeforeFirstImportBlocks(t *testing.T) {
 
 func TestClaudeReplayCompletesPreviouslyBookedStream(t *testing.T) {
 	first, final := claudeStreamToolRecords()
-	m0 := strings.NewReplacer("m1", "m0", `"content":[`, `"ignored_content":[`).Replace(first)
+	m0 := strings.Replace(claudeOtherCall(first, "m0"), `"content":[`, `"ignored_content":[`, 1)
 	for _, tc := range []struct {
 		name          string
 		move, rewrite bool
@@ -679,6 +679,12 @@ func TestClaudeReplayCompletesPreviouslyBookedStream(t *testing.T) {
 	}
 }
 
+// claudeOtherCall turns a record of message m1 into another call, which has a
+// message and a request of its own.
+func claudeOtherCall(line, message string) string {
+	return strings.NewReplacer(`"id":"m1"`, `"id":"`+message+`"`, `"requestId":"r1"`, `"requestId":"r-`+message+`"`).Replace(line)
+}
+
 func claudeStreamToolRecords() (first, final string) {
 	const firstTool = `{"type":"tool_use","id":"stream-first","name":"Read","input":{"file_path":"/synthetic/first.go"}}`
 	const finalTool = `{"type":"tool_use","id":"stream-final","name":"Read","input":{"file_path":"/synthetic/final.go"}}`
@@ -723,7 +729,7 @@ func TestClaudeReplaySupersededStreamRevision(t *testing.T) {
 	first, _ := claudeStreamToolRecords()
 	first = strings.Replace(first, `"output_tokens":1`, `"output_tokens":5`, 1)
 	final := strings.Replace(first, "00:00:00Z", "00:00:01Z", 1)
-	m0 := strings.Replace(strings.TrimSpace(claudeUsageLine), "m1", "m0", 1)
+	m0 := claudeOtherCall(strings.TrimSpace(claudeUsageLine), "m0")
 	for _, test := range []string{"A_rollback_source", "B_rebuild_completed_copy_then_earlier_copy", "C_add_earlier_copy"} {
 		t.Run(test, func(t *testing.T) {
 			s := identityService(t)

@@ -13,6 +13,7 @@ cask "@CASK_TOKEN@" do
   desc "Menu bar app and widget for Codex/Claude usage, sessions, and providers"
   homepage "https://github.com/kitdine/agent-deck"
 
+  auto_updates true
   depends_on macos: :tahoe
 
   # Exactly one installation may own the global `agentdeck` command, and the two

@@ -22,7 +22,7 @@ final class DesktopWireTests: XCTestCase {
 	func testServingSchemaRequiresValidatedHelperEnvelope() throws {
 		typealias Object = [String: Any]
 		let encoder = JSONEncoder()
-		for schema in [40, 41, 42, 43, 45] {
+		for schema in [40, 41, 42, 43, 44, 45] {
 			let valid = try servingCoordinatorFixture(id: "full-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
 			let encoded = try encoder.encode(valid)
@@ -58,7 +58,7 @@ final class DesktopWireTests: XCTestCase {
 		}
 		// Only the session schema differs: the coverage storage of both databases
 		// must be the current one, whatever the core schema is.
-		for schema in [31, 42, 43, 45] {
+		for schema in [31, 42, 43, 44, 45] {
 			for session in [0, 1, 2, 3] {
 				let build = { try servingCoordinatorFixture(id: "storage-\(session)", full: true,
 					generationChanges: ["core_schema": schema, "session_schema": session]) }

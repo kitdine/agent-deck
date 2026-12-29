@@ -1,0 +1,12 @@
+{"type":"attachment","uuid":"first","sessionId":"fixture-session","timestamp":"2001-01-01T01:00:00Z","version":"1.0.0","attachment":{"type":"model_call","source":"compact","sent":{"model":"fixture-model"}}}
+{"type":"attachment","uuid":"second","sessionId":"fixture-session","timestamp":"2001-01-01T01:00:00Z","version":"1.0.0","attachment":{"type":"model_call","source":"compact","sent":{"model":"fixture-other-model"}}}
+{"type":"assistant","attachment":{"type":"model_call"}}
+{"type":"attachment","attachment":{"type":"fixture-other"}}
+[]
+null
+{bad
+
+{"type":"attachment","parentUuid":"first","sessionId":"fixture-session","version":"9.8.7","attachment":{"type":"model_call","source":"compact","came":{"isAnswered":true,"requestId":"req-first","isReplyWithheld":true,"stop_reason":"fixture-stop","hooked":true,"usage":{"input_tokens":2,"output_tokens":3,"cache_read_input_tokens":5,"cache_creation_input_tokens":7}}}}
+{"type":"attachment","parentUuid":"second","sessionId":"fixture-session","timestamp":"2001-01-02","version":"9.8.7","attachment":{"type":"model_call","source":"compact","came":{"isAnswered":true,"requestId":"req-second","isReplyWithheld":true,"stop_reason":"fixture-stop","hooked":true,"usage":{"input_tokens":2,"output_tokens":3,"cache_read_input_tokens":5,"cache_creation_input_tokens":7}}}}
+{"type":"attachment","parentUuid":"second","sessionId":"fixture-session","timestamp":"2001-01-02T23:04:05.123456789-02:00","version":"9.8.7","attachment":{"type":"model_call","source":"compact","came":{"isAnswered":true,"requestId":"req-second","isReplyWithheld":true,"stop_reason":"fixture-stop","hooked":true,"usage":{"input_tokens":2,"output_tokens":3,"cache_read_input_tokens":5,"cache_creation_input_tokens":7}}}}
+{"type":"attachment","parentUuid":"first","sessionId":"fixture-session","timestamp":"2001-01-03T02:03:04Z","version":"9.8.7","attachment":{"type":"model_call","source":"compact","came":{"isAnswered":true,"requestId":"req-first","isReplyWithheld":true,"stop_reason":"fixture-stop","hooked":true,"usage":{"input_tokens":2,"output_tokens":11,"cache_read_input_tokens":5,"cache_creation_input_tokens":7}}}}

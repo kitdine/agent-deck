@@ -19,9 +19,8 @@ import (
 )
 
 const (
-	sessionID   = "01968abc-1234-7000-8000-000000000001"
-	skipSidecar = "等待 T8（claude-compact-usage）任务 2 model-call-discovery 与任务 4 compact-admission：本分支的 ingest.Discover 不发现 Sidecar 来源、用量不读其记录；接入后夹具改用真实布局 <project>/<session>/subagents/model-calls/<name>.jsonl.record"
-	SearchTerm  = "fixtureconformance*"
+	sessionID  = "01968abc-1234-7000-8000-000000000001"
+	SearchTerm = "fixtureconformance*"
 )
 
 func Clock() time.Time {
@@ -69,16 +68,16 @@ type Copy struct {
 }
 
 type Fixture struct {
-	Name         string
-	Client       sourceid.Client
-	Install      func(*testing.T, string, string) (primary, replica Copy)
-	OtherClient  sourceid.Client
-	UsageReplica bool // replica wins when both copies exist (usage domain)
-	IndexReplica bool // replica wins when both copies exist (session domain)
+	Name                    string
+	Client                  sourceid.Client
+	Install                 func(*testing.T, string, string) (primary, replica Copy)
+	OtherClient             sourceid.Client
+	UsageReplica            bool // replica wins when both copies exist (usage domain)
+	IndexReplica            bool // replica wins when both copies exist (session domain)
+	ForcedUsageReplacements int  // already checkpointed sources counted by an unchanged forced rebuild
 	// Correction contains the original, amended representation and the usage
 	// the adapter can prove. A differing amount may lack revision evidence.
 	Correction func(Record) (original, amended Record, input, output int64)
-	Skip       string
 }
 
 type scenario struct {
@@ -101,9 +100,6 @@ func Run(t *testing.T, domain ingest.Domain, open OpenScanner, fixtures ...Fixtu
 				{"UnrecognizedRetainsPublishedState", (*caseRun).unrecognized},
 			} {
 				t.Run(entry.name, func(t *testing.T) {
-					if fixture.Skip != "" {
-						t.Skip(fixture.Skip)
-					}
 					home, state := isolated(t)
 					primary, replica := fixture.Install(t, home, sessionID)
 					entry.run(&caseRun{t: t, home: home, scanner: open(t, home, state), domain: domain,
@@ -201,8 +197,11 @@ func (r *caseRun) expect(owner string, records ...Record) []Row {
 
 func (r *caseRun) noReplayChanges(changes Changes) {
 	r.t.Helper()
-	if r.domain == ingest.DomainUsage && changes != (Changes{}) {
-		r.t.Fatalf("unchanged forced replay changed usage: %+v", changes)
+	if r.domain == ingest.DomainUsage {
+		want := Changes{Replaced: r.fixture.ForcedUsageReplacements}
+		if changes != want {
+			r.t.Fatalf("unchanged forced replay = %+v, want %+v", changes, want)
+		}
 	}
 	// Session rebuild may count the reinsertion of unchanged documents. The
 	// visible rows are compared instead of equating that count with a change.

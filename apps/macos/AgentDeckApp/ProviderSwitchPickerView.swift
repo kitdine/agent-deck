@@ -37,7 +37,9 @@ struct ProviderSwitchPickerView: View {
 			if panelSize.height > 0 {
 				ScrollView {
 					page(results, listHeight: listHeight)
+						.frame(width: width, alignment: .leading)
 				}
+				.frame(width: width)
 			} else {
 				page(results, listHeight: listHeight).fixedSize(horizontal: false, vertical: true)
 			}
@@ -498,7 +500,7 @@ struct ProviderSwitchPickerView: View {
 			.font(.caption).foregroundStyle(DesktopVisualTheme.muted).fixedSize(horizontal: false, vertical: true)
 	}
 
-	private var currentProvider: String { model.currentRoute?.provider ?? t(DesktopCopy.footerProviderUnavailable) }
+	private var currentProvider: String { model.currentRoute?.provider ?? t(DesktopCopy.pickerProviderUnavailable) }
 	private var isComposing: Bool { (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true }
 
 	private func mode(_ viaWrapper: Bool) -> String { t(viaWrapper ? DesktopCopy.switchWrapper : DesktopCopy.switchDirect) }
@@ -532,7 +534,7 @@ struct ProviderSwitchPickerView: View {
 		let sectionHeight: CGFloat = filter == .all && !results.unavailable.isEmpty ? 24 : 0
 		let contentHeight = CGFloat(groups.count) * Self.groupRowHeight
 			+ CGFloat(nestedCount) * Self.targetRowHeight + sectionHeight
-		let limit: CGFloat = width <= MenuBarGeometry.narrowWidth ? 175 : 204
+		let limit: CGFloat = 204
 		return min(limit, max(Self.minimumListHeight, contentHeight))
 	}
 

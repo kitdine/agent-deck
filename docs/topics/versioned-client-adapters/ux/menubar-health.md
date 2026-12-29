@@ -7,7 +7,7 @@ created: 2026-12-19
 
 D1 最终设计稿。以[共享原型](../../../../prototype/README.md)的健康详情和下列 420 pt 标本为准。标本展示 T5 已批准的底部布局，只有靠右的健康入口，去除服务商摘要和竖线。T1 按自身门禁装配，T3、T5、T7 共享菜单栏原型先合入 T5。顶部 Provider 入口沿用现有设计。Widget 不显示来源问题。
 
-T5 装配前，三条仅限 T1 场景的 CSS 在旧原型中预览最终页脚。此时任务 8 的 420 pt 原生比对只验健康详情卡片、警告点和相应交互，页脚其余部分按当前原生契约验收。T5 装配时移除这三条样式，重跑本专题标本检查，并在版本组合的原生界面复核无摘要、无竖线的 420 pt 页脚。
+T5 装配前，三条仅限 T1 场景的 CSS 在旧原型中预览最终页脚。此时任务 8 的 420 pt 原生比对只验健康详情卡片、警告点和相应交互，页脚其余部分按当前原生契约验收。T5 装配时移除这三条样式，重跑本专题标本检查，并在版本组合的原生界面复核无摘要、无竖线的 420 pt 页脚。T5 已装配，三条样式已移除。下表 12 张标本按 T5 页脚重渲，与装配前相比只有页脚区域变化：分隔线下移 1 pt，健康图标与警告点随之下移，卡片与文案不变。
 
 ## 行与文案
 
@@ -29,18 +29,18 @@ T5 装配前，三条仅限 T1 场景的 CSS 在旧原型中预览最终页脚�
 
 | 标本 | git hash-object |
 | --- | --- |
-| [sourceFallback-en-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceFallback-en-dark.png) | `d3ce3749bf986741e199742412f09395af65abdd` |
-| [sourceFallback-en-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceFallback-en-light.png) | `74028811f3fc94492aff901a64556e57547bcc56` |
-| [sourceFallback-zh-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceFallback-zh-dark.png) | `10652b47f4d67b8ad31499c219e185e94f8b538a` |
-| [sourceFallback-zh-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceFallback-zh-light.png) | `0dc9dad0cefcade1a27aa9478c4035f59ec8cde0` |
-| [sourceFormat-en-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceFormat-en-dark.png) | `3f1e7848d64472841bde2929a4eb57a3a7cb65dc` |
-| [sourceFormat-en-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceFormat-en-light.png) | `c78de52955dc6856673b64bfa4c0d1d8d66e4191` |
-| [sourceFormat-zh-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceFormat-zh-dark.png) | `7aeb482895fe996ae5fc9c230822e9aba0e86455` |
-| [sourceFormat-zh-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceFormat-zh-light.png) | `c287abeb3d4a1b48fccad8fd0e0ea2f5605e4b42` |
-| [sourceMixed-en-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceMixed-en-dark.png) | `1974ad5a92baea2499bc46b0c368bd9a9bf79788` |
-| [sourceMixed-en-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceMixed-en-light.png) | `263fd8cb4e66ad1c3c99213b171feb1a70d65bb4` |
-| [sourceMixed-zh-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceMixed-zh-dark.png) | `7ca461a616cdf64324047c5585c702152b8c99f3` |
-| [sourceMixed-zh-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceMixed-zh-light.png) | `5c54e9bd5a6125fc31a6d8a289596c9cd5550af4` |
+| [sourceFallback-en-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceFallback-en-dark.png) | `8c295588e57881fd9fe7b39f73a51d4d99b5577e` |
+| [sourceFallback-en-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceFallback-en-light.png) | `9ea1e285b8a3456077ecd60aa9cabbdbf0611800` |
+| [sourceFallback-zh-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceFallback-zh-dark.png) | `a83ef4f679138a6534c6cbcf786af03301751376` |
+| [sourceFallback-zh-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceFallback-zh-light.png) | `68071bba6cac33a58641a3a7edac778ad8acc657` |
+| [sourceFormat-en-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceFormat-en-dark.png) | `f311367d41db0205efd7f4fd9169ade0ff9ccbe7` |
+| [sourceFormat-en-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceFormat-en-light.png) | `f56a8e325ccb1628e63647fdf5e8b508e981a710` |
+| [sourceFormat-zh-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceFormat-zh-dark.png) | `5d35c9b2077be9d2a1e68e6c0daf1cd67d122337` |
+| [sourceFormat-zh-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceFormat-zh-light.png) | `cbd00e5e394e99a118c61fcd76ef966b4ae498b9` |
+| [sourceMixed-en-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceMixed-en-dark.png) | `21e47804bbe2bfe25b97f47e2f63a279815c51b4` |
+| [sourceMixed-en-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceMixed-en-light.png) | `09a6eeaaf9a0b1e97e5f9092e282d0fc7fe87966` |
+| [sourceMixed-zh-dark.png](../../../../prototype/specimens/versioned-client-adapters/sourceMixed-zh-dark.png) | `3f936c7c68c9e20fdb90214bcec969206fbd3212` |
+| [sourceMixed-zh-light.png](../../../../prototype/specimens/versioned-client-adapters/sourceMixed-zh-light.png) | `ea6daeced08fba0d902c0b8289528f03d45bd92f` |
 
 ## 复现与最终核对
 
@@ -49,6 +49,6 @@ T5 装配前，三条仅限 T1 场景的 CSS 在旧原型中预览最终页脚�
 ```sh
 node --test src/sourceHealth.test.js src/i18n.test.js
 npm run build:single
-node tools/menubar-specimens.mjs --source-health
+node tools/menubar-specimens.mjs --source-health --out specimens/versioned-client-adapters
 node tools/menubar-specimens.mjs --source-health --check
 ```

@@ -269,8 +269,11 @@ func (w *sessionWriter) commit() error {
 	}
 	// Validate first so cancellation cannot hide a source change. A canceled
 	// transaction may already have been rolled back by database/sql.
-	if err := w.ctx.Err(); err != nil && w.report != nil {
+	if err := w.ctx.Err(); err != nil {
 		w.abort()
+		if w.report == nil {
+			return err
+		}
 		return batchCommitError{err}
 	}
 	var err error
@@ -412,7 +415,7 @@ func (w *sessionWriter) finishTransaction(rows int, committed bool) {
 	if committed && w.report != nil {
 		for _, pending := range w.pending {
 			p := pending.prepared
-			w.report(p.changed, p.documents, nil)
+			w.report(p.changed && !p.update.retained(), p.documents, nil)
 		}
 	}
 	w.pending = nil
@@ -1011,6 +1014,11 @@ func scanSources(ctx context.Context, db *sql.DB, paths []source, scan ScanOptio
 		flush,
 	)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Ordered skips the final flush on cancellation. Validate
+			// the pending sources before rolling back the canceled batch.
+			_ = writer.commit()
+		}
 		return err
 	}
 	return sourceErrors

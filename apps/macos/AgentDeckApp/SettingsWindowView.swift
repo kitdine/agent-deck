@@ -2,6 +2,54 @@ import AgentDeckShared
 import AppKit
 import SwiftUI
 
+/// Sparkle owns the stored download preference even while checks are off.
+@MainActor
+struct UpdateSettings {
+	private let updater: AppUpdater
+
+	init?(_ updater: AppUpdater?) {
+		guard let updater, updater.isAvailable else { return nil }
+		self.updater = updater
+	}
+
+	var checks: Binding<Bool> {
+		Binding(get: { updater.automaticallyChecksForUpdates },
+			set: { updater.automaticallyChecksForUpdates = $0 })
+	}
+
+	var downloadsEnabled: Bool {
+		updater.automaticallyChecksForUpdates && updater.allowsAutomaticUpdates
+	}
+
+	var downloads: Binding<Bool> {
+		Binding(get: { downloadsEnabled && updater.automaticallyDownloadsUpdates }, set: {
+			guard downloadsEnabled else { return }
+			updater.automaticallyDownloadsUpdates = $0
+		})
+	}
+
+	var canCheck: Bool { updater.canCheckForUpdates }
+
+	func checkNow() {
+		guard canCheck else { return }
+		updater.checkForUpdates()
+	}
+
+	var version: String {
+		t(DesktopCopy.settingsAppVersion, Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")
+	}
+
+	var lastChecked: String {
+		guard let date = updater.lastUpdateCheckDate else { return t(DesktopCopy.settingsNotChecked) }
+		let formatter = DateFormatter()
+		formatter.locale = DesktopLocale.current
+		formatter.dateStyle = .medium
+		formatter.timeStyle = .short
+		formatter.doesRelativeDateFormatting = true
+		return t(DesktopCopy.settingsLastChecked, formatter.string(from: date))
+	}
+}
+
 /// The Settings window's toolbar pages, in toolbar order (ux/settings.md
 /// 窗口分页). Pages split by why someone opens Settings; each group's rows and
 /// contracts are unchanged, only the container is.
@@ -45,6 +93,7 @@ struct SettingsPaneView: View {
 	/// The App-level session scope and origin controller; the Sessions page
 	/// exists only when there is one.
 	var sessionOrigin: SessionOriginSettingsController? = nil
+	var appUpdater: AppUpdater? = (NSApp.delegate as? AgentDeckApplicationDelegate)?.appUpdater
 	/// The window scrolls a page only when it is taller than the screen; the
 	/// rendering checks lay the page out at its natural height instead.
 	var scrolls = true
@@ -119,6 +168,9 @@ struct SettingsPaneView: View {
 			case .general:
 				group(nil) { generalRows }
 				group(t(DesktopCopy.settingsGroupMenuBar)) { menuBarRows }
+				if let updates = UpdateSettings(appUpdater) {
+					group(t(DesktopCopy.settingsAppUpdates)) { updateRows(updates) }
+				}
 			case .sessions:
 				if let sessionOrigin {
 					SessionOriginSettingsGroup(controller: sessionOrigin)
@@ -191,6 +243,32 @@ struct SettingsPaneView: View {
 				.labelsHidden()
 				.accessibilityLabel(t(DesktopCopy.settingsAutomaticUpdate))
 				.accessibilityHint(t(DesktopCopy.settingsAutomaticUpdateNote))
+		}
+	}
+
+	@ViewBuilder
+	private func updateRows(_ updates: UpdateSettings) -> some View {
+		updateToggle(DesktopCopy.settingsCheckAutomatically, DesktopCopy.settingsCheckAutomaticallyNote,
+			isOn: updates.checks)
+		Divider()
+		updateToggle(DesktopCopy.settingsInstallAutomatically, DesktopCopy.settingsInstallAutomaticallyNote,
+			isOn: updates.downloads)
+			.disabled(!updates.downloadsEnabled)
+		Divider()
+		SettingsRow(label: updates.version, note: updates.lastChecked, status: nil) {
+			Button(t(DesktopCopy.menuCheckForUpdates)) { updates.checkNow() }
+				.disabled(!updates.canCheck)
+		}
+	}
+
+	private func updateToggle(_ label: String, _ note: String, isOn: Binding<Bool>) -> some View {
+		SettingsRow(label: t(label), note: t(note), status: nil) {
+			Toggle(t(label), isOn: isOn)
+				.toggleStyle(.switch)
+				.tint(DesktopVisualTheme.accent)
+				.labelsHidden()
+				.accessibilityLabel(t(label))
+				.accessibilityHint(t(note))
 		}
 	}
 
