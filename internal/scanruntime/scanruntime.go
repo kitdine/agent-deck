@@ -1773,7 +1773,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		r.failSession(sessionPlanErr, 0)
 		coordinator.ConsumerDone(ingest.ConsumerSession)
 	}
-	r.setProgressStage("importing")
+	r.startImportingProgress(usageProgress.base, sessionProgress.base)
 	finishIngest := perftrace.Span(perftrace.IngestRead)
 	if r.beforeImport != nil && !cleanup.superseded {
 		r.beforeImport()
@@ -2231,6 +2231,21 @@ func (r *round) setProgressStage(stage string) {
 		r.progress.Sequence = r.progressSeq
 	}
 	r.mu.Unlock()
+}
+
+func (r *round) startImportingProgress(usage, session DomainProgress) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.progress.Stage = "importing"
+	// Planning has already published any domain failures.
+	if r.progress.Usage.State != "failed" {
+		r.progress.Usage = usage
+	}
+	if r.progress.Session.State != "failed" {
+		r.progress.Session = session
+	}
+	r.progressSeq++
+	r.progress.Sequence = r.progressSeq
 }
 
 func (r *round) setDomainProgress(usageDomain bool, progress DomainProgress) {
