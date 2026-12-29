@@ -72,30 +72,40 @@ class GoRacePackagesTest(unittest.TestCase):
                 self.assertAlmostEqual(sum(b["estimated_seconds"] for b in batches), expected_weight)
                 self.assertCountEqual([name for b in batches for name in b["tests"]], tests[quota])
 
-    def test_macos_release_plan_respects_budget_and_isolates_long_cases(self):
+    def test_macos_release_plan_respects_budget_and_spreads_long_cases(self):
         scan = race.PACKAGE_PREFIX + "internal/scanruntime"
         known = {
+            "TestServingWithdrawsAReplacedContainer": 430,
             "TestUnlistedDirectoryBesideSourceOfItsName": 210,
             "TestServingProvesContainersBeforePublishing": 190,
             "TestSourcePathChangesAgreeAcrossScans": 180,
             "TestDatabaseEmptyCandidateNeedsItsContainer": 170,
             "TestDatabaseCallsAreCancelable": 165,
+            "TestDatabaseFailureIsVisibleToTheRequest": 165,
+            "TestSweepRequestWaitsForItsOwnSweep": 125,
+            "TestDatabaseSliceYieldsToWhatWaits": 110,
+            "TestRoundsBackfillRequestFactsOnce": 90,
+            "TestRoundsReportHiddenSourceOfReadableIndex": 90,
+            "TestServingBatchesAdmitOnlyBodies": 85,
         }
-        tests = {scan: [*known, *(f"TestScan{i}" for i in range(295))]}
+        tests = {scan: [*known, *(f"TestScan{i}" for i in range(288))]}
         shards, _ = race.make_shards(tests, 5, workers=2)
         self.assertEqual(len(shards), 5)
         self.assertTrue(all(len(shard) == 1 for shard in shards))
         batches = [shard[0] for shard in shards]
         self.assertCountEqual([name for b in batches for name in b["tests"]], tests[scan])
-        self.assertAlmostEqual(sum(b["estimated_seconds"] for b in batches), 5500)
+        self.assertAlmostEqual(sum(b["estimated_seconds"] for b in batches), 5800)
         for b in batches:
             self.assertLessEqual(b["estimated_seconds"], 1200)
             selected = set(b["tests"]).intersection(known)
-            self.assertEqual(len(selected), 1, f"expected one macOS long case in batch, got {selected}")
-            name, = selected
             self.assertAlmostEqual(
-                b["estimated_seconds"], known[name] + (len(b["tests"]) - 1) * (5500 - sum(known.values())) / 295,
+                b["estimated_seconds"], sum(known[name] for name in selected)
+                + (len(b["tests"]) - len(selected)) * (5800 - sum(known.values())) / 288,
             )
+        # More cases than shards: the longest stays alone and the rest even out.
+        placed = sorted(sorted(set(b["tests"]).intersection(known), key=known.get) for b in batches)
+        self.assertIn(["TestServingWithdrawsAReplacedContainer"], placed)
+        self.assertLessEqual(max(sum(known[name] for name in names) for names in placed), 430)
         with mock.patch.object(race, "BATCH_BUDGET", 1000):
             with self.assertRaisesRegex(ValueError, "cannot plan .* within 1000s per race batch"):
                 race.make_shards(tests, 5, workers=2)
@@ -145,9 +155,11 @@ class GoRacePackagesTest(unittest.TestCase):
         known = race.PACKAGE_PREFIX + "internal/quota"
         with self.assertRaisesRegex(ValueError, r"exceeds the 1200s race batch budget"):
             race.make_shards({known: ["TestSampleClaudeAccountWriteGate"]}, 1, linux_ci=True)
-        with self.assertRaisesRegex(ValueError, "not enough race shards to separate long cases"):
-            race.make_shards({known: ["TestSampleClaudeAccountWriteGate",
-                                     "TestSampleClaudeEndpointSourceSelection"]}, 1, linux_ci=True)
+        pair = ["TestSampleClaudeAccountWriteGate", "TestSampleClaudeEndpointSourceSelection"]
+        ((shared,),), _ = race.make_shards({known: pair}, 1, linux_ci=True)
+        self.assertEqual((shared["tests"], shared["estimated_seconds"]), (pair, 1050 + 65))
+        with self.assertRaisesRegex(ValueError, r"cannot plan .* within 1200s per race batch across 1 shards"):
+            race.make_shards({known: [*pair, "TestAntigravitySuspendedBaseline"]}, 1, linux_ci=True)
 
     def test_partitions_reject_missing_duplicate_and_empty_inventory(self):
         inventory = {"example.test/one": ["TestRed", "TestBlue"]}
