@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 PACKAGE_PREFIX = "github.com/kitdine/agent-deck/"
+BATCH_BUDGET = 1200  # Leave 10 minutes for variation below the 30-minute Go timeout.
 PACKAGE_WEIGHTS = {
     "cmd/agentdeck": 2532,
     "internal/usage": 1969,
@@ -37,16 +38,17 @@ PACKAGE_WEIGHTS = {
     "internal/platform": 14,
     "tools/genprices": 12,
 }
-# Runner seconds from Linux CI run 49866474351, rounded up after summing
-# completed batches for each package. Release preflight keeps the Mac weights.
+# Linux runner seconds from CI run 49866474351, with heavy packages recalibrated
+# from run 52467763982. Scanruntime includes an estimate for the unfinished tail.
+# Release preflight uses its own runner weights.
 LINUX_PACKAGE_WEIGHTS = {
-    "internal/usage": 3178,
-    "cmd/agentdeck": 2874,
-    "internal/quota": 1605,
-    "internal/backup": 1205,
-    "internal/scanruntime": 962,
-    "internal/store": 728,
-    "internal/desktop": 504,
+    "internal/usage": 7800,
+    "cmd/agentdeck": 5600,
+    "internal/quota": 2700,
+    "internal/backup": 3000,
+    "internal/scanruntime": 5600,
+    "internal/store": 1800,
+    "internal/desktop": 1350,
     "cmd/agentdeck-perf": 385,
     "internal/session": 220,
     "internal/provider": 194,
@@ -70,6 +72,60 @@ LINUX_PACKAGE_WEIGHTS = {
     "internal/output": 2,
     "internal/buildinfo": 2,
     "internal/errdefs": 2,
+}
+# Reserve separate batches for the longest observed cases in each Linux package.
+# Refresh these rounded estimates from the per-batch timing summaries. Keep at
+# most one entry per shard per package. The Linux CI plan warns about missing cases.
+LINUX_LONG_CASE_WEIGHTS = {
+    "cmd/agentdeck": {
+        "TestOnlyWritingCommandsUpgradeOldState": 620,
+        "TestRunWithUnreadableSourceIsExactOnlyWhenProvenUnchanged": 360,
+        "TestWatchFollowsHiddenAndReturningSources": 115,
+        "TestUsageOnlyWatchUpgradesOnceAndThenLeavesTheSessionsAlone": 110,
+    },
+    "internal/backup": {
+        "TestRestoreRejectsInvalidOriginState": 265,
+        "TestRestoreRejectsMismatchedStorageClaims": 250,
+        "TestAntigravityProofPortable": 175,
+        "TestBackupRestoreRejectsInvalidSourceRowEvidence": 160,
+        "TestLogicalRecordPages": 150,
+    },
+    "internal/desktop": {
+        "TestServingBootstrapKeepsTheSlotsEvidence": 95,
+        "TestServingColdReadAfterAProvenZero": 65,
+    },
+    "internal/quota": {
+        "TestSampleClaudeAccountWriteGate": 1050,
+        "TestSampleClaudePrunedResetReachesFinish": 90,
+        "TestQuotaDeliveryRefusesRebind": 65,
+        "TestSampleClaudeEndpointSourceSelection": 65,
+        "TestClaudeScheduleExpiredRetainedWindowsStopFastRetries": 55,
+    },
+    "internal/scanruntime": {
+        "TestUnlistedDirectoryBesideSourceOfItsName": 210,
+        "TestSourcePathChangesAgreeAcrossScans": 170,
+        "TestServingProvesContainersBeforePublishing": 170,
+        "TestDatabaseEmptyCandidateNeedsItsContainer": 155,
+        "TestDatabaseCallsAreCancelable": 150,
+        "TestServingWithdrawsAReplacedContainer": 145,  # Timed out after 116 seconds.
+        "TestDatabaseSliceYieldsToWhatWaits": 85,
+        "TestRoundsBackfillRequestFactsOnce": 80,
+    },
+    "internal/store": {
+        "TestVersionChecksDuringAnotherUpgrade": 120,
+        "TestHistoricalReadmissionBoundedWithoutStarvation": 90,
+        "TestI3OwnershipLegacyEvidence": 85,
+    },
+    "internal/usage": {
+        "TestLogicalRecordPages": 230,
+        "TestUsageAdapterConformance": 220,
+        "TestLogicalUsageChangesAmountsOnlyByProof": 145,
+        "TestCompressedHistoryCancellationResumesWithoutOpeningCommittedFiles": 135,
+        "TestRecognitionAntigravityUnknownPrefixColdParity": 130,
+        "TestClaudeReplayKeepsConflictingRevisionsPending": 118,
+        "TestLogicalUsageRefusesUnidentifiedRecords": 102,
+        "TestCodexParserRevisionKeepsUnprovedRecords": 92,
+    },
 }
 SPLIT_PACKAGES = {
     "cmd/agentdeck", "internal/usage", "internal/quota", "internal/backup", "internal/scanruntime",
@@ -219,21 +275,30 @@ def report_failures(batches):
 
 
 def report_elapsed(directory, batches):
-    packages, tests = {}, []
-    for log in sorted(directory.glob("batch-*.jsonl")):
-        for record in events(log, allow_plain=True):
-            elapsed, package, test = record.get("Elapsed"), record.get("Package"), record.get("Test")
-            if not package or elapsed is None or record.get("Action") not in ("pass", "fail", "skip"):
-                continue
-            if not test:
-                packages[package] = elapsed
-            elif "/" not in test:
-                tests.append((elapsed, package, test))
+    tests = []
     print("Race package elapsed:")
-    for batch in batches:
+    for index, batch in enumerate(batches):
         package = batch["package"]
-        duration = f"{packages[package]:.3f}s" if package in packages else "not reported"
-        print(f"  {package}: {duration}")
+        planned = set(batch["tests"])
+        duration = "not reported"
+        completed = {}
+        log = directory / f"batch-{index}.jsonl"
+        with suppress(OSError):
+            for record in events(log, allow_plain=True):
+                elapsed, test = record.get("Elapsed"), record.get("Test")
+                if (record.get("Package") != package or elapsed is None
+                        or record.get("Action") not in ("pass", "fail", "skip")):
+                    continue
+                if not test:
+                    duration = f"{elapsed:.3f}s"
+                elif test in planned and CASE.fullmatch(test):
+                    completed[test] = elapsed
+        estimate = f", {batch['estimated_seconds']:.0f}s estimated" if "estimated_seconds" in batch else ""
+        print(f"  {package}: {duration}{estimate} | {len(completed)}/{len(planned)} timed top-level tests, "
+              f"total {sum(completed.values()):.3f}s")
+        for test, elapsed in sorted(completed.items(), key=lambda item: (-item[1], item[0]))[:5]:
+            print(f"    {elapsed:.3f}s  {test}")
+        tests.extend((elapsed, package, test) for test, elapsed in completed.items())
     print("Slowest 10 completed top-level race tests:")
     for elapsed, package, test in sorted(tests, key=lambda entry: (-entry[0], *entry[1:]))[:10]:
         print(f"  {elapsed:.3f}s  {package}.{test}")
@@ -282,6 +347,18 @@ def check_partition(tests, shards):
     require(all(shards) and actual == expected, "race shards are empty or do not cover each test exactly once")
 
 
+def warn_stale_linux_weights(tests, *, full_inventory):
+    for package, weights in sorted(LINUX_LONG_CASE_WEIGHTS.items()):
+        names = tests.get(PACKAGE_PREFIX + package)
+        if names is None and not full_inventory:
+            continue
+        missing = sorted(weights.keys() - set(names or ()))
+        if missing:
+            print(f"::warning title=Stale Linux race test weights::{package}: "
+                  f"{', '.join(missing)} missing from the inventory. "
+                  "Update LINUX_LONG_CASE_WEIGHTS after a rename or removal.", file=sys.stderr)
+
+
 def is_serial(package):
     return package.removeprefix(PACKAGE_PREFIX) in SERIAL_PACKAGES
 
@@ -296,6 +373,31 @@ def estimate_shard(weighted_packages, workers):
             lane = min(range(workers), key=lanes.__getitem__)
             lanes[lane] += weight
     return max(lanes) + serial
+
+
+def split_batches(package, names, weight, case_weights, target, limit):
+    known = sorted((name for name in names if name in case_weights),
+                   key=lambda name: (-case_weights[name], name))
+    rest = sorted((name for name in names if name not in case_weights),
+                  key=lambda name: (hashlib.sha256(name.encode()).digest(), name))
+    # The known cases are part of the package total, so only the remainder is
+    # estimated by count. A one-second floor keeps every unmeasured case visible.
+    per_case = max(1.0, (weight - sum(case_weights[name] for name in known)) / max(1, len(rest)))
+    require(len(known) <= limit, f"not enough race shards to separate long cases in {package}")
+    first_count = min(max(math.ceil(weight / target), len(known)), limit)
+    for count in range(first_count, limit + 1):
+        groups = [[] for _ in range(count)]
+        loads = [0.0] * count
+        for index, name in enumerate(known):
+            groups[index].append(name)
+            loads[index] = case_weights[name]
+        for name in rest:
+            index = min(range(count), key=lambda i: (loads[i], len(groups[i]), i))
+            groups[index].append(name)
+            loads[index] += per_case
+        if max(loads) <= BATCH_BUDGET:
+            return [(load, package, sorted(group), True) for load, group in zip(loads, groups)]
+    raise ValueError(f"cannot plan {package} within {BATCH_BUDGET}s per race batch across {limit} shards")
 
 
 def make_shards(tests, shard_count, *, linux_ci=False, workers=1):
@@ -313,13 +415,13 @@ def make_shards(tests, shard_count, *, linux_ci=False, workers=1):
         require(names, f"no race cases remain for {package}")
         suffix = package.removeprefix(PACKAGE_PREFIX)
         weight = package_weights.get(suffix, 1)
-        if suffix in SPLIT_PACKAGES and len(names) > 1:
-            count = min(math.ceil(weight / batch_target), len(names), shard_count)
-            ordered = sorted(names, key=lambda name: hashlib.sha256(name.encode()).digest())
-            for start in range(count):
-                group = sorted(ordered[start::count])
-                batches.append((weight * len(group) / len(names), package, group, True))
+        case_weights = LINUX_LONG_CASE_WEIGHTS.get(suffix, {}) if linux_ci else {}
+        if len(names) > 1 and (suffix in SPLIT_PACKAGES or case_weights or weight > BATCH_BUDGET):
+            batches.extend(split_batches(package, names, weight, case_weights, batch_target,
+                                         min(len(names), shard_count)))
         else:
+            weight = max(weight, case_weights.get(names[0], 0)) if len(names) == 1 else weight
+            require(weight <= BATCH_BUDGET, f"{package} exceeds the {BATCH_BUDGET}s race batch budget")
             filtered = linux_ci and package == doctor
             batches.append((weight, package, sorted(names), filtered))
 
@@ -329,7 +431,8 @@ def make_shards(tests, shard_count, *, linux_ci=False, workers=1):
     for weight, package, names, filtered in sorted(batches, key=lambda batch: (-batch[0], *batch[1:3])):
         target = min((i for i in range(shard_count) if package not in shards[i]),
                      key=lambda i: (totals[i], len(shards[i]), i))
-        shards[target][package] = {"package": package, "tests": names, "filtered": filtered}
+        shards[target][package] = {"package": package, "tests": names, "filtered": filtered,
+                                   "estimated_seconds": weight}
         shard_weights[target].append((package, weight))
         totals[target] += weight
     result = [list(shard.values()) for shard in shards]
@@ -448,6 +551,8 @@ def main():
             if args.command == "plan":
                 require(not args.linux_ci or build["GOOS"] == "linux", "CI race inventory requires Linux")
                 tests = inventory(log, args.packages)
+                if args.linux_ci:
+                    warn_stale_linux_weights(tests, full_inventory="./..." in args.packages)
                 shards, totals = make_shards(tests, args.shards, linux_ci=args.linux_ci, workers=args.workers)
                 output("indices", json.dumps(list(range(args.shards))))
                 for index, (batches, weight) in enumerate(zip(shards, totals)):
