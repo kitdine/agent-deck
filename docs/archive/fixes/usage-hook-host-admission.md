@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-29
+retired: 2026-12-29
 ---
 
 # 缺陷：其他程序执行 Claude 设置里的用量钩子时，AgentDeck 记成 Claude 会话事件
@@ -115,9 +116,9 @@ Completion gate: NOT_VERIFIED
 
 Verdict: PASS
 
-Completion gate: NOT_VERIFIED
+Completion gate: VERIFIED
 
-完成门禁待提交后的 PR CI 在同一提交上通过。
+候选原样提交为 `1351f8b3` 与 `9bbfc1e8`，PR #168 在 `9bbfc1e8` 上的 18 项检查全部通过，其中包含全量 Go 套件与原生 App 测试。
 
 ### 逐项处置
 
