@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import Observation
+import os
 
 public struct HelperProcessOutput: Equatable, Sendable {
     public let exitStatus: Int32
@@ -550,6 +551,8 @@ actor NativeOwnershipSession {
         self.restartDelay = restartDelay
     }
 
+    nonisolated func checkOpen() throws { try descriptor.checkOpen() }
+
     nonisolated func close() { descriptor.release(stop: true) }
 
     static func systemAccountHome() throws -> URL {
@@ -704,6 +707,62 @@ extension NativeOwnershipSession {
     }
 }
 
+// The App's existing isolated launch selects HOME. An opt-in can only use
+// that same physical temporary home and the uninstalled helper's dev root.
+private struct IsolatedResidentReads: Sendable {
+    let home: URL
+    let session: ResidentHelperSession
+    private let closed = OSAllocatedUnfairLock(initialState: false)
+
+    init?(paired: Bool, runnerHome: String?, launchEnvironment: [String: String],
+          session: ResidentHelperSession?) {
+        guard paired, launchEnvironment["AGENTDECK_RESIDENT_READS"] == "1",
+              let runnerHome, let testHome = launchEnvironment["AGENTDECK_TEST_HOME"],
+              testHome.hasPrefix("/"), !testHome.utf8.contains(0),
+              let path = try? NativeOwnershipSession.physicalPath(URL(fileURLWithPath: testHome)),
+              let temporary = try? NativeOwnershipSession.physicalPath(URL(fileURLWithPath: "/tmp")),
+              path.hasPrefix(temporary + "/"),
+              Self.matches(runnerHome, physical: path), Self.matches(testHome, physical: path),
+              let account = try? NativeOwnershipSession.systemAccountHome(),
+              let accountPath = try? NativeOwnershipSession.physicalPath(account), path != accountPath,
+              Self.ownsDirectory(path) else { return nil }
+        home = URL(fileURLWithPath: path, isDirectory: true)
+        self.session = session ?? ResidentHelperSession(launch: ResidentProcess.spawn)
+    }
+
+    // Accept the system /tmp spelling, but no other alias or relative path.
+    private static func matches(_ spelling: String, physical: String) -> Bool {
+        let path = spelling.hasSuffix("/") ? String(spelling.dropLast()) : spelling
+        return path == physical || path.hasPrefix("/tmp/") && "/private" + path == physical
+    }
+
+    private static func ownsDirectory(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
+    }
+
+    func seal() { closed.withLock { $0 = true } }
+
+    func checkOpen() throws {
+        if closed.withLock({ $0 }) { throw HelperExecutionError.cancelled }
+    }
+
+    func validateHome() throws {
+        guard (try? NativeOwnershipSession.physicalPath(home)) == home.path, Self.ownsDirectory(home.path) else {
+            throw ResidentHelperFailure.pairingChanged
+        }
+    }
+
+    var root: URL { home.appendingPathComponent(".agentdeck-dev", isDirectory: true) }
+
+    func validate(_ location: NativeStateLocation) throws {
+        guard !location.installed, Self.matches(location.stateRoot, physical: root.path),
+              (try? NativeOwnershipSession.physicalPath(root)) == root.path else {
+            throw ResidentHelperFailure.pairingChanged
+        }
+    }
+}
+
 public struct EmbeddedHelperRunner: Sendable {
     public static let defaultRecentLimit = 6
 	public static let minimumRecentLimit = 1
@@ -722,11 +781,13 @@ public struct EmbeddedHelperRunner: Sendable {
     private let process: any EmbeddedHelperProcess
     private let environment: [String: String]
     private let ownershipSession: NativeOwnershipSession
+    private let residentReads: IsolatedResidentReads?
+    private let residentNow: @Sendable () -> ContinuousClock.Instant
     private let timeout: Duration
 	/// Shared by every copy of this runner: the bootstrap stream fills it and
 	/// the Widget collector reads it.
 	private let deliveredSessionScope = DeliveredSessionScopeBatches()
-	private var pairedUsageHelper = false
+	private let pairedUsageHelper: Bool
 
     public init(
         appBundleURL: URL,
@@ -742,16 +803,15 @@ public struct EmbeddedHelperRunner: Sendable {
         if resolvedEnvironment["HOME"] == nil {
             resolvedEnvironment["HOME"] = Self.defaultEnvironment()["HOME"]
         }
-        self.appBundleURL = appBundleURL
-        self.process = process
-        self.environment = resolvedEnvironment
-		pairedUsageHelper = Self.isPairedUsageHelper(
-			appBundleURL: appBundleURL, process: process, runnerHome: resolvedEnvironment["HOME"],
-			mainBundleURL: Bundle.main.bundleURL, bundleIdentifier: Bundle.main.bundleIdentifier,
-			appGroupIdentifier: AppGroupSnapshotStore.appGroupIdentifier,
-			testHome: ProcessInfo.processInfo.environment["AGENTDECK_TEST_HOME"])
-        ownershipSession = NativeOwnershipSession()
-        self.timeout = timeout
+        let launchEnvironment = ProcessInfo.processInfo.environment
+        let paired = Self.isPairedUsageHelper(
+            appBundleURL: appBundleURL, process: process, runnerHome: resolvedEnvironment["HOME"],
+            mainBundleURL: Bundle.main.bundleURL, bundleIdentifier: Bundle.main.bundleIdentifier,
+            appGroupIdentifier: AppGroupSnapshotStore.appGroupIdentifier,
+            testHome: launchEnvironment["AGENTDECK_TEST_HOME"])
+        self.init(appBundleURL: appBundleURL, process: process, environment: resolvedEnvironment, timeout: timeout,
+                  ownershipSession: NativeOwnershipSession(), pairedUsageHelper: paired,
+                  residentReadEnvironment: launchEnvironment)
     }
 
 	// The App build embeds the matching Go producer. A caller supplying
@@ -790,39 +850,61 @@ public struct EmbeddedHelperRunner: Sendable {
 
     init(appBundleURL: URL, process: any EmbeddedHelperProcess,
          environment: [String: String], timeout: Duration = Self.defaultTimeout,
-         ownershipSession: NativeOwnershipSession, pairedUsageHelper: Bool = false) {
+         ownershipSession: NativeOwnershipSession, pairedUsageHelper: Bool = false,
+         residentReadEnvironment: [String: String] = [:],
+         residentSession: ResidentHelperSession? = nil,
+         residentNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.pairedUsageHelper = pairedUsageHelper
         self.appBundleURL = appBundleURL
         self.process = process
         self.environment = environment
         self.timeout = timeout
         self.ownershipSession = ownershipSession
+        self.residentNow = residentNow
+        residentReads = IsolatedResidentReads(paired: pairedUsageHelper, runnerHome: environment["HOME"],
+                                             launchEnvironment: residentReadEnvironment, session: residentSession)
     }
 
     /// The result belongs to this operation only; never infer it from HOME.
     public func resolveStateRoot() async throws -> URL {
-        try await ownershipSession.resolve(query: {
-            let output = try await process.run(
-                executableURL: embeddedHelperURL(),
-                arguments: ["desktop", "state-location", "--format", "json"],
-                environment: environment, timeout: timeout)
-            if output.exitStatus != 0, NativeStateBusy.isReported(in: output.stderr) { throw NativeStateBusy() }
-            guard output.exitStatus == 0, !output.stdoutTruncated, !output.stderrTruncated else {
-                throw HelperExecutionError.malformedOutput
-            }
-            return try NativeStateLocation.decode(output.stdout)
-        }, migrate: {
-            let output = try await process.run(
-                executableURL: embeddedHelperURL(),
-                arguments: ["--format", "json", "state", "migrate"],
-                environment: environment, timeout: Self.stateMigrationTimeout)
-            guard output.exitStatus == 0 else {
-                throw NativeStateBusy.isReported(in: output.stderr) ? HelperExecutionError.stateBusy : .nonZeroExit(output.exitStatus)
-            }
-        })
+        try await ownershipSession.resolve(query: { try await stateLocation(timeout: timeout) },
+                                           migrate: { try await migrateState(timeout: Self.stateMigrationTimeout) })
     }
 
-    public func closeOwnershipSession() { ownershipSession.close() }
+    private func stateLocation(timeout: Duration, executable: URL? = nil) async throws -> NativeStateLocation {
+        let output = try await process.run(
+            executableURL: executable ?? embeddedHelperURL(), arguments: ["desktop", "state-location", "--format", "json"],
+            environment: environment, timeout: timeout)
+        if output.exitStatus != 0, NativeStateBusy.isReported(in: output.stderr) { throw NativeStateBusy() }
+        guard output.exitStatus == 0, !output.stdoutTruncated, !output.stderrTruncated else {
+            throw HelperExecutionError.malformedOutput
+        }
+        return try NativeStateLocation.decode(output.stdout)
+    }
+
+    private func migrateState(timeout: Duration, executable: URL? = nil) async throws {
+        let output = try await process.run(
+            executableURL: executable ?? embeddedHelperURL(), arguments: ["--format", "json", "state", "migrate"],
+            environment: environment, timeout: timeout)
+        guard output.exitStatus == 0 else {
+            throw NativeStateBusy.isReported(in: output.stderr) ? HelperExecutionError.stateBusy : .nonZeroExit(output.exitStatus)
+        }
+    }
+
+    /// The shutdown coordinator can await child reaping before closing ownership.
+    public func stopResidentReads() async {
+        guard let residentReads else { return }
+        residentReads.seal()
+        await residentReads.session.stop()
+    }
+
+    public func closeOwnershipSession() {
+        ownershipSession.close()
+        if let residentReads {
+            residentReads.seal()
+            Task { await residentReads.session.stop() }
+        }
+    }
 
 	public func snapshot(
 		recentLimit: Int = Self.defaultRecentLimit,
@@ -960,34 +1042,29 @@ public struct EmbeddedHelperRunner: Sendable {
 	}
 
 	public func readServingSnapshot() async throws -> DesktopServingSnapshotV2 {
-		// Resolve ownership before any file probe. An empty resolved root has
-		// no serving file or committed facts, so avoid the snapshot command
-		// while still querying state-location on every restore attempt.
-		let root = try await resolveStateRoot()
-		let files = FileManager.default
-		guard files.fileExists(atPath: root.appendingPathComponent("desktop-serving-snapshot.json").path)
-			|| files.fileExists(atPath: root.appendingPathComponent("agentdeck.sqlite3").path)
-		else { throw HelperExecutionError.nonZeroExit(1) }
-		// The helper verifies the cache identity before it prints the snapshot.
-		let identityStarted = PerfTrace.begin()
-		let output = try await process.runLines(
-			executableURL: embeddedHelperURL(),
-			arguments: helperArguments(["--format", "json", "desktop", "snapshot", "--wire-version", "2"]),
-			environment: environment, timeout: timeout,
-			maximumLineBytes: 8 * 1024 * 1024, maximumLines: 1
-		)
-		guard output.exitStatus == 0, !output.stdoutLineTruncated, !output.stderrTruncated,
-			output.stdoutLines.count == 1
-		else { throw HelperExecutionError.malformedOutput }
-		PerfTrace.end(.restoreIdentity, since: identityStarted)
-		let decodeStarted = PerfTrace.begin()
-		let envelope = try JSONDecoder().decode(DesktopServingOutput.self, from: output.stdoutLines[0])
-		guard envelope.schemaVersion == 1, envelope.command == "desktop.serving" else {
-			throw HelperExecutionError.malformedOutput
-		}
-		try envelope.data.validate()
-		PerfTrace.end(.restoreDecode, since: decodeStarted)
-		return envelope.data
+		try await readDesktop(.serving(recentLimit: Self.defaultRecentLimit), finite: { executable, remaining in
+			// The helper verifies the cache identity before it prints the snapshot.
+			let identityStarted = PerfTrace.begin()
+			let output = try await process.runLines(
+				executableURL: executable,
+				arguments: helperArguments(["--format", "json", "desktop", "snapshot", "--wire-version", "2"]),
+				environment: environment, timeout: remaining,
+				maximumLineBytes: 8 * 1024 * 1024, maximumLines: 1
+			)
+			guard output.exitStatus == 0, !output.stdoutLineTruncated, !output.stderrTruncated,
+				output.stdoutLines.count == 1 else { throw HelperExecutionError.malformedOutput }
+			PerfTrace.end(.restoreIdentity, since: identityStarted)
+			return output.stdoutLines[0]
+		}, decode: { data in
+			let decodeStarted = PerfTrace.begin()
+			let envelope = try JSONDecoder().decode(DesktopServingOutput.self, from: data)
+			guard envelope.schemaVersion == 1, envelope.command == "desktop.serving" else {
+				throw HelperExecutionError.malformedOutput
+			}
+			try envelope.data.validate()
+			PerfTrace.end(.restoreDecode, since: decodeStarted)
+			return envelope.data
+		})
 	}
 
 	/// Reads one explicit session-scope selection from committed state. It never
@@ -1011,26 +1088,18 @@ public struct EmbeddedHelperRunner: Sendable {
 		guard (Self.minimumRecentLimit ... Self.maximumRecentLimit).contains(recentLimit) else {
 			throw HelperExecutionError.invalidRecentLimit(recentLimit)
 		}
-		_ = try await resolveStateRoot()
-		let output = try await process.run(
-			executableURL: embeddedHelperURL(),
-			arguments: helperArguments(Self.sessionScopeArguments(
-				selection, recentLimit: recentLimit, generationID: generationID, asOf: asOf
-			)),
-			environment: environment,
-			timeout: timeout
-		)
-		guard output.exitStatus == 0, !output.stdoutTruncated, !output.stderrTruncated else {
-			throw HelperExecutionError.nonZeroExit(output.exitStatus)
-		}
-		let view: DesktopSessionScopeViewV1
-		do {
-			view = try decodeDesktopSessionScopeEnvelopeV1(output.stdout)
-		} catch {
-			throw HelperExecutionError.malformedOutput
-		}
-		guard view.selection == selection else { throw HelperExecutionError.malformedOutput }
-		return view
+		let request = ResidentHelperScope(scope: selection.scope.rawValue, client: selection.client, period: selection.period,
+			recentLimit: recentLimit, asOf: asOf, generationID: generationID)
+		let arguments = Self.sessionScopeArguments(selection, recentLimit: recentLimit, generationID: generationID, asOf: asOf)
+		let queue: ResidentHelperQueue = generationID == nil && asOf == nil ? .latest("session-scope") : .required
+		return try await readDesktop(.sessionScope(request), queue: queue, finite: { executable, remaining in
+			try await readFiniteSessionScope(arguments, executable: executable, timeout: remaining)
+		}, decode: { data in
+			guard let view = try? decodeDesktopSessionScopeEnvelopeV1(data), view.selection == selection else {
+				throw HelperExecutionError.malformedOutput
+			}
+			return view
+		})
 	}
 
 	/// Reads one scope for every client and period from committed state in one
@@ -1045,21 +1114,197 @@ public struct EmbeddedHelperRunner: Sendable {
 		guard (Self.minimumRecentLimit ... Self.maximumRecentLimit).contains(recentLimit) else {
 			throw HelperExecutionError.invalidRecentLimit(recentLimit)
 		}
-		_ = try await resolveStateRoot()
-		let output = try await process.run(
-			executableURL: embeddedHelperURL(),
-			arguments: helperArguments(Self.sessionScopeBatchArguments(scope: scope, recentLimit: recentLimit, asOf: asOf)),
-			environment: environment,
-			timeout: timeout
-		)
+		let request = ResidentHelperScope(scope: scope.rawValue, recentLimit: recentLimit, asOf: asOf)
+		let arguments = Self.sessionScopeBatchArguments(scope: scope, recentLimit: recentLimit, asOf: asOf)
+		return try await readDesktop(.sessionScopeBatch(request), finite: { executable, remaining in
+			try await readFiniteSessionScope(arguments, executable: executable, timeout: remaining)
+		}, decode: { data in
+			guard let views = try? decodeDesktopSessionScopeBatchEnvelopeV1(data) else {
+				throw HelperExecutionError.malformedOutput
+			}
+			return views
+		})
+	}
+
+	private func readFiniteSessionScope(_ arguments: [String], executable: URL, timeout: Duration) async throws -> Data {
+		let output = try await process.run(executableURL: executable, arguments: helperArguments(arguments),
+			environment: environment, timeout: timeout)
 		guard output.exitStatus == 0, !output.stdoutTruncated, !output.stderrTruncated else {
 			throw HelperExecutionError.nonZeroExit(output.exitStatus)
 		}
-		do {
-			return try decodeDesktopSessionScopeBatchEnvelopeV1(output.stdout)
-		} catch {
-			throw HelperExecutionError.malformedOutput
+		return output.stdout
+	}
+
+	private typealias FiniteRead = (URL, Duration) async throws -> Data
+
+	private func readDesktop<Value>(_ request: ResidentHelperRequest, queue: ResidentHelperQueue = .required,
+		finite: FiniteRead, decode: (Data) throws -> Value) async throws -> Value {
+		guard let residentReads else {
+			try requireServingState(request, at: await resolveStateRoot())
+			return try decode(await finite(embeddedHelperURL(), timeout))
 		}
+
+		do {
+			let (executable, migrated) = try await isolatedStateRoot(residentReads)
+			// An upgrade is startup work. Only queueing, reading and fallback
+			// share the read deadline.
+			let deadline = residentNow().advanced(by: min(timeout, .seconds(30)))
+			let data = try await readIsolated(request, queue: queue, reads: residentReads, executable: executable,
+				migrated: migrated, deadline: deadline, finite: finite)
+			let value = try decode(data)
+			_ = try remaining(before: deadline)
+			return value
+		} catch is CancellationError {
+			throw HelperExecutionError.cancelled
+		}
+	}
+
+	private func readIsolated(_ request: ResidentHelperRequest, queue: ResidentHelperQueue, reads: IsolatedResidentReads,
+		executable: URL, migrated: Bool, deadline: ContinuousClock.Instant, finite: FiniteRead) async throws -> Data {
+		let root = reads.root
+		if migrated || !FileManager.default.fileExists(atPath: root.path) {
+			if !migrated { await reads.session.discardPairing() }
+			try requireServingState(request, at: root)
+			return try await finite(executable, remaining(before: deadline))
+		}
+		try requireServingState(request, at: root)
+
+		let paths: ResidentHelperPaths
+		do {
+			let environment = environment.merging(["AGENTDECK_TEST_HOME": reads.home.path]) { _, isolated in isolated }
+			paths = try ResidentHelperPaths(executable: executable, root: root, environment: environment)
+			guard paths.executable.path == executable.path, paths.root.path == root.path, paths.environment["HOME"] == reads.home.path else {
+				throw ResidentHelperFailure.pairingChanged
+			}
+		} catch {
+			await reads.session.discardPairing()
+			throw error
+		}
+		do {
+			let reply = try await reads.session.read(request, queue: queue, deadline: deadline, paths: paths) {
+				try await residentBuild(paths, timeout: $0)
+			}
+			_ = try remaining(before: deadline)
+			switch reply {
+			case .data(let data):
+				try await recheckResidentPaths(paths, reads: reads)
+				return data
+			case .rejected(let rejection):
+				if rejection.code == "deadline_exceeded" { throw HelperExecutionError.timedOut }
+				throw rejection
+			case .miss:
+				break
+			}
+		} catch ResidentHelperFailure.incompatibleProtocol, ResidentHelperFailure.transport,
+			ResidentHelperFailure.malformedFrame, ResidentHelperFailure.busy {
+			// A full queue leaves its required waiter intact. The new request
+			// still needs an answer, including when it is the latest view.
+		} catch ResidentHelperFailure.stopped {
+			throw HelperExecutionError.cancelled
+		} catch ResidentHelperFailure.timedOut {
+			throw HelperExecutionError.timedOut
+		}
+
+		let (fallbackExecutable, _) = try await isolatedStateRoot(reads, deadline: deadline)
+		guard fallbackExecutable == executable else {
+			await reads.session.discardPairing()
+			throw ResidentHelperFailure.pairingChanged
+		}
+		try await recheckResidentPaths(paths, reads: reads)
+		try requireServingState(request, at: root)
+		let data = try await finite(paths.executable, remaining(before: deadline))
+		try await recheckResidentPaths(paths, reads: reads)
+		return data
+	}
+
+	private func isolatedStateRoot(_ reads: IsolatedResidentReads, deadline: ContinuousClock.Instant? = nil)
+		async throws -> (executable: URL, migrated: Bool) {
+		do {
+			try reads.checkOpen()
+			let bundle = try NativeOwnershipSession.physicalPath(appBundleURL)
+			let physical = try NativeOwnershipSession.physicalPath(embeddedHelperURL())
+			guard physical == bundle + "/Contents/Helpers/agentdeck" else { throw ResidentHelperFailure.pairingChanged }
+			let executable = URL(fileURLWithPath: physical)
+			let migrated = OSAllocatedUnfairLock(initialState: false)
+			// Serialize with bootstrap. Validate every location before allowing
+			// the ownership session to migrate, including its post-upgrade query.
+			_ = try await ownershipSession.resolve(query: {
+				try reads.checkOpen()
+				try reads.validateHome()
+				let budget = try deadline.map { try remaining(before: $0) } ?? timeout
+				let location = try await stateLocation(timeout: budget, executable: executable)
+				try reads.validate(location)
+				return location
+			}, migrate: {
+				// A fallback must never start a new upgrade or extend the read.
+				guard deadline == nil else { throw ResidentHelperFailure.pairingChanged }
+				await reads.session.discardPairing()
+				try reads.checkOpen()
+				try reads.validateHome()
+				try await migrateState(timeout: Self.stateMigrationTimeout, executable: executable)
+				migrated.withLock { $0 = true }
+			})
+			try reads.checkOpen()
+			try reads.validateHome()
+			if let deadline { _ = try remaining(before: deadline) }
+			return (executable, migrated.withLock { $0 })
+		} catch {
+			if !(error is CancellationError), error as? HelperExecutionError != .cancelled,
+				error as? HelperExecutionError != .timedOut {
+				await reads.session.discardPairing()
+			}
+			throw error
+		}
+	}
+
+	private func recheckResidentPaths(_ paths: ResidentHelperPaths, reads: IsolatedResidentReads) async throws {
+		do { try paths.recheck() }
+		catch {
+			await reads.session.discardPairing()
+			throw error
+		}
+	}
+
+	private func remaining(before deadline: ContinuousClock.Instant) throws -> Duration {
+		try Task.checkCancellation()
+		try ownershipSession.checkOpen()
+		try residentReads?.checkOpen()
+		let time = residentNow().duration(to: deadline)
+		guard time > .zero else { throw HelperExecutionError.timedOut }
+		return time
+	}
+
+	private func requireServingState(_ request: ResidentHelperRequest, at root: URL) throws {
+		guard case .serving = request else { return }
+		// Keep the empty-root shortcut for both transports. Committed facts
+		// without a serving cache still qualify for the finite in-memory read.
+		let files = FileManager.default
+		guard files.fileExists(atPath: root.appendingPathComponent("desktop-serving-snapshot.json").path)
+			|| files.fileExists(atPath: root.appendingPathComponent("agentdeck.sqlite3").path)
+		else { throw HelperExecutionError.nonZeroExit(1) }
+	}
+
+	private func residentBuild(_ paths: ResidentHelperPaths, timeout: Duration) async throws -> ResidentHelperBuild {
+		struct Version: Decodable {
+			let schemaVersion: Int
+			let command: String
+			let partial: Bool
+			let error: DesktopWireOutputErrorV1?
+			let data: ResidentHelperBuild
+
+			enum CodingKeys: String, CodingKey {
+				case schemaVersion = "schema_version"
+				case command, partial, error, data
+			}
+		}
+		let output = try await process.run(executableURL: paths.executable, arguments: ["--format", "json", "version"],
+			environment: paths.environment, timeout: timeout)
+		guard output.exitStatus == 0, !output.stdoutTruncated, !output.stderrTruncated,
+			let version = try? JSONDecoder().decode(Version.self, from: output.stdout),
+			version.schemaVersion == 1, version.command == "version", !version.partial, version.error == nil else {
+			throw ResidentHelperFailure.incompatibleProtocol
+		}
+		return version.data
 	}
 
 	public static func sessionScopeBatchArguments(scope: DesktopSessionScopeV1, recentLimit: Int, asOf: String) -> [String] {

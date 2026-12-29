@@ -19,6 +19,7 @@ public struct ResidentHelperBuild: Codable, Equatable, Sendable {
 
 public enum ResidentHelperFailure: Error, Equatable, Sendable {
     case pairingChanged
+    case incompatibleProtocol
     case malformedFrame
     case transport
     case timedOut
@@ -30,15 +31,34 @@ public enum ResidentHelperFailure: Error, Equatable, Sendable {
 /// Captured from the caller's ownership and bundle pairing checks. A new
 /// observation is required for each request and each new child.
 public struct ResidentHelperPairing: Equatable, Sendable {
-    public let executable: URL
-    public let root: URL
+    let paths: ResidentHelperPaths
     public let build: ResidentHelperBuild
+    public var executable: URL { paths.executable }
+    public var root: URL { paths.root }
+    var environment: [String: String] { paths.environment }
+    var rootIdentity: String { paths.rootIdentity }
+
+    public init(executable: URL, root: URL, environment: [String: String], build: ResidentHelperBuild) throws {
+        self.init(paths: try ResidentHelperPaths(executable: executable, root: root, environment: environment), build: build)
+    }
+
+    init(paths: ResidentHelperPaths, build: ResidentHelperBuild) {
+        self.paths = paths
+        self.build = build
+    }
+
+    func recheckPaths() throws { try paths.recheck() }
+}
+
+struct ResidentHelperPaths: Equatable, Sendable {
+    let executable: URL
+    let root: URL
     let environment: [String: String]
     let rootIdentity: String
     private let home: URL
     private let executableIdentity: ResidentFileIdentity
 
-    public init(executable: URL, root: URL, environment: [String: String], build: ResidentHelperBuild) throws {
+    init(executable: URL, root: URL, environment: [String: String]) throws {
         guard let homePath = environment["HOME"], homePath.hasPrefix("/"),
               environment.allSatisfy({ !$0.key.isEmpty && !$0.key.contains("=") &&
                   !$0.key.utf8.contains(0) && !$0.value.utf8.contains(0) }) else {
@@ -57,13 +77,12 @@ public struct ResidentHelperPairing: Equatable, Sendable {
         self.home = home
         self.root = root
         self.executable = executable
-        self.build = build
         self.environment = environment.merging(["HOME": home.path]) { _, canonical in canonical }
         executableIdentity = ResidentFileIdentity(try residentStat(executable, kind: S_IFREG))
         rootIdentity = residentRootIdentity(root: root, home: home, identity: rootStat)
     }
 
-    func recheckPaths() throws {
+    func recheck() throws {
         guard try residentRealPath(home) == home, try residentRealPath(root) == root,
               try residentRealPath(executable) == executable,
               try ResidentFileIdentity(residentStat(executable, kind: S_IFREG)) == executableIdentity,
@@ -164,7 +183,7 @@ public enum ResidentHelperQueue: Sendable {
     case latest(String)
 }
 
-public struct ResidentHelperRejection: Equatable, Sendable {
+public struct ResidentHelperRejection: Error, Equatable, Sendable {
     public let code: String
     public let message: String
     public let resource: String?
@@ -199,6 +218,7 @@ struct ResidentHelperTiming: Sendable {
 public actor ResidentHelperSession {
     private enum Stage { case pairing, handshaking, reading }
     private typealias ReadResult = Result<ResidentHelperReply, Error>
+    private typealias ResolvePairing = @Sendable (ResidentHelperPairing?, Duration) async throws -> ResidentHelperPairing
 
     private struct Delivery {
         let continuation: CheckedContinuation<ResidentHelperReply, Error>
@@ -248,6 +268,7 @@ public actor ResidentHelperSession {
         let queue: ResidentHelperQueue
         let deadline: ContinuousClock.Instant
         let completion: ReadCompletion
+        let resolve: ResolvePairing
         var continuation: CheckedContinuation<ResidentHelperReply, Error>?
         var timer: Task<Void, Never>?
         var id: UInt64?
@@ -266,13 +287,13 @@ public actor ResidentHelperSession {
         let pairing: ResidentHelperPairing
         let transport: any ResidentHelperTransport
         var reader: Task<Void, Never>?
-        var diagnostics: Task<Void, Never>?
+        var diagnostics: Task<ResidentHelperFailure?, Never>?
     }
 
     private let clock = ContinuousClock()
     private let now: @Sendable () -> ContinuousClock.Instant
     private let didDecodeTerminal: (@Sendable () -> Void)?
-    private let resolve: @Sendable () async throws -> ResidentHelperPairing
+    private let resolve: (@Sendable () async throws -> ResidentHelperPairing)?
     private let launch: @Sendable (ResidentHelperPairing) throws -> any ResidentHelperTransport
     private let timing: ResidentHelperTiming
     private var active: Job?
@@ -281,9 +302,12 @@ public actor ResidentHelperSession {
     private var pairingTask: Task<Void, Never>?
     private var connection: Connection?
     private var lastID: UInt64 = 0
-    private var retiring = false
+    private var retirementFailure: ResidentHelperFailure?
+    private var retiring: Bool { retirementFailure != nil }
     private var stopped = false
-    private var stopWaiters: [CheckedContinuation<Void, Never>] = []
+    private var retirementWaiters: [(ResidentHelperFailure) -> Void] = []
+
+    var hasRetirementWaiter: Bool { !retirementWaiters.isEmpty }
 
     var hasWaitingRead: Bool { pending != nil }
 
@@ -291,8 +315,8 @@ public actor ResidentHelperSession {
         self.init(resolve: resolve, timing: ResidentHelperTiming(), launch: { try ResidentProcess.spawn($0) })
     }
 
-    init(resolve: @escaping @Sendable () async throws -> ResidentHelperPairing,
-         timing: ResidentHelperTiming,
+    init(resolve: (@Sendable () async throws -> ResidentHelperPairing)? = nil,
+         timing: ResidentHelperTiming = ResidentHelperTiming(),
          launch: @escaping @Sendable (ResidentHelperPairing) throws -> any ResidentHelperTransport,
          now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
          didDecodeTerminal: (@Sendable () -> Void)? = nil) {
@@ -312,14 +336,36 @@ public actor ResidentHelperSession {
     public func read(_ request: ResidentHelperRequest, queue: ResidentHelperQueue = .required,
                      timeout: Duration = .seconds(30)) async throws -> ResidentHelperReply {
         try Task.checkCancellation()
+        guard let resolve else { throw ResidentHelperFailure.pairingChanged }
+        let deadline = now().advanced(by: min(max(timeout, .zero), .seconds(30)))
+        return try await submit(request, queue: queue, deadline: deadline) { _, _ in try await resolve() }
+    }
+
+    /// The runner has just revalidated this request's state location. Only
+    /// the first request on a connection needs to query the helper's build.
+    func read(_ request: ResidentHelperRequest, queue: ResidentHelperQueue, deadline: ContinuousClock.Instant,
+              paths: ResidentHelperPaths, build: @escaping @Sendable (Duration) async throws -> ResidentHelperBuild)
+        async throws -> ResidentHelperReply {
+        try await submit(request, queue: queue, deadline: deadline) { established, remaining in
+            if let established {
+                guard established.paths == paths else { throw ResidentHelperFailure.pairingChanged }
+                return established
+            }
+            try paths.recheck()
+            return ResidentHelperPairing(paths: paths, build: try await build(remaining))
+        }
+    }
+
+    private func submit(_ request: ResidentHelperRequest, queue: ResidentHelperQueue,
+                        deadline: ContinuousClock.Instant, resolve: @escaping ResolvePairing) async throws -> ResidentHelperReply {
+        try Task.checkCancellation()
         let ticket = UUID()
         let now = self.now
-        let deadline = now().advanced(by: min(max(timeout, .zero), .seconds(30)))
         let completion = ReadCompletion()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let job = Job(ticket: ticket, request: request, queue: queue, deadline: deadline,
-                              completion: completion, continuation: continuation)
+                              completion: completion, resolve: resolve, continuation: continuation)
                 if Task.isCancelled {
                     job.claim(.failure(CancellationError()), now: now)?.resume()
                 } else {
@@ -342,8 +388,23 @@ public actor ResidentHelperSession {
         stopped = true
         guard retiring || connection != nil || active != nil else { return }
         await withCheckedContinuation { continuation in
-            stopWaiters.append(continuation)
+            retirementWaiters.append { _ in continuation.resume() }
             if !retiring { retire(ResidentHelperFailure.stopped, graceful: true) }
+        }
+    }
+
+    func discardPairing() async {
+        retire(ResidentHelperFailure.pairingChanged)
+        guard retiring else { return }
+        await withCheckedContinuation { continuation in
+            retirementWaiters.append { _ in continuation.resume() }
+        }
+    }
+
+    private func waitForExit(_ job: Job) {
+        let now = self.now
+        retirementWaiters.append { failure in
+            job.claim(.failure(failure), now: now)?.resume()
         }
     }
 
@@ -353,7 +414,7 @@ public actor ResidentHelperSession {
             return
         }
         if retiring {
-            next.claim(.failure(ResidentHelperFailure.retiring))?.resume()
+            waitForExit(next)
             return
         }
         if next.deadline <= now() {
@@ -386,10 +447,11 @@ public actor ResidentHelperSession {
         pending = nil
         active = job
         stage = .pairing
-        let resolve = self.resolve
+        let established = connection?.pairing
+        let remaining = now().duration(to: job.deadline)
         pairingTask = Task { [weak self] in
             do {
-                let pair = try await resolve()
+                let pair = try await job.resolve(established, remaining)
                 await self?.paired(pair, ticket: job.ticket)
             } catch {
                 await self?.pairingFailed(error, ticket: job.ticket)
@@ -420,14 +482,28 @@ public actor ResidentHelperSession {
             connection = Connection(token: token, session: session, pairing: pair, transport: transport)
             lastID = 0
             stage = .handshaking
+            let diagnostics = Task { [weak self] () -> ResidentHelperFailure? in
+                do {
+                    try await transport.drainDiagnostics()
+                    return nil
+                } catch {
+                    let failure = error as? ResidentHelperFailure ?? .transport
+                    await self?.pipeFailed(token, reason: failure)
+                    return failure
+                }
+            }
+            connection?.diagnostics = diagnostics
             connection?.reader = Task { [weak self] in
                 do {
                     while !Task.isCancelled {
                         let header = try await transport.read(4)
                         guard let limit = await self?.replyLimit(for: token) else { return }
-                        guard header.count == 4 else {
-                            throw header.isEmpty ? ResidentHelperFailure.transport : ResidentHelperFailure.malformedFrame
+                        if header.isEmpty {
+                            // Before hello ack the Go helper can refuse ownership
+                            // through its classified stderr and close stdout.
+                            throw await diagnostics.value ?? ResidentHelperFailure.transport
                         }
+                        guard header.count == 4 else { throw ResidentHelperFailure.malformedFrame }
                         let length = header.reduce(0) { $0 << 8 | Int($1) }
                         guard length > 0, length <= limit else { throw ResidentHelperFailure.malformedFrame }
                         let bytes = try await transport.read(length)
@@ -437,9 +513,6 @@ public actor ResidentHelperSession {
                 } catch {
                     await self?.pipeFailed(token, reason: error as? ResidentHelperFailure ?? .transport)
                 }
-            }
-            connection?.diagnostics = Task { [weak self] in
-                do { try await transport.drainDiagnostics() } catch { await self?.pipeFailed(token, reason: .transport) }
             }
             send(ResidentHello(session: session, build: pair.build, rootIdentity: pair.rootIdentity), on: token)
         } catch let error as ResidentHelperFailure {
@@ -472,8 +545,11 @@ public actor ResidentHelperSession {
     private func send<T: Encodable>(_ message: T, on token: UUID) {
         guard let connection, connection.token == token else { return }
         do {
-            connection.transport.write(try residentFrame(message)) { [weak self] success in
-                if !success { Task { await self?.pipeFailed(token, reason: .transport) } }
+            let transport = connection.transport
+            transport.write(try residentFrame(message)) { success in
+                // Let the reader classify the exit. A deadline still bounds
+                // the request if the peer closed its input and stopped reading.
+                if !success { transport.finishInput() }
             }
         } catch {
             retire(ResidentHelperFailure.malformedFrame)
@@ -494,11 +570,12 @@ public actor ResidentHelperSession {
                 try fields.require(["type", "protocol", "build", "root_identity", "session"])
                 let build = try ResidentFields(fields.raw("build"))
                 try build.require(["version", "commit", "branch", "build_time", "go_version"])
-                guard type == "ack", try fields.uint("protocol") == 1,
+                guard type == "ack",
                       try fields.value("root_identity", as: String.self) == connection.pairing.rootIdentity,
                       try fields.value("build", as: ResidentHelperBuild.self) == connection.pairing.build else {
                     throw ResidentHelperFailure.pairingChanged
                 }
+                guard try fields.uint("protocol") == 1 else { throw ResidentHelperFailure.incompatibleProtocol }
                 sendRequest()
                 return
             }
@@ -581,7 +658,18 @@ public actor ResidentHelperSession {
     }
 
     private func retire(_ error: any Error, graceful: Bool = false, delivering terminal: Delivery? = nil) {
-        guard !retiring else { return }
+        // A lost pairing or shutdown invalidates every outstanding read.
+        // Other errors belong to the active job. Waiters lose the transport
+        // but retain their own deadline and cancellation.
+        if retiring {
+            if error as? ResidentHelperFailure == .pairingChanged { retirementFailure = .pairingChanged }
+            return
+        }
+        switch error as? ResidentHelperFailure {
+        case .pairingChanged: retirementFailure = .pairingChanged
+        case .stopped: retirementFailure = .stopped
+        default: retirementFailure = .transport
+        }
         pairingTask?.cancel()
         pairingTask = nil
         let inFlight = active
@@ -590,13 +678,13 @@ public actor ResidentHelperSession {
         pending = nil
         inFlight?.timer?.cancel()
         waiting?.timer?.cancel()
-        let deliveries = [terminal, inFlight?.claim(.failure(error)), waiting?.claim(.failure(error))].compactMap { $0 }
+        if let waiting { waitForExit(waiting) }
+        let delivery = terminal ?? inFlight?.claim(.failure(error))
         guard let child = connection else {
-            finishRetirement(deliveries)
+            finishRetirement(delivery)
             return
         }
         connection = nil
-        retiring = true
         child.reader?.cancel()
         child.diagnostics?.cancel()
         if graceful, let stop = try? residentFrame(ResidentControl(type: "stop", session: child.session, id: nil)) {
@@ -621,16 +709,21 @@ public actor ResidentHelperSession {
             await child.transport.waitForExit()
             force.cancel()
             child.transport.closePipes()
-            finishRetirement(deliveries)
+            finishRetirement(delivery)
         }
     }
 
-    private func finishRetirement(_ deliveries: [Delivery]) {
-        retiring = false
-        for delivery in deliveries { delivery.resume() }
-        let waiters = stopWaiters
-        stopWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
+    private func finishRetirement(_ delivery: Delivery?) {
+        let failure: ResidentHelperFailure = stopped ? .stopped : (retirementFailure ?? .transport)
+        retirementFailure = nil
+        if failure == .transport {
+            delivery?.resume()
+        } else {
+            delivery?.continuation.resume(throwing: failure)
+        }
+        let waiters = retirementWaiters
+        retirementWaiters.removeAll()
+        for waiter in waiters { waiter(failure) }
     }
 }
 
@@ -970,11 +1063,18 @@ final class ResidentProcess: ResidentHelperTransport, @unchecked Sendable {
 
     func drainDiagnostics() async throws {
         var count = 0
+        var classification = Data()
         while !Task.isCancelled {
             let bytes = try await read(stderr, count: 4096, queue: drainer)
-            if bytes.isEmpty { return }
+            if bytes.isEmpty { break }
             count += bytes.count
+            if count <= 32 { classification.append(bytes) }
             guard count <= 512 * 1024 else { throw ResidentHelperFailure.transport }
+        }
+        if count == classification.count,
+           classification == Data("state_ownership_refused\n".utf8)
+            || classification == Data("resident_identity_changed\n".utf8) {
+            throw ResidentHelperFailure.pairingChanged
         }
     }
 
@@ -1018,21 +1118,19 @@ private func residentCStrings<T>(_ strings: [String], _ body: (UnsafeMutablePoin
     return try pointers.withUnsafeMutableBufferPointer { try body($0.baseAddress!) }
 }
 
-private final class ResidentChild: @unchecked Sendable {
+final class ResidentChild: @unchecked Sendable {
     private let lock = NSLock()
     private var pid: pid_t?
-    private var source: (any DispatchSourceProcess)?
     private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    var isReaped: Bool { lock.withLock { pid == nil } }
 
     init(_ pid: pid_t) {
         self.pid = pid
-        let events = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit,
-                                                       queue: DispatchQueue(label: "AgentDeck.resident.wait"))
-        // Keep the reaper alive until waitpid has accounted for the child.
-        events.setEventHandler { self.reap() }
-        source = events
-        events.activate()
-        reap()
+        // Wait for the kernel's waitable state, not an exit notification
+        // that can arrive before waitpid(WNOHANG) can collect the child.
+        // Retain the owner until exit even if no reader ever waits.
+        Thread.detachNewThread { self.collect(pid) }
     }
 
     func signal(_ value: Int32) {
@@ -1044,7 +1142,7 @@ private final class ResidentChild: @unchecked Sendable {
     func waitForExit() async {
         await withCheckedContinuation { waiter in
             let exited = lock.withLock {
-                if pid == nil { return true }
+                guard pid != nil else { return true }
                 waiters.append(waiter)
                 return false
             }
@@ -1052,19 +1150,30 @@ private final class ResidentChild: @unchecked Sendable {
         }
     }
 
-    private func reap() {
-        let done: [CheckedContinuation<Void, Never>] = lock.withLock {
-            guard let pid else { return [] }
-            var status: Int32 = 0
-            var result: pid_t
-            repeat { result = waitpid(pid, &status, WNOHANG) } while result == -1 && errno == EINTR
-            guard result == pid || (result == -1 && errno == ECHILD) else { return [] }
-            self.pid = nil
-            source?.cancel()
-            source = nil
-            let done = waiters
-            waiters.removeAll()
-            return done
+    private func collect(_ child: pid_t) {
+        // WNOWAIT keeps the PID reserved while we acquire the signal lock.
+        // Never hold that lock during the wait for a running child.
+        var info = siginfo_t()
+        var observed: Int32
+        repeat {
+            observed = waitid(P_PID, id_t(child), &info, WEXITED | WNOWAIT)
+        } while observed == -1 && errno == EINTR
+        let alreadyGone = observed == -1 && errno == ECHILD
+        if observed == -1 && !alreadyGone {
+            // An unusable wait primitive must not strand a live helper
+            // behind a blocking waitpid while shutdown is trying to signal it.
+            signal(SIGKILL)
+        }
+
+        let done = lock.withLock {
+            if !alreadyGone {
+                var status: Int32 = 0
+                var result: pid_t
+                repeat { result = waitpid(child, &status, 0) } while result == -1 && errno == EINTR
+            }
+            pid = nil
+            defer { waiters.removeAll() }
+            return waiters
         }
         for waiter in done { waiter.resume() }
     }
