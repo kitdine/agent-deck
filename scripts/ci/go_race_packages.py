@@ -18,25 +18,27 @@ import tempfile
 
 PACKAGE_PREFIX = "github.com/kitdine/agent-deck/"
 BATCH_BUDGET = 1200  # Leave 10 minutes for variation below the 30-minute Go timeout.
+# Darwin arm64 runner seconds from release preflight 50096725033, rounded up
+# after allowing for the larger T2 inventory and the measured Linux cost of its new cases.
 PACKAGE_WEIGHTS = {
-    "cmd/agentdeck": 2532,
-    "internal/usage": 1969,
-    "internal/quota": 1609,
-    "internal/backup": 1478,
-    "internal/scanruntime": 1241,
-    "internal/store": 718,
-    "internal/desktop": 495,
-    "cmd/agentdeck-perf": 379,
-    "internal/session": 229,
-    "internal/sessionorigin": 225,
-    "internal/provider": 195,
-    "internal/doctor": 109,
-    "internal/telemetry": 93,
+    "cmd/agentdeck": 4600,
+    "internal/usage": 5300,
+    "internal/quota": 2050,
+    "internal/backup": 3000,
+    "internal/scanruntime": 5500,
+    "internal/store": 1650,
+    "internal/desktop": 1050,
+    "cmd/agentdeck-perf": 650,
+    "internal/session": 400,
+    "internal/sessionorigin": 280,
+    "internal/provider": 250,
+    "internal/doctor": 125,
+    "internal/telemetry": 145,
     "internal/extension": 63,
-    "internal/ingest": 34,
-    "internal/installation": 23,
+    "internal/ingest": 85,
+    "internal/installation": 27,
     "internal/platform": 14,
-    "tools/genprices": 12,
+    "tools/genprices": 13,
 }
 # Linux runner seconds from CI run 49866474351, with heavy packages recalibrated
 # from run 52467763982. Scanruntime includes an estimate for the unfinished tail.
@@ -125,6 +127,52 @@ LINUX_LONG_CASE_WEIGHTS = {
         "TestClaudeReplayKeepsConflictingRevisionsPending": 118,
         "TestLogicalUsageRefusesUnidentifiedRecords": 102,
         "TestCodexParserRevisionKeepsUnprovedRecords": 92,
+    },
+}
+# Prioritize measured Darwin outliers. Until the first post-T2 arm64 run,
+# use conservative Linux CI timings for T2 cases absent from the Darwin logs.
+# Refresh this table from the complete Darwin timing summaries.
+MACOS_LONG_CASE_WEIGHTS = {
+    "cmd/agentdeck": {
+        "TestOnlyWritingCommandsUpgradeOldState": 650,
+        "TestRunWithUnreadableSourceIsExactOnlyWhenProvenUnchanged": 365,
+        "TestWatchFollowsHiddenAndReturningSources": 130,
+        "TestIsolatedEndToEndFlow": 120,
+        "TestAntigravityACPUnreadableRootWarningsDoctorWatchAndPrivacy": 105,
+    },
+    "cmd/agentdeck-perf": {
+        "TestAppendDrivesExactIngestCounters": 370,
+        "TestBatchTemplateStartIsANoOpAndBindsTheSourceTree": 180,
+    },
+    "internal/backup": {
+        "TestRestoreRejectsInvalidOriginState": 400,
+        "TestRestoreRejectsMismatchedStorageClaims": 280,
+        "TestAntigravityProofPortable": 205,
+        "TestAntigravityProofAcceptancePersistenceBackup": 185,
+    },
+    "internal/quota": {
+        "TestSampleClaudeAccountWriteGate": 700,
+        "TestSampleClaudePrunedResetReachesFinish": 75,
+        "TestSampleClaudeEndpointSourceSelection": 75,
+    },
+    "internal/scanruntime": {
+        "TestUnlistedDirectoryBesideSourceOfItsName": 210,
+        "TestServingProvesContainersBeforePublishing": 190,
+        "TestSourcePathChangesAgreeAcrossScans": 180,
+        "TestDatabaseEmptyCandidateNeedsItsContainer": 170,
+        "TestDatabaseCallsAreCancelable": 165,
+    },
+    "internal/store": {
+        "TestVersionChecksDuringAnotherUpgrade": 130,
+        "TestHistoricalReadmissionBoundedWithoutStarvation": 125,
+        "TestI3OwnershipLegacyEvidence": 95,
+    },
+    "internal/usage": {
+        "TestLogicalRecordPages": 250,
+        "TestUsageAdapterConformance": 240,
+        "TestLogicalUsageChangesAmountsOnlyByProof": 160,
+        "TestCompressedHistoryCancellationResumesWithoutOpeningCommittedFiles": 145,
+        "TestRecognitionAntigravityUnknownPrefixColdParity": 140,
     },
 }
 SPLIT_PACKAGES = {
@@ -274,7 +322,7 @@ def report_failures(batches):
                 write(f"  {name}\n")
 
 
-def report_elapsed(directory, batches):
+def report_elapsed(directory, batches, all_timings=False):
     tests = []
     print("Race package elapsed:")
     for index, batch in enumerate(batches):
@@ -296,7 +344,8 @@ def report_elapsed(directory, batches):
         estimate = f", {batch['estimated_seconds']:.0f}s estimated" if "estimated_seconds" in batch else ""
         print(f"  {package}: {duration}{estimate} | {len(completed)}/{len(planned)} timed top-level tests, "
               f"total {sum(completed.values()):.3f}s")
-        for test, elapsed in sorted(completed.items(), key=lambda item: (-item[1], item[0]))[:5]:
+        ranked = sorted(completed.items(), key=lambda item: (-item[1], item[0]))
+        for test, elapsed in (ranked if all_timings else ranked[:5]):
             print(f"    {elapsed:.3f}s  {test}")
         tests.extend((elapsed, package, test) for test, elapsed in completed.items())
     print("Slowest 10 completed top-level race tests:")
@@ -347,16 +396,17 @@ def check_partition(tests, shards):
     require(all(shards) and actual == expected, "race shards are empty or do not cover each test exactly once")
 
 
-def warn_stale_linux_weights(tests, *, full_inventory):
-    for package, weights in sorted(LINUX_LONG_CASE_WEIGHTS.items()):
+def warn_stale_case_weights(tests, case_weights, *, platform, full_inventory):
+    table = f"{platform.upper()}_LONG_CASE_WEIGHTS"
+    for package, weights in sorted(case_weights.items()):
         names = tests.get(PACKAGE_PREFIX + package)
         if names is None and not full_inventory:
             continue
         missing = sorted(weights.keys() - set(names or ()))
         if missing:
-            print(f"::warning title=Stale Linux race test weights::{package}: "
+            print(f"::warning title=Stale {platform} race test weights::{package}: "
                   f"{', '.join(missing)} missing from the inventory. "
-                  "Update LINUX_LONG_CASE_WEIGHTS after a rename or removal.", file=sys.stderr)
+                  f"Update {table} after a rename or removal.", file=sys.stderr)
 
 
 def is_serial(package):
@@ -408,6 +458,7 @@ def make_shards(tests, shard_count, *, linux_ci=False, workers=1):
         tests = dict(tests)
         tests[doctor] = [name for name in tests[doctor] if name not in MAC_DOCTOR]
     package_weights = LINUX_PACKAGE_WEIGHTS if linux_ci else PACKAGE_WEIGHTS
+    long_case_weights = LINUX_LONG_CASE_WEIGHTS if linux_ci else MACOS_LONG_CASE_WEIGHTS
     # Smaller Linux batches spread the slow CI samples across more shards.
     batch_target = 600 if linux_ci else 750
     batches = []
@@ -415,7 +466,7 @@ def make_shards(tests, shard_count, *, linux_ci=False, workers=1):
         require(names, f"no race cases remain for {package}")
         suffix = package.removeprefix(PACKAGE_PREFIX)
         weight = package_weights.get(suffix, 1)
-        case_weights = LINUX_LONG_CASE_WEIGHTS.get(suffix, {}) if linux_ci else {}
+        case_weights = long_case_weights.get(suffix, {})
         if len(names) > 1 and (suffix in SPLIT_PACKAGES or case_weights or weight > BATCH_BUDGET):
             batches.extend(split_batches(package, names, weight, case_weights, batch_target,
                                          min(len(names), shard_count)))
@@ -484,7 +535,7 @@ def check_execution(batches, records):
     require(passed == Counter({package: 1 for package in packages}), "missing or duplicate package success")
 
 
-def execute(directory, batches, workers):
+def execute(directory, batches, workers, *, all_timings=False):
     require(batches and len({batch["package"] for batch in batches}) == len(batches),
             "empty execution plan or duplicate package")
     require(workers > 0, "race worker count must be positive")
@@ -519,7 +570,7 @@ def execute(directory, batches, workers):
     failures = [result for result in results if result is not None]
     if failures:
         best_effort(report_failures, failures)
-    best_effort(report_elapsed, directory, batches)
+    best_effort(report_elapsed, directory, batches, all_timings)
     if failures:
         raise failures[0][2]
 
@@ -552,7 +603,11 @@ def main():
                 require(not args.linux_ci or build["GOOS"] == "linux", "CI race inventory requires Linux")
                 tests = inventory(log, args.packages)
                 if args.linux_ci:
-                    warn_stale_linux_weights(tests, full_inventory="./..." in args.packages)
+                    warn_stale_case_weights(tests, LINUX_LONG_CASE_WEIGHTS, platform="Linux",
+                                            full_inventory="./..." in args.packages)
+                elif build["GOOS"] == "darwin":
+                    warn_stale_case_weights(tests, MACOS_LONG_CASE_WEIGHTS, platform="macOS",
+                                            full_inventory="./..." in args.packages)
                 shards, totals = make_shards(tests, args.shards, linux_ci=args.linux_ci, workers=args.workers)
                 output("indices", json.dumps(list(range(args.shards))))
                 for index, (batches, weight) in enumerate(zip(shards, totals)):
@@ -565,7 +620,7 @@ def main():
                 require(state["shard"] == args.shard and state["build"] == build,
                         "race inventory belongs to another shard, platform, toolchain or commit")
                 try:
-                    execute(work, state["batches"], args.workers)
+                    execute(work, state["batches"], args.workers, all_timings=build["GOOS"] == "darwin")
                 finally:
                     if build["GOOS"] == "linux":
                         best_effort(report_linux_skips, work)
