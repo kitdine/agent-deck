@@ -81,3 +81,22 @@ Completion gate: NOT_VERIFIED
 #### 未验证
 
 `AgentDeckAppTests` 按限制没有在本机运行，由托管 CI 证明。评审方因重型槽位占满，没有独立复跑 `TestIsolatedEndToEndFlow` 与 `TestDiscoveryStopsWithItsContext`，这两项采用作者的本机结果，仍以托管 CI 为准。
+
+## Round 4 — 2026-12-29
+
+### 📋 分片权重修复增量复评
+
+📊 综合评分 98/100
+
+✅ Verdict: PASS
+Completion gate: NOT_VERIFIED
+
+对象为 HEAD `c072b5c904ae2514d71d018c905181ae2d155a6b` 加 `scripts/ci/go_race_packages.py` 与 `scripts/ci/go_race_packages_test.py` 的未暂存改动，差异指纹 `b2e2e8d21b856fcd529f435d3a6580b7384daab3`，起止一致。修复由 Claude Opus 5.6 的合并作者完成，评审者为 Antigravity Gemini 4 Neon，只读。
+
+`T7-MERGE-R4-F1` 关闭，无新发现。处置与上一轮建议的单条置换不同：上一轮漏算了另一条未登记的慢用例 `TestDatabaseFailureIsVisibleToTheRequest`，实测约 162 秒。按两次托管运行里 `scanruntime` 80 秒以上的 12 条用例重算，修复前最差余量为 133 秒，单条置换只能到 376 秒。作者改为去掉慢用例数不得超过分片数的限制，登记全部 12 条，慢用例从长到短放入当前最轻的批，最差余量为 633 秒。评审独立解析托管日志核对了 12 条耗时与这组数字。
+
+旧权重表下两个平台的计划与旧算法逐行相同，单批 1200 秒预算仍强制，排序与分配确定，每个测试恰好出现一次。macOS 5 片的 `scanruntime` 五批估计 1155 至 1167 秒，全计划最差余量约 610 秒，落在 `cmd/agentdeck`；Linux 8 片与修复前相同，最大单批 1050 秒。规划器测试 25 例通过，预检自测 44 条通过。作者 3 个变异与评审另加的 4 个变异全部被具体断言击杀。预检检查脚本与文档只约束片数，无需改动。
+
+#### 未验证
+
+macOS 的权重取自 Linux 托管实测，合入 T2 之后还没有 macOS 预检数据，首轮发版预检后按实际耗时刷新。
