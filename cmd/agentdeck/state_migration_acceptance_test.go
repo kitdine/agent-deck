@@ -396,6 +396,7 @@ func TestStateMigrationThroughAHook(t *testing.T) {
 		t.Helper()
 		command := ownershipChild(f, []string{"usage", "hook", "event", client}, false)
 		command.Path, command.Args[0], command.Stdin = program, program, strings.NewReader(event)
+		command.Env = append(command.Env, hookHostEnvironment(client)...)
 		started := time.Now()
 		if out, err := command.CombinedOutput(); err != nil || len(out) != 0 {
 			t.Errorf("hook: %v, %s", err, out)
