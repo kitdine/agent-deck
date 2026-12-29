@@ -160,6 +160,9 @@ Comparable sessions checked through: 2026-08-18 07:01:00 America/Los_Angeles
 `comparison` 继续输出原有方向枚举，不新增 partial 枚举。确认缺席不参与这些 C/A 小计，保留本次留存向量和 `retained_as_of`，例如未曾定稿的会话删掉时
 `C / A / difference = null`，已提交的 100 仍显示为本次留存 100。
 
+精确会话筛选先限定相关成员。按项目筛选后的 Provider、模型与日分组共用该筛选范围的覆盖，
+明细行继续只列已核对的 A。
+
 `source.as_of` 等于最后完整历史覆盖的 `history_coverage.as_of`。`reconciliation.as_of` 仅给当前成功核对的时间，
 头部复用时可以推进。会话的 `reconciliation.snapshot_as_of` 是生成 C/A 的源读视图时间，保持原值直到下一次定稿。
 范围展示参与可用合计的最早核对时间，不假设有单一快照时间。只有旧定稿时，旧向量和时间在本行的
