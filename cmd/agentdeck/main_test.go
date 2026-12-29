@@ -3548,6 +3548,7 @@ func priceTableRow(t *testing.T, out, model string) []string {
 func TestHookRefusalLifecycleBothClients(t *testing.T) {
 	for _, client := range []string{"codex", "claude"} {
 		t.Run(client, func(t *testing.T) {
+			setHookHost(t, client)
 			ctx := context.Background()
 			root, home := t.TempDir(), t.TempDir()
 			oldHome := userHomeDir
@@ -4815,6 +4816,7 @@ func execState(t *testing.T, state, name, statement string) {
 // both, and it upgrades only once its input is accepted and it is about to
 // write. The table covers the whole command tree.
 func TestOnlyWritingCommandsUpgradeOldState(t *testing.T) {
+	setHookHost(t, "claude")
 	home := t.TempDir()
 	withTestHome(t, home)
 	t.Setenv("SHELL", "/bin/zsh")
@@ -5515,6 +5517,7 @@ func hookFixture(t *testing.T) (event string) {
 
 func sendHook(t *testing.T, state, client, event string) {
 	t.Helper()
+	setHookHost(t, client)
 	var out, stderr bytes.Buffer
 	command := newRootCommandWithError(strings.NewReader(event), &out, &stderr)
 	command.SetArgs([]string{"--state-dir", state, "usage", "hook", "event", client})
@@ -5677,6 +5680,7 @@ func TestHookEventWaitsForOtherProgramsWithinItsLimit(t *testing.T) {
 	}
 	send := func(t *testing.T, state, client, event string) <-chan struct{} {
 		t.Helper()
+		setHookHost(t, client)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)

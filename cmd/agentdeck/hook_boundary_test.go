@@ -13,6 +13,7 @@ import (
 )
 
 func TestUsageHookEventRejectsInvalidTranscriptAndNonBoundaryEvents(t *testing.T) {
+	setHookHost(t, "codex")
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
 	home := t.TempDir()
@@ -121,6 +122,7 @@ func TestUsageHookEventRejectsInvalidTranscriptAndNonBoundaryEvents(t *testing.T
 }
 
 func TestUsageHookEventAcceptsClaudeStartupBeforeTranscriptExists(t *testing.T) {
+	setHookHost(t, "claude")
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
 	home := t.TempDir()
@@ -219,6 +221,7 @@ func TestUsageHookEventAcceptsClaudeStartupBeforeTranscriptExists(t *testing.T) 
 // root stays rejected even when its own directory is missing, so the admission
 // is by resolved location and never by source alone.
 func TestUsageHookEventAdmitsEverySessionStartingSourceBeforeTranscriptExists(t *testing.T) {
+	setHookHost(t, "claude")
 	ctx := context.Background()
 	for _, test := range []struct {
 		name        string
@@ -336,6 +339,7 @@ func TestUsageHookEventAdmitsEverySessionStartingSourceBeforeTranscriptExists(t 
 }
 
 func TestUsageHookEventRejectsUnmanagedClaudeConfigChangeSources(t *testing.T) {
+	setHookHost(t, "claude")
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
 	home := t.TempDir()
