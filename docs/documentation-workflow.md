@@ -298,11 +298,11 @@ The native selection includes the two LaunchServices tests listed in
 files. The two existing non-PTY cases in those files are explicit exceptions.
 
 The release preflight uses the same inventory and result checks to run the
-full arm64 macOS race suite in three shards. Each shard checks out the exact
-target commit. The other L4 checks run through
-`make release-verify-without-race` alongside the desktop preflight. The
-evidence job builds the candidate artifacts and uploads the manifest only
-after both preflight jobs and all three race shards pass. Local
+full arm64 macOS race suite in five shards, with at most three running
+concurrently. Each shard checks out the exact target commit. The other L4
+checks run through `make release-verify-without-race` alongside the desktop
+preflight. The evidence job builds the candidate artifacts and uploads the
+manifest only after both preflight jobs and all five race shards pass. Local
 `make verify`, `make release-verify`, and `make test-race` still run the
 full race suite.
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/kitdine/agent-deck/internal/sourceid"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -223,7 +224,7 @@ func (s *Store) abandonInventories(ctx context.Context, roundID string, exclusiv
 		return false, err
 	}
 	if exclusiveScan && paused > 0 {
-		if err = s.reclaimSupersededInventories(ctx); err != nil {
+		if err = s.reclaimInventories(ctx, !s.isSessionIndex()); err != nil {
 			return false, err
 		}
 	}
@@ -336,6 +337,134 @@ func commitSourceCoverage(inventoryID, path, identity string, capturedEnd, commi
 }
 
 func (s *Store) FinishInventory(ctx context.Context, id, state string) error {
+	return s.finishInventory(ctx, id, state, nil)
+}
+
+// UsageSettlement is single-use proof for the inventory owner. Until the
+// owner resolves it, the durable head stays pending, including across a crash.
+type UsageSettlement struct {
+	core            *Store
+	id              string
+	epoch, revision int64
+	partial         bool
+	used            atomic.Bool
+	confirmed       string
+}
+
+const currentUsageInventory = `inventory_id=? AND inventory_id=(SELECT inventory_id FROM domain_coverage_heads WHERE singleton=1)
+	AND epoch=(SELECT epoch FROM derived_snapshot_generation WHERE singleton=1)`
+
+// FinishUsageForSettlement checks the same endpoints and containers as
+// FinishInventory without publishing a boundary to other connections.
+func (s *Store) FinishUsageForSettlement(ctx context.Context, id string, partial bool) (*UsageSettlement, error) {
+	if s.readOnly || s.isSessionIndex() || id == "" {
+		return nil, ErrCoverageConflict
+	}
+	seal := &UsageSettlement{core: s, id: id, partial: partial}
+	if !partial {
+		err := s.finishInventory(ctx, id, "complete", seal)
+		if err == nil {
+			return seal, nil
+		}
+		if !errors.Is(err, ErrCoverageIncomplete) {
+			return nil, err
+		}
+		seal.partial = true
+	}
+	if err := s.finishInventory(ctx, id, "partial", seal); err != nil {
+		return nil, err
+	}
+	return seal, nil
+}
+
+// Recheck the head inside the settlement writer. Apply the same boundary
+// predicate as the independent reader, substituting only the verified state
+// of this inventory. In particular, a partial file set is not a complete one.
+func (u *UsageSettlement) readBoundary(ctx context.Context, tx *sql.Tx, at *sql.NullString) error {
+	state := "complete"
+	if u.partial {
+		state = "partial"
+	}
+	var captured string
+	var eligible bool
+	err := tx.QueryRowContext(ctx, `SELECT i.captured_at,`+telemetryInventoryBoundary+` AND (SELECT revision FROM serving_generation WHERE singleton=1)=?
+ FROM (SELECT inventory_id,captured_at,source_count,? AS state FROM inventory_runs
+ WHERE `+currentUsageInventory+` AND epoch=? AND inventory_runs.state='pending') i`, u.revision, state, u.id, u.epoch).Scan(&captured, &eligible)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrCoverageConflict
+	}
+	if err != nil {
+		return err
+	}
+	// A partial seal cannot promote the head. If evidence changed, settle
+	// only against a previous boundary. Complete proof must still be current.
+	if !eligible && !u.partial {
+		return ErrCoverageConflict
+	}
+	if eligible && (!at.Valid || captured > at.String) {
+		*at = sql.NullString{String: captured, Valid: true}
+	}
+	return nil
+}
+
+// SettleUsageInventory reports the two commit outcomes separately. Never
+// promote on a rollback, a cancelled resolution, or a replaced head.
+func (s *Store) SettleUsageInventory(ctx context.Context, u *UsageSettlement, now time.Time, after time.Duration) (TelemetrySettleResult, error, error) {
+	if u == nil || u.core != s || !u.used.CompareAndSwap(false, true) {
+		return TelemetrySettleResult{}, ErrCoverageConflict, nil
+	}
+	result, err := s.settleTelemetry(ctx, now, after, u)
+	if err != nil && err != ErrTelemetrySourceIdentityPending {
+		return TelemetrySettleResult{}, err, nil
+	}
+	return result, err, s.resolveUsageSettlement(ctx, u, err != nil)
+}
+
+func (s *Store) resolveUsageSettlement(ctx context.Context, u *UsageSettlement, pending bool) error {
+	if u == nil || u.core != s || s.isSessionIndex() || s.readOnly {
+		return ErrCoverageConflict
+	}
+	state := "complete"
+	if pending || u.partial {
+		state = "partial"
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// A later source write may have invalidated the evidence. Match the
+	// revision including our own settlement writes, observed before COMMIT.
+	result, err := tx.ExecContext(ctx, `UPDATE inventory_runs SET state=? WHERE `+currentUsageInventory+`
+ AND epoch=? AND state='pending' AND (SELECT revision FROM serving_generation WHERE singleton=1)=?`, state, u.id, u.epoch, u.revision)
+	if err != nil {
+		return err
+	}
+	if err = requireOneRow(result, nil); errors.Is(err, ErrCoverageConflict) && u.confirmed == state {
+		// A duplicate confirmation is a no-op, never another settlement.
+		var confirmed bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM inventory_runs WHERE `+currentUsageInventory+`
+ AND epoch=? AND state=?)`, u.id, u.epoch, state).Scan(&confirmed); err != nil {
+			return err
+		}
+		if !confirmed {
+			return ErrCoverageConflict
+		}
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err = requireOneRow(tx.ExecContext(ctx, `UPDATE serving_generation SET revision=revision+1 WHERE singleton=1`)); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	u.confirmed = state
+	return s.reclaimInventories(ctx, state == "partial")
+}
+
+func (s *Store) finishInventory(ctx context.Context, id, state string, seal *UsageSettlement) error {
 	if state != "complete" && state != "partial" && state != "paused" && state != "failed" {
 		return errors.New("invalid inventory terminal state")
 	}
@@ -368,13 +497,32 @@ func (s *Store) FinishInventory(ctx context.Context, id, state string) error {
 			return err
 		}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE inventory_runs SET state=? WHERE inventory_id=? AND state='pending'`, state, id)
+	condition := "inventory_id=?"
+	if seal != nil {
+		// Claim only this pending head and record the verified generation
+		// under the same writer reservation. No terminal revision yet.
+		state = "pending"
+		condition = currentUsageInventory
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE inventory_runs SET state=? WHERE `+condition+` AND state='pending'`, state, id)
 	if err != nil {
 		return err
 	}
 	n, err := result.RowsAffected()
-	if err != nil || n != 1 {
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		if seal != nil {
+			return ErrCoverageConflict
+		}
 		return errors.New("inventory is not pending")
+	}
+	if seal != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT epoch,(SELECT revision FROM serving_generation WHERE singleton=1) FROM inventory_runs WHERE `+currentUsageInventory+` AND state='pending'`, id).Scan(&seal.epoch, &seal.revision); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	// Advance the revision for terminal coverage, including a zero-source run.
 	if _, err = tx.ExecContext(ctx, `UPDATE serving_generation SET revision=revision+1 WHERE singleton=1`); err != nil {
@@ -386,15 +534,27 @@ func (s *Store) FinishInventory(ctx context.Context, id, state string) error {
 	// Return the connection before reclaim needs one from the pool.
 	release()
 	release = func() {}
+	if state != "complete" && !s.isSessionIndex() {
+		return s.reclaimInventories(ctx, true)
+	}
 	return s.reclaimSupersededInventories(ctx)
 }
 
-// Reclaim in bounded transactions. Keep the head and the most recent complete
-// inventory (telemetry's ownership evidence), including while the next head is
-// pending. Never remove another acceptance's staged, pending inventory.
+// Reclaim in bounded transactions. Keep the head and the most recent
+// complete inventory. An interrupted or partial usage round must instead
+// retain the previous eligible telemetry boundary, even if update_pending.
+// Never remove another acceptance's staged, pending inventory.
 func (s *Store) reclaimSupersededInventories(ctx context.Context) error {
-	const obsolete = `state<>'pending' AND inventory_id NOT IN (SELECT inventory_id FROM domain_coverage_heads)
- AND inventory_id<>coalesce((SELECT inventory_id FROM inventory_runs WHERE state='complete' ORDER BY captured_at DESC,inventory_id DESC LIMIT 1),'')`
+	return s.reclaimInventories(ctx, false)
+}
+
+func (s *Store) reclaimInventories(ctx context.Context, retainPriorBoundary bool) error {
+	boundary := "i.state='complete'"
+	if retainPriorBoundary {
+		boundary = telemetryInventoryBoundary + " AND i.inventory_id NOT IN (SELECT inventory_id FROM domain_coverage_heads)"
+	}
+	obsolete := `state<>'pending' AND inventory_id NOT IN (SELECT inventory_id FROM domain_coverage_heads)
+ AND inventory_id<>coalesce((SELECT i.inventory_id FROM inventory_runs i WHERE ` + boundary + ` ORDER BY i.captured_at DESC,i.inventory_id DESC LIMIT 1),'')`
 	for {
 		tx, err := s.DB.BeginTx(ctx, nil)
 		if err != nil {

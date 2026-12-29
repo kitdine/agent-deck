@@ -33,39 +33,121 @@ class GoRacePackagesTest(unittest.TestCase):
                  "internal/platform", "internal/provider", "internal/quota", "internal/scanruntime",
                  "internal/session", "internal/sessionorigin", "internal/store", "internal/telemetry",
                  "internal/usage", "internal/watch", "tools/genprices"]
-        tests = {race.PACKAGE_PREFIX + pkg: [f"Test{i}" for i in range(23)] for pkg in names}
+        tests = {race.PACKAGE_PREFIX + pkg: [f"Test{i}" for i in range(64)] for pkg in names}
         added = race.PACKAGE_PREFIX + "internal/usage"
         tests[added].extend(["ExampleReport", "FuzzLedger"])
-        for count in (3, 8):
+        for count, linux_ci, store_batches in ((5, False, 3), (8, True, 4)):
             with self.subTest(count=count):
-                shards, weights = race.make_shards(tests, count)
+                shards, weights = race.make_shards(tests, count, linux_ci=linux_ci)
                 self.assertEqual(len(shards), count)
                 self.assertTrue(all(shards))
                 self.assertEqual(Counter((b["package"], name) for shard in shards for b in shard for name in b["tests"]),
                                  Counter((p, name) for p, test_names in tests.items() for name in test_names))
                 for shard in shards:
                     self.assertEqual(len(shard), len({b["package"] for b in shard}))
-                self.assertEqual(race.make_shards(dict(reversed(list(tests.items()))), count), (shards, weights))
+                self.assertEqual(
+                    race.make_shards(dict(reversed(list(tests.items()))), count, linux_ci=linux_ci),
+                    (shards, weights),
+                )
+                self.assertLessEqual(max(b["estimated_seconds"] for shard in shards for b in shard), 1200)
                 for suffix in ("cmd/agentdeck", "internal/usage", "internal/quota", "internal/backup",
                                "internal/scanruntime"):
                     slices = [b for shard in shards for b in shard if b["package"] == race.PACKAGE_PREFIX + suffix]
                     self.assertGreater(len(slices), 1, suffix)
                     self.assertTrue(all(b["filtered"] for b in slices))
                 store = [b for shard in shards for b in shard if b["package"].endswith("/internal/store")]
-                self.assertEqual(len(store), 1)
-                self.assertFalse(store[0]["filtered"])
+                self.assertEqual(len(store), store_batches)
+                self.assertTrue(all(b["filtered"] for b in store))
                 self.assertLess(max(weights) - min(weights), 800)
 
-    def test_measured_linux_weights_only_change_linux_batches(self):
-        usage = race.PACKAGE_PREFIX + "internal/usage"
-        tests = {usage: [f"Test{i}" for i in range(60)],
+    def test_platform_package_weights_select_different_batch_counts(self):
+        quota = race.PACKAGE_PREFIX + "internal/quota"
+        tests = {quota: [f"Test{i}" for i in range(60)],
                  **{f"other/package{i}": ["TestOnly"] for i in range(8)}}
-        for linux_ci, expected in ((True, 6), (False, 3)):
+        for linux_ci, expected_count, expected_weight in ((True, 6, 3400), (False, 4, 2750)):
             with self.subTest(linux_ci=linux_ci):
                 shards, _ = race.make_shards(tests, 8, linux_ci=linux_ci, workers=2)
-                batches = [b for shard in shards for b in shard if b["package"] == usage]
-                self.assertEqual(len(batches), expected)
-                self.assertCountEqual([name for b in batches for name in b["tests"]], tests[usage])
+                batches = [b for shard in shards for b in shard if b["package"] == quota]
+                self.assertEqual(len(batches), expected_count)
+                self.assertAlmostEqual(sum(b["estimated_seconds"] for b in batches), expected_weight)
+                self.assertCountEqual([name for b in batches for name in b["tests"]], tests[quota])
+
+    def test_macos_release_plan_respects_budget_and_isolates_long_cases(self):
+        scan = race.PACKAGE_PREFIX + "internal/scanruntime"
+        known = {
+            "TestUnlistedDirectoryBesideSourceOfItsName": 210,
+            "TestServingProvesContainersBeforePublishing": 190,
+            "TestSourcePathChangesAgreeAcrossScans": 180,
+            "TestDatabaseEmptyCandidateNeedsItsContainer": 170,
+            "TestDatabaseCallsAreCancelable": 165,
+        }
+        tests = {scan: [*known, *(f"TestScan{i}" for i in range(295))]}
+        shards, _ = race.make_shards(tests, 5, workers=2)
+        self.assertEqual(len(shards), 5)
+        self.assertTrue(all(len(shard) == 1 for shard in shards))
+        batches = [shard[0] for shard in shards]
+        self.assertCountEqual([name for b in batches for name in b["tests"]], tests[scan])
+        self.assertAlmostEqual(sum(b["estimated_seconds"] for b in batches), 5500)
+        for b in batches:
+            self.assertLessEqual(b["estimated_seconds"], 1200)
+            selected = set(b["tests"]).intersection(known)
+            self.assertEqual(len(selected), 1, f"expected one macOS long case in batch, got {selected}")
+            name, = selected
+            self.assertAlmostEqual(
+                b["estimated_seconds"], known[name] + (len(b["tests"]) - 1) * (5500 - sum(known.values())) / 295,
+            )
+        with mock.patch.object(race, "BATCH_BUDGET", 1000):
+            with self.assertRaisesRegex(ValueError, "cannot plan .* within 1000s per race batch"):
+                race.make_shards(tests, 5, workers=2)
+
+    def test_linux_long_cases_are_separated_and_their_cost_is_counted_once(self):
+        scan, quota = (race.PACKAGE_PREFIX + suffix for suffix in ("internal/scanruntime", "internal/quota"))
+        scan_long = [
+            "TestDatabaseCallsAreCancelable", "TestDatabaseEmptyCandidateNeedsItsContainer",
+            "TestDatabaseSliceYieldsToWhatWaits", "TestRoundsBackfillRequestFactsOnce",
+            "TestServingProvesContainersBeforePublishing", "TestServingWithdrawsAReplacedContainer",
+            "TestSourcePathChangesAgreeAcrossScans", "TestUnlistedDirectoryBesideSourceOfItsName",
+        ]
+        quota_long = ["TestSampleClaudeAccountWriteGate", "TestSampleClaudeEndpointSourceSelection",
+                      "TestClaudeScheduleExpiredRetainedWindowsStopFastRetries",
+                      "TestSampleClaudePrunedResetReachesFinish", "TestQuotaDeliveryRefusesRebind",
+                      "TestAntigravitySuspendedBaseline", "TestQuotaRetentionProjection"]
+        tests = {
+            scan: scan_long + [f"TestScan{i}" for i in range(275)],
+            quota: quota_long + [f"TestQuota{i}" for i in range(420)],
+        }
+        shards, _ = race.make_shards(tests, 8, linux_ci=True, workers=2)
+        for package, long_cases, total, count in ((scan, scan_long, 5900, 8), (quota, quota_long, 3400, 7)):
+            with self.subTest(package=package):
+                batches = [b for shard in shards for b in shard if b["package"] == package]
+                self.assertEqual(len(batches), count)
+                self.assertCountEqual([name for b in batches for name in b["tests"]], tests[package])
+                for b in batches:
+                    self.assertLessEqual(b["estimated_seconds"], 1200)
+                    self.assertLessEqual(len(set(b["tests"]).intersection(long_cases)), 1,
+                                         f"long cases share a batch: {set(b['tests']).intersection(long_cases)}")
+                self.assertAlmostEqual(sum(b["estimated_seconds"] for b in batches), total)
+        gate, = [b for shard in shards for b in shard if quota_long[0] in b["tests"]]
+        self.assertEqual(gate["estimated_seconds"], 1050)
+        self.assertEqual(gate["tests"], quota_long[:1])
+
+    def test_batch_budget_forces_extra_splits_or_rejects_an_impossible_plan(self):
+        package = race.PACKAGE_PREFIX + "internal/scanruntime"
+        tests = {package: [f"TestCase{i}" for i in range(10)], "example.test/other": ["TestOther"]}
+        # An exaggerated per-case floor makes the initial count too small.
+        with (mock.patch.object(race, "BATCH_BUDGET", 3),
+              mock.patch.dict(race.LINUX_PACKAGE_WEIGHTS, {"internal/scanruntime": 1})):
+            shards, _ = race.make_shards(tests, 4, linux_ci=True)
+            estimates = sorted(b["estimated_seconds"] for shard in shards for b in shard if b["package"] == package)
+            self.assertEqual(estimates, [2, 2, 3, 3])
+            with self.assertRaisesRegex(ValueError, r"cannot plan .* within 3s per race batch across 3 shards"):
+                race.make_shards(tests, 3, linux_ci=True)
+        known = race.PACKAGE_PREFIX + "internal/quota"
+        with self.assertRaisesRegex(ValueError, r"exceeds the 1200s race batch budget"):
+            race.make_shards({known: ["TestSampleClaudeAccountWriteGate"]}, 1, linux_ci=True)
+        with self.assertRaisesRegex(ValueError, "not enough race shards to separate long cases"):
+            race.make_shards({known: ["TestSampleClaudeAccountWriteGate",
+                                     "TestSampleClaudeEndpointSourceSelection"]}, 1, linux_ci=True)
 
     def test_partitions_reject_missing_duplicate_and_empty_inventory(self):
         inventory = {"example.test/one": ["TestRed", "TestBlue"]}
@@ -81,9 +163,10 @@ class GoRacePackagesTest(unittest.TestCase):
         tests = {doctor: ["TestPortable", "TestDoctorIncludesLaunchServicesDiagnostic",
                           "TestRegistrationCommandBoundsAndReaps"]}
         linux, _ = race.make_shards(tests, 1, linux_ci=True)
-        self.assertEqual(linux, [[batch(doctor, "TestPortable")]])
+        self.assertEqual(linux, [[dict(batch(doctor, "TestPortable"), estimated_seconds=77)]])
         release, _ = race.make_shards(tests, 1)
-        self.assertEqual(release, [[batch(doctor, *sorted(tests[doctor]), filtered=False)]])
+        self.assertEqual(release, [[dict(batch(doctor, *sorted(tests[doctor]), filtered=False),
+                                         estimated_seconds=125)]])
 
     def test_go_inventory_accepts_examples_and_fuzz_seeds_but_not_benchmarks(self):
         first, second = "example.test/one", "example.test/two"
@@ -159,6 +242,37 @@ class GoRacePackagesTest(unittest.TestCase):
         self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
         self.assertEqual(kwargs["stderr"], subprocess.PIPE)
 
+    def test_platform_plan_warns_about_stale_long_case_weights_and_still_publishes(self):
+        package = race.PACKAGE_PREFIX + "internal/present"
+        tests = {package: ["TestStillPresent", "TestRenamed"]}
+        weights = {"internal/present": {"TestOldName": 50, "TestStillPresent": 30},
+                   "internal/removed": {"TestFromRemovedPackage": 10}}
+        title = "::warning title=Stale Linux race test weights::"
+        stale = [f"{title}internal/present: TestOldName missing from the inventory. "
+                 "Update LINUX_LONG_CASE_WEIGHTS after a rename or removal.",
+                 f"{title}internal/removed: TestFromRemovedPackage missing from the inventory. "
+                 "Update LINUX_LONG_CASE_WEIGHTS after a rename or removal."]
+
+        for platform, flags, expected in (
+            ("linux", ["--linux-ci"], stale),
+            ("linux", ["--linux-ci", "./internal/present"], stale[:1]),
+            ("darwin", [], [line.replace("Linux", "macOS").replace("LINUX_", "MACOS_") for line in stale]),
+        ):
+            with (self.subTest(platform=platform, flags=flags),
+                  mock.patch.object(race.sys, "argv", ["go_race_packages.py", "plan", "--shards", "1", *flags]),
+                  mock.patch.object(race, "context", return_value={"GOOS": platform}),
+                  mock.patch.object(race, "inventory", return_value=tests),
+                  mock.patch.object(race, "LINUX_LONG_CASE_WEIGHTS", weights),
+                  mock.patch.object(race, "MACOS_LONG_CASE_WEIGHTS", weights),
+                  mock.patch.object(race, "output") as output,
+                  mock.patch("sys.stdout", new_callable=io.StringIO),
+                  mock.patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                race.main()
+                self.assertEqual(stderr.getvalue().splitlines(), expected)
+                self.assertEqual([call.args[0] for call in output.call_args_list], ["indices", "shard_0"])
+                manifest = json.loads(output.call_args.args[1])
+                self.assertEqual(manifest["batches"][0]["tests"], sorted(tests[package]))
+
     def test_run_publishes_only_after_audited_execution_for_its_own_shard(self):
         build = {"GOOS": "linux", "commit": "a" * 40}
         manifest = {"shard": 1, "build": build, "batches": [batch("example.test/pkg", "TestOne")]}
@@ -185,11 +299,42 @@ class GoRacePackagesTest(unittest.TestCase):
                 else:
                     race.main()
                     self.assertEqual(execute.call_args.args[1:], (manifest["batches"], 2))
+                    self.assertEqual(execute.call_args.kwargs, {"all_timings": False})
                     output.assert_called_once_with("shard_1", "success")
                 if selected == manifest["shard"]:
                     report_skips.assert_called_once_with(execute.call_args.args[0])
                 else:
                     report_skips.assert_not_called()
+
+    def test_darwin_shard_prints_every_completed_top_level_timing(self):
+        package = "example.test/one"
+        tests = [f"TestCase{i}" for i in range(8)]
+        build = {"GOOS": "darwin", "GOARCH": "arm64", "commit": "a" * 40}
+        manifest = {"shard": 4, "build": build, "batches": [batch(package, *tests)]}
+
+        def run_go(log, *args):
+            self.assertEqual(args[0], "-timeout=30m")
+            records = [dict(case(package, tests[0], "output"), Output="/private/tmp/fixture")]
+            for i, name in enumerate(tests):
+                records.extend((case(package, name), dict(case(package, name, "skip" if i == 0 else "pass"),
+                                                          Elapsed=i)))
+            records.append(dict(case(package, "TestCase1/child", "pass"), Elapsed=999))
+            records.append(dict(case(package, action="pass"), Elapsed=29))
+            log.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+        with (mock.patch.object(race.sys, "argv", ["go_race_packages.py", "run", "4", "--workers", "2"]),
+              mock.patch.dict(os.environ, {"RACE_PLAN": json.dumps(manifest)}),
+              mock.patch.object(race, "context", return_value=build),
+              mock.patch.object(race, "go_test", side_effect=run_go),
+              mock.patch.object(race, "output") as output,
+              mock.patch("sys.stdout", new_callable=io.StringIO) as stdout):
+            race.main()
+        output.assert_called_once_with("shard_4", "success")
+        timing = stdout.getvalue()
+        self.assertIn("29.000s | 8/8 timed top-level tests, total 28.000s", timing)
+        self.assertEqual(re.findall(r"^    [\d.]+s  (\w+)$", timing, re.M), list(reversed(tests)))
+        self.assertNotIn("/private/tmp", timing)
+        self.assertNotIn("TestCase1/child", timing)
 
     def test_parallel_batch_logs_are_independent_and_compile_failure_propagates(self):
         first, second = "example.test/one", "example.test/two"
@@ -226,7 +371,8 @@ class GoRacePackagesTest(unittest.TestCase):
                     else:
                         race.execute(work, plan, 2)
                 self.assertEqual({path.name for path in work.glob("*.jsonl")}, {"batch-0.jsonl", "batch-1.jsonl"})
-                self.assertIn(f"{first}: 1.500s", results.getvalue())
+                self.assertIn(f"{first}: 1.500s | 1/1 timed top-level tests, total 0.750s", results.getvalue())
+                self.assertIn(f"{second}: 1.500s | 1/1 timed top-level tests, total 0.750s", results.getvalue())
                 self.assertIn(f"{second}.TestTwo", results.getvalue())
                 self.assertNotIn(f"fixture output for {first}", diagnostics.getvalue())
                 if not compile_failure:
@@ -235,19 +381,32 @@ class GoRacePackagesTest(unittest.TestCase):
     def test_elapsed_top_ten_include_failing_tests_across_all_logs(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            plans = [batch("example.test/one", "Test1"), batch("example.test/two", "Test2")]
-            for i, plan in enumerate(plans):
+            plans = [
+                dict(batch("example.test/one", *(f"Test{n}" for n in range(1, 8))), estimated_seconds=60),
+                batch("example.test/two", *(f"Test{n}" for n in range(8, 16))),
+                batch("example.test/three", "TestNotStarted"),
+            ]
+            for i, plan in enumerate(plans[:2]):
                 package = plan["package"]
                 records = [dict(case(package, f"Test{n}", "fail" if n == 13 else "pass"), Elapsed=n)
                            for n in range(1 + 7 * i, 8 + 7 * i)]
                 records.append(dict(case(package, "Test14/child", "pass"), Elapsed=99))
-                records.append(dict(case(package, action="fail"), Elapsed=50 + i))
+                records.append(dict(case(package, "TestUnexpected", "pass"), Elapsed=200))
+                records.append(dict(case(package, "Test15", "output"), Output="/private/tmp/test-path"))
+                if i == 0:
+                    records.append(dict(case(package, action="pass"), Elapsed=50))
                 (directory / f"batch-{i}.jsonl").write_text("".join(f"{json.dumps(event)}\n" for event in records))
             with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
                 race.report_elapsed(directory, plans)
             timing = stdout.getvalue()
-            self.assertIn("example.test/one: 50.000s", timing)
-            self.assertIn("example.test/two: 51.000s", timing)
+            self.assertIn("example.test/one: 50.000s, 60s estimated | 7/7 timed top-level tests, total 28.000s", timing)
+            self.assertIn("example.test/two: not reported | 7/8 timed top-level tests, total 77.000s", timing)
+            self.assertIn("example.test/three: not reported | 0/1 timed top-level tests, total 0.000s", timing)
+            self.assertIn("    14.000s  Test14\n    13.000s  Test13", timing)
+            self.assertNotIn("    2.000s  Test2\n", timing)
+            self.assertNotIn("Test14/child", timing)
+            self.assertNotIn("TestUnexpected", timing)
+            self.assertNotIn("/private/tmp", timing)
             slowest = timing.split("Slowest 10 completed top-level race tests:\n", 1)[1].splitlines()
             self.assertEqual([int(line.split(".")[0]) for line in slowest], list(range(14, 4, -1)))
             self.assertIn("example.test/two.Test13", slowest[1])

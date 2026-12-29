@@ -35,7 +35,7 @@ updated: 2026-12-26
 | 8. `serving-batches` | [x] | [x] |
 | 9. `serving-publication` | [x] | [x] |
 | 10. `round-recovery` | [x] | [x] |
-| 11. `settlement-integration` | [ ] | [ ] |
+| 11. `settlement-integration` | [x] | [x] |
 | 12. `upgrade-parity` | [ ] | [ ] |
 | 13. `scan-acceptance` | [ ] | [ ] |
 
@@ -327,11 +327,21 @@ scripts/run-go-test.sh ./internal/usage ./internal/store
 
 ### 11. `settlement-integration` · L3
 
-基线交接：`5be12192` 已合入 T8 的真实请求索引迁移 44，任务 6a 的逻辑页迁移为 45，I3 采用无新增 DDL 的实现。复用该组合的迁移验证，记录任务 10 交付后的实际组合头，按变更影响复核 Go 与 Swift 的版本矩阵和同负载整轮结算。与 T4 汇合时复测严格读取、显式未命中及有限入口的一次只读回退。
+任务 10 交付头 `f84ec74c46df41235e6f6852e89c850b75e7b5c4` 已包含 `5be12192` 合入的 T8 真实请求索引迁移 44、任务 6a 的逻辑页迁移 45 及无新增 DDL 的 I3 实现。复用该组合的迁移验证，按变更影响复核 Go 与 Swift 的版本矩阵和同负载整轮结算。与 T4 汇合时复测严格读取、显式未命中及有限入口的一次只读回退。
+
+I3 交接另有两项必须单独核验。
+
+1. `finishUsageInventory` 已成功、随后 `SettleTelemetry` 才返回身份待定时，本轮覆盖须为 `partial`。在 `internal/store/source_coverage.go` 及对应测试中按当前头与库存 ID 限定写入，保留修订及上次有效边界。覆盖写入失败须传播，旧轮不得覆盖新头，其他终态的约束不变。普通和分批路径都要核实。运行 `AGENTDECK_I3_STRICT_PARTIAL=1 scripts/run-go-test.sh -v -run '^TestI3Entry$/^settlementPendingCoverageIsPartial$' ./internal/scanruntime`，跳过或未运行均不能放行组合 A6。
+2. 在 `cmd/agentdeck/telemetry_test.go` 的 `TestI3EntryImport` 按实际命令调用计数，分别核对准备、结算和投影的调用条件。以在命令协调层重复调用整个 `Reconciler.Settle` 的变异验证断言。运行 `scripts/run-go-test.sh -v -run '^TestI3EntryImport$' ./cmd/agentdeck`。
+
+首轮修复增补两项验证，适用于普通轮和分批轮。
+
+- 在结算前后用独立读连接检查未确认的本轮库存。读者不得把它视为完整，独立结算不得把它用作有效边界。覆盖写入失败、取消、重开和库存恢复后仍须满足此约束。核对上次有效边界、已提交计量、修订和重试结果。`internal/store/telemetry.go` 的变更限于轮内凭据与边界核验，沿用 I3 查询和写者等待策略。回归见 `internal/scanruntime/settlement_integration_test.go` 和 `internal/scanruntime/settlement_visibility_test.go`。
+- 在 `internal/store/telemetry_ownership.go` 按提交成功的行数报告来源身份变化。首批提交失败时返回零更新，后批失败时保留已提交前缀和错误。通过 `internal/store/telemetry_ownership_commit_test.go`、`internal/usage/source_identity_commit_test.go` 对照独立连接读回的身份与返回值。
 
 依赖 10。先在任务 10 交付头验证结算，再在隔离组合候选上核对 T8、任务 6a 及 I3 的实际依赖，不重新套用已合入的迁移。任务 6b 无额外迁移号。按当前组合，T7 的 `QuotaRetentionSchemaVersion` 拟接在 45 后取 46，后续新增迁移仍由版本契约统一核定。只依赖下游迁移候选，不要求整个下游专题先合入主线。范围 scanruntime/scanruntime.go、scanruntime/serving.go、telemetry/projection.go、scanruntime/serving_telemetry_coverage_test.go、scanruntime/source_identity_test.go、store/checkpoint_upgrade_test.go、telemetry/projection_test.go 和任务 2 的 schema 联动集合。接入轮内唯一结算与独立投影，普通轮 ScopeUsage 返回前已结算，会话失败仍结算，正常双域与分批均只结算一次。覆盖用量失败、投影失败、迟到重试和独立遥测入口。注入普通轮 finishUsageInventory 身份待定，断言唯一结算提交已证 OTel 更正、保留未证贡献、会话投影及分类仍执行、两域均传播待定且 watch.fingerprint.session 不前进。逐项确认 TestUsagePublicationSurvivesSessionFailure、TestIdentityPendingStillClassifiesReadableSessions、TestIdentityIncompleteInventoryCannotReportCompleted 执行。核对 I3 同规模首次与重复竞争、迁移空间及增删改报告，重复零新增。T2 核定组合头，分别核对核心库与会话库的版本，暂占号在此按实际装配顺序统一。按任务 2 命令验证最终 Go/Swift 核心与会话双上限、混版拒绝、旧库、升级后重建、备份、金标及原生接受与拒绝，并复跑任务 6a 的定向命令，整轮基线交 T4。I3 查询实现不在本项。
 
-`scripts/run-go-test.sh ./internal/scanruntime ./internal/store ./internal/telemetry`
+`scripts/run-go-test.sh ./internal/scanruntime ./internal/store ./internal/telemetry ./internal/usage`
 
 ### 12. `upgrade-parity` · L2
 

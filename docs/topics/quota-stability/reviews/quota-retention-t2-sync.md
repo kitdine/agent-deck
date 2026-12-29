@@ -60,3 +60,24 @@ Completion gate: NOT_VERIFIED
 #### 📝 总结
 
 相对第一轮评审的树，产品代码没有变化。`AgentDeckAppTests` 只做过类型检查，需要原生夹具的一项、全量与 race 均未在本机运行，由托管 CI 证明。第一轮提到的跨层接口回归同样留给托管 CI。本轮不代表整个额度专题或版本验收通过。
+
+## Round 3 — 2026-12-29
+
+### 📋 第二次基线合并与托管 CI 修复复评
+
+📊 综合评分 91/100
+
+✅ Verdict: PASS
+Completion gate: NOT_VERIFIED
+
+对象为 `t3/quota-stability-design` 上以 `d9f396636862c8d1bf303a97f6f315c2a1b0b115` 为 HEAD、`74b54d9553213d08ebf2ba942110d4ac7997e60e` 为合并来源的暂存索引，索引树 `fa55b68bbf4bde6a938420a4c51900c5cb648917`，纯合并树 `5229a53c475d374bf27c37e462dd61576feef06a`，评审起止索引指纹一致。修复由 Claude Opus 5.6 的合并作者完成，评审者为 Antigravity Gemini 4 Neon，只读。起因是上一次合并推送后托管 CI 失败：`desktop` 四项 `AgentDeckAppTests`，Linux race 的 `TestIsolatedEndToEndFlow` 与 `TestDiscoveryStopsWithItsContext`，以及 `scanruntime`、`store`、`usage` 多个分片 30 分钟超时。
+
+相对纯合并树恰为四个非产品文件，增 93 行、减 17 行，无第五处差异，无产品代码变化，未合并路径为 0，迁移顺序 43 至 45 后接 46 成立。四项 App 测试同根因：测试替身写死旧读取命令 `quota`，产品已按架构改用 `desktop quota-snapshot --request-id`；替身只对齐命令并新增请求 ID 合法且不重复的检查，刷新次数、顺序与权限标志的断言未放松。`desktop.snapshot` 契约夹具新增 `presentation` 段，只增不改，与 Go 结构体和 Linux 托管输出一致；`cli-design.md` 与 `cli-manual.md` 尚未描述该段，按本专题任务表由任务 10 在收口时同步。数据竞争的修复随 T2 合入。分片规划算法未动，权重按两个 PR 的托管实测补充，Linux 8 片重放最大单批 1050 秒。规划器测试 25 例通过。
+
+#### 🟡 建议改进
+
+- `T7-MERGE-R4-F1`（P3）macOS 发版预检的 `scanruntime` 长用例权重表没有收入实测 425 秒的 `TestServingWithdrawsAReplacedContainer`，所在批估计约 1509 秒，余量约 291 秒。换出 165 秒的 `TestDatabaseCallsAreCancelable` 可把最差余量提到约 550 秒。
+
+#### 未验证
+
+`AgentDeckAppTests` 按限制没有在本机运行，由托管 CI 证明。评审方因重型槽位占满，没有独立复跑 `TestIsolatedEndToEndFlow` 与 `TestDiscoveryStopsWithItsContext`，这两项采用作者的本机结果，仍以托管 CI 为准。

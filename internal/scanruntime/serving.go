@@ -126,36 +126,76 @@ func finishAcceptedInventory(ctx context.Context, db *store.Store, id string, na
 	return err
 }
 
-// finishUsageInventory finishes the core inventory of a completed usage scan.
-// It first prepares the thread identity of sources stored before identities
-// were recorded. While a Codex source with JSONL facts still has none, the
-// inventory finishes partial: coverage is not reported complete, and OTel
-// settlement, which the store defers for the same reason, cannot take this
-// inventory as proof that a conversation has no JSONL. The next round retries.
-func finishUsageInventory(ctx context.Context, core *store.Store, service *usage.Service, id string, nativePartial bool, inventories ...usage.Inventory) error {
+// Finish the files before settling their telemetry. PrepareSourceIdentities
+// reports both committed batches and the final readiness check. A pending
+// identity still permits a settlement; a failed coverage write does not.
+func finishUsageInventory(ctx context.Context, core *store.Store, service *usage.Service, id string, nativePartial bool, inventories ...usage.Inventory) (bool, *store.UsageSettlement, error) {
 	for _, inv := range inventories {
 		ready, err := service.CheckClaudeHistory(ctx, inv)
 		if err != nil {
-			return err
+			return false, nil, err
 		}
 		nativePartial = nativePartial || !ready
 	}
-	nativePartial = nativePartial || len(service.HeldSources()) > 0
-	if _, err := service.PrepareSourceIdentities(ctx); err != nil {
-		_ = core.FinishInventory(ctx, id, "partial")
+	changed, err := service.PrepareSourceIdentities(ctx)
+	if err != nil && err != store.ErrTelemetrySourceIdentityPending {
+		return changed, nil, errors.Join(err, core.FinishInventory(ctx, id, "failed"))
+	}
+	partial := nativePartial || len(service.HeldSources()) > 0 || err != nil
+	seal, writeErr := core.FinishUsageForSettlement(ctx, id, partial)
+	if writeErr != nil {
+		return changed, nil, errors.Join(err, writeErr)
+	}
+	return changed, seal, err
+}
+
+// Written by usage before usageDone. Session reads the published outcome
+// after that barrier, including a pending input even if settlement succeeded.
+type roundSettlement struct {
+	seal      *store.UsageSettlement
+	prepared  bool
+	committed bool
+	result    store.TelemetrySettleResult
+	err       error
+}
+
+// Do not introduce a join node into single-error diagnostics.
+func (s roundSettlement) withError(err error) error {
+	if s.err == nil {
 		return err
 	}
-	ready, err := core.TelemetrySourceIdentityReady(ctx)
-	if err != nil {
+	if err == nil {
+		return s.err
+	}
+	if errors.Is(err, s.err) {
 		return err
 	}
-	if !ready {
-		if err := core.FinishInventory(ctx, id, "partial"); err != nil {
-			return err
+	return errors.Join(s.err, err)
+}
+
+func (r *round) finishUsage(ctx context.Context, core *store.Store, service *usage.Service, partial bool, inventory usage.Inventory) error {
+	changed, seal, err := finishUsageInventory(ctx, core, service, r.inventoryID, partial, inventory)
+	r.settlement.prepared = changed
+	r.settlement.seal = seal
+	if errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
+		r.settlement.err = err
+		// Only the bare post-commit sentinel permits the next step. A
+		// joined error also reports a hard failure of inventory closure.
+		if err == store.ErrTelemetrySourceIdentityPending {
+			return nil
 		}
-		return store.ErrTelemetrySourceIdentityPending
 	}
-	return finishAcceptedInventory(ctx, core, id, nativePartial)
+	return err
+}
+
+func (r *round) settleUsage(ctx context.Context, core *store.Store) {
+	result, err, coverageErr := core.SettleUsageInventory(ctx, r.settlement.seal, time.Now(), telemetry.SettleAfter)
+	if err == nil || err == store.ErrTelemetrySourceIdentityPending {
+		r.settlement.committed = true
+		r.settlement.result = result
+	}
+	r.settlement.err = r.settlement.withError(err)
+	r.settlement.err = r.settlement.withError(withStage("settlement_coverage", coverageErr))
 }
 
 // Native reducers share a discovery generation. Identify their failures by the
@@ -816,7 +856,11 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		r.setSession(failedSession(err, time.Since(started).Milliseconds()))
 	}
 	abort := func(err error) {
-		finishFailedInventory(ctx, core, r.inventoryID, err)
+		// A sealed head belongs to settlement. Generic cleanup must not turn a
+		// failed resolution into an independently usable partial boundary.
+		if r.settlement.seal == nil {
+			finishFailedInventory(ctx, core, r.inventoryID, err)
+		}
 		finishFailedInventory(ctx, sessions, r.inventoryID, err)
 		fail(err)
 	}
@@ -892,6 +936,11 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		scan.rereads = session.NewRereadRound(sessions.DB, sources)
 		defer scan.rereads.Close()
 	}
+	publishToday := func() error {
+		finish := perftrace.Span(perftrace.ScanDerive)
+		defer finish()
+		return r.publishServing(ctx, stateRoot, true)
+	}
 	// due holds while something that today shows is not published yet, also
 	// because an attempt failed.
 	published, due := false, true
@@ -931,13 +980,10 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			metadataOnly = false
 			continue
 		}
+		// With no bodies waiting, finish the inventory before publishing
+		// today's zero. Only a confirmed settlement can prove it.
 		if metadataOnly {
-			if err = withStage(stage("finish_usage_inventory"), finishUsageInventory(ctx, core, scan.service, r.inventoryID, false, plan.usage.Inventory)); err == nil {
-				err = withStage(stage("finish_session_inventory"), finishAcceptedInventory(ctx, sessions, r.inventoryID, false))
-			}
-			if err != nil {
-				break
-			}
+			continue
 		}
 		// Publish after this safe commit checkpoint, before any history body is
 		// admitted. Neither a global terminal nor worker exit is required.
@@ -946,10 +992,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 		if !due || queue.companionsDue() {
 			continue
 		}
-		finishBatchDerive := perftrace.Span(perftrace.ScanDerive)
-		publishErr := r.publishServing(ctx, stateRoot, true)
-		finishBatchDerive()
-		if publishErr == nil {
+		if publishToday() == nil {
 			due = false
 			if !published && databases.owed() {
 				// A long import must not keep a database that already waited
@@ -1024,23 +1067,29 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	if err == nil {
 		err = withStage("scan_databases", databases.scan(ctx, core, sessions, false))
 	}
-	if err == nil && !metadataOnly {
-		if usageNative != nil || sessionNative != nil {
-			err = withStage("finish_native_inventory", errors.Join(
-				core.FinishInventory(ctx, r.inventoryID, "partial"),
-				sessions.FinishInventory(ctx, r.inventoryID, "partial"),
-			))
-		} else {
-			err = withStage("finish_usage_inventory", finishUsageInventory(ctx, core, scan.service, r.inventoryID, usageHeld || !plan.companions.complete() || databases.partial(ingest.DomainUsage), plan.usage.Inventory))
-			if err == nil {
-				err = withStage("finish_session_inventory", finishAcceptedInventory(ctx, sessions, r.inventoryID, databases.partial(ingest.DomainSession)))
+	// Finalization, the closing scan and failure caches can all write
+	// revisions, even in a confirmation-only round. Seal both domains
+	// only after these writes, immediately before the single settlement.
+	if err == nil {
+		nativePartial := usageNative != nil || sessionNative != nil
+		usagePartial := nativePartial || usageHeld || !plan.companions.complete() || databases.partial(ingest.DomainUsage)
+		err = withStage("finish_usage_inventory", r.finishUsage(ctx, core, scan.service, usagePartial, plan.usage.Inventory))
+		if err == nil {
+			sessionPartial := nativePartial || databases.partial(ingest.DomainSession)
+			err = withStage("finish_session_inventory", finishAcceptedInventory(ctx, sessions, r.inventoryID, sessionPartial))
+			// A session terminal failure still owes the sealed usage result.
+			if err == nil || ctx.Err() == nil {
+				r.settleUsage(ctx, core)
 			}
 		}
 	}
-	if err == nil || errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
-		// Source identities were prepared when the usage inventory finished;
-		// an unsettled pass left that inventory partial and retries next round.
-		err = errors.Join(err, withStage("settle_and_classify", r.settleAndClassify(ctx, stateRoot, core, sessions, scan.service)))
+	if err == nil {
+		if metadataOnly && r.settlement.err == nil {
+			_ = publishToday()
+		}
+		err = withStage("settle_and_classify", r.projectAndClassify(ctx, stateRoot, core, sessions))
+	} else {
+		err = r.settlement.withError(err)
 	}
 	if err != nil {
 		abort(err)
@@ -1059,16 +1108,15 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	perftrace.Mark(perftrace.ProjectionDone)
 }
 
-// settleAndClassify is shared by regular and bootstrap scan completion.
-// Unfinished numerical ownership must not prevent classifying readable sessions.
-func (r *round) settleAndClassify(ctx context.Context, stateRoot string, core, sessions *store.Store, service *usage.Service) error {
-	_, settleErr := telemetry.SettleAndProject(ctx, core, sessions, time.Now(), service.PrepareSourceIdentities)
-	if settleErr != nil && !errors.Is(settleErr, store.ErrTelemetrySourceIdentityPending) {
-		return settleErr
+// Project committed ownership only. Even a hard failure before settlement
+// may leave readable core data. Never retry settlement on the session side.
+func (r *round) projectAndClassify(ctx context.Context, stateRoot string, core, sessions *store.Store) error {
+	if err := telemetry.ProjectSettledSessions(ctx, core, sessions); err != nil {
+		return r.settlement.withError(err)
 	}
-	summary, classifyErr := sessionorigin.Reconcile(ctx, core, sessions, sessionorigin.ReconcileOptions{StateRoot: stateRoot, Home: r.home})
+	summary, err := sessionorigin.Reconcile(ctx, core, sessions, sessionorigin.ReconcileOptions{StateRoot: stateRoot, Home: r.home})
 	r.classified = summary
-	return errors.Join(settleErr, classifyErr)
+	return r.settlement.withError(err)
 }
 
 // publishFinalServing may be the round's only publication, and the App treats
