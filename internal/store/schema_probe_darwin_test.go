@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // A store in WAL mode is read through a link to its main file. Commits by
@@ -243,4 +244,147 @@ func TestLinkedSchemaProbeRejectsUnexpectedShellOutput(t *testing.T) {
 			assertNoSchemaProbeDirs(t, root)
 		})
 	}
+}
+
+// Canceling the context while macOS cp -c is running must report the context
+// error rather than leaking "signal: killed", clean up probe state and locks,
+// handle special characters such as apostrophes in temporary paths, and
+// preserve real non-zero exit codes even if cancellation arrives afterwards.
+func TestCloneSchemaProbeFileCancellationAndFailureClassification(t *testing.T) {
+	const waitLimit = 10 * time.Second
+	runCloneCancel := func(t *testing.T, dir string, wrap func(context.Context) context.Context, want error) {
+		t.Helper()
+		readyFIFO := filepath.Join(dir, "ready.fifo")
+		holdFIFO := filepath.Join(dir, "hold.fifo")
+		for _, fifo := range []string{readyFIFO, holdFIFO} {
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		readyPipe, err := os.OpenFile(readyFIFO, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer readyPipe.Close()
+		holdPipe, err := os.OpenFile(holdFIFO, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holdPipe.Close()
+
+		// Resolve FIFO paths from $0 instead of interpolating Go paths into shell
+		// quotes, so directories containing apostrophes or spaces work safely.
+		helper := filepath.Join(dir, "cp-hold")
+		const script = "#!/bin/sh\ndir=$(dirname -- \"$0\")\nprintf 'r' > \"$dir/ready.fifo\"\nexec /bin/cat \"$dir/hold.fifo\"\n"
+		if err := os.WriteFile(helper, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		previous := schemaProbeCP
+		schemaProbeCP = helper
+		t.Cleanup(func() { schemaProbeCP = previous })
+
+		root := antigravitySchemaAheadFixture(t, "delete", CurrentSchemaVersion)
+		before := antigravityCoreFileStates(t, root)
+		baseCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx := wrap(baseCtx)
+		done := make(chan error, 1)
+		go func() {
+			core, openErr := Open(ctx, root)
+			if core != nil {
+				_ = core.Close()
+			}
+			done <- openErr
+		}()
+
+		readyCh := make(chan error, 1)
+		go func() {
+			var marker [1]byte
+			_, rerr := readyPipe.Read(marker[:])
+			readyCh <- rerr
+		}()
+		wakeReadyReader := func() {
+			// On darwin, a blocking Read on an O_RDWR FIFO is not woken by Close;
+			// writing a sentinel byte unblocks the reader goroutine cleanly.
+			_, _ = readyPipe.Write([]byte{0})
+			<-readyCh
+		}
+
+		select {
+		case rerr := <-readyCh:
+			if rerr != nil {
+				cancel()
+				<-done
+				t.Fatalf("read clone readiness marker: %v", rerr)
+			}
+		case err := <-done:
+			wakeReadyReader()
+			t.Fatalf("Open exited before clone child readiness: %v", err)
+		case <-time.After(waitLimit):
+			cancel()
+			wakeReadyReader()
+			select {
+			case err := <-done:
+				t.Fatalf("timed out waiting for clone child readiness (result=%v)", err)
+			case <-time.After(waitLimit):
+				t.Fatal("timed out waiting for clone child readiness and shutdown")
+			}
+		}
+
+		cancel()
+		select {
+		case err = <-done:
+		case <-time.After(waitLimit):
+			t.Fatal("timed out waiting for Open via cloneSchemaProbeFile after cancel")
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("Open via cloneSchemaProbeFile = %v, want %v", err, want)
+		}
+		if after := antigravityCoreFileStates(t, root); !reflect.DeepEqual(before, after) {
+			t.Fatalf("canceled probe changed source files: before %+v, after %+v", before, after)
+		}
+		assertNoSchemaProbeDirs(t, root)
+		if _, err := os.Stat(filepath.Join(root, "state.lock")); !os.IsNotExist(err) {
+			t.Fatalf("canceled open left state.lock behind: %v", err)
+		}
+	}
+
+	cases := []struct {
+		name string
+		wrap func(context.Context) context.Context
+		want error
+	}{
+		{name: "canceled", wrap: func(ctx context.Context) context.Context { return ctx }, want: context.Canceled},
+		{name: "deadline_exceeded", wrap: func(ctx context.Context) context.Context { return deadlineCancelContext{ctx} }, want: context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runCloneCancel(t, t.TempDir(), tc.wrap, tc.want)
+		})
+
+		t.Run("late_cancel_preserves_exit_error/"+tc.name, func(t *testing.T) {
+			lateCtx, cleanup := newLateCancelContext(t.Context(), tc.want)
+			defer cleanup()
+			dir := t.TempDir()
+			err := cloneSchemaProbeFile(lateCtx, filepath.Join(dir, "missing"), filepath.Join(dir, "target"))
+			if !lateCtx.canceled.Load() {
+				t.Fatal("late cancellation was never observed after child exit")
+			}
+			assertExitStatus(t, err, 1)
+		})
+	}
+
+	t.Run("apostrophe_dir", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "probe'dir")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		runCloneCancel(t, dir, func(ctx context.Context) context.Context { return ctx }, context.Canceled)
+	})
+
+	t.Run("non_cancel_failure_preserved", func(t *testing.T) {
+		dir := t.TempDir()
+		assertExitStatus(t, cloneSchemaProbeFile(t.Context(), filepath.Join(dir, "missing"), filepath.Join(dir, "target")), 1)
+	})
 }
