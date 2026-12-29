@@ -422,6 +422,10 @@ func beginReservedWrite(ctx context.Context, db *sql.DB, reserve string) (*sql.T
 // inventory. Existing counted contributions are restored after rebuild only
 // while the observation still owns them.
 func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter time.Duration) (TelemetrySettleResult, error) {
+	return s.settleTelemetry(ctx, now, settleAfter, nil)
+}
+
+func (s *Store) settleTelemetry(ctx context.Context, now time.Time, settleAfter time.Duration, seal *UsageSettlement) (TelemetrySettleResult, error) {
 	var result TelemetrySettleResult
 	tx, release, err := beginTelemetrySettlement(ctx, s.DB)
 	if err != nil {
@@ -438,6 +442,11 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 	var inventoryAt sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT max(i.captured_at) FROM inventory_runs i WHERE `+telemetryInventoryBoundary).Scan(&inventoryAt); err != nil {
 		return result, err
+	}
+	if seal != nil {
+		if err := seal.readBoundary(ctx, tx, &inventoryAt); err != nil {
+			return result, err
+		}
 	}
 	sources := telemetrySourceThreads{ready: true}
 	needed, err := telemetrySettleNeedsSources(ctx, tx)
@@ -521,6 +530,11 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 	}
 	if err := restoreCoverage(); err != nil {
 		return result, err
+	}
+	if seal != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT revision FROM serving_generation WHERE singleton=1").Scan(&seal.revision); err != nil {
+			return result, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return result, err

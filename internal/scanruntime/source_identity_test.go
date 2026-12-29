@@ -77,7 +77,22 @@ func TestIdentityPendingStillClassifiesReadableSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := newRound(home)
-	if err := r.settleAndClassify(ctx, root, core, index, usage.New(core, home)); !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
+	r.inventoryID = r.id
+	g, err := core.DerivedSnapshotGeneration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = core.AcceptInventory(ctx, r.id, g.Epoch, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err = r.finishUsage(ctx, core, usage.New(core, home), false, usage.Inventory{}); err != nil {
+		t.Fatal(err)
+	}
+	r.settleUsage(ctx, core)
+	if err = r.settlement.err; !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
+		t.Fatalf("settlement: %v", err)
+	}
+	if err := r.projectAndClassify(ctx, root, core, index); !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
 		t.Fatalf("lost numerical pending result: %v", err)
 	}
 	var automatic, reason string
@@ -104,12 +119,19 @@ func TestIdentityIncompleteInventoryCannotReportCompleted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err = db.AcceptInventory(ctx, "identity", 1, nil, time.Now()); err != nil {
+	g, err := db.DerivedSnapshotGeneration(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	err = finishUsageInventory(ctx, db, usage.New(db, home), "identity", false)
+	if err = db.AcceptInventory(ctx, "identity", g.Epoch, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, seal, err := finishUsageInventory(ctx, db, usage.New(db, home), "identity", false)
 	if !errors.Is(err, store.ErrTelemetrySourceIdentityPending) {
 		t.Fatalf("inventory %v", err)
+	}
+	if _, settleErr, coverageErr := db.SettleUsageInventory(ctx, seal, time.Now(), time.Minute); coverageErr != nil || (settleErr != nil && settleErr != store.ErrTelemetrySourceIdentityPending) {
+		t.Fatalf("settle=%v coverage=%v", settleErr, coverageErr)
 	}
 	finishDomainInventory(db, "identity", err)
 	var state string
@@ -123,11 +145,14 @@ func TestIdentityIncompleteInventoryCannotReportCompleted(t *testing.T) {
 	if _, err = db.DB.Exec(`DELETE FROM usage_events; DELETE FROM usage_source_files`); err != nil {
 		t.Fatal(err)
 	}
-	if err = db.AcceptInventory(ctx, "recovery", 1, nil, time.Now()); err != nil {
+	if err = db.AcceptInventory(ctx, "recovery", g.Epoch, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err = finishUsageInventory(ctx, db, usage.New(db, home), "recovery", false); err != nil {
+	if _, seal, err = finishUsageInventory(ctx, db, usage.New(db, home), "recovery", false); err != nil {
 		t.Fatal(err)
+	}
+	if _, settleErr, coverageErr := db.SettleUsageInventory(ctx, seal, time.Now(), time.Minute); coverageErr != nil || settleErr != nil {
+		t.Fatalf("settle=%v coverage=%v", settleErr, coverageErr)
 	}
 	if err = db.DB.QueryRow(`SELECT state FROM inventory_runs WHERE inventory_id='recovery'`).Scan(&state); err != nil || state != "complete" {
 		t.Fatalf("recovery %q %v", state, err)
@@ -332,7 +357,11 @@ func runI3aRound(t *testing.T, f *i3aFixture, inventory string, o i3aOptions) i3
 			t.Fatal(err)
 		}
 	}
-	if err := f.core.AcceptInventory(ctx, inventory, 1, sources, time.Now()); err != nil {
+	g, err := f.core.DerivedSnapshotGeneration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.core.AcceptInventory(ctx, inventory, g.Epoch, sources, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	service := usage.New(f.core, f.home)
@@ -385,7 +414,8 @@ func runI3aRound(t *testing.T, f *i3aFixture, inventory string, o i3aOptions) i3
 			o.beforeFinish()
 		}
 		step("usage.finish")
-		out.saved.finishErr = finishUsageInventory(ctx, f.core, service, inventory, false)
+		var seal *store.UsageSettlement
+		_, seal, out.saved.finishErr = finishUsageInventory(ctx, f.core, service, inventory, false)
 		if out.saved.finishErr != nil && !pending(out.saved.finishErr) {
 			out.usageState, out.usageErr = "failed", out.saved.finishErr
 			break
@@ -409,17 +439,18 @@ func runI3aRound(t *testing.T, f *i3aFixture, inventory string, o i3aOptions) i3
 		}
 		step("settle")
 		out.settles++
-		out.saved.settled, out.saved.settleErr = f.core.SettleTelemetry(ctx, i3aNow, time.Minute)
+		var coverageErr error
+		out.saved.settled, out.saved.settleErr, coverageErr = f.core.SettleUsageInventory(ctx, seal, i3aNow, time.Minute)
 		if err := out.saved.settleErr; err != nil && !pending(err) {
 			out.usageState, out.usageErr = "failed", err
 			finishDomainInventory(f.core, inventory, err)
 			break
 		}
 		out.usageErr = errors.Join(out.saved.finishErr, out.saved.prepareErr, out.saved.settleErr)
+		out.usageErr = errors.Join(out.usageErr, coverageErr)
 		out.usageState = "completed"
 		if out.usageErr != nil {
 			out.usageState = "failed"
-			finishDomainInventory(f.core, inventory, out.usageErr)
 		}
 	}
 	out.saved.state = out.usageState
@@ -591,9 +622,9 @@ func TestI3Writer(t *testing.T) {
 	t.Run("batchedRound", func(t *testing.T) {
 		f := newI3aFixture(t)
 		out := runI3aRound(t, f, "round", i3aOptions{batched: true})
-		i3aTrace(t, out, "usage.scan", "session.scan", "batch:1", "batch:2", "usage.finish", "session.finish", "inventories:complete/complete",
+		i3aTrace(t, out, "usage.scan", "session.scan", "batch:1", "batch:2", "usage.finish", "session.finish", "inventories:pending/complete",
 			"prepare", "settle", "usageDone", "project", "classify", "fingerprint", "publish.attempt", "publish.ok")
-		if out.settles != 1 || out.published != 1 || out.saved.coreState != "complete" || out.saved.sessionKept != "complete" {
+		if out.settles != 1 || out.published != 1 || out.saved.coreState != "pending" || out.saved.sessionKept != "complete" {
 			t.Fatalf("outcome %+v", out)
 		}
 		if n := f.count(t, f.index, `SELECT count(*) FROM source_domain_checkpoints WHERE inventory_id='round' AND state='complete' AND committed_end=captured_end`); n != 2 {
@@ -710,9 +741,6 @@ func (f *i3aFixture) reassess(t *testing.T) {
 	i3aExec(t, f.core, `UPDATE usage_source_files SET thread_id='' WHERE path=?`, filepath.Join(f.home, ".codex", "sessions", "unreadable-copy.jsonl"))
 }
 
-// i3aStrictPartial forces the strict coverage judgment of TestI3Entry.
-const i3aStrictPartial = "AGENTDECK_I3_STRICT_PARTIAL"
-
 type i3aEntryCase struct {
 	name   string
 	opts   func(t *testing.T, f *i3aFixture) i3aOptions
@@ -809,16 +837,8 @@ func TestI3Entry(t *testing.T) {
 			}
 		})
 	}
-	// Both branches must leave coverage partial. FinishInventory only leaves a
-	// pending inventory, so a settlement that turns pending after the finish
-	// cannot make the inventory partial. That product gap belongs to T2 task 11
-	// settlement-integration; composite A6 is not released before this passes.
+	// This gate is unconditional, including when no acceptance flags are set.
 	t.Run("settlementPendingCoverageIsPartial", func(t *testing.T) {
-		if os.Getenv(i3aStrictPartial) != "1" {
-			t.Skip("known gap handed to T2 task 11 settlement-integration: a settlement that turns identity-pending after the usage inventory finished " +
-				"cannot make coverage partial (FinishInventory leaves only a pending inventory). Unskip when T2 coordinates late pending into the round's terminal " +
-				"coverage; set " + i3aStrictPartial + "=1 to enforce now")
-		}
 		for _, c := range i3aEntryCases() {
 			f, _ := runI3aEntry(t, c)
 			f.coverage(t, "round", "partial")

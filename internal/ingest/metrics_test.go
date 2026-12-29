@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	fixture "github.com/kitdine/agent-deck/internal/ingest/antigravitytest"
@@ -259,14 +260,42 @@ func TestRolloutMetricsCancellation(t *testing.T) {
 // stop a copy at every point without a clock.
 type expiringContext struct {
 	context.Context
-	checks int
+	checks atomic.Int64
+}
+
+func newExpiringContext(checks int) *expiringContext {
+	c := &expiringContext{Context: context.Background()}
+	c.checks.Store(int64(checks))
+	return c
 }
 
 func (c *expiringContext) Err() error {
-	if c.checks--; c.checks < 0 {
+	if c.checks.Add(-1) < 0 {
 		return context.Canceled
 	}
 	return nil
+}
+
+func TestExpiringContextSharesCheckBudget(t *testing.T) {
+	const budget = 7
+	ctx := newExpiringContext(budget)
+	results := make(chan error, 2*budget)
+	for range cap(results) {
+		go func() { results <- ctx.Err() }()
+	}
+	allowed := 0
+	for range cap(results) {
+		switch err := <-results; err {
+		case nil:
+			allowed++
+		case context.Canceled:
+		default:
+			t.Fatalf("unexpected error: %v", err)
+		}
+	}
+	if allowed != budget || ctx.Err() != context.Canceled {
+		t.Fatalf("allowed %d checks, want %d followed by cancellation", allowed, budget)
+	}
 }
 
 func nativeMetricsHome(t *testing.T) (home string, summary int64) {
@@ -309,7 +338,7 @@ func TestDiscoveryStopsWithItsContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	for checks := 0; ; checks++ {
-		sources, err := DiscoverWithMetrics(&expiringContext{context.Background(), checks}, home, nil)
+		sources, err := DiscoverWithMetrics(newExpiringContext(checks), home, nil)
 		if err == nil {
 			if checks < 4 || FingerprintSources(sources) != FingerprintSources(want) {
 				t.Fatalf("after %d checks: %+v", checks, sources)
@@ -320,7 +349,7 @@ func TestDiscoveryStopsWithItsContext(t *testing.T) {
 			t.Fatalf("after %d checks: %+v, %v", checks, sources, err)
 		}
 	}
-	for checks := 0; CaptureAntigravityDeletionWithMetrics(&expiringContext{context.Background(), checks}, home, nil) == nil; checks++ {
+	for checks := 0; CaptureAntigravityDeletionWithMetrics(newExpiringContext(checks), home, nil) == nil; checks++ {
 		if checks > 1000 {
 			t.Fatal("the proof never completes")
 		}
@@ -374,7 +403,7 @@ func TestFallbackProbeCountsAndStops(t *testing.T) {
 	for checks := range 2 {
 		// Cancelled before the probe opens the log, and before its first read.
 		stopped := &Metrics{}
-		if recognized, err := checkAntigravityFallback(&expiringContext{context.Background(), checks}, paths, sources[0].Native.observation, stopped); recognized || !errors.Is(err, context.Canceled) {
+		if recognized, err := checkAntigravityFallback(newExpiringContext(checks), paths, sources[0].Native.observation, stopped); recognized || !errors.Is(err, context.Canceled) {
 			t.Fatalf("after %d checks: recognized %t, %v", checks, recognized, err)
 		}
 		assertIngestCounts(t, stopped, map[string]int64{"verification_read_bytes": 0})
