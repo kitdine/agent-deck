@@ -315,6 +315,9 @@ func probeCodexCycle(parent context.Context, at time.Time, identity, usage bool,
 			}
 		}
 		result.Identity = &obs
+		if obs.State == IdentityIdentified {
+			result.proof.identityDigest = accountDigest(ClientCodex, string(key))
+		}
 	}
 	if usage {
 		if ur.failure == nil {

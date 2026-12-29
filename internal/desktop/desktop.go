@@ -32,11 +32,21 @@ const (
 var (
 	ErrUnsupportedWireVersion = errors.New("unsupported_wire_version")
 	ErrInvalidRecentLimit     = errors.New("invalid_recent_limit")
+	ErrInvalidRequestID       = errors.New("invalid_request_id")
 )
 
 type Request struct {
 	WireVersion int
 	RecentLimit int
+	// RequestID is the caller's opaque id for this delivery, returned
+	// unchanged in subscription.presentation.request_id. Empty sends null.
+	// It belongs to one call: a shared publication never stores it.
+	RequestID string
+}
+
+// ValidRequestID accepts 1 to 128 printable ASCII characters without spaces.
+func ValidRequestID(id string) bool {
+	return id != "" && len(id) <= 128 && !strings.ContainsFunc(id, func(r rune) bool { return r <= ' ' || r > '~' })
 }
 
 func (r Request) Validate() error {
@@ -45,6 +55,9 @@ func (r Request) Validate() error {
 	}
 	if r.RecentLimit < 1 || r.RecentLimit > MaxRecentLimit {
 		return fmt.Errorf("%w: got %d, want 1-%d", ErrInvalidRecentLimit, r.RecentLimit, MaxRecentLimit)
+	}
+	if r.RequestID != "" && !ValidRequestID(r.RequestID) {
+		return ErrInvalidRequestID
 	}
 	return nil
 }
@@ -256,6 +269,12 @@ type Service struct {
 	Vault     provider.CredentialVault
 	Now       func() time.Time
 	Location  *time.Location
+	// QuotaBootStamp supplies the read and refresh monotonic time source.
+	QuotaBootStamp func() *quota.BootStamp
+	// QuotaCommand builds the subscription section for the public quota
+	// command, which reports a paused route until a new reading replaces it.
+	// BuildQuotaCommandSubscription sets it.
+	QuotaCommand bool
 	// QuotaProbeCodex and QuotaProbeClaudeProse are test seams for
 	// RefreshQuota: nil in production, where RefreshQuota's quota.Scheduler
 	// uses that package's own real probes. A test injects a fake here so it
@@ -297,11 +316,13 @@ func (s Service) Build(ctx context.Context, request Request) (Result, error) {
 		Subscription:  unavailableSubscription(),
 	}}
 
+	quotaRoot, _ := quota.OpenReadRoot(s.StateRoot)
+	defer quotaRoot.Close()
 	core, err := store.OpenReadOnly(ctx, s.StateRoot)
 	if err != nil {
 		result.warn("provider_unavailable")
 		result.warn("usage_unavailable")
-		result.warn("subscription_unavailable")
+		s.loadSubscription(ctx, quotaRoot, nil, request.RequestID, &result)
 	} else {
 		s.loadProvider(ctx, core, &result)
 		if payload, cached := s.loadDerivedSnapshotCache(ctx, core, now, request.WireVersion); cached {
@@ -311,7 +332,7 @@ func (s Service) Build(ctx context.Context, request Request) (Result, error) {
 			s.loadUsage(ctx, core, now, &result)
 			s.loadWorkSignals(ctx, core, now, &result)
 		}
-		s.loadSubscription(ctx, core, now, &result)
+		s.loadSubscription(ctx, quotaRoot, core, request.RequestID, &result)
 		if closeErr := core.Close(); closeErr != nil {
 			result.warn("state_close_failed")
 		}
@@ -371,7 +392,7 @@ func (s Service) RefreshQuotaCycle(ctx context.Context, root *quota.RefreshCore,
 		gates[quota.ClientAntigravity] = quota.ReasonProbeDisabled
 	}
 	scheduler := quota.Scheduler{
-		Store: root.Store(), Interval: settings.ProbeInterval, MaxBackoff: maxBackoff, Now: s.now,
+		Store: root.Store(), Interval: settings.ProbeInterval, MaxBackoff: maxBackoff, Now: s.now, QuotaBootStamp: s.QuotaBootStamp,
 		ClaudeHome: home, AntigravityHome: home, NewAntigravityProbe: s.NewAntigravityProbe,
 		SampleUsagePending: usage.QuotaSampleUsagePending,
 		ProbeCodex:         s.QuotaProbeCodex, ProbeCodexCycle: s.QuotaProbeCodexCycle,

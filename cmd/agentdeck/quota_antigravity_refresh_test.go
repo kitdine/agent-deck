@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -220,6 +221,62 @@ func TestAntigravityDesktopNonSubscriptionClearsStandaloneCredits(t *testing.T) 
 	}
 }
 
+// The public output over a paused route, unchanged by what the desktop shows.
+func TestAntigravityQuotaCommandReportsThePauseUntilANewReading(t *testing.T) {
+	home, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
+	withTestHome(t, home)
+	writeAntigravitySettings(t, home, "{}")
+	prefix := []string{"--state-dir", state, "--format", "json"}
+	runJSON(t, append(prefix, "desktop", "quota-settings", "--reading", "on", "--clients", "antigravity")...)
+	probe := withSyntheticAntigravityCLIProbe(t)
+	refresh := func(flag string) {
+		t.Helper()
+		runJSON(t, append(prefix, "desktop", "quota-refresh", flag)...)
+	}
+	read := func() (map[string]any, string) {
+		t.Helper()
+		var text bytes.Buffer
+		if err := run([]string{"--state-dir", state, "quota"}, bytes.NewReader(nil), &text); err != nil {
+			t.Fatal(err)
+		}
+		return quotaClientFromJSON(t, runJSON(t, append(prefix, "quota")...), "antigravity"), text.String()
+	}
+	refresh("--manual")
+	writeAntigravitySettings(t, home, `{"modelProvider":"gemini"}`)
+	refresh("--local-only")
+	paused, pausedText := read()
+	context, _ := paused["quota_context"].(map[string]any)
+	if context["reason"] != "non_subscription" || context["invalidated_at"] == nil || paused["failure"] != nil || len(paused["windows"].([]any)) != 0 {
+		t.Fatalf("paused = %+v", paused)
+	}
+	writeAntigravitySettings(t, home, "{}")
+	for range 2 {
+		refresh("--local-only")
+		if got, text := read(); !reflect.DeepEqual(got, paused) || text != pausedText {
+			t.Fatalf("after the return = %+v\n%s\nwant %+v\n%s", got, text, paused, pausedText)
+		}
+	}
+	writeAntigravitySettings(t, home, `{"modelProvider":`)
+	for range 2 {
+		if got, text := read(); !reflect.DeepEqual(got, paused) || text != pausedText {
+			t.Fatalf("over an unreadable route = %+v\n%s", got, text)
+		}
+		refresh("--local-only")
+	}
+	writeAntigravitySettings(t, home, "{}")
+	refresh("--local-only")
+	probe.reason = quota.ReasonProbeFailed
+	refresh("--manual")
+	if got, text := read(); !reflect.DeepEqual(got, paused) || text != pausedText {
+		t.Fatalf("after a failed read = %+v\n%s", got, text)
+	}
+	probe.reason = ""
+	refresh("--manual")
+	if got, _ := read(); got["quota_context"] != nil || len(got["windows"].([]any)) != 3 {
+		t.Fatalf("after a new reading = %+v", got)
+	}
+}
+
 func TestAntigravityDesktopShowsFreshCreditsWithInvalidatedWindows(t *testing.T) {
 	home, state := t.TempDir(), filepath.Join(t.TempDir(), "state")
 	withTestHome(t, home)
@@ -254,7 +311,9 @@ func TestAntigravityDesktopShowsFreshCreditsWithInvalidatedWindows(t *testing.T)
 	refresh("--manual")
 	got := card()
 	invalidated, ok := got["quota_context"].(map[string]any)
-	if !ok || invalidated["reason"] != "non_subscription" || len(got["windows"].([]any)) != 0 ||
+	// The reading names another account than the paused one, so the account
+	// change is what withdraws the paused windows.
+	if !ok || invalidated["reason"] != "context_changed" || len(got["windows"].([]any)) != 0 ||
 		got["credits_reported"] != true || got["credits_source"] != "antigravity_credits" {
 		t.Fatalf("fresh Credits with invalidated windows = %+v", got)
 	}

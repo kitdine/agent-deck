@@ -399,7 +399,7 @@ func TestAntigravityStatusLineMergesAcceptedWindowOrder(t *testing.T) {
 			if err != nil {
 				return false, err
 			}
-			return writeAntigravityFrame(ctx, conn, state, at, frame.windows, nil, 1, nil)
+			return writeAntigravityFrame(ctx, conn, state, ObservationClock{Wall: at}, frame.windows, nil, directEvidence, nil)
 		})
 		if err != nil || out != wantOutcome {
 			t.Fatalf("capture outcome = %q, want %q: %v", out, wantOutcome, err)

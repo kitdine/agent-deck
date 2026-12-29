@@ -44,6 +44,9 @@ final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(peer.requests.map(\.id), [1, 2, 3, 4, 5])
         XCTAssertEqual(peer.requests.map(\.op), ["serving", "session-scope", "session-scope", "session-scope-batch", "serving"])
         XCTAssertEqual(peer.requests.map(\.params.recent_limit), [6, 6, 2, 3, 6])
+        let servingRequestIDs = [peer.requests[0].params.request_id, peer.requests[4].params.request_id]
+        XCTAssertTrue(servingRequestIDs.allSatisfy { $0.flatMap(UUID.init(uuidString:)) != nil })
+        XCTAssertNotEqual(servingRequestIDs[0], servingRequestIDs[1])
         XCTAssertEqual(peer.requests[2].params, .init(scope: "work", client: "codex", period: "7d",
             recent_limit: 2, generation_id: "generation", as_of: Self.asOf))
         XCTAssertEqual(peer.requests[3].params, .init(scope: "work", recent_limit: 3, as_of: Self.asOf))
@@ -90,7 +93,9 @@ final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {
         }
         XCTAssertEqual(process.commands, [.location, .version, .location, .serving, .location, .location, .serving])
         XCTAssertEqual(peers.launchCount, 1)
-        XCTAssertEqual(process.arguments(for: .serving), ["--format", "json", "desktop", "snapshot", "--wire-version", "2"])
+        let servingArguments = try XCTUnwrap(process.arguments(for: .serving))
+        XCTAssertEqual(Array(servingArguments.dropLast()), ["--format", "json", "desktop", "snapshot", "--wire-version", "2", "--request-id"])
+        XCTAssertNotNil(servingArguments.last.flatMap(UUID.init(uuidString:)))
         XCTAssertLessThan(try XCTUnwrap(process.budget(for: .location)), EmbeddedHelperRunner.defaultTimeout)
         XCTAssertLessThan(try XCTUnwrap(process.budget(for: .serving)), EmbeddedHelperRunner.defaultTimeout)
         await runner.stopResidentReads()
@@ -102,6 +107,20 @@ final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(failedProcess.commands, [.location, .version, .location, .serving])
         XCTAssertEqual(failedPeer.requests.count, 1)
         await failed.stopResidentReads()
+    }
+
+    func testRejectedRequestIDRetriesWithinTheSameReadBudget() async throws {
+        let rejection = HelperProcessOutput(exitStatus: 2, stdout: Data(), stderr: Data(
+            #"{"schema_version":1,"command":"desktop.snapshot","partial":false,"error":{"code":"invalid_argument","message":"unknown flag"}}"#.utf8))
+        for expired in [false, true] {
+            let fixture = try makeFixture()
+            let clock = RoutingClock()
+            let process = fixture.process(finite: [.serving: rejection], onFinite: { if expired { clock.expire() } })
+            let runner = fixture.runner(process, peers: .init([RoutingPeer { _ in .miss }]), now: clock.now)
+            await assertFailure(expired ? HelperExecutionError.timedOut : .malformedOutput) { try await runner.readServingSnapshot() }
+            XCTAssertEqual(process.commands, [.location, .version, .location, .serving] + (expired ? [] : [.serving]))
+            await runner.stopResidentReads()
+        }
     }
 
     func testOldProtocolAndBrokenPipeFallbackOnlyAfterReaping() async throws {
@@ -869,8 +888,10 @@ final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(legacy, snapshot.payload)
         XCTAssertEqual(prepared, snapshot)
         XCTAssertEqual(process.commands, [.location, .scan, .snapshot, .location, .bootstrap])
-        XCTAssertEqual(process.arguments(for: .snapshot),
-            ["--format", "json", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "6", "--stream"])
+        let snapshotArguments = try XCTUnwrap(process.arguments(for: .snapshot))
+        XCTAssertEqual(Array(snapshotArguments.dropLast()),
+            ["--format", "json", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "6", "--stream", "--request-id"])
+        XCTAssertNotNil(snapshotArguments.last.flatMap(UUID.init(uuidString:)))
         XCTAssertEqual(peers.launchCount, 0)
 
         let failing = fixture.process(finite: [
@@ -1124,7 +1145,19 @@ private final class RoutingProcess: EmbeddedHelperProcess, @unchecked Sendable {
             return .init(exitStatus: 0, stdout: Data())
         default:
             onFinite()
-            return finite[command] ?? .init(exitStatus: 1, stdout: Data())
+            guard let output = finite[command] else { return .init(exitStatus: 1, stdout: Data()) }
+            if command == .snapshot, let flag = arguments.firstIndex(of: "--request-id"), flag + 1 < arguments.count {
+                let lines = output.stdout.split(separator: 10).map { Data($0) }
+                if let payload = try? decodeDesktopSnapshotStream(lines) {
+                    let answered = HelperProcessOutput(exitStatus: 0, stdout: payload).answering(arguments[flag + 1]).stdout
+                    let rechunked = try snapshotChunkLines(answered, chunkBytes: 64 * 1024).reduce(into: Data()) {
+                        $0.append($1); $0.append(10)
+                    }
+                    return .init(exitStatus: output.exitStatus, stdout: rechunked, stderr: output.stderr,
+                        stdoutTruncated: output.stdoutTruncated, stderrTruncated: output.stderrTruncated)
+                }
+            }
+            return answeringRequest(output, arguments)
         }
     }
 
@@ -1163,6 +1196,7 @@ private final class RoutingPeer: ResidentHelperTransport, @unchecked Sendable {
             var client: String?
             var period: String?
             var recent_limit: Int?
+            var request_id: String?
             var generation_id: String?
             var as_of: String?
         }
@@ -1213,7 +1247,11 @@ private final class RoutingPeer: ResidentHelperTransport, @unchecked Sendable {
             case "request":
                 let request = try JSONDecoder().decode(Request.self, from: body)
                 lock.withLock { recorded.append(request) }
-                try send(answer(request), session: frame["session"], id: request.id)
+                var reply = answer(request)
+                if case .data(let data) = reply, let requestID = request.params.request_id {
+                    reply = .data(HelperProcessOutput(exitStatus: 0, stdout: data).answering(requestID).stdout)
+                }
+                try send(reply, session: frame["session"], id: request.id)
             case "cancel":
                 lock.withLock { cancellations += 1 }
                 let id = try XCTUnwrap(frame["id"] as? Int)

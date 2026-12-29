@@ -160,7 +160,7 @@ public struct ResidentHelperScope: Encodable, Sendable {
 }
 
 public enum ResidentHelperRequest: Sendable {
-    case serving(recentLimit: Int)
+    case serving(recentLimit: Int, requestID: String? = nil)
     case sessionScope(ResidentHelperScope)
     case sessionScopeBatch(ResidentHelperScope)
 
@@ -760,6 +760,7 @@ private struct ResidentRequestFrame: Encodable {
 
     private struct ServingParams: Encodable {
         let recent_limit: Int
+        let request_id: String?
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -770,8 +771,8 @@ private struct ResidentRequestFrame: Encodable {
         try container.encode(request.operation, forKey: .op)
         try container.encode(remaining, forKey: .remaining)
         switch request {
-        case .serving(let recentLimit):
-            try container.encode(ServingParams(recent_limit: recentLimit), forKey: .params)
+        case .serving(let recentLimit, let requestID):
+            try container.encode(ServingParams(recent_limit: recentLimit, request_id: requestID), forKey: .params)
         case .sessionScope(let scope):
             try container.encode(scope, forKey: .params)
         case .sessionScopeBatch(var scope):

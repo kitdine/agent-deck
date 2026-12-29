@@ -231,6 +231,9 @@ func TestResidentPipeRejectsBadPairingAndFrames(t *testing.T) {
 		"unknown_param":    strings.Replace(request, `"params":{}`, `"params":{"recent_limit":2,"file":"/fixture"}`, 1),
 		"duplicate_param":  strings.Replace(request, `"params":{}`, `"params":{"recent_limit":2,"recent_limit":3}`, 1),
 		"null_param":       strings.Replace(request, `"params":{}`, `"params":{"recent_limit":null}`, 1),
+		"null_request_id":  strings.Replace(request, `"params":{}`, `"params":{"request_id":null}`, 1),
+		"typed_request_id": strings.Replace(request, `"params":{}`, `"params":{"request_id":7}`, 1),
+		"scope_request_id": strings.Replace(strings.Replace(request, "serving", "session-scope", 1), `"params":{}`, `"params":{"scope":"work","request_id":"scope-1"}`, 1),
 		"cancel_future":    `{"type":"cancel","session":"` + residentFixtureSession + `","id":99}`,
 	}
 	for name, body := range badFrames {

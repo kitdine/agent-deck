@@ -15,13 +15,14 @@ import (
 )
 
 func TestServingCoreSchemaCompatibility(t *testing.T) {
-	for current := 0; current <= 46; current++ {
-		for stored := 0; stored <= 46; stored++ {
-			want := (stored == current && current > 0 && current <= 45) ||
+	for current := 0; current <= 47; current++ {
+		for stored := 0; stored <= 47; stored++ {
+			want := (stored == current && current > 0 && current <= 46) ||
 				(current >= 32 && current <= 36 && stored >= 31 && stored < current) ||
 				(stored == 37 && current == 38) ||
 				((stored == 37 || stored == 38) && current == 39) ||
-				(stored == 40 && current == 41)
+				(stored == 40 && current == 41) ||
+				(stored == 45 && current == 46)
 			if got := compatibleServingCoreSchema(stored, current); got != want {
 				t.Errorf("stored %d, current %d: compatible=%v, want %v", stored, current, got, want)
 			}
@@ -112,7 +113,51 @@ func TestServingOldStoragePairIsNeitherReadNorPublished(t *testing.T) {
 	}
 }
 
-func TestServingIncrementalIngestSchemaRequiresSameVersionPublication(t *testing.T) {
+func TestServingQuotaRetentionKeepsLogicalPagesAcrossMigration(t *testing.T) {
+	s, core, _ := servingPredecessorFixture(t)
+	ctx := proofServingContext(t)
+	projectionSQL(t, core, storetest.CoreSchema45)
+	req := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
+	full, err := s.PublishServingSnapshot(ctx, req, false)
+	if err != nil || full.Header.Generation.CoreSchema != 45 || !full.Header.SessionPrepared ||
+		!full.Payload.Data.Usage.Available || !full.Payload.Data.Sessions.Available {
+		t.Fatalf("publication before migration: %+v, %v", full.Header, err)
+	}
+	// Compare the same consumer view on both sides of the migration. The
+	// producer also has in-memory fields that do not travel over JSON.
+	prior, err := s.ReadOrBootstrapServingSnapshot(ctx, req)
+	if err != nil || prior.Header != full.Header || !prior.Payload.Data.Usage.Available || !prior.Payload.Data.Sessions.Available {
+		t.Fatalf("read before migration: %+v, %v", prior.Header, err)
+	}
+	before := servingFileDigest(t, s.StateRoot)
+	if err := store.MigrateState(ctx, s.StateRoot); err != nil {
+		t.Fatal(err)
+	}
+	if generation, err := store.VerifyServingGeneration(ctx, s.StateRoot); err != nil || generation.CoreSchema != 46 || generation.SessionSchema != 2 {
+		t.Fatalf("generation after migration: %+v, %v", generation, err)
+	}
+	want := full.Header
+	want.Freshness = "stale"
+	req.RequestID = "after-retention"
+	got, err := s.ReadOrBootstrapServingSnapshot(ctx, req)
+	if err != nil || got.Header != want {
+		t.Fatalf("publication after migration: %+v, want %+v, %v", got.Header, want, err)
+	}
+	if servingFileDigest(t, s.StateRoot) != before {
+		t.Fatal("migration or read rewrote the publication")
+	}
+	if !reflect.DeepEqual(got.Payload.Data.Usage, prior.Payload.Data.Usage) {
+		t.Fatal("migration changed the published usage")
+	}
+	if !reflect.DeepEqual(got.Payload.Data.Sessions, prior.Payload.Data.Sessions) {
+		t.Fatal("migration changed the published sessions")
+	}
+	if p := got.Payload.Data.Subscription.Presentation; p == nil || p.RequestID == nil || *p.RequestID != req.RequestID {
+		t.Fatalf("retained publication did not answer the new request: %+v", p)
+	}
+}
+
+func TestServingQuotaRetentionRequiresCurrentOrLogicalPagesPublication(t *testing.T) {
 	s, core, sessions := servingPredecessorFixture(t)
 	ctx := t.Context()
 	request := Request{WireVersion: WireVersion, RecentLimit: DefaultRecentLimit}
@@ -121,13 +166,13 @@ func TestServingIncrementalIngestSchemaRequiresSameVersionPublication(t *testing
 		t.Fatal(err)
 	}
 	read, err := s.ReadServingSnapshot(ctx)
-	if err != nil || read.Header.Generation.CoreSchema != 45 || read.Header.Generation.SessionSchema != 2 ||
+	if err != nil || read.Header.Generation.CoreSchema != 46 || read.Header.Generation.SessionSchema != 2 ||
 		read.Header.PublicationID != full.Header.PublicationID || !read.Header.SessionPrepared ||
 		!read.Payload.Data.Usage.Available || !read.Payload.Data.Sessions.Available {
-		t.Fatalf("schema 45 publication did not serve both domains: %+v, %v", read.Header, err)
+		t.Fatalf("schema 46 publication did not serve both domains: %+v, %v", read.Header, err)
 	}
 	// Schema 45 adds history state that no older publication describes.
-	for _, stored := range []struct{ core, session int }{{46, 2}, {44, 2}, {43, 2}, {42, 2}, {41, 2}, {40, 1}, {45, 1}, {45, 3}, {43, 1}, {42, 1}} {
+	for _, stored := range []struct{ core, session int }{{47, 2}, {46, 1}, {46, 3}, {44, 2}, {43, 2}, {42, 2}, {41, 2}, {40, 1}, {45, 1}, {45, 3}, {43, 1}, {42, 1}} {
 		full.Header.Generation.CoreSchema, full.Header.Generation.SessionSchema = stored.core, stored.session
 		data, err := encodeServingSnapshot(full)
 		if err != nil {
@@ -137,11 +182,11 @@ func TestServingIncrementalIngestSchemaRequiresSameVersionPublication(t *testing
 			t.Fatal(err)
 		}
 		if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
-			t.Fatalf("stored %+v was accepted by core 45: %v", stored, err)
+			t.Fatalf("stored %+v was accepted by core 46: %v", stored, err)
 		}
 	}
 	bootstrap, err := s.ReadOrBootstrapServingSnapshot(ctx, request)
-	if err != nil || bootstrap.Header.Generation.CoreSchema != 45 || bootstrap.Header.PublicationID == full.Header.PublicationID ||
+	if err != nil || bootstrap.Header.Generation.CoreSchema != 46 || bootstrap.Header.PublicationID == full.Header.PublicationID ||
 		!bootstrap.Payload.Data.Usage.Available {
 		t.Fatalf("bootstrap kept the rejected publication: %+v, %v", bootstrap.Header, err)
 	}
@@ -149,7 +194,7 @@ func TestServingIncrementalIngestSchemaRequiresSameVersionPublication(t *testing
 		db              *store.Store
 		newer, restored string
 	}{
-		{core, `UPDATE schema_metadata SET version=46`, `UPDATE schema_metadata SET version=45`},
+		{core, `UPDATE schema_metadata SET version=47`, `UPDATE schema_metadata SET version=46`},
 		{sessions, `UPDATE serving_generation SET schema_version=3`, `UPDATE serving_generation SET schema_version=2`},
 	} {
 		projectionSQL(t, ahead.db, ahead.newer)

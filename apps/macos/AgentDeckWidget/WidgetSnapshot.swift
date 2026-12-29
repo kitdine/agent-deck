@@ -8,7 +8,7 @@ struct WidgetDesktopSnapshotV1: Codable, Equatable, Sendable {
 	let nextRefreshAt: String
 	let partial: Bool
 	let usage: WidgetUsageSnapshotV1
-	let subscription: AppGroupSubscriptionV1
+	private(set) var subscription: AppGroupSubscriptionV1
 	/// Decoded apart from the rest: a malformed summary degrades only the
 	/// session row, never the card or the usage beside it.
 	let sessionScopeSummary: WidgetSessionScopeSummaryField
@@ -37,6 +37,15 @@ struct WidgetDesktopSnapshotV1: Codable, Equatable, Sendable {
 		} else {
 			sessionScopeSummary = .invalid
 		}
+	}
+
+	/// The v1 quota section serves extensions that cannot see a withdrawal. This
+	/// one takes quota from the authorized publication beside the file, and from
+	/// here only until the first one: see `WidgetQuotaLoader`.
+	func withoutQuota() -> Self {
+		var copy = self
+		copy.subscription = .unavailable
+		return copy
 	}
 
 	func encode(to encoder: Encoder) throws {
@@ -242,7 +251,11 @@ struct WidgetSnapshotReader: Sendable {
 		self.init(directoryURL: directoryURL)
 	}
 
-	func read() throws -> WidgetDesktopSnapshotV1 {
+	func read() throws -> WidgetDesktopSnapshotV1 { try readWithOldQuota().withoutQuota() }
+
+	/// The file with the quota section an App from before the authorized
+	/// publication left in it. Every publication of a later App empties it.
+	func readWithOldQuota() throws -> WidgetDesktopSnapshotV1 {
 		let url = directoryURL.appendingPathComponent(Self.fileName, isDirectory: false)
 		let data: Data
 		do {

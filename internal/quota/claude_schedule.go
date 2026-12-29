@@ -143,7 +143,14 @@ func (update *claudeScheduleUpdate) persist(ctx context.Context, q quotaSQL, bef
 	}
 	changed = changed || !update.atAttempt.equal(before) ||
 		runs != update.prior.UnchangedRuns || interval != update.prior.IntervalSeconds
-	return writeClaudeUsageSchedule(ctx, q, update.next(changed))
+	next := update.next(changed)
+	if err := writeClaudeUsageSchedule(ctx, q, next); err != nil {
+		return err
+	}
+	if next.IntervalSeconds == interval {
+		return nil
+	}
+	return replanClaude(ctx, q, next.AttemptedAt)
 }
 
 func writeClaudeUsageSchedule(ctx context.Context, q quotaSQL, schedule ClaudeUsageSchedule) error {
@@ -172,6 +179,17 @@ func (s *Store) resetClaudeScheduleForCycle(ctx context.Context, cycle RefreshCy
 			return false, err
 		}
 		err = resetClaudeIdleSchedule(ctx, conn, nil, true)
+		if err == nil {
+			err = replanClaude(ctx, conn, cycle.at)
+		}
 		return err == nil, err
 	})
+}
+
+func replanClaude(ctx context.Context, q quotaSQL, at time.Time) error {
+	base, err := retentionInterval(ctx, q)
+	if err != nil {
+		return err
+	}
+	return replanWindows(ctx, q, ClientClaude, base, at)
 }

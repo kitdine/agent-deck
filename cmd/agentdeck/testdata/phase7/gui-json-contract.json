@@ -1970,6 +1970,62 @@
                 "windows": []
               }
             ],
+            "presentation": {
+              "available": "boolean",
+              "clients": [
+                {
+                  "applicable": "boolean",
+                  "applicable_reason": null,
+                  "attribution_confirmed": "boolean",
+                  "client": "string",
+                  "delivery": {
+                    "comparison": null,
+                    "failure_at": null,
+                    "generation": "number",
+                    "kind": "string",
+                    "partial": "boolean",
+                    "permanent": "boolean",
+                    "reason": "string",
+                    "rejected_through": null,
+                    "sequence": "number"
+                  },
+                  "failure": "string",
+                  "failure_detail": null,
+                  "identity": null,
+                  "observed_at": null,
+                  "observed_reset_at": null,
+                  "plan": null,
+                  "plan_display": null,
+                  "plan_reason": "string",
+                  "quota_context": null,
+                  "reset_allowance": null,
+                  "reset_allowance_reason": "string",
+                  "source": null,
+                  "stale": "boolean",
+                  "tightest_window_key": null,
+                  "windows": []
+                }
+              ],
+              "format_version": "number",
+              "projection": {
+                "boot": "string",
+                "core_epoch": "number",
+                "mono": "number",
+                "revision": "number"
+              },
+              "reading": "boolean",
+              "request_id": null,
+              "root": "string",
+              "selected_clients": [
+                "string"
+              ],
+              "transaction": {
+                "boot": "string",
+                "core_epoch": "number",
+                "mono": "number",
+                "revision": "number"
+              }
+            },
             "projection": {
               "boot": "string",
               "core_epoch": "number",

@@ -20,12 +20,14 @@ PACKAGE_PREFIX = "github.com/kitdine/agent-deck/"
 BATCH_BUDGET = 1200  # Leave 10 minutes for variation below the 30-minute Go timeout.
 # Darwin arm64 runner seconds from release preflight 50096725033, rounded up
 # after allowing for the larger T2 inventory and the measured Linux cost of its new cases.
+# Quota also allows for the Linux cost of the retention cases, and scanruntime for
+# the container case that took 425 seconds in run 52505480195.
 PACKAGE_WEIGHTS = {
     "cmd/agentdeck": 4600,
     "internal/usage": 5300,
-    "internal/quota": 2050,
+    "internal/quota": 2750,
     "internal/backup": 3000,
-    "internal/scanruntime": 5500,
+    "internal/scanruntime": 5800,
     "internal/store": 1650,
     "internal/desktop": 1050,
     "cmd/agentdeck-perf": 650,
@@ -41,15 +43,16 @@ PACKAGE_WEIGHTS = {
     "tools/genprices": 13,
 }
 # Linux runner seconds from CI run 49866474351, with heavy packages recalibrated
-# from run 52467763982. Scanruntime includes an estimate for the unfinished tail.
+# from run 52467763982. Scanruntime and store use the complete run 52505480195;
+# quota adds the retention cases measured in run 52505655010.
 # Release preflight uses its own runner weights.
 LINUX_PACKAGE_WEIGHTS = {
     "internal/usage": 7800,
     "cmd/agentdeck": 5600,
-    "internal/quota": 2700,
+    "internal/quota": 3400,
     "internal/backup": 3000,
-    "internal/scanruntime": 5600,
-    "internal/store": 1800,
+    "internal/scanruntime": 5900,
+    "internal/store": 2300,
     "internal/desktop": 1350,
     "cmd/agentdeck-perf": 385,
     "internal/session": 220,
@@ -75,9 +78,10 @@ LINUX_PACKAGE_WEIGHTS = {
     "internal/buildinfo": 2,
     "internal/errdefs": 2,
 }
-# Reserve separate batches for the longest observed cases in each Linux package.
-# Refresh these rounded estimates from the per-batch timing summaries. Keep at
-# most one entry per shard per package. The Linux CI plan warns about missing cases.
+# Spread the longest observed cases in each Linux package across its batches.
+# Refresh these rounded estimates from the per-batch timing summaries. Cases share
+# a batch only when a package has more entries than shards. The Linux CI plan warns
+# about missing cases.
 LINUX_LONG_CASE_WEIGHTS = {
     "cmd/agentdeck": {
         "TestOnlyWritingCommandsUpgradeOldState": 620,
@@ -98,18 +102,20 @@ LINUX_LONG_CASE_WEIGHTS = {
     },
     "internal/quota": {
         "TestSampleClaudeAccountWriteGate": 1050,
+        "TestAntigravitySuspendedBaseline": 330,
+        "TestQuotaRetentionProjection": 175,
         "TestSampleClaudePrunedResetReachesFinish": 90,
         "TestQuotaDeliveryRefusesRebind": 65,
         "TestSampleClaudeEndpointSourceSelection": 65,
         "TestClaudeScheduleExpiredRetainedWindowsStopFastRetries": 55,
     },
     "internal/scanruntime": {
+        "TestServingWithdrawsAReplacedContainer": 430,
         "TestUnlistedDirectoryBesideSourceOfItsName": 210,
         "TestSourcePathChangesAgreeAcrossScans": 170,
         "TestServingProvesContainersBeforePublishing": 170,
         "TestDatabaseEmptyCandidateNeedsItsContainer": 155,
         "TestDatabaseCallsAreCancelable": 150,
-        "TestServingWithdrawsAReplacedContainer": 145,  # Timed out after 116 seconds.
         "TestDatabaseSliceYieldsToWhatWaits": 85,
         "TestRoundsBackfillRequestFactsOnce": 80,
     },
@@ -130,7 +136,7 @@ LINUX_LONG_CASE_WEIGHTS = {
     },
 }
 # Prioritize measured Darwin outliers. Until the first post-T2 arm64 run,
-# use conservative Linux CI timings for T2 cases absent from the Darwin logs.
+# use conservative Linux CI timings for T2 and quota retention cases absent from the Darwin logs.
 # Refresh this table from the complete Darwin timing summaries.
 MACOS_LONG_CASE_WEIGHTS = {
     "cmd/agentdeck": {
@@ -152,15 +158,24 @@ MACOS_LONG_CASE_WEIGHTS = {
     },
     "internal/quota": {
         "TestSampleClaudeAccountWriteGate": 700,
+        "TestAntigravitySuspendedBaseline": 330,
+        "TestQuotaRetentionProjection": 175,
         "TestSampleClaudePrunedResetReachesFinish": 75,
         "TestSampleClaudeEndpointSourceSelection": 75,
     },
     "internal/scanruntime": {
+        "TestServingWithdrawsAReplacedContainer": 430,
         "TestUnlistedDirectoryBesideSourceOfItsName": 210,
         "TestServingProvesContainersBeforePublishing": 190,
         "TestSourcePathChangesAgreeAcrossScans": 180,
         "TestDatabaseEmptyCandidateNeedsItsContainer": 170,
         "TestDatabaseCallsAreCancelable": 165,
+        "TestDatabaseFailureIsVisibleToTheRequest": 165,
+        "TestSweepRequestWaitsForItsOwnSweep": 125,
+        "TestDatabaseSliceYieldsToWhatWaits": 110,
+        "TestRoundsBackfillRequestFactsOnce": 90,
+        "TestRoundsReportHiddenSourceOfReadableIndex": 90,
+        "TestServingBatchesAdmitOnlyBodies": 85,
     },
     "internal/store": {
         "TestVersionChecksDuringAnotherUpgrade": 130,
@@ -433,14 +448,15 @@ def split_batches(package, names, weight, case_weights, target, limit):
     # The known cases are part of the package total, so only the remainder is
     # estimated by count. A one-second floor keeps every unmeasured case visible.
     per_case = max(1.0, (weight - sum(case_weights[name] for name in known)) / max(1, len(rest)))
-    require(len(known) <= limit, f"not enough race shards to separate long cases in {package}")
     first_count = min(max(math.ceil(weight / target), len(known)), limit)
     for count in range(first_count, limit + 1):
         groups = [[] for _ in range(count)]
         loads = [0.0] * count
-        for index, name in enumerate(known):
+        # Longest first, so each known case gets a batch of its own while any is empty.
+        for name in known:
+            index = min(range(count), key=lambda i: (loads[i], i))
             groups[index].append(name)
-            loads[index] = case_weights[name]
+            loads[index] += case_weights[name]
         for name in rest:
             index = min(range(count), key=lambda i: (loads[i], len(groups[i]), i))
             groups[index].append(name)

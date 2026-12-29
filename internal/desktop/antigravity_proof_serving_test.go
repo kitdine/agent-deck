@@ -25,9 +25,9 @@ func proofServingContext(t *testing.T) context.Context {
 	return store.WithServingIdentityBudget(t.Context(), proofServingIdentityBudget)
 }
 
-// predecessorSchema stands for a core schema whose publications the current
-// one may retain. Schemas 43 through 45 retain none.
-const predecessorSchema = store.CurrentSchemaVersion - 1
+// Migration 46 only changes live quota state, so a schema-45 publication
+// remains valid for usage and session facts.
+const predecessorSchema = store.LogicalRecordPagesSchemaVersion
 
 func servingPredecessorFixture(t *testing.T) (Service, *store.Store, *store.Store) {
 	t.Helper()
@@ -62,14 +62,6 @@ func publishPredecessor(t *testing.T, s Service) ServingSnapshot {
 	if err := writeServingSnapshot(s.StateRoot, data); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ReadServingSnapshot(ctx); !errors.Is(err, ErrServingInvalid) {
-		t.Fatalf("the current schema retains no predecessor: %v", err)
-	}
-	original := retainedCoreSchema
-	retainedCoreSchema = func(stored, current int) bool {
-		return stored == current || stored == predecessorSchema && current == store.CurrentSchemaVersion
-	}
-	t.Cleanup(func() { retainedCoreSchema = original })
 	before := servingFileDigest(t, s.StateRoot)
 	wantHeader := read.Header
 	wantHeader.Freshness = "stale"
@@ -314,7 +306,7 @@ func TestAntigravityProofServingReadDisposition(t *testing.T) {
 	s, core, _ := newServingFixture(t)
 	check := func(reader Service, want servingReadState, cause error) {
 		t.Helper()
-		got, state, err := reader.readServingSnapshot(ctx, nil)
+		got, state, err := reader.readServingSnapshot(ctx, nil, "")
 		if state != want || !errors.Is(err, cause) || got.Header.PublicationID != "" {
 			t.Fatalf("read state=%d, error=%v, id=%q; want state=%d, error=%v", state, err, got.Header.PublicationID, want, cause)
 		}
@@ -366,7 +358,7 @@ func TestAntigravityProofServingReprojectsSubscription(t *testing.T) {
 	s, core, _ := servingPredecessorFixture(t)
 	projectionSeed(t, core, s.now())
 	full := publishPredecessor(t, s)
-	if len(subscriptionFor(t, full.Payload.Data.Subscription, "claude").Windows) == 0 {
+	if len(subscriptionFor(t, delivered(t, full.Payload.Data.Subscription), "claude").Windows) == 0 {
 		t.Fatal("no cached observation to invalidate")
 	}
 	projectionSQL(t, core, "DELETE FROM quota_windows_v2 WHERE client='claude'")
@@ -374,13 +366,13 @@ func TestAntigravityProofServingReprojectsSubscription(t *testing.T) {
 	want.Freshness = "stale"
 	ctx := proofServingContext(t)
 	read, err := s.ReadServingSnapshot(ctx)
-	if err != nil || read.Header != want || !read.Payload.Data.Subscription.Available ||
-		len(subscriptionFor(t, read.Payload.Data.Subscription, "claude").Windows) != 0 {
+	if err != nil || read.Header != want || !delivered(t, read.Payload.Data.Subscription).Available ||
+		len(subscriptionFor(t, delivered(t, read.Payload.Data.Subscription), "claude").Windows) != 0 {
 		t.Fatalf("retained old subscription: %+v, %v", read.Header, err)
 	}
 	projectionSQL(t, core, "UPDATE settings SET value='broken' WHERE key='quota.probe'")
 	failed, err := s.ReadServingSnapshot(ctx)
-	if err != nil || failed.Header != want || !reflect.DeepEqual(failed.Payload.Data.Subscription, unavailableSubscription()) {
+	if err != nil || failed.Header != want || !withheld(t, failed.Payload.Data.Subscription) {
 		t.Fatalf("failed projection did not isolate subscription: %+v, %v", failed.Header, err)
 	}
 	failed.Payload.Data.Subscription = full.Payload.Data.Subscription

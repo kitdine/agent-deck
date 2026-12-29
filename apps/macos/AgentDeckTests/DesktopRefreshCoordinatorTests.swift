@@ -146,9 +146,13 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 	}
 
 	func testReleaseDuringRunningFullOnlyPublishesChangedSection() async throws {
+		for disabled in [true, false] { try await checkReleaseDuringRunningFullOnlyPublishesChangedSection(disabled: disabled) }
+	}
+
+	private func checkReleaseDuringRunningFullOnlyPublishesChangedSection(disabled: Bool) async throws {
 		let first = try servingCoordinatorFixture(id: "first", full: false)
 		let full = try servingCoordinatorFixture(id: "held", full: true)
-		let newer = try newerQuota(than: full.payload, available: false)
+		let newer = try newerQuota(than: full.payload, available: disabled, reading: !disabled)
 		let held = DesktopServingSnapshotV2(header: full.header, payload: full.payload.replacingSubscription(newer))
 		let host = ControlledServingRefresher(restore: nil, partial: first, final: full)
 		let reader = ScriptedWidgetBatchReader([.failure(.timedOut)])
@@ -160,6 +164,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		let deadline = ContinuousClock.now.advanced(by: .seconds(3))
 		while (try? store.read()) == nil, ContinuousClock.now < deadline { await Task.yield() }
 		XCTAssertTrue(try store.read().subscription.available)
+		let prior = try WidgetQuotaBaseline(store)
 		c.holdPublications()
 		host.publish(held)
 		// The publication callback queues its installation on MainActor.
@@ -167,8 +172,12 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		XCTAssertEqual(c.servingHeader?.publicationID, "first")
 		c.releasePublications()
 		let written = ContinuousClock.now.advanced(by: .seconds(3))
-		while (try? store.read().subscription.available) != false, ContinuousClock.now < written { await Task.yield() }
-		XCTAssertFalse(try store.read().subscription.available)
+		while c.latestSnapshot?.data.subscription != newer || (disabled && (try? store.read().subscription.reading) != false) {
+			if ContinuousClock.now >= written { break }
+			await Task.yield()
+		}
+		XCTAssertEqual(c.latestSnapshot?.data.subscription, newer)
+		try prior.check(store, disabled: disabled)
 		let asks = await reader.deliveryAsks
 		XCTAssertTrue(asks.isEmpty, "held release before full success must not recollect session scope")
 		host.resume()
@@ -248,10 +257,14 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 	}
 
 	func testLateBootstrapQuotaMergePublishesTheFinalWidgetSnapshot() async throws {
+		for disabled in [true, false] { try await checkLateBootstrapQuotaMergePublishesTheFinalWidgetSnapshot(disabled: disabled) }
+	}
+
+	private func checkLateBootstrapQuotaMergePublishesTheFinalWidgetSnapshot(disabled: Bool) async throws {
 		let partial = try servingCoordinatorFixture(id: "quota-partial", full: false)
 		let final = try servingCoordinatorFixture(id: "quota-full", full: true)
 		let host = ControlledServingRefresher(restore: nil, partial: partial, final: final)
-		let subscription = try newerQuota(than: final.payload, available: !final.payload.data.subscription.available)
+		let subscription = try newerQuota(than: final.payload, available: disabled, reading: !disabled)
 		let quota = SuspendingQuotaRefresher(alerts: [], subscription: subscription)
 		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 		defer { try? FileManager.default.removeItem(at: directory) }
@@ -270,19 +283,20 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 			try await Task.sleep(for: .milliseconds(10))
 		}
 		let fullPublishedBeforeQuota = (try? store.read()) == baseline
+		let prior = try WidgetQuotaBaseline(store)
 		await quota.resume()
 		await initial.value
 		XCTAssertTrue(fullPublishedBeforeQuota, "the fixture must finish full publication before quota")
 		let updated = final.payload.replacingSubscription(subscription)
 		XCTAssertNotEqual(updated, final.payload)
 		XCTAssertEqual(coordinator.latestSnapshot, updated)
-		XCTAssertTrue(try store.read() == AppGroupDesktopSnapshotV1(envelope: updated, sessionScopeSummary: noSummary), "Widget snapshot must contain the final quota merge without changing the full snapshot")
+		try prior.check(store, disabled: disabled)
 		if case .succeeded = coordinator.widgetPublication {} else { XCTFail("merged widget publication did not succeed") }
 	}
 
 	func testServingAcceptsKnownSchemasAndRejectsUnknownFutureSchema() throws {
 		let supportedSchema = DesktopServingGenerationV2.maximumSupportedCoreSchema
-		XCTAssertEqual(supportedSchema, 45)
+		XCTAssertEqual(supportedSchema, 46)
 		for schema in 35 ... supportedSchema {
 			let snapshot = try servingCoordinatorFixture(id: "schema-\(schema)", full: true,
 				generationChanges: ["core_schema": schema])
@@ -348,42 +362,50 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 			XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: oldSchema, current: 45))
 		}
 		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 45))
-		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 46))
+		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 45, current: 46))
+		XCTAssertTrue(DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 46))
+		for oldSchema in 31...44 {
+			XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: oldSchema, current: 46))
+		}
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 47, current: 46))
+		XCTAssertFalse(DesktopServingGenerationV2.compatibleCoreSchema(stored: 47, current: 47))
 	}
 
 	func testServingSchemaUpgradeRetainsOldFullUntilSuccessfulRetry() async throws {
-		let saved = try servingCoordinatorFixture(id: "saved-40", full: true,
-			generationChanges: ["core_schema": 40], time: "09:00:00")
-		let narrow = try servingCoordinatorFixture(id: "partial-41", full: false,
-			generationChanges: ["core_schema": 41], freshness: "current")
-		let next = try servingCoordinatorFixture(id: "full-41", full: true,
-			generationChanges: ["core_schema": 41], freshness: "current")
-		let host = ControlledServingRefresher(restore: saved, partial: narrow, final: nil)
-		let now = try XCTUnwrap(DesktopTimestamp.date(from: next.header.generatedAt))
-		let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil, wallNow: { now })
-		let initial = coordinator.startInitialRefresh()
-		await host.waitUntilSuspended()
-		await Task.yield()
-		XCTAssertEqual(coordinator.state, .refreshing(previous: saved.payload))
-		XCTAssertEqual(coordinator.servingHeader, saved.header)
-		host.resume()
-		await initial.value
-		XCTAssertEqual(coordinator.latestSnapshot, saved.payload)
-		XCTAssertEqual(coordinator.servingHeader, saved.header)
-		XCTAssertEqual(coordinator.servingHeader?.freshness, "stale")
-		if case .failed = coordinator.fullAttempt {} else { XCTFail("missing retry after failure") }
-		if case let .degraded(previous, _) = coordinator.state { XCTAssertEqual(previous, saved.payload) }
-		else { XCTFail("old publication cannot complete the refresh") }
+		for (stored, current) in [(40, 41), (45, 46)] {
+			let saved = try servingCoordinatorFixture(id: "saved-\(stored)", full: true,
+				generationChanges: ["core_schema": stored], time: "09:00:00")
+			let narrow = try servingCoordinatorFixture(id: "partial-\(current)", full: false,
+				generationChanges: ["core_schema": current], freshness: "current")
+			let next = try servingCoordinatorFixture(id: "full-\(current)", full: true,
+				generationChanges: ["core_schema": current], freshness: "current")
+			let host = ControlledServingRefresher(restore: saved, partial: narrow, final: nil)
+			let now = try XCTUnwrap(DesktopTimestamp.date(from: next.header.generatedAt))
+			let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil, wallNow: { now })
+			let initial = coordinator.startInitialRefresh()
+			await host.waitUntilSuspended()
+			await Task.yield()
+			XCTAssertEqual(coordinator.state, .refreshing(previous: saved.payload))
+			XCTAssertEqual(coordinator.servingHeader, saved.header)
+			host.resume()
+			await initial.value
+			XCTAssertEqual(coordinator.latestSnapshot, saved.payload)
+			XCTAssertEqual(coordinator.servingHeader, saved.header)
+			XCTAssertEqual(coordinator.servingHeader?.freshness, "stale")
+			if case .failed = coordinator.fullAttempt {} else { XCTFail("missing retry after failure") }
+			if case let .degraded(previous, _) = coordinator.state { XCTAssertEqual(previous, saved.payload) }
+			else { XCTFail("old publication cannot complete the refresh") }
 
-		host.final = next
-		let retry = Task { await coordinator.requestExplicitManualRefresh() }
-		await host.waitUntilSuspended()
-		XCTAssertEqual(coordinator.state, .refreshing(previous: saved.payload))
-		host.resume()
-		await retry.value
-		XCTAssertEqual(coordinator.servingHeader, next.header)
-		XCTAssertEqual(coordinator.state, .ready(next.payload))
-		if case .succeeded = coordinator.fullAttempt {} else { XCTFail("full 41 did not complete the retry") }
+			host.final = next
+			let retry = Task { await coordinator.requestExplicitManualRefresh() }
+			await host.waitUntilSuspended()
+			XCTAssertEqual(coordinator.state, .refreshing(previous: saved.payload))
+			host.resume()
+			await retry.value
+			XCTAssertEqual(coordinator.servingHeader, next.header)
+			XCTAssertEqual(coordinator.state, .ready(next.payload))
+			if case .succeeded = coordinator.fullAttempt {} else { XCTFail("full \(current) did not complete the retry") }
+		}
 	}
 
 	func testServingSchemaNarrowTerminalCannotClaimSuccessForOldFull() async throws {
@@ -1980,15 +2002,62 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 	}
 }
 
-private func newerQuota(than envelope: DesktopWireEnvelopeV1, available: Bool) throws -> DesktopSubscriptionSnapshotV1 {
+private struct WidgetQuotaBaseline {
+	let snapshot: AppGroupDesktopSnapshotV1
+	let receipts: AppGroupQuotaReceipts
+	let candidate: AppGroupQuotaCandidate
+
+	init(_ store: AppGroupSnapshotStore) throws {
+		snapshot = try store.read()
+		receipts = try store.quotaState().receipts
+		let reader = AppGroupQuotaReader(directoryURL: store.directoryURL)
+		candidate = try XCTUnwrap(reader.candidate())
+		let before = try XCTUnwrap(reader.seal(candidate) { $0 })
+		XCTAssertEqual(Set(before.publications.keys), ["codex", "claude"])
+		for client in ["codex", "claude"] {
+			XCTAssertEqual(receipts.clients[client]?.allowed, true)
+			XCTAssertFalse(try XCTUnwrap(before.subscription.clients.first { $0.client == client }).windows.compactMap(\.usedPercent).isEmpty)
+		}
+	}
+
+	func check(_ store: AppGroupSnapshotStore, disabled: Bool) throws {
+		let after = try store.read()
+		let current = try store.quotaState().receipts
+		let reader = AppGroupQuotaReader(directoryURL: store.directoryURL)
+		let sealed = try XCTUnwrap(reader.seal(candidate) { $0 })
+		let legacy = try Data(contentsOf: store.directoryURL.appendingPathComponent(AppGroupSnapshotStore.fileName))
+		let slot = try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: legacy)
+		XCTAssertEqual(slot.subscription.clients, [])
+		XCTAssertEqual(after.replacingSubscription(snapshot.subscription), snapshot)
+		if disabled {
+			XCTAssertFalse(current.reading)
+			XCTAssertFalse(after.subscription.reading)
+			XCTAssertTrue(sealed.publications.isEmpty)
+			for client in ["codex", "claude"] {
+				let entry = try XCTUnwrap(current.clients[client])
+				XCTAssertFalse(entry.allowed)
+				XCTAssertEqual(entry.reason, .probeDisabled)
+				XCTAssertGreaterThan(entry.withdrawalSequence, try XCTUnwrap(receipts.clients[client]).withdrawalSequence)
+				XCTAssertEqual(after.subscription.quotaAccess(for: client), .notRead)
+			}
+			XCTAssertTrue(sealed.subscription.clients.allSatisfy { $0.windows.isEmpty && $0.identity.value == nil })
+		} else {
+			XCTAssertEqual(current, receipts)
+			XCTAssertEqual(after.subscription, snapshot.subscription)
+			XCTAssertEqual(sealed.subscription, snapshot.subscription)
+		}
+	}
+}
+
+private func newerQuota(than envelope: DesktopWireEnvelopeV1, available: Bool, reading: Bool = true) throws -> DesktopSubscriptionSnapshotV1 {
 	let p = try XCTUnwrap(envelope.data.subscription.projection.value)
-	return .init(available: available, clients: [], projection: .value(.init(coreEpoch: p.coreEpoch, revision: p.revision, boot: p.boot, mono: p.mono + 1)))
+	return .init(available: available, reading: reading, clients: [], projection: .value(.init(coreEpoch: p.coreEpoch, revision: p.revision, boot: p.boot, mono: p.mono + 1)))
 }
 
 func servingCoordinatorFixture(id: String, full: Bool, generationChanges: [String: Any] = [:],
 	day: String = "2026-08-13", nextDay: String = "2026-08-14", sessionTotal: Int? = nil,
 	time: String = "10:00:00", freshness: String = "stale") throws -> DesktopServingSnapshotV2 {
-	var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")) as? [String: Any])
+	var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: producerFixtureData("snapshot-complete.json")) as? [String: Any])
 	let generatedAt = "\(day)T\(time)Z"
 	payload["generated_at"] = generatedAt
 	var payloadData = try XCTUnwrap(payload["data"] as? [String: Any])
@@ -2007,9 +2076,11 @@ func servingCoordinatorFixture(id: String, full: Bool, generationChanges: [Strin
 	var generation: [String: Any] = ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2, "core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4]
 	generation.merge(generationChanges) { _, new in new }
 	// A valid serving fixture carries the generation of its actual header.
-	if var data = payload["data"] as? [String: Any], var sub = data["subscription"] as? [String: Any], var p = sub["projection"] as? [String: Any] {
+	if var data = payload["data"] as? [String: Any], var sub = data["subscription"] as? [String: Any],
+		var presentation = sub["presentation"] as? [String: Any], var p = presentation["projection"] as? [String: Any] {
 		p["core_epoch"] = generation["core_epoch"]
-		sub["projection"] = p; data["subscription"] = sub; payload["data"] = data
+		presentation["projection"] = p
+		sub["presentation"] = presentation; data["subscription"] = sub; payload["data"] = data
 	}
 	let body: [String: Any] = ["payload": payload, "header": [
 		"format_version": 1, "wire_version": 2, "publication_id": id, "projection_version": 1,
@@ -2412,7 +2483,7 @@ extension DesktopRefreshCoordinatorTests {
 		let saved = try servingCoordinatorFixture(id: "late-40", full: true,
 			generationChanges: ["core_schema": 40], time: "09:00:00")
 		let next = try servingCoordinatorFixture(id: "retry-42", full: true,
-			generationChanges: ["core_schema": 42], freshness: "current")
+			generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema], freshness: "current")
 		let host = HeldRestoreRefresher(restore: saved)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: next.header.generatedAt))
 		let coordinator = DesktopRefreshCoordinator(host: host, snapshotStore: nil, wallNow: { now },
@@ -2870,10 +2941,12 @@ private final class HeldBootstrapProcess: EmbeddedHelperProcess, @unchecked Send
 	}
 
 	func runLines(
-		executableURL _: URL, arguments _: [String], environment _: [String: String], timeout _: Duration,
+		executableURL _: URL, arguments: [String], environment _: [String: String], timeout _: Duration,
 		maximumLineBytes _: Int, maximumLines _: Int, onLine: @escaping @Sendable (Data) -> Void
 	) async throws -> HelperProcessLinesOutput {
 		countStart()
+		// Like the real helper, it answers the call's `--request-id`.
+		let onLine: @Sendable (Data) -> Void = { line in onLine(answeringRequest(HelperProcessOutput(exitStatus: 0, stdout: line), arguments).stdout) }
 		head.forEach(onLine)
 		await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
 			lock.lock()
@@ -3016,7 +3089,13 @@ actor UsageRoundProcess: EmbeddedHelperProcess {
 	private var callsBeforePause: Int?
 	private var gate: CheckedContinuation<Void, Never>?
 
-	init(_ outputs: [TestHelperBehavior]) { self.outputs = outputs }
+	/// Like the real helper, it answers each call's `--request-id`.
+	private let echoes: Bool
+
+	init(_ outputs: [TestHelperBehavior], echoes: Bool = true) {
+		self.outputs = outputs
+		self.echoes = echoes
+	}
 
 	func holdNext(after calls: Int = 0) { callsBeforePause = calls }
 	func waitForHold() async {
@@ -3043,7 +3122,7 @@ actor UsageRoundProcess: EmbeddedHelperProcess {
 		}
 		guard !outputs.isEmpty else { throw HelperExecutionError.launchFailed }
 		switch outputs.removeFirst() {
-		case let .output(value): return value
+		case let .output(value): return echoes ? answeringRequest(value, arguments) : value
 		case let .helperError(error): throw error
 		case .cancellation: throw CancellationError()
 		}
@@ -3082,7 +3161,7 @@ extension DesktopRefreshCoordinatorTests {
 		let saved = try servingCoordinatorFixture(id: "saved-40", full: true,
 			generationChanges: ["core_schema": 40], time: "09:00:00")
 		let current = try servingCoordinatorFixture(id: "current-42", full: true,
-			generationChanges: ["core_schema": 42])
+			generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema])
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: current.header.generatedAt))
 		let publication = try usageRoundPublication(current)
 		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -3141,7 +3220,7 @@ extension DesktopRefreshCoordinatorTests {
 	func testUsageRoundFailureDoesNotCreateOrRedateSnapshots() async throws {
 		let saved = try servingCoordinatorFixture(id: "restored", full: true,
 			generationChanges: ["core_schema": 40], time: "09:00:00")
-		let fresh = try servingCoordinatorFixture(id: "fresh", full: true, generationChanges: ["core_schema": 42],
+		let fresh = try servingCoordinatorFixture(id: "fresh", full: true, generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema],
 			freshness: "current")
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: fresh.header.generatedAt))
 		for scenario in ["empty", "old", "new"] {
@@ -3238,7 +3317,7 @@ extension DesktopRefreshCoordinatorTests {
 	}
 
 	func testUsageRoundClearsAtActualStartAndNeverReplays() async throws {
-		let snapshot = try servingCoordinatorFixture(id: "current", full: true, generationChanges: ["core_schema": 42])
+		let snapshot = try servingCoordinatorFixture(id: "current", full: true, generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema])
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 		let prefix = try usageRoundPublication(snapshot)
 		func success(_ count: String, _ round: String) -> TestHelperBehavior {
@@ -3326,7 +3405,7 @@ extension DesktopRefreshCoordinatorTests {
 			if case .ready = coordinator.state {} else { XCTFail("unchanged success path: " + name) }
 			let calls = await process.calls
 			XCTAssertEqual(calls.count, scan ? 2 : 1)
-			XCTAssertEqual(calls.first, ["--format", "ndjson"] + name.components(separatedBy: "."))
+			XCTAssertEqual(calls.first.map { Array($0.prefix { $0 != "--request-id" }) }, ["--format", "ndjson"] + name.components(separatedBy: "."))
 		}
 	}
 }

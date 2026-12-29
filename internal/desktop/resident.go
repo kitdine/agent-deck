@@ -375,6 +375,8 @@ func (r *residentReply) finishWithError(err error) {
 		r.Error = &output.Error{Code: store.ErrSchemaAhead.Code, Message: store.ErrSchemaAhead.Error()}
 	case errors.Is(err, ErrInvalidRecentLimit):
 		r.Error = &output.Error{Code: ErrInvalidRecentLimit.Error(), Message: err.Error()}
+	case errors.Is(err, ErrInvalidRequestID):
+		r.Error = &output.Error{Code: "invalid_argument", Message: err.Error()}
 	case errors.Is(err, ErrInvalidSessionScope):
 		r.Error = &output.Error{Code: "invalid_argument", Message: err.Error()}
 	case errors.Is(err, context.DeadlineExceeded):
@@ -587,7 +589,15 @@ func (frame *residentFrame) decodeParams(raw json.RawMessage) error {
 	}
 	switch frame.op {
 	case "serving":
-		frame.serving = Request{WireVersion: WireVersion, RecentLimit: limit}
+		var requestID string
+		_, hasRequestID := fields["request_id"]
+		if !fields.take("request_id", &requestID, false) {
+			return ErrResidentProtocol
+		}
+		if hasRequestID && !ValidRequestID(requestID) {
+			frame.parameterError = ErrInvalidRequestID
+		}
+		frame.serving = Request{WireVersion: WireVersion, RecentLimit: limit, RequestID: requestID}
 	case "session-scope", "session-scope-batch":
 		request := SessionScopeRequest{Client: "all", Period: "today", RecentLimit: limit}
 		var asOf string

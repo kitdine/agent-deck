@@ -21,12 +21,21 @@ type SubscriptionSnapshot struct {
 	Reading         bool                    `json:"reading"`
 	SelectedClients *[]quota.Client         `json:"selected_clients,omitempty"`
 	Clients         []SubscriptionClient    `json:"clients"`
+	// Presentation is set only on a desktop delivery, never by the public
+	// quota command. See DesktopSubscription.
+	Presentation *SubscriptionPresentation `json:"presentation,omitempty"`
+
+	transaction *SubscriptionTransaction
 }
 
 // SubscriptionClient follows the prototype's quota fixture: an absent field is
 // null with a *_reason from C6's closed set. It carries no account identifier
 // and no billing balance (C11).
 type SubscriptionClient struct {
+	// Presentation stays in the process; a delivery carries Delivery and each
+	// window's Display instead.
+	Presentation         *quota.RetentionProjection  `json:"-"`
+	Delivery             *SubscriptionDelivery       `json:"delivery,omitempty"`
 	PlanDisplay          *SubscriptionPlan           `json:"plan_display"`
 	Identity             *SubscriptionIdentity       `json:"identity"`
 	FailureDetail        *string                     `json:"failure_detail"`
@@ -84,7 +93,8 @@ type SubscriptionWindow struct {
 	// newestWindowSource's single client-level Source would otherwise
 	// mislabel it as coming from whichever route reported most recently
 	// (Codex PR #5 sixth review, P2).
-	Source      *string `json:"source"`
+	Source      *string                    `json:"source"`
+	Display     *SubscriptionWindowDisplay `json:"display,omitempty"`
 	antigravity bool
 }
 
@@ -135,12 +145,12 @@ func ReadingOffSubscription() SubscriptionSnapshot {
 	return SubscriptionSnapshot{Available: true, Reading: false, Clients: clients, SelectedClients: &selected}
 }
 
-func (s Service) loadSubscription(ctx context.Context, core *store.Store, _ time.Time, result *Result) {
-	subscription, err := s.BuildSubscription(ctx, core, time.Time{})
+// core is nil when it could not be opened under a root that may still be the
+// verified one.
+func (s Service) loadSubscription(ctx context.Context, root *quota.ReadRoot, core *store.Store, requestID string, result *Result) {
+	subscription, err := s.DesktopSubscription(ctx, root, core, requestID)
 	if err != nil {
-		result.Snapshot.Subscription = unavailableSubscription()
 		result.warn("subscription_unavailable")
-		return
 	}
 	result.Snapshot.Subscription = subscription
 }
@@ -149,18 +159,19 @@ func (s Service) loadSubscription(ctx context.Context, core *store.Store, _ time
 // read-only: it reads the quota settings, the provider gate's inputs, and the
 // stored quota state, and writes nothing.
 func (s Service) BuildSubscription(ctx context.Context, core *store.Store, now time.Time) (SubscriptionSnapshot, error) {
-	return s.buildSubscription(ctx, core, now, nil)
+	return s.buildSubscription(ctx, core, now, nil, true)
 }
 
 // BuildQuotaCommandSubscription uses the stored projection with a gated,
 // read-only Claude local overlay for the quota command.
 func (s Service) BuildQuotaCommandSubscription(ctx context.Context, core *store.Store, readLocal func(context.Context, *quota.SnapshotReader, []quota.Window) (*quota.ClaudeLocalProjection, error)) (SubscriptionSnapshot, error) {
-	return s.buildSubscription(ctx, core, time.Time{}, readLocal)
+	s.QuotaCommand = true
+	return s.buildSubscription(ctx, core, time.Time{}, readLocal, false)
 }
 
 type claudeLocalReader func(context.Context, *quota.SnapshotReader, []quota.Window) (*quota.ClaudeLocalProjection, error)
 
-func (s Service) buildSubscription(ctx context.Context, core *store.Store, now time.Time, readLocal claudeLocalReader) (SubscriptionSnapshot, error) {
+func (s Service) buildSubscription(ctx context.Context, core *store.Store, now time.Time, readLocal claudeLocalReader, desktop bool) (SubscriptionSnapshot, error) {
 	tx, err := core.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return unavailableSubscription(), err
@@ -171,42 +182,106 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 		return unavailableSubscription(), err
 	}
 	version := reader.ReadVersion()
-	clock := quota.BeginStatusLineCapture()
-	stamp := clock.BootStamp()
+	var stamp *quota.BootStamp
+	var observed time.Time
+	if desktop && s.QuotaBootStamp != nil {
+		stamp = s.QuotaBootStamp()
+		if now.IsZero() && s.Now == nil {
+			observed = time.Now()
+		}
+	} else {
+		clock := quota.BeginStatusLineCapture()
+		stamp, observed = clock.BootStamp(), clock.ObservedAt
+	}
 	if now.IsZero() {
-		now = clock.ObservedAt
+		now = observed
 		if s.Now != nil {
 			now = s.Now()
 		}
 	}
+	transaction := &SubscriptionTransaction{CoreEpoch: version.CoreEpoch, Revision: version.Revision}
+	unread := unavailableSubscription()
+	unread.transaction = transaction
 	if version.Schema < quota.MinSchemaVersion {
 		return ReadingOffSubscription(), nil
 	}
 	var projection *SubscriptionProjection
 	if stamp != nil {
+		transaction.Boot, transaction.Mono = &stamp.Boot, &stamp.Mono
 		projection = &SubscriptionProjection{version.CoreEpoch, version.Revision, stamp.Boot, stamp.Mono}
 	}
 	inputs := subscriptionInputs{tx}
 	settings, err := quota.LoadSettings(ctx, inputs)
 	if err != nil {
-		return unavailableSubscription(), err
+		return unread, err
+	}
+	project := func(entry *SubscriptionClient, client quota.Client, unknown bool) error {
+		if !desktop || !settings.ProbeEnabled || version.Schema < 36 {
+			return nil
+		}
+		reading := quota.ObservationClock{Wall: now}
+		if stamp != nil {
+			reading.Stamp = *stamp
+		}
+		facts, err := reader.DesktopRetention(ctx, s.StateRoot, client, reading, settings.ProbeInterval)
+		if err != nil {
+			return err
+		}
+		if client == quota.ClientClaude && entry.Applicable {
+			home := s.Home
+			if unknown {
+				home = ""
+			}
+			if err := reader.ProjectClaudeDisplay(ctx, home, s.StateRoot, reading, settings.ProbeInterval, &facts); err != nil {
+				return err
+			}
+			if len(facts.Windows) > 0 && !facts.Withdrawn && !facts.Paused {
+				entry.QuotaContext = nil
+			}
+		}
+		if unknown {
+			entry.Applicable = true
+			entry.Identity, entry.Plan, entry.PlanDisplay, entry.ResetAllowance = nil, nil, nil, nil
+			entry.CreditsReported, entry.CreditsSource = nil, nil
+			facts.Confirmed = false
+			projection = nil
+			for i := range facts.Windows {
+				facts.Windows[i].Confirmed = false
+			}
+		}
+		// Antigravity can report the live route through quota_context before
+		// the writer commits the invalidation. Do not merge the old rows back.
+		pausedRoute := client == quota.ClientAntigravity && entry.QuotaContext != nil && entry.QuotaContext.Reason == string(quota.InvalidatedNonSubscription)
+		if (!entry.Applicable || pausedRoute) && !unknown && !facts.Withdrawn {
+			facts.Windows = nil
+			facts.Paused = true
+			facts.Confirmed = false
+		}
+		applyDesktopRetention(entry, client, facts, now)
+		return nil
 	}
 	clients := make([]SubscriptionClient, 0, len(settings.ProbeClients))
 	for _, client := range settings.ProbeClients {
 		if client == quota.ClientAntigravity {
 			entry, transient, err := s.subscriptionAntigravity(ctx, reader, tx, settings, now)
 			if err != nil {
-				return unavailableSubscription(), err
+				return unread, err
 			}
 			if transient {
 				projection = nil
 			}
+			if err := project(&entry, client, reasonIsDesktop(entry.ApplicableReason, quota.ReasonRouteUnknown)); err != nil {
+				return unread, err
+			}
 			clients = append(clients, entry)
 			continue
 		}
-		allowed, reason, err := inputs.gate(ctx, client, settings.ProbeEnabled)
-		if err != nil {
-			return unavailableSubscription(), err
+		allowed, reason, err := inputs.providerGate(ctx, client, settings.ProbeEnabled, desktop)
+		unknown := desktop && settings.ProbeEnabled && err != nil
+		if unknown {
+			allowed, reason = true, ""
+		} else if err != nil {
+			return unread, err
 		}
 		var local claudeLocalReader
 		if client == quota.ClientClaude {
@@ -214,12 +289,92 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 		}
 		entry, err := subscriptionClient(ctx, reader, tx, client, allowed, reason, settings.ProbeInterval, now, local)
 		if err != nil {
-			return unavailableSubscription(), err
+			return unread, err
+		}
+		if err := project(&entry, client, unknown); err != nil {
+			return unread, err
 		}
 		clients = append(clients, entry)
 	}
 	selected := append([]quota.Client{}, settings.ProbeClients...)
-	return SubscriptionSnapshot{Available: true, Reading: settings.ProbeEnabled, Clients: clients, Projection: projection, SelectedClients: &selected}, nil
+	return SubscriptionSnapshot{Available: true, Reading: settings.ProbeEnabled, Clients: clients, Projection: projection, SelectedClients: &selected, transaction: transaction}, nil
+}
+
+func reasonIsDesktop(reason *string, want quota.Reason) bool {
+	return reason != nil && *reason == string(want)
+}
+
+// Rebuild the compatibility card from the same admitted windows. The public
+// quota command deliberately retains its own age and parse-failure rules.
+func applyDesktopRetention(entry *SubscriptionClient, c quota.Client, facts quota.RetentionProjection, now time.Time) {
+	entry.Presentation = &facts
+	if facts.Withdrawn || facts.Paused {
+		entry.Windows = []SubscriptionWindow{}
+		entry.Identity, entry.Plan, entry.PlanDisplay, entry.ResetAllowance = nil, nil, nil, nil
+		entry.CreditsReported, entry.CreditsSource = nil, nil
+		entry.Source, entry.ObservedAt, entry.TightestWindowKey, entry.ObservedResetAt = nil, nil, nil, nil
+		entry.Failure, entry.FailureDetail = nil, nil
+		entry.AttributionConfirmed, entry.Stale = false, false
+		if facts.KeyState == quota.KeyReplaced {
+			entry.QuotaContext = &SubscriptionContext{now.UTC().Format(time.RFC3339Nano), string(quota.InvalidatedIdentityKeyReset)}
+		}
+		if facts.Paused && entry.Applicable {
+			entry.Applicable = false
+			entry.ApplicableReason = reasonText(quota.ReasonNonSubscription)
+		}
+		return
+	}
+	if len(facts.Windows) == 0 && len(entry.Windows) == 0 && !facts.HasRejection {
+		return
+	}
+	entry.AttributionConfirmed = facts.Confirmed
+	if !facts.Confirmed {
+		entry.Identity, entry.Plan, entry.PlanDisplay, entry.ResetAllowance = nil, nil, nil, nil
+		entry.CreditsReported, entry.CreditsSource = nil, nil
+		if entry.PlanReason == nil {
+			entry.PlanReason = reasonText(quota.ReasonNotReported)
+		}
+		if entry.ResetAllowanceReason == nil {
+			entry.ResetAllowanceReason = reasonText(quota.ReasonNotReported)
+		}
+	} else if entry.Identity != nil {
+		entry.Identity.QuotaAssociation = optional("confirmed")
+	}
+	entry.Windows = []SubscriptionWindow{}
+	entry.Source, entry.ObservedAt, entry.TightestWindowKey, entry.ObservedResetAt = nil, nil, nil, nil
+	entry.Stale = false
+	if !facts.Failed {
+		entry.Failure, entry.FailureDetail = nil, nil
+	} else if entry.Failure == nil {
+		entry.Failure = reasonText(quota.ReasonProbeFailed)
+	}
+	var latest, reset time.Time
+	var tight *quota.Window
+	for _, row := range facts.Windows {
+		w := row.Reading
+		item := subscriptionWindow(c, *w)
+		if c == quota.ClientAntigravity {
+			item.antigravity = true
+			item.RemainingAmount, item.PoolKey, item.PrecisionPP = w.RemainingAmount, w.PoolKey, w.PrecisionPP
+			if !w.UsedPercentKnown {
+				item.UsedPercent = nil
+			}
+		}
+		entry.Windows = append(entry.Windows, item)
+		if w.ObservedAt.After(latest) {
+			latest = w.ObservedAt
+			entry.Source, entry.ObservedAt = sourceText(w.Source), timeText(latest)
+		}
+		if w.HasObservedResetAt && w.ObservedResetAt.After(reset) {
+			reset = w.ObservedResetAt
+			entry.ObservedResetAt = timeText(reset)
+		}
+		if !row.PreviousPeriod && item.UsedPercent != nil && (tight == nil || w.UsedPercent > tight.UsedPercent) {
+			tight = w
+			entry.TightestWindowKey = &w.WindowKey
+		}
+		entry.Stale = entry.Stale || row.Expired
+	}
 }
 
 // subscriptionClient projects one client. Reading off keeps applicable true

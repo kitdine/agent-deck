@@ -510,6 +510,80 @@ func newDesktopQuotaRefreshCommand(opts *commandOptions) *cobra.Command {
 	return command
 }
 
+// desktopQuotaSnapshotTimeout bounds the read-only helper on its own. It
+// takes no lock and runs no client.
+const desktopQuotaSnapshotTimeout = 10 * time.Second
+
+type desktopQuotaSnapshotResult struct {
+	WireVersion  int                          `json:"wire_version"`
+	Subscription desktop.SubscriptionSnapshot `json:"subscription"`
+}
+
+// newDesktopQuotaSnapshotCommand is the App's read of the quota section
+// between full refreshes. It never probes, scans, migrates or writes.
+func newDesktopQuotaSnapshotCommand(opts *commandOptions) *cobra.Command {
+	wireVersion := desktop.WireVersion
+	var requestID string
+	command := &cobra.Command{
+		Use:         "quota-snapshot",
+		Short:       "Read the desktop quota section from committed state",
+		Hidden:      true,
+		Annotations: map[string]string{internalRuntimeSurfaceOnlyAnnotation: "true"},
+		Args:        exactArgs(0),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if opts.format != "json" {
+				return &inputError{err: errors.New("desktop quota-snapshot requires --format json")}
+			}
+			if wireVersion != desktop.WireVersion {
+				return &inputError{err: fmt.Errorf("%w: got %d, supported %d", desktop.ErrUnsupportedWireVersion, wireVersion, desktop.WireVersion)}
+			}
+			if cmd.Flags().Changed("request-id") && !desktop.ValidRequestID(requestID) {
+				return &inputError{err: errors.New("desktop quota-snapshot: --request-id must be 1 to 128 printable ASCII characters without spaces")}
+			}
+			return runDesktopQuotaSnapshot(cmd.Context(), opts, requestID)
+		},
+	}
+	command.Flags().IntVar(&wireVersion, "wire-version", desktop.WireVersion, "Desktop wire-contract version")
+	command.Flags().StringVar(&requestID, "request-id", "", "An opaque id returned unchanged with the result")
+	return command
+}
+
+func runDesktopQuotaSnapshot(ctx context.Context, opts *commandOptions, requestID string) error {
+	ctx, cancel := context.WithTimeout(ctx, desktopQuotaSnapshotTimeout)
+	defer cancel()
+	stateRoot, err := opts.stateRoot()
+	if err != nil {
+		return err
+	}
+	home, err := userHomeDir()
+	if err != nil {
+		return err
+	}
+	// A root or core that cannot be read is an answer the App must tell apart
+	// from a failed helper, so neither is a command error.
+	root, _ := quota.OpenReadRoot(stateRoot)
+	defer root.Close()
+	var core *store.Store
+	if root != nil {
+		if core, err = store.OpenReadOnly(ctx, stateRoot); err != nil {
+			core = nil
+		} else {
+			defer core.Close()
+		}
+	}
+	section, err := quotaRefreshService(stateRoot, home).DesktopSubscription(ctx, root, core, requestID)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	warnings := []string{}
+	if errors.Is(err, desktop.ErrSubscriptionRootUnverified) {
+		warnings = append(warnings, "state_root_unverified")
+	} else if err != nil {
+		warnings = append(warnings, "subscription_unavailable")
+	}
+	return writeEnvelope(opts.stdout, opts.format, "desktop.quota-snapshot", desktopQuotaSnapshotResult{WireVersion: desktop.WireVersion, Subscription: section}, len(warnings) > 0, warnings)
+}
+
 type desktopQuotaRefreshFlight struct {
 	done     chan struct{}
 	result   desktopQuotaRefreshResult

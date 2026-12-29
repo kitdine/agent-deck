@@ -39,7 +39,8 @@ const (
 	// LogicalRecordPagesSchemaVersion adds the OpenCode history page state:
 	// the slot's history sweep fields and the session and record state tables.
 	LogicalRecordPagesSchemaVersion = ClaudeRequestIndexSchemaVersion + 1
-	CurrentSchemaVersion            = LogicalRecordPagesSchemaVersion
+	QuotaRetentionSchemaVersion     = LogicalRecordPagesSchemaVersion + 1
+	CurrentSchemaVersion            = QuotaRetentionSchemaVersion
 	CodeProviderNotFound            = "provider_not_found"
 	CodeCredentialNotFound          = "credential_not_found"
 )
@@ -244,6 +245,18 @@ func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 		var ready bool
 		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('opencode_session_state','opencode_record_state'))
 		  AND (SELECT count(*)=3 FROM pragma_table_xinfo('logical_container_registrations') WHERE name IN ('history_sweep_id','history_source_object','history_observed_at'))`).Scan(&ready); err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrUnknownSchema, err)
+		}
+		if !ready {
+			return 0, ErrUnknownSchema
+		}
+	}
+	if version >= QuotaRetentionSchemaVersion {
+		var ready bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_display_state')
+		  AND (SELECT count(*)=8 FROM pragma_table_xinfo('quota_display_state') WHERE name IN ('client','epoch','generation','successor_generation','baseline_correlation','baseline_key_id','suspended_windows','rejected_caches'))
+		  AND (SELECT count(*)=3 FROM pragma_table_xinfo('quota_windows_v2') WHERE name IN ('presentation_evidence','expected_update_at','effective_interval_seconds'))
+		  AND EXISTS (SELECT 1 FROM pragma_table_xinfo('quota_envelopes_v2') WHERE name='rejected_through_seq')`).Scan(&ready); err != nil {
 			return 0, fmt.Errorf("%w: %v", ErrUnknownSchema, err)
 		}
 		if !ready {

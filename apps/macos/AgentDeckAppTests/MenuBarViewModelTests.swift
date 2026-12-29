@@ -36,7 +36,8 @@ private struct MenuBarRoundProcess: EmbeddedHelperProcess {
 
 	func runLines(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration,
 		maximumLineBytes: Int, maximumLines: Int) async throws -> HelperProcessLinesOutput {
-		guard arguments == ["--format", "ndjson", "desktop", "bootstrap"] else { throw HelperExecutionError.launchFailed }
+		guard arguments.prefix(4) == ["--format", "ndjson", "desktop", "bootstrap"], arguments.dropFirst(4).first == "--request-id",
+			arguments.count == 6 else { throw HelperExecutionError.launchFailed }
 		for await reply in replies { return reply }
 		throw HelperExecutionError.launchFailed
 	}
@@ -1207,7 +1208,8 @@ final class MenuBarViewModelTests: XCTestCase {
 	}
 
 	private func roundReply(_ id: String, count: Int64 = 3, partial: Bool = false, sessionFailed: Bool = false,
-		generatedAt: String? = nil, envelope: DesktopWireEnvelopeV1? = nil, sessionSchema: Int = 2) throws -> HelperProcessLinesOutput {
+		generatedAt: String? = nil, envelope: DesktopWireEnvelopeV1? = nil,
+		sessionSchema: Int = DesktopServingGenerationV2.supportedSessionSchema) throws -> HelperProcessLinesOutput {
 		func event(_ type: String, _ data: [String: Any]) throws -> Data {
 			try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": "desktop.bootstrap",
 				"type": type, "data": data])
@@ -1226,7 +1228,7 @@ final class MenuBarViewModelTests: XCTestCase {
 				"data_observed_through": generatedAt, "freshness": "current",
 				"usage_coverage": coverage, "session_coverage": coverage,
 				"generation": ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2,
-					"core_schema": 45, "session_schema": sessionSchema, "usage_revision": 3, "session_revision": 4],
+					"core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema, "session_schema": sessionSchema, "usage_revision": 3, "session_revision": 4],
 			]
 			lines.append(try event("publication", ["payload": payload, "header": header]))
 		}

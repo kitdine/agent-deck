@@ -96,13 +96,13 @@ func TestResidentReadServingHitProjection(t *testing.T) {
 	projectionSeed(t, core, s.now())
 	published := publishWithHealth(t, s, HealthSnapshot{Available: true, Status: "ok", Healthy: true})
 	if len(published.Payload.Data.Sessions.Items) <= 1 || published.Payload.Data.SessionScopeView == nil || len(published.Payload.Data.SessionScopeView.Recent) <= 1 ||
-		len(subscriptionFor(t, published.Payload.Data.Subscription, "claude").Windows) != 1 {
+		len(subscriptionFor(t, delivered(t, published.Payload.Data.Subscription), "claude").Windows) != 1 {
 		t.Fatal("fixture needs multiple session rows and a cached quota window")
 	}
 	projectionSQL(t, core, `DELETE FROM quota_windows_v2 WHERE client='claude'`)
 	projectionSQL(t, core, `INSERT INTO quota_envelopes_v2(client,context_generation,invalidated_at,invalidated_reason,capture_gate)
 		VALUES('claude',2,?,'context_changed','blocked')`, s.now().Format(time.RFC3339))
-	request := Request{WireVersion: WireVersion, RecentLimit: 1}
+	request := Request{WireVersion: WireVersion, RecentLimit: 1, RequestID: "resident-hit-1"}
 	checkResidentReadEffects(t, root, 0, func() {
 		got, hit, err := s.ReadResidentServingSnapshot(ctx, request)
 		if err != nil || !hit || got.Header.PublicationID != published.Header.PublicationID || got.Header.Freshness != "stale" {
@@ -114,7 +114,7 @@ func TestResidentReadServingHitProjection(t *testing.T) {
 			data.SessionScopeView == nil || !reflect.DeepEqual(data.SessionScopeView.Recent, published.Payload.Data.SessionScopeView.Recent[:1]) {
 			t.Fatal("hit did not normalize health and limit both recent lists")
 		}
-		client := subscriptionFor(t, data.Subscription, "claude")
+		client := subscriptionFor(t, delivered(t, data.Subscription), "claude")
 		if client.QuotaContext == nil || client.QuotaContext.Reason != "context_changed" || len(client.Windows) != 0 {
 			t.Fatalf("hit exposed the cached quota window: %+v", client)
 		}
@@ -122,14 +122,25 @@ func TestResidentReadServingHitProjection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		residentStamp, finiteStamp := data.Subscription.Projection, finite.Payload.Data.Subscription.Projection
+		residentPres, finitePres := data.Subscription.Presentation, finite.Payload.Data.Subscription.Presentation
+		if residentPres == nil || finitePres == nil || residentPres.RequestID == nil || *residentPres.RequestID != request.RequestID ||
+			finitePres.RequestID == nil || *finitePres.RequestID != request.RequestID {
+			t.Fatalf("invalid subscription presentation request_id: %+v and %+v", residentPres, finitePres)
+		}
+		residentStamp, finiteStamp := residentPres.Projection, finitePres.Projection
 		if residentStamp == nil || finiteStamp == nil || residentStamp.CoreEpoch != got.Header.Generation.CoreEpoch ||
 			residentStamp.Mono <= 0 || finiteStamp.Mono < residentStamp.Mono {
 			t.Fatalf("invalid independent subscription capture times: %+v and %+v", residentStamp, finiteStamp)
 		}
+		if residentPres.Transaction == nil || finitePres.Transaction == nil ||
+			residentPres.Transaction.Mono == nil || finitePres.Transaction.Mono == nil ||
+			*residentPres.Transaction.Mono <= 0 || *finitePres.Transaction.Mono < *residentPres.Transaction.Mono {
+			t.Fatalf("invalid independent subscription transaction times: %+v and %+v", residentPres.Transaction, finitePres.Transaction)
+		}
 		// The two reads independently sample the monotonic capture time; all
 		// other fields, including the rest of the subscription stamp, match.
 		residentStamp.Mono, finiteStamp.Mono = 0, 0
+		*residentPres.Transaction.Mono, *finitePres.Transaction.Mono = 0, 0
 		if !reflect.DeepEqual(got, finite) {
 			t.Fatal("resident and finite hits differ field by field")
 		}

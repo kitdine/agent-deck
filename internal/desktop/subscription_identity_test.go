@@ -47,7 +47,7 @@ func TestSubscriptionIdentityProjectsStoredSource(t *testing.T) {
 	seedClaudeProjectionIdentity(t, core, at)
 	read := func() *SubscriptionIdentity {
 		t.Helper()
-		projection, err := (Service{}).BuildSubscription(t.Context(), core, at)
+		projection, err := (Service{Now: func() time.Time { return at }}).BuildQuotaCommandSubscription(t.Context(), core, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,7 +91,7 @@ func TestSubscriptionIdentityReadsPre39Schema(t *testing.T) {
 	projectionSQL(t, core, `ALTER TABLE quota_windows_v2 DROP COLUMN account_evidence`)
 	projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, store.QuotaSessionSamplesSchemaVersion)
 
-	projection, err := (Service{}).BuildSubscription(t.Context(), core, at)
+	projection, err := (Service{Now: func() time.Time { return at }}).BuildQuotaCommandSubscription(t.Context(), core, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestSubscriptionProjectionPinnedBeforeClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	c, x := subscriptionFor(t, before, "claude"), subscriptionFor(t, before, "codex")
-	if !before.Reading || before.Projection == nil || c.QuotaContext != nil || len(c.Windows) != 1 || c.Identity == nil || c.Identity.State != "identified" {
+	if !before.Reading || before.Projection == nil || c.QuotaContext != nil || len(c.Windows) != 1 || c.Identity != nil || c.AttributionConfirmed {
 		t.Fatal("mixed snapshots", before)
 	}
 	if x.Identity == nil || x.Identity.QuotaAssociation == nil || *x.Identity.QuotaAssociation != "confirmed" {
@@ -152,6 +152,19 @@ func TestSubscriptionProjectionPinnedBeforeClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var legacy SubscriptionSnapshot
+	if err := json.Unmarshal(want, &legacy); err != nil {
+		t.Fatal(err)
+	}
+	for i := range legacy.Clients {
+		if legacy.Clients[i].Client == "claude" {
+			legacy.Clients[i].Identity = nil
+		}
+	}
+	want, err = json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.TrimSpace(string(want)) != string(got) {
 		t.Fatalf("fixture differs:\n%s", got)
 	}
@@ -169,7 +182,7 @@ func TestSubscriptionProjectionExpiryAndFailure(t *testing.T) {
 	seedClaudeProjectionIdentity(t, core, at)
 	read := func(now time.Time) SubscriptionClient {
 		t.Helper()
-		sub, err := (Service{}).BuildSubscription(context.Background(), core, now)
+		sub, err := (Service{Now: func() time.Time { return now }}).BuildQuotaCommandSubscription(context.Background(), core, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,7 +267,7 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 	ctx := context.Background()
 	req := Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}
 	bootstrap, err := s.ReadOrBootstrapServingSnapshot(ctx, req)
-	if err != nil || !bootstrap.Payload.Data.Subscription.Available || bootstrap.Payload.Data.Subscription.Projection == nil {
+	if err != nil || !delivered(t, bootstrap.Payload.Data.Subscription).Available || delivered(t, bootstrap.Payload.Data.Subscription).Projection == nil {
 		t.Fatal("missing bootstrap subscription", err)
 	}
 	pub, err := s.PublishServingSnapshot(ctx, req, true)
@@ -269,7 +282,7 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c := subscriptionFor(t, recovered.Payload.Data.Subscription, "claude")
+		c := subscriptionFor(t, delivered(t, recovered.Payload.Data.Subscription), "claude")
 		if recovered.Header.PublicationID != pub.Header.PublicationID || recovered.Header.Freshness != "stale" ||
 			c.QuotaContext == nil || c.QuotaContext.Reason != "context_changed" || c.Failure != nil || c.FailureDetail != nil ||
 			!reasonIs(c.ResetAllowanceReason, quota.ReasonNotReported) || len(c.Windows) != 0 {
@@ -282,7 +295,7 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := subscriptionFor(t, reconfirmed.Payload.Data.Subscription, "claude")
+	c := subscriptionFor(t, delivered(t, reconfirmed.Payload.Data.Subscription), "claude")
 	if c.QuotaContext != nil || c.FailureDetail != nil || len(c.Windows) != 1 || c.Windows[0].UsedPercent == nil ||
 		*c.Windows[0].UsedPercent != 11 || c.AttributionConfirmed {
 		t.Fatal(c)
@@ -292,7 +305,7 @@ func TestSubscriptionServingOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if invalid.Payload.Data.Subscription.Available || len(invalid.Payload.Data.Subscription.Clients) != 0 || invalid.Payload.Data.Subscription.Projection != nil {
+	if !withheld(t, invalid.Payload.Data.Subscription) {
 		t.Fatal("reused cached proof on read failure")
 	}
 	// All other payload fields retain their cached values.

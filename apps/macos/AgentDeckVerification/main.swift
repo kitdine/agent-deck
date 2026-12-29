@@ -24,6 +24,25 @@ enum AgentDeckFoundationVerifier {
         }
     }
 
+    private static func separatingQuota(_ snapshot: Data) throws -> (domains: NSDictionary, quota: [String: Any]) {
+        guard var domains = try JSONSerialization.jsonObject(with: snapshot) as? [String: Any],
+              let quota = domains.removeValue(forKey: "subscription") as? [String: Any] else { throw CocoaError(.coderReadCorrupt) }
+        return (domains as NSDictionary, quota)
+    }
+
+    /// The settings are kept as they are. Quota that can be withdrawn is not,
+    /// and `available` would offer it.
+    private static func requireSettingsWithoutQuota(_ stored: [String: Any], from quota: [String: Any], label: String) throws {
+        for setting in ["reading", "selected_clients"] {
+            try require(quota[setting] != nil && stored[setting] as? NSObject == quota[setting] as? NSObject,
+                        "App Group store must keep the quota setting \(setting) (\(label))")
+        }
+        try require(stored["available"] as? Bool == false && (stored["clients"] as? [Any])?.isEmpty == true,
+                    "App Group store must not carry quota that can be withdrawn (\(label))")
+        try require(Set(stored.keys) == ["available", "reading", "clients", "selected_clients"],
+                    "App Group store must not add to the quota section (\(label))")
+    }
+
     /// Holds a fixture to the fixed collection bounds the contract states, so a
     /// payload the producer cannot emit cannot pass this gate.
     private static func requirePresentationBounds(
@@ -123,8 +142,8 @@ enum AgentDeckFoundationVerifier {
         let hook = ahead.data.health.checks.first { $0.code == "hook_deliveries_dropped" }
         try require(ahead.data.wireVersion == 1 && ahead.partial && !ahead.data.provider.available && !ahead.data.usage.available && !ahead.data.sessions.available && ahead.data.health.available, "schema-ahead section availability")
         try require(ahead.warnings.contains("sessions_unavailable"), "independent session warning survives")
-		try require(schema?.count == 99 && schema?.supportedCount == 45 && schema?.recoveryCommand == nil, "schema version pair")
-		try require(DesktopServingGenerationV2.maximumSupportedCoreSchema == 45
+		try require(schema?.count == 99 && schema?.supportedCount == DesktopServingGenerationV2.maximumSupportedCoreSchema && schema?.recoveryCommand == nil, "schema version pair")
+		try require(DesktopServingGenerationV2.maximumSupportedCoreSchema == 46
 			&& DesktopServingGenerationV2.supportedSessionSchema == 2
 			&& DesktopServingGenerationV2.compatibleCoreSchema(stored: 31, current: 32)
 			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 32, current: 31)
@@ -169,8 +188,12 @@ enum AgentDeckFoundationVerifier {
 			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 45, current: 44)
 			&& DesktopServingGenerationV2.compatibleCoreSchema(stored: 45, current: 45)
 			&& (31...44).allSatisfy { !DesktopServingGenerationV2.compatibleCoreSchema(stored: $0, current: 45) }
-			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 45)
-			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 46), "serving schema transition")
+			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 45), "serving schema transition through 45")
+		try require(DesktopServingGenerationV2.compatibleCoreSchema(stored: 45, current: 46)
+			&& DesktopServingGenerationV2.compatibleCoreSchema(stored: 46, current: 46)
+			&& (31...44).allSatisfy { !DesktopServingGenerationV2.compatibleCoreSchema(stored: $0, current: 46) }
+			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 47, current: 46)
+			&& !DesktopServingGenerationV2.compatibleCoreSchema(stored: 47, current: 47), "serving schema transition to 46")
         try require(hook?.count == 2 && hook?.supportedCount == nil && hook?.recoveryCommand == nil, "Hook refusal count")
 
         try require(legacy.data.wireVersion == 1, "the legacy fixture stays at wire version 1")
@@ -201,9 +224,9 @@ enum AgentDeckFoundationVerifier {
         )
         _ = try await embeddedRunner.snapshot()
         let invocations = await recordingProcess.recordedInvocations()
+        try require(invocations.count == 3, "expected one global scan followed by one streamed snapshot")
         // State location is resolved before the scan and snapshot.
         try require(invocations[0].arguments == ["desktop", "state-location", "--format", "json"], "state-location must precede direct state probes")
-        try require(invocations.count == 3, "expected one global scan followed by one streamed snapshot")
         for invocation in invocations {
             try require(
                 invocation.executableURL.path == bundleURL.appendingPathComponent("Contents/Helpers/agentdeck").path,
@@ -214,9 +237,11 @@ enum AgentDeckFoundationVerifier {
             invocations[1].arguments == ["--format", "ndjson", "scan"],
             "the global scan must use the approved event-stream argument array"
         )
+        let snapshotArguments = invocations[2].arguments
         try require(
-            invocations[2].arguments == ["--format", "json", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "6", "--stream"],
-            "helper command must use the approved argument array"
+            snapshotArguments.dropLast() == ["--format", "json", "desktop", "snapshot", "--wire-version", "1", "--recent-limit", "6", "--stream", "--request-id"]
+                && snapshotArguments.last.flatMap { UUID(uuidString: $0) } != nil,
+            "helper command must use the approved argument array and a quota request ID"
         )
 
         let partialRunner = EmbeddedHelperRunner(
@@ -313,7 +338,13 @@ enum AgentDeckFoundationVerifier {
         let projection = AppGroupDesktopSnapshotV1(envelope: complete)
         try snapshotStore.write(projection)
         let restoredProjection = try snapshotStore.read()
-        try require(restoredProjection == projection, "App Group store must round-trip atomically")
+        let written = try separatingQuota(JSONEncoder().encode(projection))
+        let restored = try separatingQuota(JSONEncoder().encode(restoredProjection))
+        try require(restored.domains == written.domains, "App Group store must round-trip atomically")
+        try require(written.quota["available"] as? Bool == true && (written.quota["clients"] as? [Any])?.isEmpty == false,
+                    "complete fixture must carry quota to keep out of the App Group store")
+        try requireSettingsWithoutQuota(separatingQuota(Data(contentsOf: snapshotStore.snapshotURL)).quota, from: written.quota, label: "file")
+        try requireSettingsWithoutQuota(restored.quota, from: written.quota, label: "read back")
         let persisted = try String(contentsOf: snapshotStore.snapshotURL, encoding: .utf8)
         try require(!persisted.contains("session_id") && !persisted.contains("session-1"), "App Group data must omit session identity")
         try require(!persisted.contains("recovery_command") && !persisted.contains("credential"), "App Group data must omit sensitive fields")

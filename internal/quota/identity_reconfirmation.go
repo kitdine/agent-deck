@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/store"
 )
 
 func (s *Store) CommitClaudeUsage(ctx context.Context, cycle RefreshCycle, expected Generation, usage ClaudeProseResult, identity ClaudeIdentityResult) (WriteOutcome, error) {
@@ -28,12 +30,20 @@ func (s *Store) commitClaudeUsage(ctx context.Context, cycle RefreshCycle, expec
 				return false, err
 			}
 		}
+		stamp, _ := refreshBootStamp()
+		frame, err := newClaudeFrame(ctx, conn, expected, ObservationClock{cycle.at, stamp}, 0)
+		if err != nil {
+			return false, err
+		}
 		for _, window := range usage.Windows {
 			window.Client, window.Source, window.ObservedAt = ClientClaude, SourceClaudeProse, cycle.at
 			window.AccountEvidence = 0
-			if _, _, _, err := writeQuotaWindow(ctx, conn, window, expected, cycle.seq); err != nil {
+			if _, _, _, err := frame.write(ctx, conn, window, cycle.seq); err != nil {
 				return false, err
 			}
+		}
+		if err := frame.finish(ctx, conn, cycle.at, usage.reportedWindowKeys()); err != nil {
+			return false, err
 		}
 		if err := pruneClaudeModelWindows(ctx, conn, cycle.at, usage.reportedWindowKeys()); err != nil {
 			return false, err
@@ -106,12 +116,19 @@ func (s *Store) CommitClaudeUsageFailure(ctx context.Context, cycle RefreshCycle
 	if err := validateUsageFailure(ClientClaude, failure); err != nil {
 		return WriteUnresolved, err
 	}
+	boundary := ObservationClock{failure.FailureObservedAt, failure.FailureStamp}
 	return s.cycleWrite(ctx, cycle, func(ctx context.Context, conn *sql.Conn) (bool, error) {
 		state, seq, err := readClaudeContext(ctx, conn)
 		if err != nil || expected != state.Generation || cycle.seq < seq {
 			return false, err
 		}
-		err = writeUsageFailure(ctx, conn, ClientClaude, cycle.seq, expected, failure)
+		if err = bindSuspendedClaudeFailure(ctx, conn, expected, boundary); err != nil {
+			return false, err
+		}
+		err = bindRetentionFailure(ctx, conn, ClientClaude, expected, boundary)
+		if err == nil {
+			err = writeUsageFailure(ctx, conn, ClientClaude, cycle.seq, expected, failure)
+		}
 		if err == nil && failure.claudeSchedule != nil {
 			var current claudeWindowFacts
 			current, err = readClaudeWindowFacts(ctx, conn)
@@ -186,6 +203,18 @@ func (s *Store) RecordStatusLineCapture(ctx context.Context, entryAt time.Time, 
 		if err != nil {
 			return false, err
 		}
+		// The command checks eligibility after chaining. Consent can still
+		// be revoked while the capture waits for this writer.
+		var consent string
+		err = conn.QueryRowContext(ctx, "SELECT value FROM settings WHERE key=?", settingStatusLineConsent).Scan(&consent)
+		if err == nil {
+			enabled, err := ParseSwitch(consent)
+			if err != nil || !enabled {
+				return false, err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
 		switch state.Gate {
 		case CaptureOpenInitial:
 		case CaptureOpen:
@@ -204,18 +233,36 @@ func (s *Store) RecordStatusLineCapture(ctx context.Context, entryAt time.Time, 
 		if err != nil {
 			return false, err
 		}
+		clock := ObservationClock{Wall: entryAt}
+		if stamp != nil {
+			clock.Stamp = *stamp
+		}
+		frame, err := newClaudeFrame(ctx, conn, state.Generation, clock, evidence)
+		if err != nil {
+			return false, err
+		}
+		// The captured comparison proves this frame's binding even when
+		// the login is stale. Display still requires a current matching login.
+		if frame.modern && evidence == 1 && !frame.evidence.Proof.current(entryAt) {
+			frame.deferredBinding = hex.EncodeToString(comparison.keyID[:]) + ":" + hex.EncodeToString(comparison.correlation[:])
+		}
 		changed := false
 		for _, window := range windows {
 			window.Client, window.Source, window.ObservedAt = ClientClaude, SourceClaudeStatusLine, entryAt
 			window.AccountEvidence = evidence
-			accepted, _, _, err := writeQuotaWindow(ctx, conn, window, state.Generation, 0)
+			accepted, _, _, err := frame.write(ctx, conn, window, 0)
 			if err != nil {
 				return false, err
 			}
 			changed = changed || accepted
 		}
 		if changed {
-			err = resetClaudeIdleSchedule(ctx, conn, before, false)
+			if err = frame.finish(ctx, conn, entryAt, nil); err == nil {
+				err = resetClaudeIdleSchedule(ctx, conn, before, false)
+			}
+			if err == nil {
+				err = replanClaude(ctx, conn, entryAt)
+			}
 		}
 		return changed, err
 	})
@@ -236,47 +283,74 @@ func (s *Store) CommitCodexCycle(ctx context.Context, cycle RefreshCycle, result
 		}
 	}
 	return s.cycleWrite(ctx, cycle, func(ctx context.Context, conn *sql.Conn) (bool, error) {
-		identityWritten := false
-		if result.Identity != nil {
-			var prior CycleSeq
-			err := conn.QueryRowContext(ctx, "SELECT attempt_cycle_seq FROM quota_identities WHERE client='codex'").Scan(&prior)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return false, err
-			}
-			if cycle.seq > prior {
-				if err := writeIdentity(ctx, conn, ClientCodex, cycle, *result.Identity, backoffBaseAt, backoffUntil); err != nil {
-					return false, err
-				}
-				identityWritten = true
-			}
+		var seq, prior, rejected CycleSeq
+		var observedAt, digest string
+		schema, err := readQuotaSchemaVersion(ctx, conn)
+		if err != nil {
+			return false, err
 		}
-		var seq CycleSeq
-		var observedAt string
-		err := conn.QueryRowContext(ctx, "SELECT cycle_seq,observed_at FROM quota_envelopes_v2 WHERE client='codex'").Scan(&seq, &observedAt)
+		modern := schema >= store.QuotaRetentionSchemaVersion
+		col := "0"
+		if modern {
+			col = "rejected_through_seq"
+		}
+		err = conn.QueryRowContext(ctx, "SELECT cycle_seq,observed_at,account_id,"+col+" FROM quota_envelopes_v2 WHERE client='codex'").Scan(&seq, &observedAt, &digest, &rejected)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return false, err
 		}
-		if cycle.seq <= seq {
-			return identityWritten, nil
+		err = conn.QueryRowContext(ctx, "SELECT attempt_cycle_seq FROM quota_identities WHERE client='codex'").Scan(&prior)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		if cycle.seq <= seq || cycle.seq <= prior {
+			return false, nil
+		}
+		if observedAt != "" && result.Usage != nil {
+			previous, err := time.Parse(timeLayout, observedAt)
+			if err != nil {
+				return false, errors.New("invalid Codex quota observation time")
+			}
+			if cycle.at.Before(previous) || cycle.at.Equal(previous) && seq > 0 {
+				result.Usage = nil
+			}
+		}
+		identityWritten := result.Identity != nil
+		if identityWritten {
+			if err := writeIdentity(ctx, conn, ClientCodex, cycle, *result.Identity, backoffBaseAt, backoffUntil); err != nil {
+				return false, err
+			}
+		}
+		// A successful account-only result may reject the previous reading. Keep
+		// that fence even when discardOnAccountChange replaces the envelope.
+		different := func(a, b string) bool { return a != "" && b != "" && a != b }
+		id := result.proof.identityDigest
+		var usageID string
+		if result.Usage != nil {
+			usageID = accountDigest(ClientCodex, result.Usage.AccountID)
+		}
+		if modern && (different(id, digest) || different(usageID, digest) || different(id, usageID) || identityWritten && result.Identity.State == IdentitySignedOut) {
+			rejected = rejectCodexReading(rejected, seq, observedAt)
+			if _, err = conn.ExecContext(ctx, "UPDATE quota_envelopes_v2 SET rejected_through_seq=? WHERE client='codex'", rejected); err != nil {
+				return false, err
+			}
 		}
 		if result.Failure != nil {
+			if err := bindRetentionFailure(ctx, conn, ClientCodex, 0, ObservationClock{result.Failure.FailureObservedAt, result.Failure.FailureStamp}); err != nil {
+				return false, err
+			}
 			err := writeUsageFailure(ctx, conn, ClientCodex, cycle.seq, 0, *result.Failure)
 			return err == nil, err
 		}
 		if result.Usage == nil {
 			return identityWritten, nil
 		}
-		if observedAt != "" {
-			previous, err := time.Parse(timeLayout, observedAt)
-			if err != nil {
-				return false, errors.New("invalid Codex quota observation time")
-			}
-			if previous.After(cycle.at) {
-				return identityWritten, nil
-			}
-		}
 		if err := writeCodexUsage(ctx, conn, cycle, result); err != nil {
 			return false, err
+		}
+		if modern && rejected != 0 {
+			if _, err = conn.ExecContext(ctx, "UPDATE quota_envelopes_v2 SET rejected_through_seq=? WHERE client='codex'", rejected); err != nil {
+				return false, err
+			}
 		}
 		if identityWritten && result.Identity.State == IdentityIdentified && result.proof.matched {
 			_, err := conn.ExecContext(ctx, "UPDATE quota_identities SET association='confirmed',association_cycle_seq=? WHERE client='codex'", cycle.seq)
@@ -284,6 +358,18 @@ func (s *Store) CommitCodexCycle(ctx context.Context, cycle RefreshCycle, result
 		}
 		return true, nil
 	})
+}
+
+// rejectCodexReading moves the fence past the stored reading. It never moves
+// back, and a reading older than sequences keeps its own marker.
+func rejectCodexReading(rejected, seq CycleSeq, observedAt string) CycleSeq {
+	if seq == 0 && observedAt != "" && rejected == 0 {
+		return rejectedLegacyZero
+	}
+	if seq > 0 {
+		return max(rejected, seq)
+	}
+	return rejected
 }
 
 func writeCodexUsage(ctx context.Context, conn *sql.Conn, cycle RefreshCycle, result CodexCycleResult) error {
@@ -294,7 +380,12 @@ func writeCodexUsage(ctx context.Context, conn *sql.Conn, cycle RefreshCycle, re
 	for _, window := range usage.Windows {
 		window.Client, window.Source, window.ObservedAt = ClientCodex, SourceCodex, cycle.at
 		window.AccountID = usage.AccountID
-		if _, _, _, err := writeQuotaWindow(ctx, conn, window, 0, cycle.seq); err != nil {
+		kind := anonymousEvidence
+		if result.proof.matched {
+			kind = directEvidence
+		}
+		evidence := windowEvidence{Kind: kind, Receipt: ObservationClock{Wall: cycle.at}}
+		if _, _, _, err := writeQuotaWindowWithEvidence(ctx, conn, window, 0, cycle.seq, &evidence); err != nil {
 			return err
 		}
 	}

@@ -321,14 +321,14 @@ func TestClaudeLocalUsageSuccessDoesNotConfirmDifferentFileAccount(t *testing.T)
 		localWindows(syntheticClaudeIdentity(1, 3).claude)
 	out, err := s.CommitClaudeLocal(ctx, second, identity.Generation, local, ClaudeLocalUsageSuccess, identity,
 		ClaudeUsageSchedule{AttemptedAt: at.Add(time.Second), IntervalSeconds: 300})
-	requireQuotaOutcome(t, out, err, WriteCommitted)
+	requireQuotaOutcome(t, out, err, WriteDropped)
 	state, err := s.CommittedClaudeContext(ctx, second)
 	if err != nil || state.ConfirmedGeneration != -1 || state.Invalidation != InvalidatedContextChanged || state.Gate != CaptureBlocked {
 		t.Fatalf("mismatched file account confirmed the generation: %+v, %v", state, err)
 	}
 	windows, err := s.Windows(ctx, ClientClaude)
-	if err != nil || len(windows) != 1 || windows[0].AccountEvidence != 0 {
-		t.Fatalf("mismatched file account gained evidence: %+v, %v", windows, err)
+	if err != nil || len(windows) != 0 {
+		t.Fatalf("mismatched file account wrote a reading: %+v, %v", windows, err)
 	}
 }
 

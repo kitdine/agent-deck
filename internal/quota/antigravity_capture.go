@@ -3,9 +3,11 @@ package quota
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -156,6 +158,11 @@ type antigravityCaptureState struct {
 	failureAt            time.Time
 	failure              Reason
 	identity             IdentityState
+	// suspended holds the readings of a paused route. Until an identity is
+	// established again, baseline is the account and key they were read under,
+	// and resuming is set.
+	suspended suspendedDisplay
+	resuming  bool
 }
 
 func (s antigravityCaptureState) signedOut() bool {
@@ -194,8 +201,263 @@ func readAntigravityCaptureState(ctx context.Context, conn quotaSQL) (antigravit
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return s, err
 	}
-	s.identityAt, err = parseOptionalQuotaTime(identityAt)
-	return s, err
+	if s.identityAt, err = parseOptionalQuotaTime(identityAt); err != nil {
+		return s, err
+	}
+	if s.suspended, err = loadSuspendedDisplay(ctx, conn, ClientAntigravity, s.Generation); err != nil {
+		return s, err
+	}
+	if s.baseline.correlation == "" && s.baseline.keyID == "" {
+		s.baseline.correlation, s.baseline.keyID = s.suspended.baseline.correlation, s.suspended.baseline.keyID
+		s.resuming = s.baseline.keyID != ""
+	}
+	return s, nil
+}
+
+// suspendAntigravity saves the readings a non-personal route is about to
+// clear, with the account and key they were read under. They are kept apart
+// from the stored windows for good: only DesktopRetention overlays them after
+// the route returns, so sampling, alerts, the planned read and the quota
+// command keep working from admitted observations alone. Readings saved by an
+// earlier pause and not reported since move on with the new ones. The saved
+// list is in display order, and a disabled window keeps its slot there without
+// any figure, so that it returns to the same place when it is enabled again.
+func suspendAntigravity(ctx context.Context, conn quotaSQL, s antigravityCaptureState, next Generation) error {
+	if err := suspendDisplay(ctx, conn, ClientAntigravity, s.Generation, next, s.baseline); err != nil {
+		return err
+	}
+	saved, err := loadSuspendedDisplay(ctx, conn, ClientAntigravity, next)
+	if err != nil {
+		return err
+	}
+	stored, err := readAntigravityWindowPositions(ctx, conn, s.Generation)
+	if err != nil {
+		return err
+	}
+	// Without a reading to save, a stored window is disabled.
+	reported := make(map[string]suspendedWindow, len(stored))
+	for _, w := range stored {
+		reported[w.key] = suspendedWindow{Window: Window{WindowKey: w.key, Disabled: true}}
+	}
+	for _, w := range saved.windows {
+		reported[w.Window.WindowKey] = w
+	}
+	windows := make([]suspendedWindow, 0, len(stored)+len(s.suspended.windows))
+	for _, w := range s.suspended.windows {
+		if newer, ok := reported[w.Window.WindowKey]; ok {
+			delete(reported, w.Window.WindowKey)
+			w = newer
+		}
+		windows = append(windows, w)
+	}
+	for _, position := range stored {
+		if w, ok := reported[position.key]; ok {
+			windows = append(windows, w)
+		}
+	}
+	baseline := s.baseline
+	if !hasSavedReading(windows) {
+		baseline = identityBaseline{}
+	}
+	return storeSuspendedWindows(ctx, conn, s.Generation, next, baseline, windows)
+}
+
+func hasSavedReading(windows []suspendedWindow) bool {
+	return slices.ContainsFunc(windows, func(w suspendedWindow) bool { return !w.Window.Disabled })
+}
+
+// orderSuspended keeps the display order while a resumed route is reported in
+// parts. The stored windows start empty then, so their own order does not know
+// the readings still saved. As for any partial frame, the accepted keys fill
+// their previous slots in frame order and extra keys follow all others. A key
+// without a saved reading only holds its slot.
+func orderSuspended(windows []suspendedWindow, written []antigravityWindowWrite) []suspendedWindow {
+	byKey := make(map[string]suspendedWindow, len(windows))
+	for _, w := range windows {
+		byKey[w.Window.WindowKey] = w
+	}
+	accepted := make(map[string]bool, len(written))
+	frame := make([]suspendedWindow, 0, len(written))
+	for _, write := range written {
+		key := write.window.WindowKey
+		if accepted[key] {
+			continue
+		}
+		w, ok := byKey[key]
+		if !ok {
+			w.Window.WindowKey = key
+		}
+		accepted[key] = true
+		frame = append(frame, w)
+	}
+	ordered := make([]suspendedWindow, 0, len(windows)+len(frame))
+	for _, w := range windows {
+		if accepted[w.Window.WindowKey] {
+			w, frame = frame[0], frame[1:]
+		}
+		ordered = append(ordered, w)
+	}
+	return append(ordered, frame...)
+}
+
+// overlaySuspended merges the saved readings into the stored windows in the
+// saved display order. A window stored since the pause, including a disabled
+// one, replaces its saved reading.
+func overlaySuspended(saved []suspendedWindow, stored []Window, bindings map[string]windowBinding, entries map[string]observationEvidence) []Window {
+	rows := make(map[string]Window, len(stored))
+	for _, w := range stored {
+		rows[w.WindowKey] = w
+	}
+	windows := make([]Window, 0, len(saved)+len(stored))
+	for _, w := range saved {
+		key := w.Window.WindowKey
+		if row, ok := rows[key]; ok {
+			windows = append(windows, row)
+			delete(rows, key)
+			continue
+		}
+		windows = append(windows, w.Window)
+		bindings[key] = windowBinding{seq: w.Seq, plan: w.Plan}
+		if w.Evidence.Client != "" {
+			entries[key] = w.Evidence
+		}
+	}
+	for _, w := range stored {
+		if _, ok := rows[w.WindowKey]; ok {
+			windows = append(windows, w)
+		}
+	}
+	return windows
+}
+
+// bindSuspendedFailure keeps the complete clock of a failed read with the
+// saved readings, as bindRetentionFailure does with the stored windows. Right
+// after a route returns there is no stored window to carry it.
+func bindSuspendedFailure(ctx context.Context, conn quotaSQL, s antigravityCaptureState, failure ObservationClock) error {
+	if len(s.suspended.windows) == 0 {
+		return nil
+	}
+	var epoch int64
+	if err := conn.QueryRowContext(ctx, "SELECT epoch FROM derived_snapshot_generation WHERE singleton=1").Scan(&epoch); err != nil {
+		return err
+	}
+	changed := false
+	for i := range s.suspended.windows {
+		w := &s.suspended.windows[i]
+		if w.Evidence.Client == "" {
+			w.Evidence = observationEvidence{Epoch: epoch, Client: ClientAntigravity, Generation: s.Generation, Key: w.Window.WindowKey, Cycle: w.Seq}
+		}
+		changed = w.Evidence.bindFailure(failure) || changed
+	}
+	if !changed {
+		return nil
+	}
+	saved := s.suspended
+	return storeSuspendedWindows(ctx, conn, saved.generation, saved.successor, saved.baseline, saved.windows)
+}
+
+// carrySuspendedFailure orders the windows just written after a failure that
+// only the saved readings know the complete clock of. The envelope still holds
+// that failure here, without its boot stamp.
+func carrySuspendedFailure(ctx context.Context, conn quotaSQL, s antigravityCaptureState, written []antigravityWindowWrite) error {
+	saved := make(map[string]observationEvidence, len(s.suspended.windows))
+	var epoch int64
+	for _, w := range s.suspended.windows {
+		if w.Evidence.Client != "" {
+			saved[w.Window.WindowKey], epoch = w.Evidence, w.Evidence.Epoch
+		}
+	}
+	failure, _ := failureBoundary(saved, epoch, ClientAntigravity)
+	if !failure.valid() {
+		return nil
+	}
+	entries, err := retentionEntries(ctx, conn, ClientAntigravity, s.Generation)
+	if err != nil {
+		return err
+	}
+	if err := addUnclassifiedEntries(ctx, conn, ClientAntigravity, s.Generation, entries); err != nil {
+		return err
+	}
+	for _, write := range written {
+		e, ok := entries[write.window.WindowKey]
+		if !ok || e.Boundary.valid() || e.Boundary.Wall.After(failure.Wall) {
+			continue
+		}
+		if e.Kind == "" {
+			e.Boundary = failure
+		} else if err := e.orderAfterFailure(ctx, conn, failure); err != nil {
+			return err
+		}
+		if err := storeEvidence(ctx, conn, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func storeSuspendedWindows(ctx context.Context, conn quotaSQL, generation, successor Generation, baseline identityBaseline, windows []suspendedWindow) error {
+	if len(windows) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(windows)
+	if err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, `INSERT INTO quota_display_state(client,epoch,generation,successor_generation,baseline_correlation,baseline_key_id,suspended_windows)
+		VALUES('antigravity',(SELECT epoch FROM derived_snapshot_generation WHERE singleton=1),?,?,?,?,?)
+		ON CONFLICT(client) DO UPDATE SET epoch=excluded.epoch,generation=excluded.generation,successor_generation=excluded.successor_generation,
+		baseline_correlation=excluded.baseline_correlation,baseline_key_id=excluded.baseline_key_id,suspended_windows=excluded.suspended_windows`,
+		generation, successor, baseline.correlation, baseline.keyID, string(raw))
+	return err
+}
+
+// replanSuspended applies an interval changed while readings were saved. As
+// for stored windows, the new plan never starts before the change takes
+// effect, and a plan already missed by a whole round stays missed.
+func replanSuspended(ctx context.Context, conn quotaSQL, s antigravityCaptureState, interval time.Duration, at time.Time) (bool, error) {
+	changed := false
+	for i := range s.suspended.windows {
+		w := &s.suspended.windows[i]
+		if w.Plan.ExpectedUpdateAt.IsZero() || w.Plan.Interval == interval || !at.Before(w.Plan.ExpectedUpdateAt.Add(w.Plan.Interval)) {
+			continue
+		}
+		w.Plan = displayPlan{w.Window.ObservedAt.Add(interval), interval}
+		if at.After(w.Plan.ExpectedUpdateAt) {
+			w.Plan.ExpectedUpdateAt = at.UTC()
+		}
+		changed = true
+	}
+	if !changed {
+		return false, nil
+	}
+	saved := s.suspended
+	return true, storeSuspendedWindows(ctx, conn, saved.generation, saved.successor, saved.baseline, saved.windows)
+}
+
+// resumedAntigravity returns the saved readings the desktop may show again. A
+// writer must first have confirmed the personal route, which clears the
+// envelope's route reason while the invalidation itself stays on record until
+// a new observation is published. A route that cannot be read afterwards does
+// not take that back: the envelope stays applicable until another route is
+// proven.
+func (r *SnapshotReader) resumedAntigravity(ctx context.Context, u UsageRecord) (suspendedDisplay, bool, error) {
+	confirmed := u.Envelope.ApplicableReason == "" || u.Envelope.ApplicableReason == ReasonRouteUnknown && u.Envelope.Applicable
+	if r.version.Schema < store.QuotaRetentionSchemaVersion || !confirmed ||
+		u.Antigravity.Invalidation != "" && u.Antigravity.Invalidation != InvalidatedNonSubscription {
+		return suspendedDisplay{}, false, nil
+	}
+	saved, err := loadSuspendedDisplay(ctx, r.tx, ClientAntigravity, u.Antigravity.Generation)
+	// Slots of disabled windows alone bring nothing back. They only order the
+	// windows published since.
+	resumed := hasSavedReading(saved.windows) || len(saved.windows) > 0 && u.Antigravity.Invalidation == ""
+	return saved, err == nil && resumed, err
+}
+
+// AntigravityResumed reports whether DesktopRetention shows readings from
+// before a paused route.
+func (r *SnapshotReader) AntigravityResumed(ctx context.Context, u UsageRecord) (bool, error) {
+	_, resumed, err := r.resumedAntigravity(ctx, u)
+	return resumed, err
 }
 
 func applyAntigravityBlockedRoute(ctx context.Context, conn quotaSQL, s antigravityCaptureState, route Reason, at time.Time) (bool, Generation, error) {
@@ -207,6 +469,9 @@ func applyAntigravityBlockedRoute(ctx context.Context, conn quotaSQL, s antigrav
 		}
 		if s.baseline.kind == "subscription" || !s.framesAt.IsZero() || s.creditsObserved || hasSamples {
 			next++
+			if err := suspendAntigravity(ctx, conn, s, next); err != nil {
+				return false, next, err
+			}
 			if err := invalidateAntigravity(ctx, conn, next, at, InvalidatedNonSubscription, !s.framesAt.IsZero() || s.Invalidation != ""); err != nil {
 				return false, next, err
 			}
@@ -214,8 +479,9 @@ func applyAntigravityBlockedRoute(ctx context.Context, conn quotaSQL, s antigrav
 	}
 	result, err := conn.ExecContext(ctx, `INSERT INTO quota_envelopes_v2(client,capture_gate,applicable_reason)
 		VALUES('antigravity','blocked',?) ON CONFLICT(client) DO UPDATE SET
-		capture_gate='blocked',capture_open_boot='',capture_open_mono=0,confirmed_generation=-1,applicable_reason=excluded.applicable_reason
-		WHERE capture_gate<>'blocked' OR applicable_reason<>excluded.applicable_reason`, route)
+		capture_gate='blocked',capture_open_boot='',capture_open_mono=0,confirmed_generation=-1,applicable_reason=excluded.applicable_reason,
+		applicable=applicable AND excluded.applicable_reason=?
+		WHERE capture_gate<>'blocked' OR applicable_reason<>excluded.applicable_reason`, route, ReasonRouteUnknown)
 	if err != nil {
 		return false, next, err
 	}
@@ -264,19 +530,21 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 		err := setAntigravityCaptureGate(ctx, conn, true, fresh)
 		return err == nil, gen, keyID, err
 	}
-	// A frame can rearm a closed gate. Account changes require an entry
-	// captured after the new watermark.
-	if !open {
-		if correlation == "" {
-			return false, gen, keyID, nil
-		}
-		return reopenGate()
+	if !open && correlation == "" {
+		return false, gen, keyID, nil
 	}
 	var invalidation ContextInvalidation
 	if s.baseline.keyID != "" && s.baseline.keyID != keyID {
 		invalidation = InvalidatedIdentityKeyReset
 	} else if correlation != "" && s.baseline.correlation != "" && correlation != s.baseline.correlation {
 		invalidation = InvalidatedContextChanged
+	}
+	// A frame can rearm a closed gate. Account changes require an entry
+	// captured after the new watermark. The exception is the first personal
+	// frame after a paused route: saved readings of another account or key
+	// must not stay visible while the next frame is awaited.
+	if !open && !(invalidation != "" && s.resuming && personalAtEntry) {
+		return reopenGate()
 	}
 	if invalidation != "" {
 		if !at.After(s.identityAt) || !at.After(s.framesAt) {
@@ -310,9 +578,11 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 	}
 	// A frame without an e-mail keeps the account proven for this generation,
 	// as a usage read does; samples still need evidence of their own.
-	windowEvidence := evidence
-	if correlation == "" && s.carriesProvenAccount(keyID, s.signedOut()) {
-		windowEvidence = 1
+	kind := anonymousEvidence
+	if evidence == 1 {
+		kind = directEvidence
+	} else if correlation == "" && s.carriesProvenAccount(keyID, s.signedOut()) {
+		kind = inheritedEvidence
 	}
 	var sample *antigravitySampleObservation
 	if frame.conversationID != "" && parseErr == nil {
@@ -324,26 +594,36 @@ func applyAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCapt
 			sample.accountDigest, sample.keyID = correlation, keyID
 		}
 	}
-	changed, err := writeAntigravityFrame(ctx, conn, s, at, frame.windows, parseErr, windowEvidence, sample)
+	changed, err := writeAntigravityFrame(ctx, conn, s, ObservationClock{at, stamp}, frame.windows, parseErr, kind, sample)
 	return changed || identityChanged, gen, keyID, err
 }
 
-func writeAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCaptureState, at time.Time, windows []Observation, parseErr error, evidence int, sample *antigravitySampleObservation) (bool, error) {
+func writeAntigravityFrame(ctx context.Context, conn quotaSQL, s antigravityCaptureState, receipt ObservationClock, windows []Observation, parseErr error, kind evidenceKind, sample *antigravitySampleObservation) (bool, error) {
 	reason := ReasonNotReported
 	if parseErr != nil {
 		reason = ReasonParseFailed
 	}
-	changed, _, err := writeAntigravityReading(ctx, conn, s, at, SourceAntigravityStatusLine, windows, reason, evidence, sample)
+	changed, _, err := writeAntigravityReading(ctx, conn, s, receipt, SourceAntigravityStatusLine, windows, reason, kind, sample)
 	return changed, err
 }
 
-func writeAntigravityReading(ctx context.Context, conn quotaSQL, s antigravityCaptureState, at time.Time, source Source, windows []Observation, reason Reason, evidence int, sample *antigravitySampleObservation) (changed, published bool, err error) {
-	written, err := writeAntigravityWindows(ctx, conn, s.Generation, windows, evidence)
+func writeAntigravityReading(ctx context.Context, conn quotaSQL, s antigravityCaptureState, receipt ObservationClock, source Source, windows []Observation, reason Reason, kind evidenceKind, sample *antigravitySampleObservation) (changed, published bool, err error) {
+	at := receipt.Wall
+	written, err := writeAntigravityWindows(ctx, conn, s.Generation, windows, receipt, kind)
 	if err != nil {
 		return false, false, err
 	}
 	for _, write := range written {
 		published = published || !write.window.Disabled
+	}
+	if saved := s.suspended; len(saved.windows) > 0 && len(written) > 0 {
+		s.suspended.windows = orderSuspended(saved.windows, written)
+		if err := storeSuspendedWindows(ctx, conn, saved.generation, saved.successor, saved.baseline, s.suspended.windows); err != nil {
+			return false, false, err
+		}
+		if err := carrySuspendedFailure(ctx, conn, s, written); err != nil {
+			return false, false, err
+		}
 	}
 	// A window can carry reset evidence even without a sample endpoint.
 	if err := publishAntigravitySample(ctx, conn, s, written, sample); err != nil {
@@ -357,6 +637,9 @@ func writeAntigravityReading(ctx context.Context, conn quotaSQL, s antigravityCa
 		}
 	}
 	if published {
+		if err := deferAntigravityPlans(ctx, conn, s, at); err != nil {
+			return false, false, err
+		}
 		newer := at.After(s.failureAt)
 		_, err := conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET invalidated_at='',invalidated_reason='',
 			failure=CASE WHEN ? THEN '' ELSE failure END,failure_detail=CASE WHEN ? THEN '' ELSE failure_detail END,
@@ -365,16 +648,97 @@ func writeAntigravityReading(ctx context.Context, conn quotaSQL, s antigravityCa
 			newer, newer, newer, newer, newer)
 		return true, true, err
 	}
-	if (len(windows) == 0 || accepted) && at.After(s.framesAt) && at.After(s.failureAt) && s.Invalidation == "" {
+	if (len(windows) == 0 || accepted) && at.After(s.framesAt) && at.After(s.failureAt) &&
+		(s.Invalidation == "" || s.Invalidation == InvalidatedNonSubscription && hasSavedReading(s.suspended.windows)) {
 		detail := FailureDetail("")
 		if reason == ReasonParseFailed {
 			detail = DetailShapeInvalid
+		}
+		if err := bindRetentionFailure(ctx, conn, ClientAntigravity, s.Generation, receipt); err != nil {
+			return false, false, err
+		}
+		if err := bindSuspendedFailure(ctx, conn, s, receipt); err != nil {
+			return false, false, err
 		}
 		_, err := conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET failure=?,failure_detail=?,failure_observed_at=?
 			WHERE client='antigravity'`, reason, detail, timeValue(at))
 		return true, false, err
 	}
 	return accepted, false, nil
+}
+
+// antigravityEvidence classifies one admitted reading for the desktop. The
+// account is attached only while the identity that proves it is still current
+// at the receipt; after that the reading is stored as anonymous.
+func antigravityEvidence(ctx context.Context, conn quotaSQL, receipt ObservationClock, kind evidenceKind) (*windowEvidence, error) {
+	interval, err := retentionInterval(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	evidence := &windowEvidence{Kind: anonymousEvidence, Receipt: receipt, Interval: interval}
+	if kind == anonymousEvidence {
+		return evidence, nil
+	}
+	proof, err := readRetentionProof(ctx, conn, ClientAntigravity, interval)
+	if err != nil {
+		return nil, err
+	}
+	if proof.current(receipt.Wall) {
+		evidence.Kind, evidence.Proof = kind, proof
+	}
+	return evidence, nil
+}
+
+// deferAntigravityPlans follows the planned read, which waits one interval
+// after the newest window. A window this reading did not report keeps its own
+// reading time. A plan already missed by a whole round is left as missed.
+func deferAntigravityPlans(ctx context.Context, conn quotaSQL, s antigravityCaptureState, at time.Time) error {
+	later := func(plan displayPlan) (time.Time, bool) {
+		next := at.Add(plan.Interval)
+		return next, at.Before(plan.ExpectedUpdateAt.Add(plan.Interval)) && next.After(plan.ExpectedUpdateAt)
+	}
+	rows, err := conn.QueryContext(ctx, `SELECT window_key,expected_update_at,effective_interval_seconds FROM quota_windows_v2
+		WHERE client='antigravity' AND account_id='' AND context_generation=? AND disabled=0 AND expected_update_at IS NOT NULL`, s.Generation)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	deferred := map[string]time.Time{}
+	for rows.Next() {
+		var key, text string
+		var seconds int64
+		if err := rows.Scan(&key, &text, &seconds); err != nil {
+			return err
+		}
+		due, err := time.Parse(timeLayout, text)
+		if err != nil {
+			return err
+		}
+		if next, ok := later(displayPlan{due, time.Duration(seconds) * time.Second}); ok {
+			deferred[key] = next
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for key, due := range deferred {
+		if _, err := conn.ExecContext(ctx, `UPDATE quota_windows_v2 SET expected_update_at=?
+			WHERE client='antigravity' AND account_id='' AND context_generation=? AND window_key=?`, timeValue(due), s.Generation, key); err != nil {
+			return err
+		}
+	}
+	changed := false
+	for i := range s.suspended.windows {
+		plan := &s.suspended.windows[i].Plan
+		if next, ok := later(*plan); ok {
+			plan.ExpectedUpdateAt, changed = next, true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	saved := s.suspended
+	return storeSuspendedWindows(ctx, conn, saved.generation, saved.successor, saved.baseline, saved.windows)
 }
 
 type antigravityWindowPosition struct {
@@ -405,9 +769,13 @@ func readAntigravityWindowPositions(ctx context.Context, conn quotaSQL, generati
 	return positions, rows.Err()
 }
 
-func writeAntigravityWindows(ctx context.Context, conn quotaSQL, generation Generation, windows []Observation, evidence int) ([]antigravityWindowWrite, error) {
+func writeAntigravityWindows(ctx context.Context, conn quotaSQL, generation Generation, windows []Observation, receipt ObservationClock, kind evidenceKind) ([]antigravityWindowWrite, error) {
 	if len(windows) == 0 {
 		return nil, nil
+	}
+	evidence, err := antigravityEvidence(ctx, conn, receipt, kind)
+	if err != nil {
+		return nil, err
 	}
 	positions, err := readAntigravityWindowPositions(ctx, conn, generation)
 	if err != nil {
@@ -430,10 +798,11 @@ func writeAntigravityWindows(ctx context.Context, conn quotaSQL, generation Gene
 			order = firstAppend + (len(orders) - len(positions))
 		}
 		window.VendorOrder = order
+		var proven *windowEvidence
 		if !window.Disabled {
-			window.AccountEvidence = evidence
+			window.AccountEvidence, proven = boolToInt(kind != anonymousEvidence), evidence
 		}
-		ok, _, reset, err := writeQuotaWindow(ctx, conn, window, generation, 0)
+		ok, _, reset, err := writeQuotaWindowWithEvidence(ctx, conn, window, generation, 0, proven)
 		if err != nil {
 			return nil, err
 		}
@@ -498,6 +867,7 @@ func setAntigravityCaptureGate(ctx context.Context, conn quotaSQL, open bool, st
 		VALUES('antigravity',?,?,?,?) ON CONFLICT(client) DO UPDATE SET
 		capture_gate=excluded.capture_gate,capture_open_boot=excluded.capture_open_boot,capture_open_mono=excluded.capture_open_mono,
 		confirmed_generation=CASE WHEN excluded.capture_gate='open' THEN context_generation ELSE -1 END,
+		applicable=CASE WHEN excluded.capture_gate='open' THEN 1 ELSE applicable END,
 		applicable_reason=CASE WHEN excluded.capture_gate='open' THEN '' ELSE applicable_reason END`,
 		gate, stamp.Boot, stamp.Mono, boolToInt(open)-1)
 	return err
@@ -517,6 +887,11 @@ func writeAntigravityIdentity(ctx context.Context, conn quotaSQL, at time.Time, 
 }
 
 func invalidateAntigravity(ctx context.Context, conn quotaSQL, next Generation, at time.Time, reason ContextInvalidation, hadQuota bool) error {
+	// A pause has already saved this generation's readings for its successor.
+	// Anything saved for this generation itself is withdrawn with it.
+	if err := clearSuspendedDisplay(ctx, conn, ClientAntigravity, next-1); err != nil {
+		return err
+	}
 	if err := recordAntigravitySampleInvalidation(ctx, conn, next, reason); err != nil {
 		return err
 	}

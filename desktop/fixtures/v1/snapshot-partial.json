@@ -95,7 +95,17 @@
       "projection": null,
       "available": false,
       "reading": true,
-      "clients": []
+      "clients": [],
+      "presentation": {
+        "format_version": 1,
+        "root": "1:1",
+        "request_id": null,
+        "transaction": null,
+        "projection": null,
+        "available": false,
+        "reading": true,
+        "clients": []
+      }
     },
     "session_scope_view": {
       "available": false,

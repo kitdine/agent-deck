@@ -4928,6 +4928,7 @@ func TestOnlyWritingCommandsUpgradeOldState(t *testing.T) {
 		{keep, fails, "desktop quota-settings --interval never --format json", ""}, {keep, ok, "desktop quota-settings --reading off --format json", ""},
 		{upgrade, ok, "desktop quota-settings --alerts on --format json", ""}, {keep, fails, "desktop quota-statusline enable --format json", ""},
 		{keep, ok, "desktop quota-statusline disable --format json", ""}, {keep, ok, "desktop quota-refresh --format json", ""},
+		{keep, ok, "desktop quota-snapshot --request-id read-older-core --format json", ""},
 		{keep, fails, "desktop quota-alerts ack --id nonsense --format json", ""},
 		// A notice of a superseded Claude account, and a current one of Codex.
 		{keep, ok, "desktop quota-alerts ack --id qa2.eyJjIjoiY2xhdWRlIiwidyI6ImZpdmVfaG91ciIsImsiOiJ0aHJlc2hvbGQiLCJ0Ijo4MCwiaSI6MTcwMDAwMDAwMCwiZyI6NX0 --format json", ""},

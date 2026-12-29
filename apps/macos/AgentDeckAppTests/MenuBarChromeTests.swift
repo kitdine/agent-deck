@@ -33,15 +33,28 @@ actor RefreshEntryProcess: EmbeddedHelperProcess {
 		case explicit = "--manual"
 	}
 
+	private static let read = ["--format", "json", "desktop", "quota-snapshot", "--request-id"]
+
+	/// Every read asks under a request ID of its own. A missing, malformed or
+	/// repeated ID stays in place, so the comparison reports it.
+	private static func namingFreshRequests(_ commands: [[String]]) -> [[String]] {
+		var seen: Set<UUID> = []
+		return commands.map { command in
+			guard Array(command.dropLast()) == read, let id = command.last.flatMap(UUID.init(uuidString:)),
+				seen.insert(id).inserted
+			else { return command }
+			return read + ["fresh"]
+		}
+	}
+
 	func check(_ expected: [Request], file: StaticString = #filePath, line: UInt = #line) async throws {
 		let observed = commands
 		let refresh = ["--format", "json", "desktop", "quota-refresh"]
-		let read = ["--format", "json", "quota"]
-		let expectedCommands = expected.flatMap { [refresh + ($0 == .periodic ? [] : [$0.rawValue]), read] }
+		let expectedCommands = expected.flatMap { [refresh + ($0 == .periodic ? [] : [$0.rawValue]), Self.read + ["fresh"]] }
 		// A UI action may have enqueued its refresh on the main actor just
 		// before this check. Include commands arriving during peer replay.
-		defer { XCTAssertEqual(commands, expectedCommands, file: file, line: line) }
-		guard observed == expectedCommands, !observed.isEmpty else { return }
+		defer { XCTAssertEqual(Self.namingFreshRequests(commands), expectedCommands, file: file, line: line) }
+		guard Self.namingFreshRequests(observed) == expectedCommands, !observed.isEmpty else { return }
 
 		// The native harness supplies a separately built agentdeck_acceptance
 		// peer. Never launch the app's product helper against an account home.

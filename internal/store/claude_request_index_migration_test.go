@@ -112,7 +112,7 @@ func TestClaudeRequestIndexSchemaRefusesDamagedAndNewerState(t *testing.T) {
 		"no requests":     {`DROP TABLE usage_claude_requests`, ErrUnknownSchema},
 		"no corrections":  {`ALTER TABLE usage_claude_requests DROP COLUMN corrections_json`, ErrUnknownSchema},
 		"no sources":      {`DROP TABLE usage_claude_request_sources`, ErrUnknownSchema},
-		"newer than this": {`UPDATE schema_metadata SET version=46`, ErrSchemaAhead},
+		"newer than this": {`UPDATE schema_metadata SET version=version+1`, ErrSchemaAhead},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root, core, _ := servingTestStores(t)

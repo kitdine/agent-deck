@@ -17,7 +17,7 @@ func TestLogicalRecordPagesMigration(t *testing.T) {
 	ctx := t.Context()
 	_, freshCore, _ := servingTestStores(t)
 	fresh := layout(t, freshCore.DB)
-	if version := ownershipCount(t, freshCore.DB, `SELECT version FROM schema_metadata`); version != 45 || LogicalRecordPagesSchemaVersion != 45 {
+	if version := ownershipCount(t, freshCore.DB, `SELECT version FROM schema_metadata`); version != CurrentSchemaVersion || LogicalRecordPagesSchemaVersion != 45 {
 		t.Fatalf("fresh core schema %d", version)
 	}
 

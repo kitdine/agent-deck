@@ -1089,11 +1089,23 @@ func captureSnapshotPerformanceReference(t *testing.T, state, home string) snaps
 	normalized.PublicationID = &id
 	normalized.GenerationID = &generation
 	result.Snapshot.SessionScopeView = &normalized
-	p := result.Snapshot.Subscription.Projection
+	presentation := result.Snapshot.Subscription.Presentation
+	if presentation == nil || presentation.Root == nil || presentation.Transaction == nil {
+		t.Fatal("snapshot lacks subscription projection identity")
+	}
+	p := presentation.Projection
 	if p == nil || p.CoreEpoch <= 0 || p.Mono < 0 || p.Boot == "" {
 		t.Fatal("snapshot lacks subscription projection identity")
 	}
-	result.Snapshot.Subscription.Projection = &desktop.SubscriptionProjection{CoreEpoch: 1, Revision: p.Revision, Boot: "fixture-boot", Mono: 1}
+	stable := *presentation
+	root, boot, mono := "1:1", "fixture-boot", int64(1)
+	stable.Root = &root
+	stable.Projection = &desktop.SubscriptionProjection{CoreEpoch: 1, Revision: p.Revision, Boot: boot, Mono: mono}
+	stable.Transaction = &desktop.SubscriptionTransaction{CoreEpoch: 1, Revision: p.Revision, Boot: &boot, Mono: &mono}
+	result.Snapshot.Subscription.Presentation = &stable
+	if result.Snapshot.Subscription.Projection != nil {
+		result.Snapshot.Subscription.Projection = stable.Projection
+	}
 	payload := snapshotPerformanceStreamPayload(t, result)
 	return snapshotPerformanceReference{Payload: payload, Result: result, Rows: captureSnapshotPerformanceRows(t, state)}
 }

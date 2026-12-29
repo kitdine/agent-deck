@@ -27,19 +27,30 @@ CREATE TRIGGER derived_snapshot_generation_usage_request_facts_update AFTER UPDA
 AND (client,model,day) IN (SELECT client,model,substr(event_at,1,10) FROM usage_events WHERE event_key=NEW.event_key); END;
 `
 
-// CoreSchema44 undoes core migration 45.
-const CoreSchema44 = logicalRecordPages + `
+// CoreSchema45 undoes core migration 46. Drop the interval constraint
+// before the expected update time it references.
+const CoreSchema45 = `
+DROP TABLE quota_display_state;
+ALTER TABLE quota_envelopes_v2 DROP COLUMN rejected_through_seq;
+ALTER TABLE quota_windows_v2 DROP COLUMN effective_interval_seconds;
+ALTER TABLE quota_windows_v2 DROP COLUMN expected_update_at;
+ALTER TABLE quota_windows_v2 DROP COLUMN presentation_evidence;
+UPDATE schema_metadata SET version=45;
+`
+
+// CoreSchema44 undoes core migrations 45 and 46.
+const CoreSchema44 = CoreSchema45 + logicalRecordPages + `
 UPDATE schema_metadata SET version=44;
 `
 
-// CoreSchema43 undoes core migrations 44 and 45.
+// CoreSchema43 undoes core migrations 44 to 46.
 const CoreSchema43 = CoreSchema44 + `
 DROP TABLE usage_claude_requests;
 DROP TABLE usage_claude_request_sources;
 UPDATE schema_metadata SET version=43;
 `
 
-// CoreSchema42 undoes core migrations 43 to 45.
+// CoreSchema42 undoes core migrations 43 to 46.
 const CoreSchema42 = CoreSchema43 + coverageStorageV1 + `
 DROP TABLE logical_container_registrations;
 DROP TABLE logical_container_lineages;

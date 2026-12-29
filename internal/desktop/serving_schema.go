@@ -44,21 +44,19 @@ func compatibleServingCoreSchema(stored, current int) bool {
 		return stored == store.PricingFactsSchemaVersion
 	case store.ClaudeLocalQuotaSchemaVersion:
 		return stored == store.PricingFactsSchemaVersion || stored == store.QuotaSessionSamplesSchemaVersion
+	case store.QuotaRetentionSchemaVersion:
+		// Subscription facts are reprojected from the live core.
+		return stored == store.LogicalRecordPagesSchemaVersion
 	case store.AntigravityProofSchemaVersion:
 		return stored == store.AntigravitySchemaVersion
 	}
 	return false
 }
 
-// retainedCoreSchema decides which stored core schema may still be served.
-// Tests replace it: schemas 43 through 45 retain no predecessor, and the rules for
-// a retained one must keep working for the next additive migration.
-var retainedCoreSchema = compatibleServingCoreSchema
-
 // compatibleServingGeneration accepts only state whose two databases both have
 // the current coverage storage. An older pair stays readable for inspection,
 // but neither its own publication nor a new one may be served from it.
 func compatibleServingGeneration(stored, current store.ServingGeneration) bool {
 	return current.SessionSchema == store.ServingStorageVersion && stored.SessionSchema == current.SessionSchema &&
-		retainedCoreSchema(stored.CoreSchema, current.CoreSchema)
+		compatibleServingCoreSchema(stored.CoreSchema, current.CoreSchema)
 }

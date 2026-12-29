@@ -867,8 +867,15 @@ public struct EmbeddedHelperRunner: Sendable {
 
     /// The result belongs to this operation only; never infer it from HOME.
     public func resolveStateRoot() async throws -> URL {
+        try await resolveStateRoot(allowStateMigration: true)
+    }
+
+    private func resolveStateRoot(allowStateMigration: Bool) async throws -> URL {
         try await ownershipSession.resolve(query: { try await stateLocation(timeout: timeout) },
-                                           migrate: { try await migrateState(timeout: Self.stateMigrationTimeout) })
+                                           migrate: {
+                                               guard allowStateMigration else { throw HelperExecutionError.stateBusy }
+                                               try await migrateState(timeout: Self.stateMigrationTimeout)
+                                           })
     }
 
     private func stateLocation(timeout: Duration, executable: URL? = nil) async throws -> NativeStateLocation {
@@ -941,22 +948,25 @@ public struct EmbeddedHelperRunner: Sendable {
 		PerfTrace.end(.workerDrain, since: drainStarted)
 		let requestStarted = PerfTrace.begin()
 		let requestStartedAt = Date()
+		let quotaRequestID = UUID().uuidString
 		let output: HelperProcessLinesOutput
         do {
-			output = try await process.runLines(
-                executableURL: executableURL,
-				arguments: helperArguments([
-                    "--format", "json",
-                    "desktop", "snapshot",
-                    "--wire-version", "1",
-                    "--recent-limit", String(recentLimit),
-					"--stream",
-				]),
-                environment: environment,
-				timeout: timeout,
-				maximumLineBytes: Self.maximumStreamLineBytes,
-				maximumLines: Self.maximumStreamLines
-            )
+			output = try await runNamingQuotaRequest(quotaRequestID, command: "desktop.snapshot", arguments: helperArguments([
+				"--format", "json",
+				"desktop", "snapshot",
+				"--wire-version", "1",
+				"--recent-limit", String(recentLimit),
+				"--stream",
+			])) { arguments in
+				try await process.runLines(
+					executableURL: executableURL,
+					arguments: arguments,
+					environment: environment,
+					timeout: timeout,
+					maximumLineBytes: Self.maximumStreamLineBytes,
+					maximumLines: Self.maximumStreamLines
+				)
+			}
         } catch is CancellationError {
 			DesktopLogger.recordHelperRequestFailure(id: refreshID, stage: "snapshot_stream", error: .cancelled, durationMilliseconds: elapsedMilliseconds(since: requestStartedAt))
             throw HelperExecutionError.cancelled
@@ -1007,7 +1017,7 @@ public struct EmbeddedHelperRunner: Sendable {
 		do {
 			let decodeStarted = PerfTrace.begin()
 			let payload = try decodeDesktopSnapshotStream(output.stdoutLines)
-			let envelope = try decodeDesktopWireEnvelopeV1(payload)
+			let envelope = try decodeDesktopWireEnvelopeV1(payload).answering(quotaRequestID)
 			PerfTrace.end(.snapshotDecode, since: decodeStarted)
 			DesktopLogger.recordRefreshFinish(
 				id: refreshID,
@@ -1042,15 +1052,19 @@ public struct EmbeddedHelperRunner: Sendable {
 	}
 
 	public func readServingSnapshot() async throws -> DesktopServingSnapshotV2 {
-		try await readDesktop(.serving(recentLimit: Self.defaultRecentLimit), finite: { executable, remaining in
+		let quotaRequestID = UUID().uuidString
+		return try await readDesktop(.serving(recentLimit: Self.defaultRecentLimit, requestID: quotaRequestID), finite: { executable, remaining in
 			// The helper verifies the cache identity before it prints the snapshot.
 			let identityStarted = PerfTrace.begin()
-			let output = try await process.runLines(
-				executableURL: executable,
-				arguments: helperArguments(["--format", "json", "desktop", "snapshot", "--wire-version", "2"]),
-				environment: environment, timeout: remaining,
-				maximumLineBytes: 8 * 1024 * 1024, maximumLines: 1
-			)
+			let output = try await runNamingQuotaRequest(quotaRequestID, command: "desktop.snapshot",
+				arguments: helperArguments(["--format", "json", "desktop", "snapshot", "--wire-version", "2"])) { arguments in
+				try await process.runLines(
+					executableURL: executable,
+					arguments: arguments,
+					environment: environment, timeout: remaining(),
+					maximumLineBytes: 8 * 1024 * 1024, maximumLines: 1
+				)
+			}
 			guard output.exitStatus == 0, !output.stdoutLineTruncated, !output.stderrTruncated,
 				output.stdoutLines.count == 1 else { throw HelperExecutionError.malformedOutput }
 			PerfTrace.end(.restoreIdentity, since: identityStarted)
@@ -1063,7 +1077,7 @@ public struct EmbeddedHelperRunner: Sendable {
 			}
 			try envelope.data.validate()
 			PerfTrace.end(.restoreDecode, since: decodeStarted)
-			return envelope.data
+			return envelope.data.answering(quotaRequestID)
 		})
 	}
 
@@ -1093,7 +1107,7 @@ public struct EmbeddedHelperRunner: Sendable {
 		let arguments = Self.sessionScopeArguments(selection, recentLimit: recentLimit, generationID: generationID, asOf: asOf)
 		let queue: ResidentHelperQueue = generationID == nil && asOf == nil ? .latest("session-scope") : .required
 		return try await readDesktop(.sessionScope(request), queue: queue, finite: { executable, remaining in
-			try await readFiniteSessionScope(arguments, executable: executable, timeout: remaining)
+			try await readFiniteSessionScope(arguments, executable: executable, timeout: remaining())
 		}, decode: { data in
 			guard let view = try? decodeDesktopSessionScopeEnvelopeV1(data), view.selection == selection else {
 				throw HelperExecutionError.malformedOutput
@@ -1117,7 +1131,7 @@ public struct EmbeddedHelperRunner: Sendable {
 		let request = ResidentHelperScope(scope: scope.rawValue, recentLimit: recentLimit, asOf: asOf)
 		let arguments = Self.sessionScopeBatchArguments(scope: scope, recentLimit: recentLimit, asOf: asOf)
 		return try await readDesktop(.sessionScopeBatch(request), finite: { executable, remaining in
-			try await readFiniteSessionScope(arguments, executable: executable, timeout: remaining)
+			try await readFiniteSessionScope(arguments, executable: executable, timeout: remaining())
 		}, decode: { data in
 			guard let views = try? decodeDesktopSessionScopeBatchEnvelopeV1(data) else {
 				throw HelperExecutionError.malformedOutput
@@ -1135,13 +1149,15 @@ public struct EmbeddedHelperRunner: Sendable {
 		return output.stdout
 	}
 
-	private typealias FiniteRead = (URL, Duration) async throws -> Data
+	/// The budget is read for each helper process: one read can run a second
+	/// one when the first rejects its arguments.
+	private typealias FiniteRead = (URL, () throws -> Duration) async throws -> Data
 
 	private func readDesktop<Value>(_ request: ResidentHelperRequest, queue: ResidentHelperQueue = .required,
 		finite: FiniteRead, decode: (Data) throws -> Value) async throws -> Value {
 		guard let residentReads else {
 			try requireServingState(request, at: await resolveStateRoot())
-			return try decode(await finite(embeddedHelperURL(), timeout))
+			return try decode(await finite(embeddedHelperURL(), { timeout }))
 		}
 
 		do {
@@ -1165,7 +1181,7 @@ public struct EmbeddedHelperRunner: Sendable {
 		if migrated || !FileManager.default.fileExists(atPath: root.path) {
 			if !migrated { await reads.session.discardPairing() }
 			try requireServingState(request, at: root)
-			return try await finite(executable, remaining(before: deadline))
+			return try await finite(executable, { try remaining(before: deadline) })
 		}
 		try requireServingState(request, at: root)
 
@@ -1212,7 +1228,7 @@ public struct EmbeddedHelperRunner: Sendable {
 		}
 		try await recheckResidentPaths(paths, reads: reads)
 		try requireServingState(request, at: root)
-		let data = try await finite(paths.executable, remaining(before: deadline))
+		let data = try await finite(paths.executable, { try remaining(before: deadline) })
 		try await recheckResidentPaths(paths, reads: reads)
 		return data
 	}
@@ -1377,61 +1393,66 @@ public struct EmbeddedHelperRunner: Sendable {
 		let token = delivered.begin()
 		let process = self.process
 		let executableURL = try embeddedHelperURL()
+		// Each publication's quota section is read again under this id.
+		let quotaRequestID = UUID().uuidString
 		let arguments = helperArguments(["--format", "ndjson", "desktop", "bootstrap"])
 		let environment = self.environment
 		let run = Task {
 			defer { delivered.end(token) }
 			do {
-				let output = try await process.runLines(
-					executableURL: executableURL,
-					arguments: arguments,
-					environment: environment,
-					// This is a lifetime-bound background job, not the legacy 120s UI
-					// request. Cancellation closes its owner connection at App exit.
-					timeout: .seconds(24 * 60 * 60),
-					maximumLineBytes: 8 * 1024 * 1024, maximumLines: 0,
-					onLine: { line in
-						if line.count > 8 * 1024 * 1024 { round?.discard() }
-						do {
-							let probe = try JSONDecoder().decode(DesktopBootstrapProbe.self, from: line)
-							guard probe.schemaVersion == 2, probe.command == "desktop.bootstrap" else {
-								throw HelperExecutionError.malformedOutput
-							}
-							switch probe.type {
-							case "publication":
-								let event = try JSONDecoder().decode(DesktopBootstrapPublication.self, from: line)
-								try event.data.validate()
-								capture.install(event.data)
-								publication(event.data)
-							case "progress":
-								let event = try JSONDecoder().decode(DesktopBootstrapProgress.self, from: line)
-								capture.noteProgress(event.data)
-								progress(event.data)
-							case "terminal":
-								if round != nil { capture.noteTerminal(DesktopUsageRoundTerminal.decode(line, bootstrap: true)) }
-								guard let event = try? JSONDecoder().decode(DesktopBootstrapTerminal.self, from: line),
-									event.data.usage.state == "completed", event.data.session.state == "completed"
-								else { break }
-								capture.finish()
-								if capture.isComplete, let latest = capture.latest {
-									delivered.expect(token, publication: latest.header.publicationID)
-									settlement.resume(.success(latest), observation: capture.observation(exitStatus: 0, stderr: Data()))
+				let output = try await runNamingQuotaRequest(quotaRequestID, command: "desktop.bootstrap", arguments: arguments) { arguments in
+					try await process.runLines(
+						executableURL: executableURL,
+						arguments: arguments,
+						environment: environment,
+						// This is a lifetime-bound background job, not the legacy 120s UI
+						// request. Cancellation closes its owner connection at App exit.
+						timeout: .seconds(24 * 60 * 60),
+						maximumLineBytes: 8 * 1024 * 1024, maximumLines: 0,
+						onLine: { line in
+							if line.count > 8 * 1024 * 1024 { round?.discard() }
+							do {
+								let probe = try JSONDecoder().decode(DesktopBootstrapProbe.self, from: line)
+								guard probe.schemaVersion == 2, probe.command == "desktop.bootstrap" else {
+									throw HelperExecutionError.malformedOutput
 								}
-							case "session_scope_batch":
-								capture.noteBatch()
-								// After the terminal line: a batch that cannot be read is
-								// only a missing delivery, never a failed round.
-								if let event = try? JSONDecoder().decode(DesktopBootstrapSessionScopeBatch.self, from: line) {
-									delivered.deliver(token, publication: event.data.publicationID,
-										WidgetSessionScopeDelivery(asOf: event.data.asOf, views: event.data.views))
-								} else {
-									delivered.end(token)
+								switch probe.type {
+								case "publication":
+									let event = try JSONDecoder().decode(DesktopBootstrapPublication.self, from: line)
+									try event.data.validate()
+									let prepared = event.data.answering(quotaRequestID)
+									capture.install(prepared)
+									publication(prepared)
+								case "progress":
+									let event = try JSONDecoder().decode(DesktopBootstrapProgress.self, from: line)
+									capture.noteProgress(event.data)
+									progress(event.data)
+								case "terminal":
+									if round != nil { capture.noteTerminal(DesktopUsageRoundTerminal.decode(line, bootstrap: true)) }
+									guard let event = try? JSONDecoder().decode(DesktopBootstrapTerminal.self, from: line),
+										event.data.usage.state == "completed", event.data.session.state == "completed"
+									else { break }
+									capture.finish()
+									if capture.isComplete, let latest = capture.latest {
+										delivered.expect(token, publication: latest.header.publicationID)
+										settlement.resume(.success(latest), observation: capture.observation(exitStatus: 0, stderr: Data()))
+									}
+								case "session_scope_batch":
+									capture.noteBatch()
+									// After the terminal line: a batch that cannot be read is
+									// only a missing delivery, never a failed round.
+									if let event = try? JSONDecoder().decode(DesktopBootstrapSessionScopeBatch.self, from: line) {
+										delivered.deliver(token, publication: event.data.publicationID,
+											WidgetSessionScopeDelivery(asOf: event.data.asOf, views: event.data.views))
+									} else {
+										delivered.end(token)
+									}
+								default: throw HelperExecutionError.malformedOutput
 								}
-							default: throw HelperExecutionError.malformedOutput
-							}
-						} catch { capture.fail() }
-					}
-				)
+							} catch { capture.fail() }
+						}
+					)
+				}
 				let observation = output.stdoutLineTruncated || output.stderrTruncated || Task.isCancelled ? nil
 					: capture.observation(exitStatus: output.exitStatus, stderr: output.stderr)
 				guard output.exitStatus == 0 else {
@@ -1650,6 +1671,7 @@ private struct DesktopSnapshotCommandProbe: Decodable {
 }
 
 private struct DesktopHelperErrorProbe: Decodable {
+	let command: String?
 	let error: DesktopHelperErrorCode?
 }
 
@@ -1842,6 +1864,35 @@ func desktopHelperErrorCode(stderr: Data) -> String? {
 		return nil
 	}
 	return code
+}
+
+/// Runs one desktop command under `requestID`. A helper from before
+/// `--request-id` rejects the whole command while parsing its arguments; only
+/// that rejection runs the command once more, as that helper knows it. The
+/// caller still checks the reply against `requestID`, so the older reply keeps
+/// its other domains and has its quota withheld.
+private func runNamingQuotaRequest(
+	_ requestID: String,
+	command: String,
+	arguments: [String],
+	run: ([String]) async throws -> HelperProcessLinesOutput
+) async throws -> HelperProcessLinesOutput {
+	let output = try await run(arguments + ["--request-id", requestID])
+	guard rejectedArguments(output, command: command) else { return output }
+	if Task.isCancelled { throw HelperExecutionError.cancelled }
+	return try await run(arguments)
+}
+
+/// Whether the helper refused this command's arguments before doing anything:
+/// the input-error exit status, the structured error naming this command, and
+/// not one byte of output. The code covers every input error, but the other
+/// arguments are fixed ones that older helpers accept. The message is prose
+/// and is not consulted.
+private func rejectedArguments(_ output: HelperProcessLinesOutput, command: String) -> Bool {
+	output.exitStatus == 2 && output.stdoutBytes == 0 && output.stdoutLines.isEmpty
+		&& !output.stdoutLineTruncated && !output.stderrTruncated
+		&& desktopHelperErrorCode(stderr: output.stderr) == "invalid_argument"
+		&& (try? JSONDecoder().decode(DesktopHelperErrorProbe.self, from: output.stderr))?.command == command
 }
 
 func decodeDesktopSnapshotStream(_ lines: [Data]) throws -> Data {
@@ -2502,10 +2553,24 @@ extension EmbeddedHelperRunner: DesktopQuotaRefreshing {
 	}
 
 	public func fetchSubscription() async -> DesktopSubscriptionSnapshotV1? {
-		let outcome: DesktopQuotaTransportOutcome<DesktopSubscriptionSnapshotV1> = await runQuotaCommand(["quota"])
-		guard case let .decoded(subscription) = outcome else { return nil }
-		return subscription
+		// A helper without this command is an unsupported transport. The
+		// public `quota` output cannot be withdrawn, so it is no substitute.
+		let requestID = UUID().uuidString
+		// Pending upgrades belong to the normal desktop refresh.
+		let outcome: DesktopQuotaTransportOutcome<DesktopQuotaSnapshotResultV1> = await runQuotaCommand(
+			["desktop", "quota-snapshot", "--request-id", requestID], allowStateMigration: false
+		)
+		guard case let .decoded(result) = outcome, result.wireVersion == 1,
+			result.subscription.delivery?.requestID == requestID
+		else { return nil }
+		return result.subscription.answering(requestID)
 	}
+}
+
+private struct DesktopQuotaSnapshotResultV1: Codable, Equatable, Sendable {
+	let wireVersion: Int
+	let subscription: DesktopSubscriptionSnapshotV1
+	enum CodingKeys: String, CodingKey { case wireVersion = "wire_version", subscription }
 }
 
 public struct DesktopQuotaRefreshResultV1: Codable, Equatable, Sendable {
@@ -2628,12 +2693,13 @@ extension EmbeddedHelperRunner: QuotaSettingsTransport {
 
 	func runQuotaCommand<Value: Codable & Equatable & Sendable>(
 		_ subcommand: [String],
-		requestTimeout: Duration? = nil
+		requestTimeout: Duration? = nil,
+		allowStateMigration: Bool = true
 	) async -> DesktopQuotaTransportOutcome<Value> {
 		let executableURL: URL
 		do {
 			executableURL = try embeddedHelperURL()
-            _ = try await resolveStateRoot()
+            _ = try await resolveStateRoot(allowStateMigration: allowStateMigration)
 		} catch {
 			return .undecodable
 		}

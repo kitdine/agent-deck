@@ -132,7 +132,7 @@ func TestBuildSubscriptionIncludesOnlySelectedClientsAndReadingState(t *testing.
 	}
 }
 
-func TestBuildSubscriptionCarriesFiguresInVendorOrderWithTheTightestWindow(t *testing.T) {
+func TestQuotaCommandSubscriptionCarriesFiguresInVendorOrderWithTheTightestWindow(t *testing.T) {
 	core := openSubscriptionStore(t)
 	saveQuotaSettings(t, core, func(s *quota.Settings) { s.ProbeEnabled = true })
 	recordOfficial(t, core, "codex", "claude")
@@ -161,7 +161,7 @@ func TestBuildSubscriptionCarriesFiguresInVendorOrderWithTheTightestWindow(t *te
 		ObservedAt: observed, WindowMinutes: 300, UsedPercent: 22, ResetsAt: now.Add(3 * time.Hour),
 	})
 
-	subscription, err := Service{Home: t.TempDir()}.BuildSubscription(context.Background(), core, now)
+	subscription, err := Service{Home: t.TempDir(), Now: func() time.Time { return now }}.BuildQuotaCommandSubscription(context.Background(), core, nil)
 	if err != nil {
 		t.Fatalf("BuildSubscription: %v", err)
 	}
@@ -264,20 +264,20 @@ func TestBuildSubscriptionTightestWindowIsNullWithoutWindows(t *testing.T) {
 // treated both clients as recordedOfficial=false, so agentdeck quota
 // falsely reported "provider is not official" instead of surfacing the
 // real read failure.
-func TestBuildSubscriptionPropagatesProviderSelectionReadFailures(t *testing.T) {
+func TestQuotaCommandSubscriptionPropagatesProviderSelectionReadFailures(t *testing.T) {
 	core := openSubscriptionStore(t)
 	saveQuotaSettings(t, core, func(s *quota.Settings) { s.ProbeEnabled = true })
 	if _, err := core.DB.ExecContext(context.Background(), "DROP TABLE operations"); err != nil {
 		t.Fatalf("DROP TABLE operations: %v", err)
 	}
 
-	_, err := Service{Home: t.TempDir()}.BuildSubscription(context.Background(), core, time.Now())
+	_, err := Service{Home: t.TempDir(), Now: func() time.Time { return time.Now() }}.BuildQuotaCommandSubscription(context.Background(), core, nil)
 	if err == nil {
 		t.Fatal("BuildSubscription succeeded despite an unreadable provider-selection table, want the read failure propagated instead of a false not_official gate result")
 	}
 }
 
-func TestBuildSubscriptionFailureOnlyProjectionNamesAttemptSource(t *testing.T) {
+func TestQuotaCommandSubscriptionFailureOnlyProjectionNamesAttemptSource(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		client     quota.Client
@@ -306,7 +306,7 @@ func TestBuildSubscriptionFailureOnlyProjectionNamesAttemptSource(t *testing.T) 
 			if err := qs.PutEnvelopeFailure(context.Background(), tc.client, tc.failure, time.Time{}, time.Time{}, failureAt); err != nil {
 				t.Fatalf("PutEnvelopeFailure: %v", err)
 			}
-			subscription, err := Service{Home: t.TempDir()}.BuildSubscription(context.Background(), core, failureAt)
+			subscription, err := Service{Home: t.TempDir(), Now: func() time.Time { return failureAt }}.BuildQuotaCommandSubscription(context.Background(), core, nil)
 			if err != nil {
 				t.Fatalf("BuildSubscription: %v", err)
 			}
@@ -321,7 +321,7 @@ func TestBuildSubscriptionFailureOnlyProjectionNamesAttemptSource(t *testing.T) 
 	}
 }
 
-func TestBuildSubscriptionFailureStates(t *testing.T) {
+func TestQuotaCommandSubscriptionFailureStates(t *testing.T) {
 	core := openSubscriptionStore(t)
 	saveQuotaSettings(t, core, func(s *quota.Settings) { s.ProbeEnabled = true })
 	recordOfficial(t, core, "codex", "claude")
@@ -351,7 +351,7 @@ func TestBuildSubscriptionFailureStates(t *testing.T) {
 		t.Fatalf("PutEnvelopeFailure: %v", err)
 	}
 
-	subscription, err := Service{Home: t.TempDir()}.BuildSubscription(context.Background(), core, t2.Add(time.Hour))
+	subscription, err := Service{Home: t.TempDir(), Now: func() time.Time { return t2.Add(time.Hour) }}.BuildQuotaCommandSubscription(context.Background(), core, nil)
 	if err != nil {
 		t.Fatalf("BuildSubscription: %v", err)
 	}

@@ -408,7 +408,7 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	}
 	child := a.launch(t)
 	a.hello(t, child)
-	got := child.request(t, 1, "serving", map[string]any{"recent_limit": 1})
+	got := child.request(t, 1, "serving", map[string]any{"recent_limit": 1, "request_id": "resident-1"})
 	var serving struct {
 		Command string                  `json:"command"`
 		Data    desktop.ServingSnapshot `json:"data"`
@@ -416,6 +416,9 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	if err := json.Unmarshal(got.Data, &serving); err != nil || got.Type != "result" || got.Miss || got.Error != nil || serving.Command != "desktop.serving" ||
 		serving.Data.Header.PublicationID != published.Header.PublicationID || serving.Data.Payload.Data.Health.Checks == nil {
 		t.Fatalf("serving result=%+v, decode=%v", got, err)
+	}
+	if quota := serving.Data.Payload.Data.Subscription.Presentation; quota == nil || quota.RequestID == nil || *quota.RequestID != "resident-1" {
+		t.Fatalf("quota section does not answer the request: %+v", quota)
 	}
 	scope := map[string]any{"scope": "work", "recent_limit": 1, "as_of": now.Format(time.RFC3339Nano)}
 	got = child.request(t, 2, "session-scope", scope)
@@ -445,6 +448,11 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	if got := child.request(t, 4, "serving", map[string]any{"recent_limit": 0}); got.Type != "error" || got.Error == nil || got.Error.Code != desktop.ErrInvalidRecentLimit.Error() {
 		t.Fatalf("invalid recent limit: %+v", got)
 	}
+	for i, id := range []string{"a b", ""} {
+		if got := child.request(t, uint64(5+i), "serving", map[string]any{"request_id": id}); got.Type != "error" || got.Error == nil || got.Error.Code != "invalid_argument" {
+			t.Fatalf("invalid request id %q: %+v", id, got)
+		}
+	}
 	if after, err := os.ReadFile(publication); err != nil || !bytes.Equal(initial, after) {
 		t.Fatalf("resident altered the publication: %v", err)
 	}
@@ -472,7 +480,7 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	if err := os.Remove(publication); err != nil {
 		t.Fatal(err)
 	}
-	if got := child.request(t, 5, "serving", map[string]any{}); got.Type != "result" || !got.Miss || len(got.Data) != 0 {
+	if got := child.request(t, 7, "serving", map[string]any{}); got.Type != "result" || !got.Miss || len(got.Data) != 0 {
 		t.Fatalf("cache miss: %+v", got)
 	}
 	if _, err := os.Stat(publication); !errors.Is(err, os.ErrNotExist) {
@@ -481,7 +489,7 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	if _, err := core.Exec(ctx, "UPDATE schema_metadata SET version=?", store.CurrentSchemaVersion+1); err != nil {
 		t.Fatal(err)
 	}
-	if got := child.request(t, 6, "serving", map[string]any{}); got.Type != "error" || got.Error == nil || got.Error.Code != store.ErrSchemaAhead.Code {
+	if got := child.request(t, 8, "serving", map[string]any{}); got.Type != "error" || got.Error == nil || got.Error.Code != store.ErrSchemaAhead.Code {
 		t.Fatalf("schema ahead became a miss: %+v", got)
 	}
 	if err := child.input.Close(); err != nil {

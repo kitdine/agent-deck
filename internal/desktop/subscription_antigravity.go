@@ -24,7 +24,17 @@ func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.Snap
 		return out, false, err
 	}
 	transient := gate != usage.Envelope.ApplicableReason
-	if at := timeText(usage.Antigravity.InvalidatedAt); at != nil {
+	// The invalidation stays on record until a new observation is published,
+	// and the quota command reports it until then. The desktop already shows
+	// the readings from before the pause again, and keeps them while the route
+	// cannot be read.
+	resumed := false
+	if !s.QuotaCommand && (gate == "" || gate == quota.ReasonRouteUnknown) && usage.Antigravity.Invalidation == quota.InvalidatedNonSubscription {
+		if resumed, err = reader.AntigravityResumed(ctx, usage); err != nil {
+			return out, false, err
+		}
+	}
+	if at := timeText(usage.Antigravity.InvalidatedAt); at != nil && !resumed {
 		out.QuotaContext = &SubscriptionContext{*at, string(usage.Antigravity.Invalidation)}
 	}
 	if gate != "" {
@@ -54,6 +64,9 @@ func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.Snap
 		out.Identity.Freshness = "last_read"
 		out.Identity.CurrentUntil = nil
 		transient = true
+	}
+	if resumed {
+		out.QuotaContext = nil
 	}
 	rec := usage.Envelope
 	// A generation change clears Credits. The window invalidation marker can

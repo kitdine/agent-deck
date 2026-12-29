@@ -181,6 +181,9 @@ func (s subscriptionInputs) Setting(ctx context.Context, key string) (string, bo
 }
 
 func (s subscriptionInputs) gate(ctx context.Context, c quota.Client, enabled bool) (bool, quota.Reason, error) {
+	return s.providerGate(ctx, c, enabled, false)
+}
+func (s subscriptionInputs) providerGate(ctx context.Context, c quota.Client, enabled, strict bool) (bool, quota.Reason, error) {
 	name, selected, err := s.selection(ctx, c)
 	if err != nil {
 		return false, "", err
@@ -188,6 +191,9 @@ func (s subscriptionInputs) gate(ctx context.Context, c quota.Client, enabled bo
 	var observed, text string
 	err = s.QueryRowContext(ctx, `SELECT observed_provider,observed_at FROM usage_session_observations WHERE client=? AND observed_provider IS NOT NULL AND observed_provider!='' ORDER BY id DESC LIMIT 1`, c).Scan(&observed, &text)
 	at, parseErr := time.Parse(time.RFC3339Nano, text)
+	if strict && !errors.Is(err, sql.ErrNoRows) && (err != nil || parseErr != nil) {
+		return false, "", errors.New("unavailable provider observation")
+	}
 	known := err == nil && parseErr == nil && !at.Before(selected)
 	ok, reason := quota.Allowed(enabled, strings.EqualFold(name, provider.OfficialProviderName), known, strings.EqualFold(observed, provider.OfficialProviderName))
 	return ok, reason, nil

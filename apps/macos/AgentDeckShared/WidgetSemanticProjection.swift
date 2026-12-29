@@ -31,10 +31,14 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 			throw WidgetSemanticProjectionError.invalidSnapshot
 		}
 
-		let quota = Self.quotaSemantics(root["subscription"], access: snapshot.subscription)
+		let subscription = snapshot.subscription
+		let quota = try Self.quotaSemantics(subscription)
 		generatedAt = DesktopTimestamp.date(from: snapshot.generatedAt)
 		showsUsage = snapshot.usage.available && snapshot.usage.presentation.available && !snapshot.usage.presentation.scopes.isEmpty
-		shownSignInDeadlines = Dictionary(uniqueKeysWithValues: DesktopSubscriptionClientV1.supportedClients.compactMap { client in
+		// A published login stands until it is replaced or withdrawn, so only a
+		// legacy section has a deadline to deliver ahead of.
+		let legacy = if case .legacy = subscription.origin.kind { true } else { false }
+		shownSignInDeadlines = !legacy ? [:] : Dictionary(uniqueKeysWithValues: DesktopSubscriptionClientV1.supportedClients.compactMap { client in
 			guard case let .record(record) = snapshot.subscription.quotaAccess(for: client),
 				let deadline = record.shownSignInDeadline else { return nil }
 			return (client, deadline)
@@ -94,9 +98,18 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		return kinds
 	}
 
-	private static func quotaSemantics(_ raw: Any?, access: AppGroupSubscriptionV1) -> Any {
+	/// Whether the quota Widget would show something else.
+	static func quotaChanged(from old: AppGroupSubscriptionV1?, to new: AppGroupSubscriptionV1?) throws -> Bool {
+		func value(_ subscription: AppGroupSubscriptionV1?) throws -> Data {
+			try JSONSerialization.data(withJSONObject: subscription.map(quotaSemantics) ?? NSNull(), options: [.sortedKeys, .fragmentsAllowed])
+		}
+		return try value(old) != value(new)
+	}
+
+	private static func quotaSemantics(_ access: AppGroupSubscriptionV1) throws -> Any {
+		let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(access))
 		guard var subscription = raw as? [String: Any], let clients = subscription["clients"] as? [[String: Any]] else {
-			return raw ?? NSNull()
+			return raw
 		}
 		subscription.removeValue(forKey: "selected_clients")
 		let supported = DesktopSubscriptionClientV1.supportedClients
