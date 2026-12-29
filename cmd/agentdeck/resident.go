@@ -25,11 +25,18 @@ import (
 // enters the command tree, state upgrade, or process trace setup.
 const residentCommand = "desktop-resident"
 
+// Only the subprocess fixture runs the transport on a non-App platform
+// or supplies a different parent context.
+var residentCommandSupported = runtime.GOOS == "darwin"
+var residentCommandContext = context.Background
+
 func runResidentCommand(args []string, stdin, stdout, stderr *os.File) int {
-	if len(args) != 0 {
-		return residentExit(stderr, desktop.ErrResidentProtocol)
+	if !residentCommandSupported {
+		// Reject direct invocation before inspecting the runtime's FDs.
+		// A terminal user must see the platform requirement too.
+		return residentDiagnostic(stderr, "desktop-resident requires macOS", true)
 	}
-	if err := validateResidentPipes(stdin, stdout); err != nil {
+	if err := validateResidentPipes(args, stdin, stdout, stderr); err != nil {
 		return residentExit(stderr, err)
 	}
 	// Give the transport an interruptible owner for each descriptor. The
@@ -43,7 +50,7 @@ func runResidentCommand(args []string, stdin, stdout, stderr *os.File) int {
 		_ = input.Close()
 		return residentExit(stderr, err)
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(residentCommandContext(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	process := &residentProcess{}
 	server := desktop.ResidentServer{
@@ -92,45 +99,66 @@ func residentExit(stderr *os.File, err error) int {
 	default:
 		event = desktop.ErrResidentIO.Error()
 	}
+	return residentDiagnostic(stderr, event, false)
+}
+
+func residentDiagnostic(stderr *os.File, event string, allowDirect bool) int {
 	// A diagnostic is one bounded classification. A stalled or missing parent
 	// must not keep the process alive on its diagnostic pipe.
 	fd := int(stderr.Fd())
 	var info unix.Stat_t
-	if unix.Fstat(fd, &info) == nil && info.Mode&unix.S_IFMT == unix.S_IFIFO && unix.SetNonblock(fd, true) == nil {
-		_, _ = unix.Write(fd, []byte(event+"\n"))
+	if unix.Fstat(fd, &info) == nil {
+		switch info.Mode & unix.S_IFMT {
+		case unix.S_IFIFO:
+			if unix.SetNonblock(fd, true) == nil {
+				_, _ = unix.Write(fd, []byte(event+"\n"))
+			}
+		case unix.S_IFCHR, unix.S_IFREG:
+			if allowDirect {
+				_, _ = fmt.Fprintln(stderr, event)
+			}
+		}
 	}
 	return 1
 }
 
-func validateResidentPipes(input, output *os.File) error {
-	inFD, outFD := input.Fd(), output.Fd()
-	var inputStat unix.Stat_t
-	for i, fd := range []uintptr{inFD, outFD} {
-		var info unix.Stat_t
+func validateResidentPipes(args []string, input, output, diagnostic *os.File) error {
+	if len(args) != 0 {
+		return fmt.Errorf("%w: arguments", desktop.ErrResidentProtocol)
+	}
+	// Swift maps two transport ends and a separate diagnostic writer. Never
+	// let stderr double as a transport or keep a copy of its writer alive.
+	var pipes [3]unix.Stat_t
+	for i, file := range []*os.File{input, output, diagnostic} {
+		fd := file.Fd()
+		info := &pipes[i]
 		flags, err := unix.FcntlInt(fd, unix.F_GETFL, 0)
-		if err != nil || unix.Fstat(int(fd), &info) != nil || info.Mode&unix.S_IFMT != unix.S_IFIFO || info.Nlink != 0 ||
-			flags&unix.O_ACCMODE != []int{unix.O_RDONLY, unix.O_WRONLY}[i] {
-			return desktop.ErrResidentProtocol
+		if err != nil || unix.Fstat(int(fd), info) != nil || info.Mode&unix.S_IFMT != unix.S_IFIFO ||
+			!residentAnonymousPipe(int(fd), *info) || flags&unix.O_ACCMODE != [...]int{unix.O_RDONLY, unix.O_WRONLY, unix.O_WRONLY}[i] {
+			return fmt.Errorf("%w: invalid fd=%d type=%#o", desktop.ErrResidentProtocol, fd, info.Mode&unix.S_IFMT)
 		}
-		if i == 0 {
-			inputStat = info
-		} else if info.Ino != 0 && info.Dev == inputStat.Dev && info.Ino == inputStat.Ino {
-			return desktop.ErrResidentProtocol
+		for _, previous := range pipes[:i] {
+			if info.Ino != 0 && info.Dev == previous.Dev && info.Ino == previous.Ino {
+				return fmt.Errorf("%w: duplicate fd=%d", desktop.ErrResidentProtocol, fd)
+			}
 		}
 	}
 	// Exec may inherit a copy of a parent pipe end, preventing EOF when the
 	// parent dies. The private entry admits only its designated streams.
-	return visitResidentFDs(func(fd int, info unix.Stat_t) error {
-		if fd <= 2 || uintptr(fd) == inFD || uintptr(fd) == outFD {
-			return nil
-		}
-		switch info.Mode & unix.S_IFMT {
-		case unix.S_IFIFO, unix.S_IFREG, unix.S_IFSOCK, unix.S_IFDIR:
-			return desktop.ErrResidentProtocol
-		default:
-			return nil
-		}
-	})
+	return visitResidentFDs(validateResidentFD)
+}
+
+func validateResidentFD(fd int, info unix.Stat_t) error {
+	if fd <= 2 {
+		return nil
+	}
+	// A poller created after exec has CLOEXEC. That flag alone does
+	// not establish the type: an extra pipe must still be rejected.
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err == nil && flags&unix.FD_CLOEXEC != 0 && residentPollFD(fd, info) {
+		return nil
+	}
+	return fmt.Errorf("%w: unexpected fd=%d type=%#o", desktop.ErrResidentProtocol, fd, info.Mode&unix.S_IFMT)
 }
 
 func takeResidentPipe(original *os.File, name string) (*os.File, error) {
@@ -252,10 +280,17 @@ func residentIsolatedHome(home, isolated string) bool {
 }
 
 func (p *residentProcess) checkDescriptors() error {
+	var lock string
+	if platform.StateOwnershipHeld() {
+		lock = filepath.Join(p.accountHome, "Library", "Application Support", "AgentDeck", "ownership.lock")
+	}
+	return checkResidentFiles(lock)
+}
+
+func checkResidentFiles(lock string) error {
 	var allowed unix.Stat_t
-	installed := platform.StateOwnershipHeld()
+	installed := lock != ""
 	if installed {
-		lock := filepath.Join(p.accountHome, "Library", "Application Support", "AgentDeck", "ownership.lock")
 		if err := unix.Lstat(lock, &allowed); err != nil || allowed.Mode&unix.S_IFMT != unix.S_IFREG {
 			return desktop.ErrResidentCleanup
 		}
@@ -285,19 +320,26 @@ func visitResidentFDs(visit func(fd int, stat unix.Stat_t) error) error {
 	if runtime.GOOS == "linux" {
 		directory = "/proc/self/fd"
 	}
-	entries, err := os.ReadDir(directory)
+	// On Darwin, ReadDir can lstat /dev/fd/<kqueue> and abort with
+	// EBADF. Read just the names, close our own directory before the
+	// admission check, then inspect the live descriptors directly.
+	dir, err := os.Open(directory)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		fd, err := strconv.Atoi(entry.Name())
+	names, err := dir.Readdirnames(-1)
+	if err := errors.Join(err, dir.Close()); err != nil {
+		return err
+	}
+	for _, name := range names {
+		fd, err := strconv.Atoi(name)
 		if err != nil {
 			continue
 		}
 		var stat unix.Stat_t
 		if err := unix.Fstat(fd, &stat); err != nil {
 			if errors.Is(err, unix.EBADF) {
-				continue // Includes ReadDir's own, now-closed descriptor.
+				continue // Includes our now-closed directory.
 			}
 			return err
 		}

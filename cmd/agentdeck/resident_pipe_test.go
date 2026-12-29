@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -24,13 +23,12 @@ import (
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/store"
-	"github.com/kitdine/agent-deck/internal/usage"
 	"golang.org/x/sys/unix"
 )
 
 const residentCLITestSession = "0123456789abcdef0123456789abcdef"
 
-var residentPipeRaceEnabled bool
+const residentTestIdentityBudget = time.Minute
 
 type residentCLIResolver struct {
 	account   string
@@ -74,25 +72,54 @@ func TestResidentPipeChild(t *testing.T) {
 	}
 	resolver := residentCLIResolver{account: account, installed: mode == "installed"}
 	processInstallationResolver = func() (platform.InstallationResolver, error) { return resolver, nil }
-	if os.Getenv("AGENTDECK_RESIDENT_TEST_PRIME_READ") == "1" {
-		// Warm the catalog and SQLite runtime under instrumentation without
-		// touching the paired databases or acquiring any process read pools.
-		if _, err := usage.CompiledPricingVersion(); err != nil {
-			t.Fatal(err)
+	// Every request starts with cold pools. Keep real SQLite reads
+	// independent of race overhead without extending request deadlines.
+	residentCommandContext = func() context.Context {
+		budget := residentTestIdentityBudget
+		if mode == "expired-identity" {
+			budget = 0
 		}
-		db, err := sql.Open("sqlite", ":memory:")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := errors.Join(db.PingContext(t.Context()), db.Close()); err != nil {
-			t.Fatal(err)
-		}
+		return store.WithServingIdentityBudget(t.Context(), budget)
 	}
 	os.Args = []string{os.Args[0], residentCommand}
 	if mode == "extra-arg" {
 		os.Args = append(os.Args, "--state-dir", account)
 	}
+	// Exercise admission with the Go poller already running, including
+	// when this fixture is the only test in a shard.
+	startResidentTestPoller(t)
+	if mode == "runtime-isolated" && os.Getenv("GODEBUG") != "updatemaxprocs=0,containermaxprocs=0" {
+		t.Fatal("fixture must override only containermaxprocs")
+	}
+	if mode == "check-files" {
+		testResidentFileCleanup(t, account)
+		os.Exit(0)
+	}
+	if mode == "runtime-file" {
+		fd := residentTestRuntimeFile(t)
+		checkResidentCloexecFD(t, fd, false)
+		if err := checkResidentFiles(""); !errors.Is(err, desktop.ErrResidentCleanup) {
+			t.Fatalf("runtime file escaped cleanup: %v", err)
+		}
+	}
+	residentCommandSupported = true
+	// The real entry below emits only a fixed public classification.
+	// Keep the precise failure in the fixture, never logging argv or paths.
+	if err := validateResidentPipes(os.Args[2:], os.Stdin, os.Stdout, os.Stderr); errors.Is(err, desktop.ErrResidentProtocol) {
+		fmt.Fprintln(os.Stderr, err)
+	}
 	main()
+}
+
+func startResidentTestPoller(t *testing.T) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(r.SetReadDeadline(time.Time{}), r.Close(), w.Close()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 type residentCLIApp struct {
@@ -129,7 +156,20 @@ func newResidentCLIApp(t *testing.T, mode string) residentCLIApp {
 }
 
 func (a residentCLIApp) environment() []string {
-	return append(os.Environ(), "TZ=UTC", "AGENTDECK_RESIDENT_TEST_CHILD="+a.mode,
+	// On Linux Go 1.25+ keeps the cgroup CPU limit files open even
+	// with explicit GOMAXPROCS. Isolate the fixture before runtime init,
+	// preserving unrelated GODEBUG options. The negative control runs
+	// with the toolchain default, regardless of the parent's settings.
+	var debug []string
+	for _, option := range strings.Split(os.Getenv("GODEBUG"), ",") {
+		if option != "" && !strings.HasPrefix(option, "containermaxprocs=") {
+			debug = append(debug, option)
+		}
+	}
+	if a.mode != "runtime-file" {
+		debug = append(debug, "containermaxprocs=0")
+	}
+	return append(os.Environ(), "GODEBUG="+strings.Join(debug, ","), "TZ=UTC", "AGENTDECK_RESIDENT_TEST_CHILD="+a.mode,
 		"AGENTDECK_RESIDENT_TEST_HOME="+a.home, "AGENTDECK_RESIDENT_TEST_ACCOUNT="+a.account)
 }
 
@@ -142,7 +182,54 @@ type residentCLIChild struct {
 	err    error
 }
 
-func (a residentCLIApp) launch(t *testing.T, primeRead bool, extra ...*os.File) *residentCLIChild {
+// Unlike the App's POSIX_SPAWN_CLOEXEC_DEFAULT, os/exec preserves
+// non-CLOEXEC descriptors above the stdio and ExtraFiles range.
+func residentInheritableFDs() (map[int]unix.Stat_t, error) {
+	files := make(map[int]unix.Stat_t)
+	err := visitResidentFDs(func(fd int, info unix.Stat_t) error {
+		if fd > 2 {
+			flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+			if err != nil {
+				return err
+			}
+			if flags&unix.FD_CLOEXEC == 0 {
+				files[fd] = info
+			}
+		}
+		return nil
+	})
+	return files, err
+}
+
+// Distinguish descriptors present before TestMain from ones opened by
+// tests. Match the object as well as the slot, which may have been reused.
+var residentAtStartup, residentStartupErr = residentInheritableFDs()
+
+func residentChildFiles(t *testing.T, extra []*os.File) []*os.File {
+	t.Helper()
+	files, err := residentInheritableFDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for fd, info := range files {
+		initial, ok := residentAtStartup[fd]
+		origin := "after-init"
+		if residentStartupErr != nil {
+			origin = "unknown"
+		} else if ok && initial.Dev == info.Dev && initial.Ino == info.Ino && initial.Mode == info.Mode {
+			origin = "before-TestMain"
+		}
+		t.Logf("excluding ambient fd=%d type=%#o origin=%s", fd, info.Mode&unix.S_IFMT, origin)
+		// A nil ProcAttr.Files slot closes that fd in the child only.
+		// Explicit negative-test descriptors occupy the first slots.
+		for len(extra)+3 <= fd {
+			extra = append(extra, nil)
+		}
+	}
+	return extra
+}
+
+func (a residentCLIApp) launch(t *testing.T, extra ...*os.File) *residentCLIChild {
 	t.Helper()
 	requestPipe, input, err := os.Pipe()
 	if err != nil {
@@ -156,11 +243,9 @@ func (a residentCLIApp) launch(t *testing.T, primeRead bool, extra ...*os.File) 
 	t.Cleanup(func() { _ = outputPipe.Close(); _ = responsePipe.Close() })
 	cmd := exec.Command(a.executable, "-test.run=^TestResidentPipeChild$")
 	cmd.Env = a.environment()
-	if primeRead {
-		cmd.Env = append(cmd.Env, "AGENTDECK_RESIDENT_TEST_PRIME_READ=1")
-	}
 	child := &residentCLIChild{cmd: cmd, input: input, output: outputPipe, done: make(chan struct{})}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.ExtraFiles = requestPipe, responsePipe, &child.stderr, extra
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = requestPipe, responsePipe, &child.stderr
+	cmd.ExtraFiles = residentChildFiles(t, extra)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -206,6 +291,9 @@ func (c *residentCLIChild) send(t *testing.T, frame any) {
 	}
 	data := append(binary.BigEndian.AppendUint32(nil, uint32(len(encoded))), encoded...)
 	if _, err = c.input.Write(data); err != nil {
+		if errors.Is(err, unix.EPIPE) {
+			t.Fatalf("write: %v, exit=%v, stderr=%q", err, c.wait(t), c.stderr.String())
+		}
 		t.Fatal(err)
 	}
 }
@@ -307,7 +395,7 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	a := newResidentCLIApp(t, "isolated")
 	now := time.Now().UTC().Truncate(time.Second)
 	core, _ := residentCLIState(t, a.root, now)
-	ctx := t.Context()
+	ctx := store.WithServingIdentityBudget(t.Context(), residentTestIdentityBudget)
 	s := desktop.Service{StateRoot: a.root, Home: a.home, Location: time.UTC, Now: func() time.Time { return now }}
 	published, err := s.PublishServingSnapshot(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: 1}, true)
 	if err != nil {
@@ -318,27 +406,16 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := a.launch(t, true)
+	child := a.launch(t)
 	a.hello(t, child)
-	start := time.Now()
 	got := child.request(t, 1, "serving", map[string]any{"recent_limit": 1})
-	elapsed := time.Since(start)
-	if got.Miss && residentPipeRaceEnabled && elapsed >= 200*time.Millisecond {
-		// The production identity deadline also applies to instrumented,
-		// genuinely cold state. It can yield a miss on a loaded machine.
-		if got.Type != "result" || got.Error != nil || len(got.Data) != 0 {
-			t.Fatalf("instrumented serving miss included data or an error: %+v", got)
-		}
-		t.Logf("instrumented cold serving read returned an explicit miss after %s", elapsed)
-	} else {
-		var serving struct {
-			Command string                  `json:"command"`
-			Data    desktop.ServingSnapshot `json:"data"`
-		}
-		if err := json.Unmarshal(got.Data, &serving); err != nil || got.Type != "result" || got.Miss || got.Error != nil || serving.Command != "desktop.serving" ||
-			serving.Data.Header.PublicationID != published.Header.PublicationID || serving.Data.Payload.Data.Health.Checks == nil {
-			t.Fatalf("serving result=%+v, elapsed=%s, decode=%v", got, elapsed, err)
-		}
+	var serving struct {
+		Command string                  `json:"command"`
+		Data    desktop.ServingSnapshot `json:"data"`
+	}
+	if err := json.Unmarshal(got.Data, &serving); err != nil || got.Type != "result" || got.Miss || got.Error != nil || serving.Command != "desktop.serving" ||
+		serving.Data.Header.PublicationID != published.Header.PublicationID || serving.Data.Payload.Data.Health.Checks == nil {
+		t.Fatalf("serving result=%+v, decode=%v", got, err)
 	}
 	scope := map[string]any{"scope": "work", "recent_limit": 1, "as_of": now.Format(time.RFC3339Nano)}
 	got = child.request(t, 2, "session-scope", scope)
@@ -374,6 +451,24 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 	if after, err := store.ReadServingGeneration(ctx, a.root); err != nil || after != published.Header.Generation {
 		t.Fatalf("resident changed the database generation: %+v, %v", after, err)
 	}
+	// The same valid publication must not be served if only the internal
+	// identity budget expires. The outer request is still live.
+	t.Run("identity_budget_exhausted", func(t *testing.T) {
+		expired := a
+		expired.mode = "expired-identity"
+		c := expired.launch(t)
+		expired.hello(t, c)
+		reply := c.request(t, 1, "serving", map[string]any{"recent_limit": 1})
+		if reply.Type != "result" || !reply.Miss || reply.Error != nil || len(reply.Data) != 0 {
+			t.Fatalf("unverified publication: %+v", reply)
+		}
+		if err := c.input.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.wait(t); err != nil {
+			t.Fatalf("identity timeout EOF: %v, stderr=%q", err, c.stderr.String())
+		}
+	})
 	if err := os.Remove(publication); err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +494,7 @@ func TestResidentPipeCLIReadsAndMiss(t *testing.T) {
 
 func TestResidentPipeCLIRejectsReplacedRoot(t *testing.T) {
 	a := newResidentCLIApp(t, "isolated")
-	child := a.launch(t, false)
+	child := a.launch(t)
 	a.hello(t, child)
 	if err := os.Rename(a.root, a.root+"-moved"); err != nil {
 		t.Fatal(err)
@@ -418,7 +513,7 @@ func TestResidentPipeCLIRejectsReplacedRoot(t *testing.T) {
 
 func TestResidentPipeCLIReleasesOwnershipAfterRevocation(t *testing.T) {
 	a := newResidentCLIApp(t, "installed")
-	child := a.launch(t, false)
+	child := a.launch(t)
 	a.hello(t, child)
 	if got := child.request(t, 1, "serving", map[string]any{}); got.Type != "result" || !got.Miss {
 		t.Fatalf("empty installed fixture: %+v", got)
@@ -453,6 +548,32 @@ func TestResidentPipeCLIReleasesOwnershipAfterRevocation(t *testing.T) {
 }
 
 func TestResidentPipeCLIRejectsInheritedEndsAndArgs(t *testing.T) {
+	rejected := func(t *testing.T, c *residentCLIChild, reason string) {
+		t.Helper()
+		code := desktop.ErrResidentProtocol.Error()
+		want := code + ": " + reason + "\n" + code + "\n"
+		if err := c.wait(t); err == nil || c.stderr.String() != want {
+			t.Fatalf("want %q, got exit=%v, stderr=%q", want, err, c.stderr.String())
+		}
+	}
+	t.Run("clean_launch", func(t *testing.T) {
+		a := newResidentCLIApp(t, "isolated")
+		// Model a runner descriptor that predates os/exec. Only the
+		// synthetic App may keep it, just as with CLOEXEC_DEFAULT.
+		fd, err := unix.Dup(int(os.Stdout.Fd()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fd)
+		c := a.launch(t)
+		a.hello(t, c)
+		if err := c.input.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.wait(t); err != nil || c.stderr.Len() != 0 {
+			t.Fatalf("clean launch: exit=%v, stderr=%q", err, c.stderr.String())
+		}
+	})
 	t.Run("inherited_writer", func(t *testing.T) {
 		a := newResidentCLIApp(t, "isolated")
 		reader, writer, err := os.Pipe()
@@ -461,27 +582,252 @@ func TestResidentPipeCLIRejectsInheritedEndsAndArgs(t *testing.T) {
 		}
 		defer reader.Close()
 		defer writer.Close()
-		c := a.launch(t, false, writer)
-		if err := c.wait(t); err == nil || c.stderr.String() != desktop.ErrResidentProtocol.Error()+"\n" {
-			t.Fatalf("inherited writer admitted: exit=%v, stderr=%q", err, c.stderr.String())
+		rejected(t, a.launch(t, writer), "unexpected fd=3 type=010000")
+	})
+	t.Run("inherited_socket", func(t *testing.T) {
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
+		defer unix.Close(fds[1])
+		unix.CloseOnExec(fds[1])
+		socket := os.NewFile(uintptr(fds[0]), "socket")
+		defer socket.Close()
+		unix.CloseOnExec(fds[0])
+		a := newResidentCLIApp(t, "isolated")
+		rejected(t, a.launch(t, socket), "unexpected fd=3 type=0140000")
 	})
 	t.Run("path_override", func(t *testing.T) {
 		a := newResidentCLIApp(t, "extra-arg")
-		c := a.launch(t, false)
-		if err := c.wait(t); err == nil || c.stderr.String() != desktop.ErrResidentProtocol.Error()+"\n" {
-			t.Fatalf("unapproved CLI argument admitted: exit=%v, stderr=%q", err, c.stderr.String())
+		rejected(t, a.launch(t), "arguments")
+	})
+}
+
+// ExtraFiles clears CLOEXEC during exec. Exercise the same admission
+// callback on real descriptors opened in the process after exec instead.
+func checkResidentCloexecFD(t *testing.T, fd int, wantPoller bool) {
+	t.Helper()
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err != nil || fd <= 2 || flags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("expected an extra CLOEXEC descriptor, fd=%d flags=%d err=%v", fd, flags, err)
+	}
+	var info unix.Stat_t
+	if err := unix.Fstat(fd, &info); err != nil {
+		t.Fatal(err)
+	}
+	err = validateResidentFD(fd, info)
+	if wantPoller {
+		if err != nil {
+			t.Fatalf("poller fd=%d rejected: %v", fd, err)
+		}
+	} else if !errors.Is(err, desktop.ErrResidentProtocol) {
+		t.Fatalf("expected protocol rejection of CLOEXEC fd=%d type=%#o, got %v", fd, info.Mode&unix.S_IFMT, err)
+	}
+}
+
+func checkResidentInheritablePoller(t *testing.T, fd int) {
+	t.Helper()
+	var info unix.Stat_t
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err != nil || flags&unix.FD_CLOEXEC != 0 || unix.Fstat(fd, &info) != nil || !residentPollFD(fd, info) {
+		t.Fatal("expected a poller without CLOEXEC")
+	}
+	if err := validateResidentFD(fd, info); !errors.Is(err, desktop.ErrResidentProtocol) {
+		t.Fatalf("inheritable poller admitted: %v", err)
+	}
+}
+
+func TestResidentPipeRejectsCloexecNonPollers(t *testing.T) {
+	t.Run("pipe", func(t *testing.T) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		defer w.Close()
+		checkResidentCloexecFD(t, int(r.Fd()), false)
+		checkResidentCloexecFD(t, int(w.Fd()), false)
+	})
+	t.Run("socket", func(t *testing.T) {
+		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fd)
+		unix.CloseOnExec(fd)
+		checkResidentCloexecFD(t, fd, false)
+	})
+	t.Run("file", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "ordinary")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		checkResidentCloexecFD(t, int(f.Fd()), false)
+	})
+}
+
+func TestResidentPipeRuntimeFile(t *testing.T) {
+	t.Setenv("GODEBUG", "containermaxprocs=1,updatemaxprocs=0")
+	t.Run("default", func(t *testing.T) {
+		c := newResidentCLIApp(t, "runtime-file").launch(t)
+		err := c.wait(t)
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 77 && c.stderr.String() == "no CPU cgroup\n" {
+			t.Skip("runtime did not retain a CPU cgroup descriptor on this host")
+		}
+		code := desktop.ErrResidentProtocol.Error()
+		var fd int
+		if _, scanErr := fmt.Sscanf(c.stderr.String(), code+": unexpected fd=%d", &fd); err == nil || scanErr != nil || fd <= 2 ||
+			c.stderr.String() != fmt.Sprintf("%s: unexpected fd=%d type=0100000\n%s\n", code, fd, code) {
+			t.Fatalf("expected regular file rejection, exit=%v stderr=%q", err, c.stderr.String())
+		}
+	})
+	t.Run("isolated", func(t *testing.T) {
+		a := newResidentCLIApp(t, "runtime-isolated")
+		c := a.launch(t)
+		a.hello(t, c)
+		if err := c.input.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.wait(t); err != nil || c.stderr.Len() != 0 {
+			t.Fatalf("isolated runtime: exit=%v stderr=%q", err, c.stderr.String())
 		}
 	})
 }
 
+func TestResidentPipeFileCleanup(t *testing.T) {
+	// The parent test process may legitimately have other files open.
+	c := newResidentCLIApp(t, "check-files").launch(t)
+	if err := c.wait(t); err != nil {
+		detail, _ := io.ReadAll(io.LimitReader(c.output, 2048))
+		t.Fatalf("cleanup fixture: exit=%v stderr=%q output=%q", err, c.stderr.String(), detail)
+	}
+}
+
+func testResidentFileCleanup(t *testing.T, dir string) {
+	lock := filepath.Join(dir, "ownership.lock")
+	check := func(name, path string, want error) {
+		t.Helper()
+		if err := checkResidentFiles(path); !errors.Is(err, want) {
+			t.Fatalf("%s: got %v, want %v", name, err, want)
+		}
+	}
+	check("drained", "", nil)
+	check("missing lock path", lock, desktop.ErrResidentCleanup)
+	check("directory", dir, desktop.ErrResidentCleanup)
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("missing lock descriptor", lock, desktop.ErrResidentCleanup)
+	f, err := os.Open(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	check("unique lock", lock, nil)
+	check("unexpected file", "", desktop.ErrResidentCleanup)
+	duplicate, err := os.Open(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("second lock descriptor", lock, desktop.ErrResidentCleanup)
+	if err := duplicate.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("replaced lock inode", lock, desktop.ErrResidentCleanup)
+}
+
+func TestResidentPipeInvalidStandardEnds(t *testing.T) {
+	pipe := func() (*os.File, *os.File) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+		return r, w
+	}
+	in, writer := pipe()
+	reader, out := pipe()
+	diagReader, diag := pipe()
+	file, err := os.CreateTemp(t.TempDir(), "diagnostic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	dup, err := unix.FcntlInt(out.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyOfOut := os.NewFile(uintptr(dup), "copy of stdout")
+	defer copyOfOut.Close()
+	closed, _ := pipe()
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                           string
+		input, output, diagnostic, bad *os.File
+		reason                         string
+	}{
+		{"stderr_file", in, out, file, file, "invalid"},
+		{"duplicate_writer", in, out, copyOfOut, copyOfOut, "duplicate"},
+		{"stdin_writer", writer, out, diag, writer, "invalid"},
+		{"stdout_reader", in, reader, diag, reader, "invalid"},
+		{"stderr_reader", in, out, diagReader, diagReader, "invalid"},
+		{"closed_stdin", closed, out, diag, closed, "invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateResidentPipes(nil, tc.input, tc.output, tc.diagnostic)
+			want := fmt.Sprintf("%s: %s fd=%d", desktop.ErrResidentProtocol, tc.reason, tc.bad.Fd())
+			if tc.reason == "invalid" {
+				var info unix.Stat_t
+				_ = unix.Fstat(int(tc.bad.Fd()), &info)
+				want += fmt.Sprintf(" type=%#o", info.Mode&unix.S_IFMT)
+			}
+			if !errors.Is(err, desktop.ErrResidentProtocol) || err.Error() != want {
+				t.Fatalf("got %v, want %s", err, want)
+			}
+		})
+	}
+}
+
+func TestResidentPipeRejectsNamedFIFO(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "fifo")
+	if err := unix.Mkfifo(name, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := os.OpenFile(name, os.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	for _, unlink := range []bool{false, true} {
+		if unlink {
+			if err := os.Remove(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := validateResidentPipes(nil, r, os.Stdout, os.Stderr)
+		if !errors.Is(err, desktop.ErrResidentProtocol) || !strings.HasSuffix(err.Error(), fmt.Sprintf(": invalid fd=%d type=010000", r.Fd())) {
+			t.Fatalf("named FIFO (unlinked=%v): %v", unlink, err)
+		}
+	}
+}
+
 func TestResidentPipeCLIEOFWithLivingSibling(t *testing.T) {
 	a := newResidentCLIApp(t, "isolated")
-	child := a.launch(t, false)
+	child := a.launch(t)
 	a.hello(t, child)
 	siblingApp := a
 	siblingApp.mode = "sibling"
-	sibling := siblingApp.launch(t, false)
+	sibling := siblingApp.launch(t)
 	if err := child.input.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -502,6 +848,7 @@ func TestResidentPipeCLIEOFWithLivingSibling(t *testing.T) {
 }
 
 func TestResidentPipeDescriptorEnumerationSeesRenamedFiles(t *testing.T) {
+	startResidentTestPoller(t)
 	name := filepath.Join(t.TempDir(), "agentdeck.sqlite3-shm")
 	file, err := os.Create(name)
 	if err != nil {
