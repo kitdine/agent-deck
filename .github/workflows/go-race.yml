@@ -93,6 +93,8 @@ jobs:
     runs-on: ${{ inputs.runner }}
     strategy:
       fail-fast: false
+      # Leave two macOS runner slots for the release's native preflight jobs.
+      max-parallel: ${{ startsWith(inputs.runner, 'macos-') && 3 || inputs.shards }}
       matrix:
         shard: ${{ fromJSON(needs.inventory.outputs.indices) }}
     # Each shard owns a distinct output so the caller can detect missing jobs.

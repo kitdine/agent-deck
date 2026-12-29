@@ -1197,6 +1197,7 @@ func TestSweepHandOverSurvivesACrash(t *testing.T) {
 			if out, err := command.CombinedOutput(); command.ProcessState.ExitCode() != 3 {
 				t.Fatalf("worker: %v\n%s", err, out)
 			}
+			prepareCrashReplay(t, home, command.Process.Pid)
 			command = exec.Command(os.Args[0], "-test.v", "-test.run=^TestSweepRecoveryHelper$")
 			command.Env = append(os.Environ(), sweepHelperEnv+"="+home+"|"+point)
 			if out, err := command.CombinedOutput(); err != nil || !strings.Contains(string(out), "--- PASS: TestSweepRecoveryHelper") {

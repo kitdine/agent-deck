@@ -111,6 +111,9 @@ fi
 ruby -ryaml -ropen3 - "$checker" "$preflight" "$release" "$temporary" <<'RUBY'
 checker, preflight, release, temporary = ARGV
 mutations = [
+  ["preflight with fewer race shards", "      shards: 5", "      shards: 4", "five macOS shards"],
+  ["preflight with an incorrect race shard output", 'needs.race.outputs.shard_4', 'needs.race.outputs.shard_3', "bind each race shard output"],
+  ["preflight skips the final race shard result", "for shard in 0 1 2 3 4; do", "for shard in 0 1 2 3; do", "require success from all race shards"],
   ["preflight desktop build number", "APP_BUILD_NUMBER=\"$macos_build_number\"", 'APP_BUILD_NUMBER="$GITHUB_RUN_NUMBER"', "desktop build number"],
   ["preflight evidence build number", '            "$macos_build_number"', '            "$GITHUB_RUN_NUMBER"', "preflight build number"],
   ["preflight production mode", "AGENTDECK_SPARKLE_ALLOW_TEST_OVERRIDE=1", "AGENTDECK_SPARKLE_ALLOW_TEST_OVERRIDE=0", "isolated desktop packaging"],

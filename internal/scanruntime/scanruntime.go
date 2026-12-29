@@ -37,7 +37,6 @@ import (
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin"
 	"github.com/kitdine/agent-deck/internal/store"
-	"github.com/kitdine/agent-deck/internal/telemetry"
 	"github.com/kitdine/agent-deck/internal/usage"
 	"golang.org/x/sys/unix"
 )
@@ -1380,6 +1379,8 @@ type round struct {
 	// have none.
 	diagnostics *diagnosticLog
 
+	settlement roundSettlement
+
 	// classified is the origin pass of the current execution.
 	classified sessionorigin.ReconcileSummary
 
@@ -1881,12 +1882,12 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				}
 				finishDatabases()
 			}
-			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial || !plan.companions.complete() || databases.partial(ingest.DomainUsage), plan.usage.Inventory); err != nil {
+			if err := r.finishUsage(ctx, core, usageService, nativePartial || !plan.companions.complete() || databases.partial(ingest.DomainUsage), plan.usage.Inventory); err != nil {
 				r.failUsage(withStage("finish_usage_inventory", err), duration)
 				return
 			}
-			if _, err := core.SettleTelemetry(ctx, time.Now(), telemetry.SettleAfter); err != nil {
-				finishFailedInventory(ctx, core, r.inventoryID, err)
+			r.settleUsage(ctx, core)
+			if err := r.settlement.err; err != nil {
 				r.failUsage(withStage("settle_telemetry", err), duration)
 				return
 			}
@@ -1972,10 +1973,10 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				case <-r.usageDone:
 				}
 				if err := core.SaveSourceFailures(ctx, ingest.ConsumerSession, r.sessionFailures, sources); err != nil {
-					r.failSession(withStage("save_session_failures", err), time.Since(started).Milliseconds())
+					r.failSession(r.settlement.withError(withStage("save_session_failures", err)), time.Since(started).Milliseconds())
 					return
 				}
-				if err := r.settleAndClassify(ctx, stateRoot, core, sessions, usageService); err != nil {
+				if err := r.projectAndClassify(ctx, stateRoot, core, sessions); err != nil {
 					r.failSession(withStage("settle_and_classify", err), time.Since(started).Milliseconds())
 					return
 				}

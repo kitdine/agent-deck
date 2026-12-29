@@ -307,5 +307,8 @@ func (s *Store) SaveSourceThreadIdentities(ctx context.Context, items []SourceTh
 	if err := restoreCoverage(); err != nil {
 		return 0, err
 	}
-	return saved, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return saved, nil
 }

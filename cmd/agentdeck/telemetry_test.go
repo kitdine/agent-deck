@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -616,9 +618,24 @@ func TestI3EntryImport(t *testing.T) {
 			t.Fatalf("%s: counted session projected %d times", step, got)
 		}
 	}
-	_, stderr, code := runTelemetry(t, state, "telemetry", "import", file)
-	if code == 0 || !strings.Contains(stderr, "source identity preparation is incomplete") {
-		t.Fatalf("pending import %d %q", code, stderr)
+	runImport := func(step string) (string, error) {
+		t.Helper()
+		var stdout bytes.Buffer
+		command := newRootCommand(bytes.NewReader(nil), &stdout)
+		command.SetArgs([]string{"--state-dir", state, "telemetry", "import", file})
+		observed := &i3ImportPhaseContext{Context: ctx}
+		err := command.ExecuteContext(observed)
+		want := []string{"prepare", "settle", "project"}
+		if !slices.Equal(observed.phases, want) {
+			t.Errorf("%s import phases = %v, want %v", step, observed.phases, want)
+		} else {
+			t.Logf("%s import phases = %v", step, observed.phases)
+		}
+		return stdout.String(), err
+	}
+	if _, err := runImport("pending"); !errors.Is(err, store.ErrTelemetrySourceIdentityPending) ||
+		!strings.Contains(err.Error(), "source identity preparation is incomplete") {
+		t.Fatalf("pending import: %v", err)
 	}
 	check("pending", 2)
 	core, err = store.Open(ctx, state)
@@ -629,11 +646,41 @@ func TestI3EntryImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	core.Close()
-	stdout, stderr, code := runTelemetry(t, state, "telemetry", "import", file)
-	if code != 0 || !strings.Contains(stdout, "No new observations (1 already imported)") {
-		t.Fatalf("recovered import %d %q %q", code, stdout, stderr)
+	stdout, err := runImport("recovered")
+	if err != nil || !strings.Contains(stdout, "No new observations (1 already imported)") {
+		t.Fatalf("recovered import: %v, stdout %q", err, stdout)
 	}
 	check("recovered", 2)
+}
+
+type i3ImportPhaseContext struct {
+	context.Context
+	phases []string
+}
+
+// Each phase checks the command context while acquiring a SQL connection:
+// the preparation's upper-bound query, the settlement writer reservation,
+// and the session projection transaction. Statements on an acquired
+// connection and calls from opening the stores do not count.
+func (c *i3ImportPhaseContext) Done() <-chan struct{} {
+	var stack [24]uintptr
+	frames := runtime.CallersFrames(stack[:runtime.Callers(2, stack[:])])
+	frame, more := frames.Next()
+	if frame.Function == "database/sql.(*DB).conn" {
+		const pkg = "github.com/kitdine/agent-deck/internal/"
+		for more {
+			frame, more = frames.Next()
+			switch frame.Function {
+			case pkg + "store.(*Store).LastUnassessedSourcePath":
+				c.phases = append(c.phases, "prepare")
+			case pkg + "store.beginTelemetrySettlement":
+				c.phases = append(c.phases, "settle")
+			case pkg + "session.ProjectTelemetrySessions":
+				c.phases = append(c.phases, "project")
+			}
+		}
+	}
+	return c.Context.Done()
 }
 
 func countRows(t *testing.T, db *store.Store, q string, args ...any) int {

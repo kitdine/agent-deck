@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-19
-updated: 2026-12-26
+updated: 2026-12-29
 ---
 
 # 增量入库任务分解
@@ -35,7 +35,7 @@ updated: 2026-12-26
 | 8. `serving-batches` | [x] | [x] |
 | 9. `serving-publication` | [x] | [x] |
 | 10. `round-recovery` | [x] | [x] |
-| 11. `settlement-integration` | [ ] | [ ] |
+| 11. `settlement-integration` | [x] | [x] |
 | 12. `upgrade-parity` | [ ] | [ ] |
 | 13. `scan-acceptance` | [ ] | [ ] |
 
@@ -327,15 +327,29 @@ scripts/run-go-test.sh ./internal/usage ./internal/store
 
 ### 11. `settlement-integration` · L3
 
-基线交接：`5be12192` 已合入 T8 的真实请求索引迁移 44，任务 6a 的逻辑页迁移为 45，I3 采用无新增 DDL 的实现。复用该组合的迁移验证，记录任务 10 交付后的实际组合头，按变更影响复核 Go 与 Swift 的版本矩阵和同负载整轮结算。与 T4 汇合时复测严格读取、显式未命中及有限入口的一次只读回退。
+任务 10 交付头 `f84ec74c46df41235e6f6852e89c850b75e7b5c4` 已包含 `5be12192` 合入的 T8 真实请求索引迁移 44、任务 6a 的逻辑页迁移 45 及无新增 DDL 的 I3 实现。复用该组合的迁移验证，按变更影响复核 Go 与 Swift 的版本矩阵和同负载整轮结算。与 T4 汇合时复测严格读取、显式未命中及有限入口的一次只读回退。
+
+I3 交接另有两项必须单独核验。
+
+1. `finishUsageInventory` 已成功、随后 `SettleTelemetry` 才返回身份待定时，本轮覆盖须为 `partial`。在 `internal/store/source_coverage.go` 及对应测试中按当前头与库存 ID 限定写入，保留修订及上次有效边界。覆盖写入失败须传播，旧轮不得覆盖新头，其他终态的约束不变。普通和分批路径都要核实。运行 `AGENTDECK_I3_STRICT_PARTIAL=1 scripts/run-go-test.sh -v -run '^TestI3Entry$/^settlementPendingCoverageIsPartial$' ./internal/scanruntime`，跳过或未运行均不能放行组合 A6。
+2. 在 `cmd/agentdeck/telemetry_test.go` 的 `TestI3EntryImport` 按实际命令调用计数，分别核对准备、结算和投影的调用条件。以在命令协调层重复调用整个 `Reconciler.Settle` 的变异验证断言。运行 `scripts/run-go-test.sh -v -run '^TestI3EntryImport$' ./cmd/agentdeck`。
+
+首轮修复增补两项验证，适用于普通轮和分批轮。
+
+- 在结算前后用独立读连接检查未确认的本轮库存。读者不得把它视为完整，独立结算不得把它用作有效边界。覆盖写入失败、取消、重开和库存恢复后仍须满足此约束。核对上次有效边界、已提交计量、修订和重试结果。`internal/store/telemetry.go` 的变更限于轮内凭据与边界核验，沿用 I3 查询和写者等待策略。回归见 `internal/scanruntime/settlement_integration_test.go` 和 `internal/scanruntime/settlement_visibility_test.go`。
+- 在 `internal/store/telemetry_ownership.go` 按提交成功的行数报告来源身份变化。首批提交失败时返回零更新，后批失败时保留已提交前缀和错误。通过 `internal/store/telemetry_ownership_commit_test.go`、`internal/usage/source_identity_commit_test.go` 对照独立连接读回的身份与返回值。
 
 依赖 10。先在任务 10 交付头验证结算，再在隔离组合候选上核对 T8、任务 6a 及 I3 的实际依赖，不重新套用已合入的迁移。任务 6b 无额外迁移号。按当前组合，T7 的 `QuotaRetentionSchemaVersion` 拟接在 45 后取 46，后续新增迁移仍由版本契约统一核定。只依赖下游迁移候选，不要求整个下游专题先合入主线。范围 scanruntime/scanruntime.go、scanruntime/serving.go、telemetry/projection.go、scanruntime/serving_telemetry_coverage_test.go、scanruntime/source_identity_test.go、store/checkpoint_upgrade_test.go、telemetry/projection_test.go 和任务 2 的 schema 联动集合。接入轮内唯一结算与独立投影，普通轮 ScopeUsage 返回前已结算，会话失败仍结算，正常双域与分批均只结算一次。覆盖用量失败、投影失败、迟到重试和独立遥测入口。注入普通轮 finishUsageInventory 身份待定，断言唯一结算提交已证 OTel 更正、保留未证贡献、会话投影及分类仍执行、两域均传播待定且 watch.fingerprint.session 不前进。逐项确认 TestUsagePublicationSurvivesSessionFailure、TestIdentityPendingStillClassifiesReadableSessions、TestIdentityIncompleteInventoryCannotReportCompleted 执行。核对 I3 同规模首次与重复竞争、迁移空间及增删改报告，重复零新增。T2 核定组合头，分别核对核心库与会话库的版本，暂占号在此按实际装配顺序统一。按任务 2 命令验证最终 Go/Swift 核心与会话双上限、混版拒绝、旧库、升级后重建、备份、金标及原生接受与拒绝，并复跑任务 6a 的定向命令，整轮基线交 T4。I3 查询实现不在本项。
 
-`scripts/run-go-test.sh ./internal/scanruntime ./internal/store ./internal/telemetry`
+`scripts/run-go-test.sh ./internal/scanruntime ./internal/store ./internal/telemetry ./internal/usage`
 
 ### 12. `upgrade-parity` · L2
 
-依赖 10、11。范围 scanruntime/upgrade_parity_test.go、usage/upgrade_parity_test.go、session/upgrade_parity_test.go。按 A1 矩阵建立独立预期，升级、新建、追加、重复重建逐列比对，覆盖同名、旧和未知格式、迁移、删除恢复与中断。逐端验证来源删除或移走不减已计量，恢复和副本按原键只计一次；单条 Codex 10 删行后仍为 10，截短和库内删消息同验。区分搜索移除与历史保留。删行或截短后同轮或下轮追加 K3、K4，验证旧量保留且独立新增逐笔一次，累计不得跨缺口再加旧量。核对换键有证据更正、无证据只隔离受影响区间且同代再扫与重启零正文读、独立新增和续读上界提交、证明变化后定向消歧。用共享旧键的多候选夹具验证解一留一。迟到证明改变关联集合并递增版本，旧版本的条件删除须零命中、回滚并按新版本重试。再用完整复证确认一个未计候选因截短消失，只清该项，不增用量也不减旧量。其余项继续 partial，最后一项解决且覆盖复验后才完成。读取失败、取消、不完整清单均不得清除。保留非法映射回滚、改写与修订并发及脱离后复扫验收。未解差异仍阻断 A1。OpenCode 的增量与重放只在同一已观察历史集和同一最终当前视图下比较，早先读到、后来撤销的事实单列保留，不算差异。对 A→B 接管注入 source_changed、不可读、取消、提交前后崩溃，断言不清零、不双计。T3、T8 装配后重核新增交互。
+依赖 10、11。范围 scanruntime/upgrade_parity_test.go、usage/upgrade_parity_test.go、session/upgrade_parity_test.go。按 A1 矩阵建立独立预期，升级、新建、追加、重复重建逐列比对，覆盖同名、旧和未知格式、迁移、删除恢复与中断。逐端验证来源删除或移走不减已计量，恢复和副本按原键只计一次；单条 Codex 10 删行后仍为 10，截短和库内删消息同验。区分搜索移除与历史保留。同一轮扫描发现删行或截短及后续追加的 K3、K4 时，验证旧量保留且独立新增逐笔一次。缺少独立证明的累计差额不得跨缺口再加旧量，须关联缺失旧键转入待核，覆盖保持 `partial`。核对换键有证据更正、无证据只隔离受影响区间且同代再扫与重启零正文读、独立新增和续读上界提交、证明变化后定向消歧。用共享旧键的多候选夹具验证解一留一。迟到证明改变关联集合并递增版本，旧版本的条件删除须零命中、回滚并按新版本重试。再用完整复证确认一个未计候选因截短消失，只清该项，不增用量也不减旧量。其余项继续 partial，最后一项解决且覆盖复验后才完成。读取失败、取消、不完整清单均不得清除。保留非法映射回滚、改写与修订并发及脱离后复扫验收。未解差异仍阻断 A1。OpenCode 的增量与重放只在同一已观察历史集和同一最终当前视图下比较，早先读到、后来撤销的事实单列保留，不算差异。对 A→B 接管注入 source_changed、不可读、取消、提交前后崩溃，断言不清零、不双计。T3、T8 装配后重核新增交互。
+
+**已知限制（2026-12-29 用户决定不修复，调整验收契约）。** Codex 运行期间，若外部程序原地截短日志，AgentDeck 恰在截短后、下一次追加前扫描并提交了较低的累计值，而 Codex 仍沿用截短前的计数器，下一次追加会按累计差额入账。差额包含已保留的旧量，因而多计且不提示。多计的用量会一直保留，后续扫描和显式重建都不会纠正。即使记录同时提供单笔值和累计值也会触发。此情形按现行行为做回归对照，不阻断 A1。
+
+冻结快照 `20261210T042849` 中，累计差额大于单笔值的断点极少，只见于个别早期版本，近几个月未见。即使将这些断点全部归因于截短并假设扫描恰好落在截短与追加之间，估算的多计占比也极小。快照中未发现只能由外部原地截短解释的迹象。
 
 `scripts/run-go-test.sh ./internal/scanruntime ./internal/usage ./internal/session`
 

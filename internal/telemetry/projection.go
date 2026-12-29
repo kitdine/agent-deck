@@ -38,28 +38,29 @@ func SettleAndProject(ctx context.Context, core, index *store.Store, now time.Ti
 		preparedChanged, prepareErr = prepare(ctx)
 	}
 	result, settleErr := core.SettleTelemetry(ctx, now, SettleAfter)
-	result.Changed = result.Changed || preparedChanged
-	if settleErr != nil && !errors.Is(settleErr, store.ErrTelemetrySourceIdentityPending) {
-		return result.Changed, settleErr
+	if settleErr != nil && settleErr != store.ErrTelemetrySourceIdentityPending {
+		// The store can return tentative counts before a rollback.
+		return preparedChanged, errors.Join(prepareErr, settleErr)
 	}
-	if settleErr == nil {
-		settleErr = prepareErr
-	}
+	return preparedChanged || result.Changed, errors.Join(prepareErr, settleErr, ProjectSettledSessions(ctx, core, index))
+}
+
+// ProjectSettledSessions refreshes the session index from committed ownership
+// without preparing identities or settling new observations. A stale projection
+// must be removed even when the core no longer has any owned conversations.
+func ProjectSettledSessions(ctx context.Context, core, index *store.Store) error {
 	owned, err := core.TelemetrySessions(ctx)
 	if err != nil {
-		return result.Changed, err
+		return err
 	}
 	var present int
 	if err := index.DB.QueryRowContext(ctx, `SELECT count(*) FROM session_sources WHERE substr(source_path,1,5)='otel:'`).Scan(&present); err != nil {
-		return result.Changed, err
+		return err
 	}
 	if len(owned) == 0 && present == 0 {
-		return result.Changed, settleErr
+		return nil
 	}
-	if err := session.ProjectTelemetrySessions(ctx, index.DB, projected(owned)); err != nil {
-		return result.Changed, err
-	}
-	return result.Changed, settleErr
+	return session.ProjectTelemetrySessions(ctx, index.DB, projected(owned))
 }
 
 func projected(owned []store.TelemetrySession) []session.TelemetrySession {

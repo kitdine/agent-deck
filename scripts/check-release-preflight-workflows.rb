@@ -222,14 +222,39 @@ abort "isolated desktop packaging and appcast rehearsal must render and verify u
 
 race = preflight.fetch("jobs").fetch("race")
 raise "release race must use the shared race workflow" unless race["uses"] == "./.github/workflows/go-race.yml"
-raise "release race must cover the same target in three macOS shards" unless
+race_shards = 5
+raise "release race must cover the same target in five macOS shards" unless
   race.dig("with", "target_sha") == "${{ inputs.target_sha }}" &&
-  race.dig("with", "runner") == "macos-26" && race.dig("with", "shards") == 3
+  race.dig("with", "runner") == "macos-26" && race.dig("with", "shards") == race_shards
 
 job = preflight.fetch("jobs").fetch("evidence")
 raise "preflight evidence must wait for all checks" unless job["needs"] == %w[preflight desktop race]
+required_results = step(job, "Require complete preflight results")
 raise "preflight evidence must check all results before building" unless
-  job.fetch("steps").first == step(job, "Require complete preflight results")
+  job.fetch("steps").first == required_results
+results_env = {
+  "PREFLIGHT_RESULT" => "${{ needs.preflight.result }}",
+  "DESKTOP_RESULT" => "${{ needs.desktop.result }}",
+  "RACE_RESULT" => "${{ needs.race.result }}"
+}
+race_shards.times do |index|
+  results_env["RACE_SHARD_#{index}"] = "${{ needs.race.outputs.shard_#{index} }}"
+end
+raise "preflight evidence must bind each race shard output" unless required_results["env"] == results_env
+
+results_run = <<~SH
+  test "$PREFLIGHT_RESULT" = success
+  test "$DESKTOP_RESULT" = success
+  test "$RACE_RESULT" = success
+  for shard in #{(0...race_shards).to_a.join(" ")}; do
+    result="RACE_SHARD_$shard"
+    if [[ "${!result}" != success ]]; then
+      echo "Release race shard $shard did not report success." >&2
+      exit 1
+    fi
+  done
+SH
+raise "preflight evidence must require success from all race shards" unless required_results["run"] == results_run
 artifact_run = step(job, "Build and verify candidate artifacts").fetch("run")
 require_text(artifact_run, "make release-artifact-verify", "candidate artifact verification")
 require_text(artifact_run, "preflight-$TARGET_SHA", "candidate artifact verification")
