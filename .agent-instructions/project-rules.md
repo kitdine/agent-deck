@@ -89,8 +89,9 @@ Do not rerun merely to recover output that is already in that log.
 - Run the selected broader set once, after the final relevant change and the
   review PASS. Run task-level full-package and `-race` checks locally. In
   orchestration, assign these runs to a Worker. Use hosted CI only for
-  evidence that cannot be obtained locally, such as Linux results and native
-  App and extension tests. Local App builds and registration are prohibited.
+  evidence that cannot be obtained locally, such as Linux results or native
+  App and extension tests when the task or environment does not permit the
+  necessary local builds or test runs.
   A passing CI run already produced by an open PR can count as the one broader
   run if it ran the same suite on the exact commit. See
   [Pull request delivery](branching.md#pull-request-delivery) for branch CI and

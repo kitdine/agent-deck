@@ -291,9 +291,10 @@ fixes, review records, documentation, and archival. Give each independent
    Do not open a PR, including a draft, to obtain ordinary CI results. After
    independent review passes, run task-level full-package and `-race` checks
    locally. Use `workflow_dispatch` on `ci.yml` as needed for required evidence
-   that cannot be obtained locally, such as Linux results and native App and
-   extension tests. Open the PR directly when the applicable evidence makes
-   the gate `VERIFIED`.
+   that cannot be obtained locally, such as Linux results or native App and
+   extension tests when the task or environment does not permit the necessary
+   local builds or test runs. Open the PR directly when the applicable evidence
+   makes the gate `VERIFIED`.
    Fetch before opening, before waiting on CI, and before merging. At each
    step the head must contain current `origin/main`. Update a branch that
    this delivery created by rebasing onto `origin/main`, but only when the

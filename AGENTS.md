@@ -265,7 +265,7 @@ an unconditional full-suite checklist. Repair and review rounds, including
 delegated ones, run targeted checks only. Run the required broader checks once
 after review PASS, with task-level full-package and `-race` checks run locally.
 Follow [Project Rules](.agent-instructions/project-rules.md) for evidence that
-requires hosted CI and for reusing a passing run from an already-open PR.
+cannot be obtained locally and for reusing a passing run from an already-open PR.
 An orchestration handler never runs test suites itself.
 
 `CLAUDE.md` is a symlink to this file. Editing either edits both.
