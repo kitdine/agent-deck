@@ -24,7 +24,7 @@ jobs:
     outputs:
       macos_build_number: ${{ steps.build-number.outputs.macos_build_number }}
       latest: ${{ steps.publish.outputs.latest }}
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -41,7 +41,7 @@ jobs:
       - name: Install fish
         # scripts/test-completion-install.sh (via make release-verify ->
         # check-install) exercises fish completion install/uninstall; the
-        # macos-15 runner image does not ship fish by default.
+        # macos-26 runner image does not ship fish by default.
         run: brew install fish
       - name: Require successful release preflight
         env:
@@ -139,7 +139,7 @@ jobs:
     needs: release
     permissions:
       contents: read
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
