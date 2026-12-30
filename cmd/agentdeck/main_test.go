@@ -5556,7 +5556,11 @@ func databaseDigests(t *testing.T, state string) (all string) {
 	return all
 }
 
-// leftLocks lists the lock entries below state, including unpublished ones.
+// scanMaintenanceLockName matches scanruntime.maintenanceFile.
+const scanMaintenanceLockName = "scan-maintenance.lock"
+
+// leftLocks lists remaining lock entries below state, including unpublished
+// ones. The persistent maintenance file counts only while its flock is held.
 func leftLocks(t *testing.T, state string) (names []string) {
 	t.Helper()
 	for _, pattern := range []string{"*.lock", ".agentdeck-lock-*"} {
@@ -5565,10 +5569,57 @@ func leftLocks(t *testing.T, state string) (names []string) {
 			t.Fatal(err)
 		}
 		for _, path := range found {
-			names = append(names, filepath.Base(path))
+			name := filepath.Base(path)
+			if name == scanMaintenanceLockName && !maintenanceFlockHeld(t, path) {
+				continue
+			}
+			names = append(names, name)
 		}
 	}
 	return names
+}
+
+func maintenanceFlockHeld(t *testing.T, path string) bool {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockErr := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	// Closing this fresh descriptor also releases any flock the probe acquired.
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if lockErr != nil && !errors.Is(lockErr, syscall.EWOULDBLOCK) {
+		t.Fatalf("probe maintenance flock at %s: %v", path, lockErr)
+	}
+	return lockErr != nil
+}
+
+func TestLeftLocksReportsHeldMaintenanceFlock(t *testing.T) {
+	state := t.TempDir()
+	file, err := os.Create(filepath.Join(state, scanMaintenanceLockName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	if left := leftLocks(t, state); left != nil {
+		t.Fatalf("unlocked maintenance file was reported: %v", left)
+	}
+	fd := int(file.Fd())
+	if err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if left := leftLocks(t, state); !slices.Equal(left, []string{scanMaintenanceLockName}) {
+		t.Fatalf("held maintenance flock: leftLocks = %v, want [%s]", left, scanMaintenanceLockName)
+	}
+	if err := syscall.Flock(fd, syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if left := leftLocks(t, state); left != nil {
+		t.Fatalf("released maintenance flock was reported: %v", left)
+	}
 }
 
 // failOnce sends a Hook whose upgrade fails in the session database.
