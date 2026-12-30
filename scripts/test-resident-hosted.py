@@ -1040,7 +1040,14 @@ class HostedTests(unittest.TestCase):
         # Messages recorded from the real tool with inert targets.
         for line, expected in (
             ("sandbox-exec: syntax error: expecting ')'", dict(errors=["unclassified"], operations=["sandbox-profile"])),
-            ("sandbox-exec: unbound variable: x at <input string>, line 1, column 19", None),
+            ("sandbox-exec: unbound variable: x at <input string>, line 1, column 19",
+             dict(errors=["unclassified"], operations=["sandbox-profile"])),
+            ("sandbox-exec: no version specified", dict(errors=["unclassified"], operations=["sandbox-profile"])),
+            ("sandbox-exec: invalid version number 9 at <input string>, line 1, column 10",
+             dict(errors=["unclassified"], operations=["sandbox-profile"])),
+            ("sandbox-exec: invalid data type of path filter; expected pattern, got integer",
+             dict(errors=["unclassified"], operations=["sandbox-profile"])),
+            ("sandbox-exec: unterminated bracket expression in \"x\"", dict(errors=["unclassified"])),
             ("sandbox-exec: /private/tmp/x/none.sb: No such file or directory", dict(errors=["ENOENT"], paths=["/tmp/*/*.sb"])),
             ("sandbox-exec: sandbox_apply: Operation not permitted", dict(errors=["EPERM"], operations=["sandbox-apply"])),
             ("sandbox-exec: execvp() of '/usr/bin/xctest' failed: Operation not permitted",
@@ -1051,10 +1058,19 @@ class HostedTests(unittest.TestCase):
             ("sandbox-exec: Operation not permitted", dict(errors=["EPERM"])),
         ):
             with self.subTest(line=line):
-                if expected is None:
-                    self.assertEqual(g.public_line_facts(line), dict(operations=["sandbox-profile"], tools=["sandbox-exec"]))
-                else:
-                    self.assertEqual(g.public_line_facts(line), dict(expected, tools=["sandbox-exec"]))
+                facts = dict(expected, tools=["sandbox-exec"])
+                self.assertEqual(g.public_line_facts(line), facts)
+                # The published summary must keep the line even when nothing else failed.
+                text, diag = self.phase_diagnostics(line + "\n\nBacktrace: \n<input string>:1:19:\n\tprivatename\n")
+                self.assertEqual(diag["phase_facts"]["resident"], [dict(line=1, count=1, **facts)])
+                self.assertNotIn("privatename", text)
+        # Running the tool is not a report from it.
+        self.assertEqual(g.public_phase_facts("/usr/bin/sandbox-exec -f x.sb tool\nsandbox-exec started\n")[0], [])
+
+    def test_phase_fact_fields_are_bounded(self):
+        names = ("null", "zero", "tty", "ptmx", "random", "urandom", "fd", "stdin", "stdout", "stderr")
+        facts = g.public_line_facts("error: " + " ".join("/dev/" + name for name in names))
+        self.assertEqual(facts["paths"], ["/dev/" + name for name in names[:g.PHASE_FIELD_LIMIT]])
 
     def test_phase_facts_do_not_label_lookalikes(self):
         for line, expected in (

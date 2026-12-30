@@ -2822,7 +2822,9 @@ PHASE_ERRORS = tuple((name, re.compile(pattern, re.I)) for name, pattern in (
     ("code-signature-invalid", r"code signature (?:is )?(?:invalid|not valid|rejected)"),
     ("test-failure", r"\btest (?:execute )?failed\b|\btesting failed\b"),
 ))
-PHASE_FAILURE = re.compile(r"\berrors?\b|\bfail(?:ed|ure)\b|\bunable to\b|\b(?:could|can)(?:n't| ?not)\b", re.I)
+# sandbox-exec speaks only when it fails, often without any word for failure.
+PHASE_FAILURE = re.compile(r"\berrors?\b|\bfail(?:ed|ure)\b|\bunable to\b|\b(?:could|can)(?:n't| ?not)\b|"
+                           r"(?<![\w./-])sandbox-exec: ", re.I)
 PHASE_DENIALS = {"EPERM", "EACCES", "EROFS", "no-permission", "not-authorized", "sandbox-deny"}
 
 
@@ -2834,7 +2836,8 @@ def phase_words(*rows):
 PHASE_OPERATIONS = phase_words(
     # sandbox-exec reports three stages: reading its profile, applying it, and
     # starting the target. Only the first two concern the sandbox itself.
-    ("sandbox-profile", r"sandbox-exec: (?:syntax error|unbound variable)"),
+    ("sandbox-profile", r"sandbox-exec: (?:syntax error|unbound variable|no version specified|"
+                        r"invalid version number|invalid data type)"),
     ("sandbox-apply", r"sandbox_(?:apply|init)\w*"),
     ("launch", r"launch|launched|launching|spawn|spawned|posix_spawnp?|exec(?:l|le|lp|v|ve|vp|vpe|vP)"),
     ("write", r"write|writing|written|save|saved|saving"),
