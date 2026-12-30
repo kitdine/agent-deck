@@ -282,7 +282,7 @@ Choose **Re-run all jobs** on a `main` push workflow run to bypass reuse and
 run the applicable product checks again.
 
 The Go job runs the full ordinary suite and a small native race selection on
-`macos-15`. The remaining CI race inventory runs in eight Linux shards. A
+`macos-26`. The remaining CI race inventory runs in eight Linux shards. A
 Linux inventory job lists the tests with race instrumentation, then assigns
 whole small packages and groups of named tests from large packages. Each
 shard compares its Go JSON results with that inventory before reporting
