@@ -1,7 +1,7 @@
 ---
 status: active
-version: 58
-updated: 2026-12-29
+version: 59
+updated: 2026-12-30
 created: 2026-07-14
 ---
 
@@ -5544,6 +5544,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 59 | 2026-12-30 | Splits the full race suite for manual release preflight into six arm64 macOS shards, with at most three running concurrently. |
 | 58 | 2026-12-29 | Holds unexplained cumulative usage for review when one scan detects both Codex log truncation and an append. If another program truncates the live log and a scan precedes the next append, an unchanged Codex counter can cause a silent overcount that later scans and rebuilds do not correct. |
 | 57 | 2026-12-29 | Admits `usage hook event` by the marks of its caller: events with a Cursor mark are ignored for both clients, and a Claude event requires `CLAUDECODE=1`. An ignored event exits `0` without output, state access, or a refusal record, and establishes no Hook boundary, so attribution uses its existing fallbacks. The installed Hook command is unchanged. |
 | 56 | 2026-12-25 | Counts independently verified Claude compact calls once per session and request, preserves previously counted usage through source removal and compact record rewrites, and defines the first-scan history replay and existing JSON counts. The Claude request index migration preserves prior usage and requires a binary that supports the upgraded database. |
