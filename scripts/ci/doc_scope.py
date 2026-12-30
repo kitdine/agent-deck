@@ -53,6 +53,15 @@ def resolve(event: dict, name: str) -> dict[str, str]:
                 result.update(doc_baseline_ref=ref, doc_baseline_sha=baseline, docs_only='false')
             else:
                 base = commit(event['before'])
+        elif name == 'workflow_dispatch':
+            # Dispatch has no PR target or pre-push SHA. Use the permanent
+            # integration line as documented and diff from the common ancestor,
+            # so release branches include release-only changes since the fork.
+            head = commit(git('rev-parse', '--verify', 'HEAD^{commit}'))
+            ref = 'refs/remotes/origin/main'
+            baseline = commit(git('rev-parse', '--verify', ref + '^{commit}'))
+            base = unique_merge_base(baseline, head)
+            result.update(doc_baseline_ref=ref, doc_baseline_sha=baseline)
         else:
             raise ValueError('unsupported event')
         result.update(doc_scope_known='true', doc_base=base, doc_head=head,
