@@ -692,6 +692,17 @@ JSON（Codex `hooks.json`、Claude `settings.json`），shell 管理文本 block
 
 安装的 handler 调用隐藏的 `agentdeck usage hook event <codex|claude>`。它只接受已知、
 有界的生命周期事件，stdout 保持为空且失败不会阻止 client 启动、恢复、设置更新或退出。
+Cursor 等程序也会执行 client 设置里的 Hook，所以 handler 读完有界输入后、访问状态前，先按标记
+决定是否处理；标记不能证明实际是哪个程序在调用。带 Cursor 标记（环境变量 `CURSOR_VERSION` 或
+`CURSOR_PROJECT_DIR` 非空，或事件 JSON 顶层有 `cursor_version`，不论取值）的调用一律忽略；
+Claude 事件还要求环境变量 `CLAUDECODE=1`，Claude Code 的文档说明会为 Hook 设置它。被忽略的调用
+同样无输出、退出 `0`，不打开、创建或升级状态，也不写 `hook-refusals.json`。已安装的 Hook 不需要
+重新 `setup`。
+
+这种判定有两个边界。真实的 Claude Hook 如果缺少 `CLAUDECODE=1`，事件会被静默丢弃，不产生 Hook
+归属边界：归属沿用 exact run、已记录的有效路由或 session-start provider timeline，都没有覆盖时为
+未归属；常规文件扫描仍会读取用量。继承了 `CLAUDECODE=1` 且没有 Cursor 标记的子进程可以通过。
+
 当 core store 因 `schema_ahead` 拒绝打开时，会尽力写入私有、有界的
 `<state>/hook-refusals.json`；写入失败仍保持 stdout/stderr 为空、退出 `0`，
 不会创建有效 session route。该隐藏入口使用 text 格式，不接受 `--format json`。

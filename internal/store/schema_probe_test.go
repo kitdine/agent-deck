@@ -5,10 +5,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -449,4 +454,246 @@ func countLinkedSchemaProbeReads(t *testing.T, hook func()) *int {
 	}
 	t.Cleanup(func() { schemaProbeLinkRead = previous })
 	return links
+}
+
+type readySignalWriter struct {
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (w *readySignalWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		w.once.Do(func() { close(w.ready) })
+	}
+	return len(p), nil
+}
+
+type deadlineCancelContext struct {
+	context.Context
+}
+
+func (c deadlineCancelContext) Err() error {
+	if c.Context.Err() != nil {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// lateCancelContext leaves Done open while exec.CommandContext starts and runs
+// the child process, then cancels on the first post-Run Err observation to
+// deterministically exercise a cancellation arriving after the child exited.
+type lateCancelContext struct {
+	context.Context
+	cancel   context.CancelFunc
+	err      error
+	once     sync.Once
+	canceled atomic.Bool
+}
+
+func newLateCancelContext(parent context.Context, err error) (*lateCancelContext, context.CancelFunc) {
+	base, cancel := context.WithCancel(parent)
+	return &lateCancelContext{Context: base, cancel: cancel, err: err}, cancel
+}
+
+func (c *lateCancelContext) Err() error {
+	c.once.Do(func() {
+		c.cancel()
+		c.canceled.Store(true)
+	})
+	if c.Context.Err() != nil {
+		return c.err
+	}
+	return nil
+}
+
+func assertExitStatus(t *testing.T, err error, wantCode int) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("got nil error, want exit status %d", wantCode)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got context error %v, want exit status %d", err, wantCode)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("got %T (%v), want *exec.ExitError with exit status %d", err, err, wantCode)
+	}
+	if got := exitErr.ExitCode(); got != wantCode {
+		t.Fatalf("exit code = %d (%v), want %d", got, err, wantCode)
+	}
+}
+
+// Canceling the context while /bin/cat is running must report the context error
+// rather than leaking "signal: killed", while a child that already exited with
+// a non-zero exit code must preserve its *exec.ExitError even if cancellation
+// arrives right afterwards.
+func TestStreamSchemaProbeFileCancellationAndFailureClassification(t *testing.T) {
+	const waitLimit = 10 * time.Second
+	cases := []struct {
+		name string
+		wrap func(context.Context) context.Context
+		want error
+	}{
+		{name: "canceled", wrap: func(ctx context.Context) context.Context { return ctx }, want: context.Canceled},
+		{name: "deadline_exceeded", wrap: func(ctx context.Context) context.Context { return deadlineCancelContext{ctx} }, want: context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fifo := filepath.Join(t.TempDir(), "probe.fifo")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Keep both ends open so /bin/cat reads the readiness byte and then
+			// blocks waiting for EOF until the canceled context stops it.
+			pipe, err := os.OpenFile(fifo, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pipe.Close()
+			if _, err := pipe.Write([]byte("r")); err != nil {
+				t.Fatal(err)
+			}
+
+			baseCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := tc.wrap(baseCtx)
+			writer := &readySignalWriter{ready: make(chan struct{})}
+			done := make(chan error, 1)
+			go func() { done <- streamSchemaProbeFile(ctx, fifo, writer) }()
+
+			select {
+			case <-writer.ready:
+			case err := <-done:
+				t.Fatalf("streamSchemaProbeFile exited before readiness: %v", err)
+			case <-time.After(waitLimit):
+				cancel()
+				select {
+				case err := <-done:
+					t.Fatalf("timed out waiting for /bin/cat readiness (result=%v)", err)
+				case <-time.After(waitLimit):
+					t.Fatal("timed out waiting for /bin/cat readiness and shutdown")
+				}
+			}
+			cancel()
+			select {
+			case err = <-done:
+			case <-time.After(waitLimit):
+				t.Fatal("timed out waiting for streamSchemaProbeFile after cancel")
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("streamSchemaProbeFile on %s = %v, want %v", tc.name, err, tc.want)
+			}
+		})
+
+		t.Run("late_cancel_preserves_exit_error/"+tc.name, func(t *testing.T) {
+			lateCtx, cleanup := newLateCancelContext(t.Context(), tc.want)
+			defer cleanup()
+			missing := filepath.Join(t.TempDir(), "missing")
+			err := streamSchemaProbeFile(lateCtx, missing, io.Discard)
+			if !lateCtx.canceled.Load() {
+				t.Fatal("late cancellation was never observed after child exit")
+			}
+			assertExitStatus(t, err, 1)
+		})
+	}
+
+	t.Run("non_cancel_failure_preserved", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing")
+		assertExitStatus(t, streamSchemaProbeFile(t.Context(), missing, io.Discard), 1)
+	})
+}
+
+// Each guard in runSchemaProbeCommand protects a distinct boundary:
+// exitedBySIGKILL prevents a nil Cancel return from masking a child's own
+// non-zero exit code (e.g., racing an exiting zombie), and killedByCancel
+// prevents an external SIGKILL followed by late cancellation from being
+// misclassified as a context cancellation.
+func TestRunSchemaProbeCommandClassificationBoundaries(t *testing.T) {
+	const waitLimit = 10 * time.Second
+	cases := []struct {
+		name string
+		wrap func(context.Context) context.Context
+		want error
+	}{
+		{name: "canceled", wrap: func(ctx context.Context) context.Context { return ctx }, want: context.Canceled},
+		{name: "deadline_exceeded", wrap: func(ctx context.Context) context.Context { return deadlineCancelContext{ctx} }, want: context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run("cancel_returns_nil_but_child_exits_nonzero/"+tc.name, func(t *testing.T) {
+			gate := filepath.Join(t.TempDir(), "gate.fifo")
+			if err := syscall.Mkfifo(gate, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			gatePipe, err := os.OpenFile(gate, os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gatePipe.Close()
+
+			baseCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := tc.wrap(baseCtx)
+			writer := &readySignalWriter{ready: make(chan struct{})}
+			cancelCalled := make(chan struct{})
+			var cancelOnce sync.Once
+
+			command := exec.CommandContext(ctx, "/bin/sh", "-c", `printf 'r'; read _ < "$1"; exit 7`, "sh", gate)
+			command.Stdout = writer
+			command.Cancel = func() error {
+				_, werr := gatePipe.Write([]byte("go\n"))
+				cancelOnce.Do(func() { close(cancelCalled) })
+				return werr
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- runSchemaProbeCommand(ctx, command) }()
+
+			select {
+			case <-writer.ready:
+			case err := <-done:
+				t.Fatalf("child exited before readiness: %v", err)
+			case <-time.After(waitLimit):
+				_, _ = gatePipe.Write([]byte("go\n"))
+				cancel()
+				select {
+				case err := <-done:
+					t.Fatalf("timed out waiting for child readiness (result=%v)", err)
+				case <-time.After(waitLimit):
+					t.Fatal("timed out waiting for child readiness and shutdown")
+				}
+			}
+
+			cancel()
+			select {
+			case <-cancelCalled:
+			case <-time.After(waitLimit):
+				_, _ = gatePipe.Write([]byte("go\n"))
+				t.Fatal("timed out waiting for command.Cancel invocation")
+			}
+			select {
+			case err = <-done:
+			case <-time.After(waitLimit):
+				t.Fatal("timed out waiting for runSchemaProbeCommand after cancel")
+			}
+			assertExitStatus(t, err, 7)
+		})
+
+		t.Run("external_sigkill_before_late_cancel/"+tc.name, func(t *testing.T) {
+			lateCtx, cleanup := newLateCancelContext(t.Context(), tc.want)
+			defer cleanup()
+			command := exec.CommandContext(lateCtx, "/bin/sh", "-c", "kill -9 $$")
+			err := runSchemaProbeCommand(lateCtx, command)
+			if !lateCtx.canceled.Load() {
+				t.Fatal("late cancellation was never observed after external SIGKILL")
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("external SIGKILL was misclassified as context error: %v", err)
+			}
+			if !exitedBySIGKILL(err) {
+				t.Fatalf("got %v, want *exec.ExitError terminated by SIGKILL", err)
+			}
+		})
+	}
 }

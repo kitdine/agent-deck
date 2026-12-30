@@ -276,7 +276,7 @@ func TestOwnershipControlledInterleavings(t *testing.T) {
 		command := ownershipChild(f, []string{"--state-dir", f.Real, "usage", "hook", "event", "claude"}, false)
 		command.Path = a
 		command.Args[0] = a
-		command.Env = append(command.Env, "AGENTDECK_OWNERSHIP_NOTIFY=1")
+		command.Env = append(append(command.Env, "AGENTDECK_OWNERSHIP_NOTIFY=1"), hookHostEnvironment("claude")...)
 		command.ExtraFiles = []*os.File{write}
 		command.Stdin = strings.NewReader(`{"hook_event_name":"SessionEnd","session_id":"fixture"}`)
 		var out bytes.Buffer
