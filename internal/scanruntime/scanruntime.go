@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,6 +40,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/telemetry"
 	"github.com/kitdine/agent-deck/internal/usage"
+	"github.com/kitdine/agent-deck/internal/watch"
 	"golang.org/x/sys/unix"
 )
 
@@ -212,6 +214,10 @@ type Client struct {
 	// an App startup that already shows valid data: its scan must not compete
 	// with the menu-bar surface (architecture, startup contention).
 	Background bool
+	// Refresh marks a rescan that the user asked for. Its request ID is the
+	// replay generation of OpenCode: units that wait for a retry get one
+	// attempt at once for each such request. Reports never set it.
+	Refresh bool
 }
 
 // workerBackgroundEnv asks a launched worker to lower its own priority.
@@ -227,6 +233,7 @@ type wireRequest struct {
 	CacheNow string `json:"cache_now,omitempty"`
 	AppOwned bool   `json:"app_owned,omitempty"`
 	Serving  bool   `json:"serving,omitempty"`
+	Refresh  bool   `json:"refresh,omitempty"`
 }
 
 type wireResponse struct {
@@ -262,7 +269,7 @@ func (c Client) request(ctx context.Context, scope Scope, onProgress func(Progre
 		return Result{}, err
 	}
 	if c.ForceLocal {
-		return localServingRequest(ctx, stateRoot, c.Home, scope, c.Now, onProgress, c.AppOwned, c.OnPublication)
+		return localServingRequest(ctx, stateRoot, c.Home, scope, c.Now, onProgress, c.AppOwned, c.OnPublication, c.Refresh)
 	}
 	endpoint, err := socketPath(stateRoot, stateID)
 	if err != nil {
@@ -272,7 +279,7 @@ func (c Client) request(ctx context.Context, scope Scope, onProgress func(Progre
 	if requestID == "" {
 		requestID = newID()
 	}
-	request := wireRequest{Protocol: ProtocolVersion, Request: requestID, StateID: stateID, Home: c.Home, Scope: scope, Events: onProgress != nil || c.OnPublication != nil, AppOwned: c.AppOwned, Serving: c.OnPublication != nil}
+	request := wireRequest{Protocol: ProtocolVersion, Request: requestID, StateID: stateID, Home: c.Home, Scope: scope, Events: onProgress != nil || c.OnPublication != nil, AppOwned: c.AppOwned, Serving: c.OnPublication != nil, Refresh: c.Refresh}
 	if c.Executable != "" && c.Now != nil {
 		request.CacheNow = c.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -623,9 +630,15 @@ type server struct {
 	maintenance func() bool
 }
 
-// clientDatabases opens the container slots of the clients under a home. No
-// client has one yet.
-var clientDatabases = func(stateRoot, home string) []*databaseSource { return nil }
+// clientDatabases opens the container slots of the clients under a home. The
+// OpenCode slot needs the file identity that only macOS gives, and elsewhere a
+// database would be a source that no scan can ever read.
+var clientDatabases = func(stateRoot, home string) []*databaseSource {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	return []*databaseSource{newOpenCodeDatabase(home, stateRoot)}
+}
 
 // Recovery registers candidates before it can launch them. An error in a
 // later receipt leaves those candidates without a goroutine to close done.
@@ -825,6 +838,23 @@ func (q roundRequests) waiting() bool {
 	return false
 }
 
+func (q roundRequests) refresh(sweep string) string {
+	q.server.mu.Lock()
+	defer q.server.mu.Unlock()
+	var latest scanReceipt
+	if q.server.journal != nil {
+		for _, receipt := range q.server.journal.entries {
+			if !receipt.Refresh || !receipt.awaitsSweep() || receipt.Home != q.round.home || receipt.Sweep != sweep {
+				continue
+			}
+			if order := receipt.AcceptedAt.Compare(latest.AcceptedAt); latest.ID == "" || order > 0 || order == 0 && receipt.ID > latest.ID {
+				latest = receipt
+			}
+		}
+	}
+	return latest.ID
+}
+
 func (q roundRequests) freeze(sweep string) error {
 	s := q.server
 	s.mu.Lock()
@@ -1017,7 +1047,7 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 			return nil, nil, err
 		}
 		if receipt, found := s.journal.get(request.Request); found {
-			if receipt.StateID != request.StateID || receipt.Home != request.Home || receipt.Scope != request.Scope || receipt.AppOwned != request.AppOwned {
+			if receipt.StateID != request.StateID || receipt.Home != request.Home || receipt.Scope != request.Scope || receipt.AppOwned != request.AppOwned || receipt.Refresh != request.Refresh {
 				return nil, nil, errors.New("scan request id conflicts with a different requirement")
 			}
 			if receipt.State == receiptTerminal && receipt.Result != nil {
@@ -1073,9 +1103,13 @@ func (s *server) accept(request wireRequest) (*round, *Result, error) {
 		receipt := scanReceipt{
 			ID: request.Request, StateID: request.StateID, Home: request.Home, Scope: request.Scope,
 			RoundID: round.id, Observation: round.observation,
-			AppOwned: request.AppOwned,
+			AppOwned: request.AppOwned, Refresh: request.Refresh,
 		}
-		if err = s.journal.accept(receipt); err != nil {
+		receipts := []scanReceipt{receipt}
+		if rescan, ok := receipt.usageRescan(); ok {
+			receipts = append(receipts, rescan)
+		}
+		if err = s.journal.accept(receipts...); err != nil {
 			if receiptWasInstalled(err) {
 				round.unclaimed = false
 				round.registerOwner(request.Request, request.AppOwned)
@@ -1417,18 +1451,33 @@ type round struct {
 	registry *ingest.Registry
 	// companions is nil while no client has sources that depend on others.
 	companions *companionSource
-	// databases are the container slots to read. No client has one yet.
+	// databases are the container slots to read.
 	databases       []*databaseSource
 	databaseOutcome databaseOutcome
+	// databaseChanges counts the usage events that the databases' history
+	// added or corrected.
+	databaseChanges map[string]int
+	// coreOnly keeps the round away from the session database, including what
+	// is derived from both. The caller then takes the outcome from usageErr and
+	// databaseFailures. withheld keeps the watch checkpoint.
+	coreOnly                             bool
+	usageErr, databaseFailures, withheld error
 	// requests are the ones that wait for a history sweep, duty is what this
 	// round leaves of that, and evidence proves the completed containers again
 	// for a publication.
 	requests sweepRequests
+	// refreshID is the latest rescan that joined an in-process round.
+	refreshID string
+	// work is what the round does beside a database view.
+	work     workload
 	duty     sweepDuty
 	evidence func(context.Context) error
 	// memberProgress counts the containers' members in each domain, beside the
 	// files that the domain's scan counts.
 	memberProgress map[ingest.Domain]*servingDomainProgress
+	// native is the watch fingerprint of the Antigravity roots from before the
+	// discovery. Without one the watch checkpoint keeps the earlier one.
+	native *string
 	// discovered fingerprints the captured discovery for a database slice.
 	discovered      string
 	nextSourceCheck time.Time
@@ -1581,6 +1630,9 @@ func (r *round) executeProductionWithLock(ctx context.Context, stateRoot string,
 		r.beforeDiscovery()
 	}
 	finishDiscovery := perftrace.Span(perftrace.ScanDiscovery)
+	if native, err := watch.AntigravityFingerprint(ctx, r.home); err == nil {
+		r.native = &native
+	}
 	sources, discoverErr := ingest.DiscoverWithMetrics(ctx, r.home, r.metrics)
 	finishDiscovery(perftrace.Count{Key: "sources", Value: int64(len(sources))})
 	r.setDiscovery(time.Since(discoverStarted).Milliseconds())
@@ -1853,9 +1905,11 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	wait.Add(1)
 	if usagePlanErr == nil {
 		wait.Add(1)
+		files := r.work.begin()
 		go func() {
 			defer wait.Done()
 			defer finishDatabases()
+			defer files()
 			defer perftrace.Span(perftrace.ScanUsage)()
 			started := time.Now()
 			changes, scanErr := catchup.scanUsage(ctx, usageService, usageInventory)
@@ -1870,7 +1924,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				return
 			}
 			nativePartial = nativePartial || len(usageService.HeldSources()) > 0
-			if err := usageService.FinalizeInventory(ctx, plan.usage.Inventory, errors.Join(scanErr, queue.withheldFailure())); err != nil {
+			if err := usageService.FinalizeInventory(ctx, plan.usage.Inventory, errors.Join(scanErr, queue.withheldFailure(), r.withheld)); err != nil {
 				finishFailedInventory(ctx, core, r.inventoryID, err)
 				r.failUsage(withStage("finalize_usage", err), duration)
 				return
@@ -1890,16 +1944,22 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 					return
 				case <-filesIndexed:
 				}
-				if len(plan.bodies())+len(plan.usage.Inventory.Removed) > 0 {
+				if !r.coreOnly && len(plan.bodies())+len(plan.usage.Inventory.Removed) > 0 {
 					// The files' results are not held back by a time slice.
 					r.publishFinalServing(ctx, stateRoot)
 				}
+				files()
 				if err := databases.scan(ctx, core, planSessions, false); err != nil {
 					finishFailedInventory(ctx, core, r.inventoryID, err)
 					r.failUsage(withStage("scan_databases", err), duration)
 					return
 				}
 				finishDatabases()
+			}
+			if err := databases.record(ctx, core); err != nil {
+				finishFailedInventory(ctx, core, r.inventoryID, err)
+				r.failUsage(withStage("record_databases", err), duration)
+				return
 			}
 			if err := finishUsageInventory(ctx, core, usageService, r.inventoryID, nativePartial || !plan.companions.complete() || databases.partial(ingest.DomainUsage), plan.usage.Inventory); err != nil {
 				r.failUsage(withStage("finish_usage_inventory", err), duration)
@@ -1911,7 +1971,9 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				return
 			}
 			r.handOver(databases)
-			scanErr = errors.Join(scanErr, databases.failures(ingest.DomainUsage))
+			r.databaseFailures = databases.failures(ingest.DomainUsage)
+			scanErr = errors.Join(scanErr, r.databaseFailures)
+			addDatabaseChanges(changes, r.databaseChanges)
 			r.setUsage(UsageResult{State: "completed", Changes: changes, Issues: ingest.SourceIssues(scanErr, r.home), DurationMS: duration})
 		}()
 	}
@@ -1922,7 +1984,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 		r.mu.Lock()
 		usageResult := r.result.Usage
 		r.mu.Unlock()
-		if ctx.Err() != nil || usageResult.State != "completed" {
+		if ctx.Err() != nil || usageResult.State != "completed" || r.coreOnly {
 			return
 		}
 		// Cache publication is best effort and remains independent from the
@@ -1940,6 +2002,8 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 	}()
 	if sessionPlanErr == nil {
 		wait.Add(1)
+		files := r.work.begin()
+		finishFiles := func() { files(); finishFiles() }
 		go func() {
 			defer wait.Done()
 			defer finishFiles()
@@ -2001,7 +2065,11 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				}
 				checkpoint := r.classified.Checkpoint(sessionorigin.WatchFingerprint(epoch, inventoryFingerprint))
 				if !ingest.NeedsRetry(scanErr) {
-					if err := core.SetSetting(ctx, "watch.fingerprint.session", checkpoint); err != nil {
+					settled := map[string]string{"watch.fingerprint.session": checkpoint}
+					if r.native != nil {
+						settled[sessionorigin.AntigravityWatchFingerprint] = *r.native
+					}
+					if err := core.SetSettings(ctx, settled); err != nil {
 						r.failSession(withStage("watch_fingerprint", err), time.Since(started).Milliseconds())
 						return
 					}
@@ -2785,9 +2853,17 @@ func selectLocalRoundLocked(stateRoot, home string, scope Scope, now func() time
 // receipt to bind or to hand over: a round goes on with the list that an
 // earlier one left open, reads a new list once that one ended, and returns
 // what it reached.
-type localRequests struct{}
+type localRequests struct{ round *round }
 
-func (localRequests) waiting() bool               { return true }
+func (localRequests) waiting() bool { return true }
+func (q localRequests) refresh(string) string {
+	if q.round == nil {
+		return ""
+	}
+	q.round.mu.RLock()
+	defer q.round.mu.RUnlock()
+	return q.round.refreshID
+}
 func (localRequests) freeze(string) error         { return nil }
 func (localRequests) handOver(sweepDuty) []string { return nil }
 
@@ -2798,7 +2874,7 @@ func launchLocalRoundLocked(stateRoot string, r *round) {
 	}
 	kept := localRounds.databases[stateRoot]
 	r.registry = localRounds.registry
-	r.requests, r.databases = localRequests{}, keptDatabases(&kept, stateRoot, r.home)
+	r.requests, r.databases = localRequests{round: r}, keptDatabases(&kept, stateRoot, r.home)
 	localRounds.databases[stateRoot] = kept
 	r.onTerminal = func(Result) error { return completeLocalRound(stateRoot, r) }
 	r.waiting = func() bool {
@@ -2841,14 +2917,18 @@ func completeLocalRound(stateRoot string, r *round) error {
 	return nil
 }
 
-func localRequest(ctx context.Context, stateRoot, home string, scope Scope, now func() time.Time, onProgress func(Progress)) (Result, error) {
+func localRequest(ctx context.Context, stateRoot, home string, scope Scope, now func() time.Time, onProgress func(Progress), refresh ...bool) (Result, error) {
 	localRounds.Lock()
 	r, start, err := selectLocalRoundLocked(stateRoot, home, scope, now, false)
 	if err != nil {
 		localRounds.Unlock()
 		return Result{}, err
 	}
-	r.registerOwner(newID(), false)
+	id := newID()
+	r.registerOwner(id, false)
+	if slices.Contains(refresh, true) {
+		r.refreshed(id)
+	}
 	if start {
 		launchLocalRoundLocked(stateRoot, r)
 	}

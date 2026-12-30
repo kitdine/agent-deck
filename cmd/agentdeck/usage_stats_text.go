@@ -130,6 +130,17 @@ func newUsageTextRenderOptions(w io.Writer, noColor bool) usageTextRenderOptions
 	return usageTextRenderOptions{width: primitives.width, color: primitives.color}
 }
 
+// usageWarningWorkSignals is a stats report of a client whose sessions have no
+// work classification. That is not a gap in its usage.
+const usageWarningWorkSignals = "work_signals_unavailable"
+
+func usageStatsWarningText(warning string) string {
+	if warning == usageWarningWorkSignals {
+		return "Work signals unavailable for OpenCode."
+	}
+	return warning
+}
+
 func renderUsageStats(w io.Writer, report usage.StatsReport) error {
 	return renderUsageStatsWithOptions(w, report, usageTextRenderOptions{})
 }
@@ -298,7 +309,8 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 	barWidth := min(36, max(6, width-nameWidth-shareWidth-5))
 	for index := 0; index < limit; index++ {
 		model := shownModels[index]
-		name := statsFit(shownModelName(model.Name), nameWidth)
+		fullName := usageModelName(model.Client, model.ProviderID, model.Name)
+		name := statsFit(fullName, nameWidth)
 		identityColor := usageClientColor(model.Client)
 		line := statsPad(r.style(name, identityColor), nameWidth)
 		if shareLabels[index] != "unavailable" {
@@ -310,7 +322,13 @@ func (r statsTextRenderer) rankingLines(width int) []string {
 			shareColor = usageColorWarning
 		}
 		lines = append(lines, line+" "+statsPadLeft(r.style(shareLabels[index], shareColor), shareWidth))
-		continuation := []string{signalCount(modelToolCalls(model), "tool")}
+		var continuation []string
+		if model.Client != openCodeClient {
+			continuation = append(continuation, signalCount(modelToolCalls(model), "tool"))
+		} else if name != fullName {
+			// Two Providers may only differ behind the cut.
+			continuation = append(continuation, fullName)
+		}
 		if model.CacheHitRate != nil && (model.CachedReadTokens > 0 || model.CacheWriteTokens > 0) {
 			continuation = append(continuation, *model.CacheHitRate+"% hit")
 		}
@@ -462,7 +480,7 @@ func (r statsTextRenderer) cachePresentationLines(width int) []string {
 		for index, model := range shownCacheModels {
 			rate, _ := strconv.ParseFloat(*model.CacheHitRate, 64)
 			barWidth := min(12, max(8, width/8))
-			label := fmt.Sprintf("MODEL %s/%s %s %s%%", statsTitle(model.Client), shownModelName(model.Name), r.barTrack(scaledBar(rate, 100, barWidth), barWidth, usageColorSuccess), *model.CacheHitRate)
+			label := fmt.Sprintf("MODEL %s/%s %s %s%%", statsTitle(model.Client), usageModelName(model.Client, model.ProviderID, model.Name), r.barTrack(scaledBar(rate, 100, barWidth), barWidth, usageColorSuccess), *model.CacheHitRate)
 			modelLabels[index] = statsWrap(label, width)
 			modelDetails[index] = []usageAlignedColumn{
 				{label: r.style("READ", "2"), value: r.style(compactNumber(float64(model.CachedReadTokens)), usageColorSuccess), width: 6},
@@ -544,12 +562,22 @@ func (r statsTextRenderer) cacheLines(width int) []string {
 	return lines
 }
 
+// openCodeActivityLines says that no tool record of OpenCode is read, which is
+// not the same as none.
+func (r statsTextRenderer) openCodeActivityLines(name string) []string {
+	return append([]string{r.sectionTitle("MODEL ACTIVITY · "+name, r.width, "1;33")}, statsWrap("Tool activity unavailable for OpenCode.", r.width)...)
+}
+
 func (r statsTextRenderer) modelActivityLines(model usage.StatsDimension) []string {
 	activity := usage.StatsModelActivity{}
 	if model.Activity != nil {
 		activity = *model.Activity
 	}
-	lines := []string{r.sectionTitle("MODEL ACTIVITY · "+shownModelName(model.Name), r.width, "1;33")}
+	name := usageModelName(model.Client, model.ProviderID, model.Name)
+	if model.Client == openCodeClient {
+		return r.openCodeActivityLines(name)
+	}
+	lines := []string{r.sectionTitle("MODEL ACTIVITY · "+name, r.width, "1;33")}
 	summary := fmt.Sprintf("%s · %s · %s · %s completed · %s failed",
 		signalCount(activity.ActiveSessions, "session"), signalCount(activity.ActiveDays, "active day"), signalCount(activity.ToolCalls, "tool"),
 		groupedInt(activity.CompletedCalls), groupedInt(activity.FailedCalls))
@@ -1026,6 +1054,9 @@ func stripStatsANSI(value string) string {
 // decodes a full rune rather than a byte, so a non-ASCII label keeps its first
 // code point intact instead of being split into invalid UTF-8.
 func statsTitle(value string) string {
+	if value == openCodeClient {
+		return "OpenCode"
+	}
 	first, size := utf8.DecodeRuneInString(value)
 	if size == 0 || first == utf8.RuneError && size == 1 {
 		return value

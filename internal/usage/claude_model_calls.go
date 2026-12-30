@@ -691,6 +691,15 @@ func claudeCallSettled(ctx context.Context, q interface {
 	return len(overlaps) == 0, err
 }
 
+// The watch checkpoint of the usage domain. What the inventory of the files does
+// not tell has its own parts: the Antigravity roots, and the databases, which a
+// scan can leave unread. A watch compares the parts joined in this order.
+const (
+	WatchFingerprint            = "watch.fingerprint.usage"
+	AntigravityWatchFingerprint = "watch.fingerprint.usage.antigravity"
+	OpenCodeWatchFingerprint    = "watch.fingerprint.usage.opencode"
+)
+
 // settleFingerprint records that a finished round needs no other one until a
 // source changes. A pending event that can be decided now does need one.
 func (s *Service) settleFingerprint(ctx context.Context, inventory Inventory) error {
@@ -703,5 +712,7 @@ func (s *Service) settleFingerprint(ctx context.Context, inventory Inventory) er
 			return nil
 		}
 	}
-	return s.Store.SetSetting(ctx, "watch.fingerprint.usage", inventory.Fingerprint)
+	settled := map[string]string{WatchFingerprint: inventory.Fingerprint}
+	maps.Copy(settled, s.WatchParts)
+	return s.Store.SetSettings(ctx, settled)
 }

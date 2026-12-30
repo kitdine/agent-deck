@@ -183,6 +183,7 @@ func ownershipCommandCases() []ownershipCommandCase {
 		{name: "usage.hook.setup", arguments: "usage hook setup --client all"},
 		{name: "usage.hook.status", arguments: "usage hook status --client all"},
 		{name: "usage.rebuild", arguments: "usage rebuild"},
+		{name: "usage.reconcile", arguments: "usage reconcile --client opencode"},
 		{name: "usage.scan", arguments: "usage scan"},
 		{name: "usage.sessions", arguments: "usage sessions"},
 		{name: "usage.signals", arguments: "usage signals --period all"},

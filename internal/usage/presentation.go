@@ -744,7 +744,7 @@ func presentationPricing(scope string, value *presentationScopeAccumulator, peri
 		for key, identity := range presentationModelIdentities(&value.periods[period.name].identities) {
 			identifier := key.model
 			if key.client == openCodeUsageClient {
-				identifier = qualifiedOpenCodeModel(key.provider, key.model)
+				identifier = QualifiedOpenCodeModel(key.provider, key.model)
 			}
 			if scope == "all" {
 				identifier = key.client + "/" + identifier

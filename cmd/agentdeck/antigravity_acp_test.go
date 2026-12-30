@@ -645,7 +645,7 @@ func TestAntigravityACPWatchReobservesRelocatedRoot(t *testing.T) {
 			Sources: watch.SourceSet{{
 				Domain: "usage",
 				Snapshot: func(ctx context.Context) (string, error) {
-					return observeStableInventory(ctx, home, func() (string, error) {
+					files, native, err := observeStableInventory(ctx, home, func() (string, error) {
 						next, err := scanner.Inventory(ctx)
 						if err != nil {
 							return "", err
@@ -658,6 +658,7 @@ func TestAntigravityACPWatchReobservesRelocatedRoot(t *testing.T) {
 						}
 						return inventory.Fingerprint, err
 					})
+					return files + native, err
 				},
 				Scan: func(ctx context.Context) (int, error) {
 					var err error

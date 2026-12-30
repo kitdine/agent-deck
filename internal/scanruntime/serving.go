@@ -574,6 +574,7 @@ func (r *round) closingSessionScan(ctx context.Context, sessions *store.Store, s
 }
 
 func (r *round) failUsage(err error, duration int64) {
+	r.usageErr = err
 	r.recordFailure("usage", err)
 	r.setUsage(failedUsage(err, duration))
 }
@@ -654,6 +655,9 @@ func (r *round) usageService(core *store.Store, progress *servingDomainProgress)
 	service.Progress = usageRoundProgress{round: r, serving: progress}
 	if r.companions != nil {
 		service.Admission = r.companions.admit
+	}
+	if r.native != nil {
+		service.WatchParts = map[string]string{usage.AntigravityWatchFingerprint: *r.native}
 	}
 	return service
 }
@@ -896,6 +900,8 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	// due holds while something that today shows is not published yet, also
 	// because an attempt failed.
 	published, due := false, true
+	files := r.work.begin()
+	defer files()
 	for index := 0; err == nil; index++ {
 		step, ok := queue.next()
 		if !ok {
@@ -1022,8 +1028,12 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 			err = withStage("mark_source_failures", domain.db.MarkInventorySourceFailures(ctx, r.inventoryID, domain.issues))
 		}
 	}
+	files()
 	if err == nil {
 		err = withStage("scan_databases", databases.scan(ctx, core, sessions, false))
+	}
+	if err == nil {
+		err = withStage("record_databases", databases.record(ctx, core))
 	}
 	if err == nil && !metadataOnly {
 		if usageNative != nil || sessionNative != nil {
@@ -1050,6 +1060,7 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	r.handOver(databases)
 	usageIssues = errors.Join(usageIssues, databases.failures(ingest.DomainUsage))
 	sessionIssues = errors.Join(sessionIssues, databases.failures(ingest.DomainSession))
+	addDatabaseChanges(scan.changes, r.databaseChanges)
 	r.setUsage(UsageResult{State: "completed", Changes: scan.changes, Issues: ingest.SourceIssues(usageIssues, r.home), DurationMS: time.Since(started).Milliseconds()})
 	r.setSession(SessionResult{State: "completed", Scan: scan.scan, Issues: ingest.SourceIssues(sessionIssues, r.home), DurationMS: time.Since(started).Milliseconds()})
 	r.setProgressStage("statistics")
@@ -1164,6 +1175,13 @@ func (r *round) setServingPublication(snapshot desktop.ServingSnapshot) {
 	r.progress.Sequence = r.progressSeq
 }
 
+// refreshed notes a rescan that joined an in-process round.
+func (r *round) refreshed(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refreshID = id
+}
+
 func (r *round) registerOwner(id string, app bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1196,9 +1214,9 @@ func (r *round) pauseIfUnowned() {
 	}
 }
 
-func localServingRequest(ctx context.Context, stateRoot, home string, scope Scope, now func() time.Time, progress func(Progress), app bool, publication func(desktop.ServingSnapshot)) (Result, error) {
+func localServingRequest(ctx context.Context, stateRoot, home string, scope Scope, now func() time.Time, progress func(Progress), app bool, publication func(desktop.ServingSnapshot), refresh ...bool) (Result, error) {
 	if !app && publication == nil {
-		return localRequest(ctx, stateRoot, home, scope, now, progress)
+		return localRequest(ctx, stateRoot, home, scope, now, progress, refresh...)
 	}
 	localRounds.Lock()
 	r, start, err := selectLocalRoundLocked(stateRoot, home, scope, now, publication != nil)
@@ -1208,6 +1226,9 @@ func localServingRequest(ctx context.Context, stateRoot, home string, scope Scop
 	}
 	id := newID()
 	r.registerOwner(id, app)
+	if slices.Contains(refresh, true) {
+		r.refreshed(id)
+	}
 	if start {
 		launchLocalRoundLocked(stateRoot, r)
 	}
@@ -1254,6 +1275,9 @@ type databaseSource struct {
 	// ends the loan before the round closes its stores.
 	bind           func(*store.Store, *ingest.Registry, *ingest.Metrics, func(string) bool)
 	recoveredSweep func() string
+	// fingerprint is what ingest.OpenCodeFingerprint gave before the current
+	// list was read. It is empty if an earlier process began to read that list.
+	fingerprint func() string
 }
 
 // historyPages reads the history axis. Every call is one bounded read
@@ -1305,9 +1329,12 @@ const (
 	databaseReadLimit = 15 * time.Second
 	// databaseSlice is how long units run while something else waits. It is
 	// checked between units and is no deadline.
-	databaseSlice    = 10 * time.Second
-	historyPageRows  = 1000
-	fruitlessUnits   = 3
+	databaseSlice   = 10 * time.Second
+	historyPageRows = 1000
+	fruitlessUnits  = 3
+	// exclusiveShare is the percentage of a view's time that this process must
+	// have run for the view to count as exclusive.
+	exclusiveShare   = 75
 	databaseListUnit = "list"
 	containerUnit    = "container"
 	growthUnit       = "growth"
@@ -1344,6 +1371,37 @@ type databaseSchedule struct {
 	heads   map[string]historyHead
 	rows    map[string]int
 	retries map[string]databaseRetry
+	// refresh is the replay generation: the latest rescan that a sweep was read
+	// for. It stays until another one, so that every member can tell whether it
+	// had its attempt. listed is the latest one that a list was tried for.
+	refresh, listed string
+	// exclusive proves, while a current view is read and right after, that the
+	// view had the round to itself. Without a proof there is none.
+	exclusive func() bool
+	// cpu is the processor time that this process used.
+	cpu func() time.Duration
+}
+
+// replay starts the generation of a rescan. The delays of all members end
+// once; what fails again for the same rescan waits like anything else.
+func (s *databaseSchedule) replay(id string) {
+	if id == "" || id == s.refresh {
+		return
+	}
+	s.refresh = id
+	for unit := range s.retries {
+		if strings.HasPrefix(unit, historyUnit) || strings.HasPrefix(unit, currentUnit) {
+			delete(s.retries, unit)
+		}
+	}
+}
+
+// relist ends the delay of a list that failed, once for each rescan.
+func (s *databaseSchedule) relist(id string) {
+	if id != "" && id != s.listed {
+		s.listed = id
+		delete(s.retries, databaseListUnit)
+	}
 }
 
 func (s *databaseSchedule) clock() time.Time {
@@ -1432,6 +1490,9 @@ func (o *databaseOutcome) add(other databaseOutcome) {
 type sweepRequests interface {
 	// waiting reports a request that no frozen sweep is bound to yet.
 	waiting() bool
+	// refresh returns the latest accepted rescan that is bound to the sweep, or
+	// that is not bound yet if it is empty. "" is none: a report never is one.
+	refresh(sweep string) string
 	// freeze durably binds every waiting request to the sweep, unless requests
 	// are bound to it already. The sweep must not be read after an error.
 	freeze(sweep string) error
@@ -1553,6 +1614,9 @@ func (r *round) captureDatabases(ctx context.Context, core, sessions *store.Stor
 		if source.bind != nil {
 			source.bind(core, registry, r.metrics, awaitsSweep)
 		}
+		if source.pages != nil && r.requests != nil {
+			source.schedule.relist(r.requests.refresh(""))
+		}
 		if source.pages != nil && source.schedule.renews(r.requests != nil && r.requests.waiting()) {
 			source.pages.Renew()
 			source.schedule.renewed = source.schedule.closed
@@ -1666,6 +1730,14 @@ func (d *capturedDatabase) reject(r *round, err error) {
 	r.recordFailure("usage", withStage("scan_database", err))
 }
 
+// addDatabaseChanges adds usage events to those of the files. A database event
+// that is removed from its source stays counted, so none is ever removed.
+func addDatabaseChanges(changes, more map[string]int) {
+	for key, value := range more {
+		changes[key] += value
+	}
+}
+
 // memberFailures says nothing about the container that holds the members.
 type memberFailures struct{ error }
 
@@ -1750,8 +1822,50 @@ func (r *roundDatabases) failures(domain ingest.Domain) (failures error) {
 	return failures
 }
 
+// record keeps what the round found out about its databases: a failure for
+// later health checks, and what a complete read answered for the next watch. A
+// round that only listed or yielded found out nothing yet.
+func (r *roundDatabases) record(ctx context.Context, core *store.Store) error {
+	if r == nil {
+		return nil
+	}
+	for _, source := range r.round.databases {
+		var failure error
+		if i := slices.IndexFunc(r.items, func(d *capturedDatabase) bool { return d.source == source }); i >= 0 {
+			d := r.items[i]
+			failure = d.failure
+			if failure == nil && (d.failed || d.relist != nil || source.pages != nil && !d.swept) {
+				continue
+			}
+		}
+		if failure != nil {
+			failure = source.readError(failure)
+		}
+		if err := core.SaveDatabaseFailure(ctx, source.container, failure, r.round.home); err != nil {
+			return err
+		}
+	}
+	if left := r.round.databaseOutcome; r.round.withheld != nil || left.More && left.RetryAt.IsZero() {
+		return nil
+	}
+	for _, d := range r.items {
+		if d.source.fingerprint == nil || !d.confirmed || d.failure != nil {
+			continue
+		}
+		if fingerprint := d.source.fingerprint(); fingerprint != "" {
+			if err := core.SetSetting(ctx, usage.OpenCodeWatchFingerprint, fingerprint); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// readError reports a failure of the database. Reading a missing database or
+// one of an unknown format again cannot help until the file is another one.
 func (s *databaseSource) readError(err error) error {
-	return &ingest.SourceReadError{Client: string(s.container.Client), Path: cmp.Or(s.path, s.container.Slot), Err: err}
+	return &ingest.SourceReadError{Client: string(s.container.Client), Path: cmp.Or(s.path, s.container.Slot), Err: err,
+		Remembered: errors.Is(err, ingest.ErrOpenCodeUnsupportedSchema) || errors.Is(err, fs.ErrNotExist)}
 }
 
 func (d *capturedDatabase) close() {
@@ -1893,6 +2007,7 @@ func (r *roundDatabases) withdraw(ctx context.Context, d *capturedDatabase, core
 	if sessions != nil && d.serves(ingest.DomainSession) {
 		err = errors.Join(err, sessions.FinishInventory(ctx, round.inventoryID, "partial"))
 	}
+	err = errors.Join(err, r.record(ctx, core))
 	round.addUsageIssues(ingest.SourceIssues(d.source.readError(cause), round.home))
 	if outcome := d.again(); round.requests != nil && outcome.More && outcome.RetryAt.IsZero() {
 		round.requests.handOver(sweepDuty{again: true})
@@ -2214,6 +2329,9 @@ func (r *round) scanPages(ctx context.Context, d *capturedDatabase, core *store.
 		s.sweep.Sweep.Prior = s.progress.Prior
 	}
 	schedule.begin(s.sweep.Sweep.ID)
+	if r.requests != nil {
+		schedule.replay(r.requests.refresh(s.sweep.Sweep.ID))
+	}
 	for _, mark := range d.domains[ingest.DomainUsage].live {
 		s.marks[mark.Key.Stored] = mark
 	}
@@ -2630,6 +2748,12 @@ func (s *pagedScan) historyUnit(ctx context.Context, key string) (unitStep, erro
 		return unitRead, err
 	}
 	s.admitted = true
+	if s.databaseChanges == nil {
+		s.databaseChanges = map[string]int{}
+	}
+	s.databaseChanges["imported"] += result.New
+	s.databaseChanges["updated"] += result.Corrected
+	s.databaseChanges["replaced"] += result.Corrected
 	s.progress.Members[key] = usage.LogicalHistoryMember{Sweep: id, ResumeDigest: page.ResumeDigest, After: page.Through, Upper: page.Upper,
 		Head: member.Head, Object: hex.EncodeToString(s.sweep.Sweep.Object), Done: page.Done, Reusable: result.Reusable}
 	if page.Done {
@@ -2664,10 +2788,12 @@ func (s *pagedScan) readHead(ctx context.Context, mark ingest.LogicalMark) (hist
 func (s *pagedScan) finalize(ctx context.Context, key string) (unitStep, error) {
 	var err error
 	for range 2 {
+		s.schedule.exclusive = s.exclusiveView()
 		bounded, cancel := s.schedule.bounded(ctx)
 		var commit func(context.Context) error
 		commit, err = s.database.source.current.Read(bounded, s.sweep.LogicalRound, key)
 		cancel()
+		s.schedule.exclusive = nil
 		if err == nil {
 			err = commit(ctx)
 		}
@@ -2676,6 +2802,50 @@ func (s *pagedScan) finalize(ctx context.Context, key string) (unitStep, error) 
 		}
 	}
 	return unitDone, err
+}
+
+// workload counts what a round has under way beside its database views.
+type workload struct {
+	mu              sync.Mutex
+	active, started int
+}
+
+// begin returns the end of the work, which may be called more than once.
+func (w *workload) begin() func() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.active++
+	w.started++
+	return sync.OnceFunc(func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.active--
+	})
+}
+
+// idle reports that nothing is under way, and how much ever was.
+func (w *workload) idle() (started int, idle bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.started, w.active == 0
+}
+
+// exclusiveView starts the proof that a view had the machine budget to itself.
+// The round must have nothing else under way from the first to the last moment.
+// Load outside this process shows as a view that did not get a processor: a
+// view that waited for one, or for the disk, says little about its session.
+func (s *pagedScan) exclusiveView() func() bool {
+	cpu := s.schedule.cpu
+	if cpu == nil {
+		cpu = func() time.Duration { return currentProcessResources().cpuTime }
+	}
+	started, idle := s.work.idle()
+	since, used := s.schedule.clock(), cpu()
+	return func() bool {
+		now, still := s.work.idle()
+		elapsed := s.schedule.clock().Sub(since)
+		return idle && still && now == started && cpu()-used >= elapsed*exclusiveShare/100
+	}
 }
 
 // yieldReason names what waits for the scan lock: a request, or a file source

@@ -229,9 +229,9 @@ func reportOpenCodeProject(sourcePath, id, label string) *openCodeProject {
 	return &openCodeProject{Lineage: lineage, ID: id, Label: label}
 }
 
-// qualifiedOpenCodeModel is a display name. Structured consumers use the
+// QualifiedOpenCodeModel is a display name. Structured consumers use the
 // original client, provider and model fields directly.
-func qualifiedOpenCodeModel(provider, model string) string {
+func QualifiedOpenCodeModel(provider, model string) string {
 	const hex = "0123456789ABCDEF"
 	escape := func(value string) string {
 		var out strings.Builder

@@ -11,6 +11,11 @@ import (
 
 const scanFailureSetting = "scan.source_failures."
 
+// DatabaseFailures has the failures of database containers, by slot. They are
+// no failures of a source file, which its generation can clear: every scan
+// reads a container again.
+const DatabaseFailures = "database"
+
 func (s *Store) LoadSourceFailures(ctx context.Context, consumer string) (*ingest.FailureCache, error) {
 	failures, err := s.sourceFailures(ctx, consumer)
 	if err != nil {
@@ -56,10 +61,43 @@ func (s *Store) SaveSourceFailures(ctx context.Context, consumer string, cache *
 	return s.SetSetting(ctx, key, string(raw))
 }
 
+// SaveDatabaseFailure records why the latest scan could not read a database
+// container, or with a nil failure that it could.
+func (s *Store) SaveDatabaseFailure(ctx context.Context, container ingest.Container, failure error, home string) error {
+	failures, err := s.sourceFailures(ctx, DatabaseFailures)
+	if err != nil {
+		return err
+	}
+	previous, found := failures[container.Slot]
+	key := scanFailureSetting + DatabaseFailures
+	if issues := ingest.SourceIssues(failure, home); len(issues) == 0 {
+		if !found {
+			return nil
+		}
+		if delete(failures, container.Slot); len(failures) == 0 {
+			return s.DeleteSetting(ctx, key)
+		}
+	} else {
+		next := ingest.FailedGeneration{Generation: "container", Issue: issues[0], Retry: ingest.NeedsRetry(failure)}
+		if found && previous == next {
+			return nil
+		}
+		if failures == nil {
+			failures = map[string]ingest.FailedGeneration{}
+		}
+		failures[container.Slot] = next
+	}
+	raw, err := json.Marshal(failures)
+	if err != nil {
+		return err
+	}
+	return s.SetSetting(ctx, key, string(raw))
+}
+
 func (s *Store) SourceIssues(ctx context.Context) ([]ingest.SourceIssue, error) {
 	seen := make(map[ingest.SourceIssue]bool)
 	var issues []ingest.SourceIssue
-	for _, consumer := range []string{ingest.ConsumerUsage, ingest.ConsumerSession} {
+	for _, consumer := range []string{ingest.ConsumerUsage, ingest.ConsumerSession, DatabaseFailures} {
 		failures, err := s.sourceFailures(ctx, consumer)
 		if err != nil {
 			return nil, err

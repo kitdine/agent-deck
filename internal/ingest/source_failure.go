@@ -12,6 +12,8 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+
+	"github.com/kitdine/agent-deck/internal/sourceid"
 )
 
 var ErrDecodedRolloutLimit = errors.New("decoded rollout exceeds size limit")
@@ -56,6 +58,9 @@ func (e *SourceReadError) Issue(home string) SourceIssue {
 	reason := e.Reason
 	if reason == "" {
 		reason = readFailureReason(e.Err)
+	}
+	if e.Client == string(sourceid.OpenCode) && e.Path == OpenCodeDatabaseSlot {
+		return SourceIssue{Path: openCodeDatabaseDisplay, Category: OpenCodeIssueCategory, Reason: reason}
 	}
 	return SourceIssue{Path: transcriptIssuePath(home, e.Client, e.Path, category), Category: category, Reason: reason}
 }
@@ -113,6 +118,8 @@ func IsFileReadFailure(err error) bool {
 func readFailureReason(err error) string {
 	var content *rolloutContentError
 	switch {
+	case errors.Is(err, ErrOpenCodeUnsupportedSchema):
+		return ErrOpenCodeUnsupportedSchema.Error()
 	case errors.As(err, &content):
 		switch {
 		case errors.Is(err, ErrDecodedRolloutLimit), errors.Is(err, zstd.ErrWindowSizeExceeded), errors.Is(err, zstd.ErrDecoderSizeExceeded):

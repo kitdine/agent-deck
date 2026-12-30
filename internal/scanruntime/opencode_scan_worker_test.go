@@ -18,7 +18,6 @@ import (
 
 	"github.com/kitdine/agent-deck/internal/desktop"
 	"github.com/kitdine/agent-deck/internal/ingest"
-	"github.com/kitdine/agent-deck/internal/sourceid"
 	"github.com/kitdine/agent-deck/internal/store"
 	"golang.org/x/sys/unix"
 )
@@ -86,10 +85,7 @@ func serveOpenCodeWorkerFixture(t *testing.T, base, home, root, mode string) {
 	if ProtocolVersion != 4 {
 		t.Fatalf("S4 fixture expects Protocol v4, got %d", ProtocolVersion)
 	}
-	registry, err := ingest.RegisterOpenCodeFormat(ingest.DefaultRegistry())
-	if err != nil {
-		t.Fatal(err)
-	}
+	registry := ingest.DefaultRegistry()
 	source := newOpenCodeDatabase(home, root)
 	adapter := source.adapter.(*openCodeDatabase)
 	// Clamp real SQLite pages to three records so a small WAL fixture can
@@ -708,7 +704,9 @@ func TestOpenCodeScanWorkerSuccessor(t *testing.T) {
 	f.checkLedger(openCodeWorkerRows+1, true)
 }
 
-func TestOpenCodeScanWorkerDefaultIsDisabled(t *testing.T) {
+// The default worker, with no fixture database or registry, reads the standard
+// database of its home.
+func TestOpenCodeScanWorkerDefaultIsEnabled(t *testing.T) {
 	f := newOpenCodeWorkerFixture(t)
 	p := f.start("default")
 	reply := f.request("s4-default", ScopeBoth).await(t)
@@ -716,12 +714,13 @@ func TestOpenCodeScanWorkerDefaultIsDisabled(t *testing.T) {
 		t.Fatalf("default worker: %+v", reply)
 	}
 	p.finish(t)
-	if _, ok := ingest.DefaultRegistry().DefaultFormat(sourceid.OpenCode); ok {
-		t.Fatal("default format admits OpenCode")
+	if len(reply.result.Usage.Issues) != 0 {
+		t.Fatalf("default worker reports issues: %+v", reply.result.Usage.Issues)
 	}
-	if rows := f.scalar("SELECT count(*) FROM logical_container_registrations"); rows != "0" {
-		t.Fatalf("default worker registered a synthetic database: %s slots", rows)
+	if rows := f.scalar("SELECT count(*) FROM logical_container_registrations"); rows != "1" {
+		t.Fatalf("default worker registered %s slots", rows)
 	}
+	f.checkLedger(openCodeWorkerRows, true)
 }
 
 func TestOpenCodeScanWorkerMaintenance(t *testing.T) {

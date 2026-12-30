@@ -186,11 +186,7 @@ func scheduledFixture(t *testing.T) *scheduledOpenCode {
 }
 
 func (s *scheduledOpenCode) attach() {
-	reg, err := ingest.RegisterOpenCodeFormat(ingest.DefaultRegistry())
-	if err != nil {
-		s.t.Fatal(err)
-	}
-	s.registry = reg
+	s.registry = ingest.DefaultRegistry()
 	source := newOpenCodeDatabase(s.home, s.root)
 	s.databases = []*databaseSource{source}
 	s.adapter = source.adapter.(*openCodeDatabase)
@@ -413,6 +409,15 @@ func TestOpenCodeScanResumeAndColdRead(t *testing.T) {
 	s.done()
 	if s.rows("page") != 1 || s.adapter.sweep != sweep || s.adapter.marks[prior.Key.Stored].CapturedToken == prior.CapturedToken {
 		t.Fatalf("resume %+v %s %s", s.units, s.adapter.sweep, sweep)
+	}
+	// This process cannot tell what the database was like before the earlier
+	// one read the list. Only a list of its own settles the watch checkpoint.
+	settled := "SELECT count(*) FROM settings WHERE key='" + usage.OpenCodeWatchFingerprint + "'"
+	if f.query(settled) != "0" {
+		t.Fatal("a resumed list settled the watch checkpoint")
+	}
+	if s.done(); f.query(settled) != "1" {
+		t.Fatal("a new list did not settle the watch checkpoint")
 	}
 	s.checkKeys(1001)
 	if f.query("SELECT current_status FROM opencode_session_state") != "finalized" {
@@ -885,7 +890,9 @@ func TestOpenCodeSegmentedScale(t *testing.T) {
 		// A real 500k-key head, with only the last row billable. No injected
 		// counts or receipts. Only the single-view budget is shortened.
 		f.exec(s.db, "UPDATE session_message SET type='user',data='{}' WHERE seq<500000")
-		s.adapter.exclusive = func() bool { return true }
+		// The scheduler proves the exclusive attempts: its clock and processor
+		// time stand still, and nothing else runs in these rounds.
+		s.databases[0].schedule.cpu = func() time.Duration { return 0 }
 		s.adapter.viewBudget = time.Nanosecond
 		clock := &batchClock{now: time.Now()}
 		s.databases[0].schedule.now = clock.read

@@ -2487,6 +2487,18 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "Claude 项目目录" } }
       }
     },
+    "OpenCode database": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "OpenCode database" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "OpenCode 数据库" } }
+      }
+    },
+    "OpenCode database format is not supported.": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "OpenCode database format is not supported." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "不支持此 OpenCode 数据库的格式。" } }
+      }
+    },
     "Other session folder": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Other session folder" } },

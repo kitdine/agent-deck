@@ -1807,7 +1807,7 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
     /// exported from Go and checked against these sets. An unknown value only disables actions.
     public static let validResources: Set<String> = [
         "claude_project", "codex_active", "codex_archive", "extension_inventory",
-        "launchservices_registration", "price_catalog", "scan", "state", "transcript", "unknown"
+        "launchservices_registration", "opencode_db", "price_catalog", "scan", "state", "transcript", "unknown"
     ]
 
     public static let validReasons: Set<String> = [
@@ -1818,7 +1818,7 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
         "extension_native_unavailable", "extension_stale_inventory", "extension_state_missing",
         "homebrew_cask", "homebrew_formula", "launchservices_conflict", "launchservices_consistent",
         "launchservices_not_applicable", "launchservices_stale", "launchservices_unknown", "local_app",
-        "lock_legacy", "lock_live", "lock_owner_unknown", "lock_reclaimable", "make", "ownership_busy", "ownership_lock_unavailable",
+        "lock_legacy", "lock_live", "lock_owner_unknown", "lock_reclaimable", "make", "opencode_unsupported_schema", "ownership_busy", "ownership_lock_unavailable",
         "path_resolved", "price_catalog_stale", "price_catalog_unconfirmed", "price_catalog_time_missing",
         "price_catalog_time_in_future", "price_update_failed", "real_root_unresolved", "receipt_invalid", "receipt_missing",
         "receipt_other_executable", "rollout_invalid", "rollout_limit_exceeded", "rollout_truncated_or_empty",

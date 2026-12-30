@@ -69,6 +69,15 @@ func shownModelName(name string) string {
 	return name
 }
 
+// usageModelName is the name of a model row that has its client. An OpenCode
+// row also names the Provider: two of them may list the same model.
+func usageModelName(client, providerID, model string) string {
+	if client == openCodeClient && model != "" {
+		return usage.QualifiedOpenCodeModel(providerID, model)
+	}
+	return shownModelName(model)
+}
+
 func unpricedModelText(models []string) string {
 	names := make([]string, len(models))
 	for i, model := range models {
@@ -241,15 +250,15 @@ func pricingCount(n int64, singular, plural string) string {
 
 func mappingSummaryFields(mapped []usage.MappedModel, unpriced []usage.StatsUnpricedModel) []priceTextField {
 	fields := make([]priceTextField, 0, len(mapped)+1)
-	missingRates := make(map[[2]string]bool)
+	missingRates := make(map[[3]string]bool)
 	for _, group := range mapped {
 		basis := "response fact, per response"
 		if group.Scope != nil {
 			basis = mappingScopeText(group.Scope) + " · " + mappingUTC(mappingValue(group.EffectiveFrom), mappingValue(group.EffectiveUntil)) + " · " + mappingValue(group.RuleID)
 		}
-		line := group.Model + " → " + group.ResolvedModel + " · " + pricingCount(group.Calls, "call", "calls") + " · " + basis
+		line := usageModelName(group.Client, group.ProviderID, group.Model) + " → " + group.ResolvedModel + " · " + pricingCount(group.Calls, "call", "calls") + " · " + basis
 		if group.RateMissingCalls > 0 {
-			missingRates[[2]string{group.Client, group.Model}] = true
+			missingRates[[3]string{group.Client, group.ProviderID, group.Model}] = true
 			if group.RateMissingCalls == group.Calls {
 				line += " · no price for " + group.ResolvedModel
 			} else {
@@ -266,7 +275,7 @@ func mappingSummaryFields(mapped []usage.MappedModel, unpriced []usage.StatsUnpr
 	}
 	names := make([]string, 0, len(unpriced))
 	for _, item := range unpriced {
-		name := shownModelName(item.Model)
+		name := usageModelName(item.Client, item.ProviderID, item.Model)
 		if item.Model != "" {
 			var reason string
 			switch {
@@ -276,7 +285,7 @@ func mappingSummaryFields(mapped []usage.MappedModel, unpriced []usage.StatsUnpr
 				reason = "model not confirmed"
 			case slices.Contains(item.UnmappedReasons, "model_unresolved"):
 				reason = "no price for this model"
-			case len(item.UnmappedReasons) == 0 && missingRates[[2]string{item.Client, item.Model}]:
+			case len(item.UnmappedReasons) == 0 && missingRates[[3]string{item.Client, item.ProviderID, item.Model}]:
 				reason = "confirmed model has no price"
 			}
 			if reason != "" {

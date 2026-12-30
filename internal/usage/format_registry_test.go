@@ -16,21 +16,29 @@ import (
 )
 
 // The pre-registry comparisons, kept as the equivalence oracle. Only Claude
-// has moved since, to 17, without making 9 through 16 outdated.
+// has moved since, to 17, without making 9 through 16 outdated. OpenCode had no
+// source before the registry: its format has its own revisions from the start,
+// and only the current one is up to date.
 func legacyUsageParserOutdated(client string, version int) bool {
 	current := legacyUsageRevision(client)
+	if client == "opencode" {
+		return version != current
+	}
 	return version != current && (client == "codex" || version < 9 || version >= current)
 }
 
 func legacyUsageRevision(client string) int {
-	if client == "claude" {
+	switch client {
+	case "claude":
 		return 17
+	case "opencode":
+		return 2
 	}
 	return 16
 }
 
 func legacyFactsOnlyUpgrade(client string, version int) bool {
-	return client != "codex" && (version == 8 || client == "claude" && version == 7)
+	return client != "codex" && client != "opencode" && (version == 8 || client == "claude" && version == 7)
 }
 
 var formatRegistryClients = []string{"codex", "claude", "antigravity", ""}
@@ -57,9 +65,9 @@ func TestFormatRegistryParserVersionEquivalence(t *testing.T) {
 			}
 		}
 	}
-	// 5 clients x 20 versions: Codex outdates all but 16; the others the 10
-	// below 9 and those above their own revision.
-	if outdated != 19+3*12+11 || factsOnly != 2+1+1+1 {
+	// 5 clients x 20 versions: Codex outdates all but 16 and OpenCode all but 2;
+	// the others the 10 below 9 and those above their own revision.
+	if outdated != 19+2*12+11+19 || factsOnly != 2+1+1 {
 		t.Fatalf("compared %d outdated and %d facts-only decisions", outdated, factsOnly)
 	}
 }

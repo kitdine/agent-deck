@@ -186,6 +186,8 @@ func TestIsolatedEndToEndFlow(t *testing.T) {
 	usageSummaryOut := runJSON("usage.summary", "", "usage", "summary")
 	usageStatsOut := runJSON("usage.stats", "", "usage", "stats", "--from", "2026-07-14", "--to", "2026-07-20")
 	usageSignalsOut := runJSON("usage.signals", "", "usage", "signals", "--period", "all", "--sub")
+	// What a scan finds depends on the platform; the rows have their own test.
+	runJSON("usage.reconcile", "", "usage", "reconcile", "--client", "opencode", "--no-scan")
 	providerStats := runJSON("usage.stats", "", "usage", "stats", "--from", "2026-07-14", "--to", "2026-07-20", "--provider", "phase7")
 	var providerStatsEnvelope struct {
 		Data struct {

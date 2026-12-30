@@ -111,6 +111,8 @@ func TestFormatRegistryBuiltinRevisionsAreThePreRegistryValues(t *testing.T) {
 			&Revision{Current: 16, CompatibleSince: 9}, Revision{Current: 6, CompatibleSince: 6}, []int{8}, true, true, false},
 		FormatCodexOTel: {sourceid.Codex, sourceid.Telemetry, []Domain{DomainSession},
 			nil, Revision{Current: 6, CompatibleSince: 6}, nil, false, false, false},
+		FormatOpenCodeSQLite: {sourceid.OpenCode, sourceid.DBSession, []Domain{DomainUsage},
+			&Revision{Current: 2, CompatibleSince: 2}, Revision{}, nil, false, false, true},
 	}
 	formats := DefaultRegistry().Formats()
 	if len(formats) != len(wants) {
@@ -144,15 +146,13 @@ func TestFormatRegistryBuiltinRevisionsAreThePreRegistryValues(t *testing.T) {
 			t.Errorf("%s session revision = %+v", format.ID, session)
 		}
 	}
-	for client, id := range map[sourceid.Client]string{sourceid.Codex: FormatCodexRollout, sourceid.Claude: FormatClaudeProjectJSONL, sourceid.Antigravity: FormatAntigravityTranscript} {
+	for client, id := range map[sourceid.Client]string{sourceid.Codex: FormatCodexRollout, sourceid.Claude: FormatClaudeProjectJSONL, sourceid.Antigravity: FormatAntigravityTranscript, sourceid.OpenCode: FormatOpenCodeSQLite} {
 		if format, ok := DefaultRegistry().DefaultFormat(client); !ok || format.ID != id {
 			t.Errorf("default format of %s = %q %t, want %q", client, format.ID, ok, id)
 		}
 	}
-	for _, client := range []sourceid.Client{sourceid.OpenCode, ""} {
-		if _, ok := DefaultRegistry().DefaultFormat(client); ok {
-			t.Errorf("client %q has a default format", client)
-		}
+	if _, ok := DefaultRegistry().DefaultFormat(""); ok {
+		t.Error("a row without a client has a default format")
 	}
 	if format, ok := DefaultRegistry().Resolve(sourceid.Claude, FormatCodexOTel); ok {
 		t.Errorf("a Claude row resolved the Codex format %q", format.ID)

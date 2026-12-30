@@ -2,6 +2,7 @@ package scanruntime
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -143,6 +144,7 @@ type openCodeDatabase struct {
 	capture       ingest.ContainerCapture
 	marks         map[string]ingest.LogicalMark
 	sweep, replay string
+	fingerprint   string
 	staged        bool
 	rosterErr     error
 	recovering    map[string]usage.LogicalHistoryMember
@@ -152,11 +154,8 @@ type openCodeDatabase struct {
 	settled       map[string]bool
 	retry         map[string]usage.LogicalCurrentRetry
 	stages        map[string]openCodeStage
-	// Exclusive attempts require a positive signal from the owner of the
-	// machine budget. A timeout on a shared worker alone proves no limit.
-	exclusive  func() bool
-	viewBudget time.Duration
-	observe    func(openCodeUnit)
+	viewBudget    time.Duration
+	observe       func(openCodeUnit)
 }
 
 type openCodeUnit struct {
@@ -168,7 +167,8 @@ type openCodeUnit struct {
 func newOpenCodeDatabase(home, root string) *databaseSource {
 	a := &openCodeDatabase{home: home, root: root}
 	a.source = &databaseSource{container: ingest.Container{Client: sourceid.OpenCode, Slot: ingest.OpenCodeDatabaseSlot},
-		adapter: a, pages: a, current: a, grown: a.grown, bind: a.bind, recoveredSweep: a.recoveredSweep}
+		adapter: a, pages: a, current: a, grown: a.grown, bind: a.bind, recoveredSweep: a.recoveredSweep,
+		fingerprint: func() string { return a.fingerprint }}
 	return a.source
 }
 
@@ -298,7 +298,7 @@ func (a *openCodeDatabase) List(ctx context.Context) error {
 }
 
 func (a *openCodeDatabase) list(ctx context.Context, reg ingest.CommittedRegistration, recoverSweep bool) error {
-	start := time.Now()
+	start, fingerprint := time.Now(), ingest.OpenCodeFingerprint(a.home)
 	adapter, _, ok, err := ingest.DiscoverOpenCode(a.home, a.registry)
 	if err != nil {
 		return openCodeSourceError(err)
@@ -339,14 +339,14 @@ func (a *openCodeDatabase) list(ctx context.Context, reg ingest.CommittedRegistr
 				}
 			}
 			if resume {
-				sweep, a.recovering = progress.Sweep, progress.Members
+				sweep, a.recovering, fingerprint = progress.Sweep, progress.Members, ""
 			}
 		}
 	}
 	if !bytes.Equal(a.capture.ObjectProof, c.ObjectProof) || a.restored {
 		a.clearMemberDelays()
 	}
-	a.snapshot, a.capture, a.sweep, a.marks = snap, c, sweep, marks
+	a.snapshot, a.capture, a.sweep, a.marks, a.fingerprint = snap, c, sweep, marks, fingerprint
 	a.settled = map[string]bool{}
 	a.measured("list", "", start, int64(len(marks)), 0, 0)
 	return nil
@@ -372,6 +372,12 @@ func (a *openCodeDatabase) Capture(ctx context.Context, slot ingest.Container, r
 	if current.Version != reg.Version || current.Lineage != reg.Lineage {
 		a.Renew()
 		return nil, ingest.ContainerCapture{}, errors.Join(ingest.ErrSourceChanged, store.ErrCoverageConflict)
+	}
+	// A rebuild since the last round asked for everything again.
+	if replay, found, err := a.core.Setting(ctx, openCodeReplaySetting); err != nil {
+		return nil, ingest.ContainerCapture{}, err
+	} else if found && replay != a.replay {
+		a.replayFromStart(replay, a.restored)
 	}
 	schedule := &a.source.schedule
 	if schedule.restart {
@@ -451,7 +457,7 @@ func (a *openCodeDatabase) Head(ctx context.Context, m ingest.LogicalMark) (hist
 	}
 	// A new object, replay or shorter source should not sit behind an
 	// earlier projection failure. Use the independently observed head.
-	if retry, ok := a.retry[m.Key.Stored]; ok && openCodeDue(retry, a.source.schedule.clock(), a.capture.ObjectProof, h, a.replay) {
+	if retry, ok := a.retry[m.Key.Stored]; ok && openCodeDue(retry, a.source.schedule.clock(), a.capture.ObjectProof, h, a.source.schedule.refresh) {
 		delete(a.source.schedule.retries, currentUnit+m.Key.Stored)
 	}
 	a.measured("head", m.Key.Stored, start, h.Count, 0, 0)
@@ -569,9 +575,9 @@ func (a *openCodeDatabase) Pending(ctx context.Context, round usage.LogicalRound
 	return keys, nil
 }
 
-func openCodeDue(retry usage.LogicalCurrentRetry, now time.Time, object []byte, h ingest.OpenCodeHead, replay string) bool {
+func openCodeDue(retry usage.LogicalCurrentRetry, now time.Time, object []byte, h ingest.OpenCodeHead, refresh string) bool {
 	// Due treats zero as unknown; a complete empty head proves truncation.
-	return h.Digest != "" && h.Count == 0 && retry.Records > 0 || retry.Due(now, object, h.Resume, h.Count, replay)
+	return h.Digest != "" && h.Count == 0 && retry.Records > 0 || retry.Due(now, object, h.Resume, h.Count, refresh)
 }
 
 type openCodeStage struct {
@@ -612,7 +618,15 @@ func (a *openCodeDatabase) Read(ctx context.Context, r usage.LogicalRound, key s
 		start := time.Now()
 		h, err := a.snapshot.Head(ctx, m, a.replay)
 		if err != nil {
-			return a.failedCurrent(round, m, ingest.OpenCodeHead{}, openCodeSourceError(err), false), nil
+			err = openCodeSourceError(err)
+			// A new process has no delay in memory. A session that still waits
+			// for its next attempt does not spend one on the check before it.
+			retry := a.retry[key]
+			waits := !openCodeDue(retry, a.source.schedule.clock(), round.Object, ingest.OpenCodeHead{}, a.source.schedule.refresh)
+			if waits && !containerFailure(err) && !errors.Is(err, context.Canceled) {
+				return func(call context.Context) error { return cmp.Or(call.Err(), errOpenCodeDeferred) }, nil
+			}
+			return a.failedCurrent(round, m, ingest.OpenCodeHead{}, err, false), nil
 		}
 		// A process restart loses the original WAL sample. A change before
 		// the reopened roster therefore needs its own successor signal.
@@ -621,7 +635,7 @@ func (a *openCodeDatabase) Read(ctx context.Context, r usage.LogicalRound, key s
 		}
 		a.measured("current-head", key, start, h.Count, 0, 0)
 		return func(call context.Context) error {
-			if !openCodeDue(a.retry[key], a.source.schedule.clock(), round.Object, h, a.replay) {
+			if !openCodeDue(a.retry[key], a.source.schedule.clock(), round.Object, h, a.source.schedule.refresh) {
 				return errOpenCodeDeferred
 			}
 			if !a.restored {
@@ -657,7 +671,7 @@ func (a *openCodeDatabase) Read(ctx context.Context, r usage.LogicalRound, key s
 	view, err := a.snapshot.Current(readCtx, m, a.replay)
 	if err != nil {
 		discard := a.discard(m, stage)
-		return a.failedCurrent(round, m, h, errors.Join(openCodeSourceError(err), discard), a.exclusive != nil && a.exclusive()), nil
+		return a.failedCurrent(round, m, h, errors.Join(openCodeSourceError(err), discard), a.exclusive()), nil
 	}
 	a.measured("view", key, start, view.Count, view.RawBytes, view.SpoolBytes)
 	return func(call context.Context) error {
@@ -672,6 +686,13 @@ func (a *openCodeDatabase) Read(ctx context.Context, r usage.LogicalRound, key s
 		a.settled[key] = true
 		return nil
 	}, nil
+}
+
+// Exclusive attempts require a positive signal from the scheduler, which owns
+// the machine budget. A timeout alone proves no limit.
+func (a *openCodeDatabase) exclusive() bool {
+	proof := a.source.schedule.exclusive
+	return proof != nil && proof()
 }
 
 var errOpenCodeDeferred = errors.New("OpenCode current projection deferred")
@@ -692,7 +713,7 @@ func (a *openCodeDatabase) failedCurrent(round usage.LogicalCurrentRound, m inge
 			reason = usage.CurrentDeferred
 		}
 		now := a.source.schedule.clock()
-		retry, err := a.ledger.RecordCurrentUnavailable(ctx, round, usage.LogicalCurrentFailure{Mark: m, Head: h.Digest, Records: h.Count, ResumeDigest: h.Resume, Request: a.replay, At: now, Reason: reason, Exclusive: exclusive})
+		retry, err := a.ledger.RecordCurrentUnavailable(ctx, round, usage.LogicalCurrentFailure{Mark: m, Head: h.Digest, Records: h.Count, ResumeDigest: h.Resume, Request: a.source.schedule.refresh, At: now, Reason: reason, Exclusive: exclusive})
 		if errors.Is(err, store.ErrCurrentConflict) {
 			return store.ErrCoverageConflict
 		}

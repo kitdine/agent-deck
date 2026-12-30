@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"io/fs"
@@ -41,6 +42,9 @@ import (
 const (
 	FormatOpenCodeSQLite = "opencode-sqlite/v1"
 	OpenCodeDatabaseSlot = "local-db"
+	// OpenCodeIssueCategory names the database among the issues of a scan.
+	OpenCodeIssueCategory   = "opencode_db"
+	openCodeDatabaseDisplay = ".local/share/opencode/opencode.db"
 
 	openCodeRevision    = 2
 	openCodeViewTimeout = 15 * time.Second
@@ -54,20 +58,15 @@ var (
 	ErrOpenCodeRegistration      = errors.New("OpenCode registration is incomplete or conflicting")
 )
 
-// RegisterOpenCodeFormat extends a caller's immutable registry. The shared
-// default registry and the transcript discovery entry point are independent.
-func RegisterOpenCodeFormat(registry *Registry) (*Registry, error) {
-	if registry == nil {
-		return nil, ErrPlanMismatch
-	}
-	format := Format{
+// openCodeFormat serves one database. Transcript discovery never yields it.
+func openCodeFormat() Format {
+	return Format{
 		ID: FormatOpenCodeSQLite, Client: sourceid.OpenCode, Kind: sourceid.DBSession,
 		Domains: []Domain{DomainUsage}, FullOnChange: true,
 		Revisions: map[Domain]Revision{DomainUsage: {Current: openCodeRevision, CompatibleSince: openCodeRevision}},
-		Category:  func(sourceid.Key) string { return "opencode_db" },
-		Display:   func(string, sourceid.Key) string { return ".local/share/opencode/opencode.db" },
+		Category:  func(sourceid.Key) string { return OpenCodeIssueCategory },
+		Display:   func(string, sourceid.Key) string { return openCodeDatabaseDisplay },
 	}
-	return NewRegistry(append(registry.Formats(), format)...)
 }
 
 // DiscoverOpenCode looks for the single standard slot beneath the supplied
@@ -93,6 +92,30 @@ func DiscoverOpenCode(home string, registry *Registry) (*OpenCodeAdapter, Contai
 		return nil, slot, false, ErrOpenCodeUnavailable
 	}
 	return adapter, slot, true, nil
+}
+
+// OpenCodeFingerprint tells whether the database beneath a home may have
+// changed, from the metadata of its file and its write-ahead log. It is empty
+// without a database. The shared memory file changes with every reader.
+func OpenCodeFingerprint(home string) string {
+	path := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	info, err := os.Stat(path)
+	if Absent(err) {
+		return ""
+	}
+	digest := sha256.New()
+	for _, suffix := range []string{"", "-wal"} {
+		if suffix != "" {
+			info, err = os.Stat(path + suffix)
+		}
+		if err != nil {
+			fmt.Fprintf(digest, "%s\x00%t\n", suffix, Absent(err))
+			continue
+		}
+		identity, changedAt, _ := FileGeneration(info)
+		fmt.Fprintf(digest, "%s\x00%s\x00%d\x00%d\x00%d\n", suffix, identity, changedAt, info.ModTime().UnixNano(), info.Size())
+	}
+	return hex.EncodeToString(digest.Sum(nil))
 }
 
 // OpenCodeObjectProof is the file identity, independent of the slot's path. It

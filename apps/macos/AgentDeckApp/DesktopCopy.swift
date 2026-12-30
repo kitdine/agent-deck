@@ -427,10 +427,11 @@ enum DesktopCopy {
 	static let healthSourceLocation = "Other session folder"
 	static let healthSourceLocationKeys: [String: String] = [
 		"codex_active": "Codex sessions folder", "codex_archive": "Codex archived sessions folder",
-		"claude_project": "Claude projects folder",
+		"claude_project": "Claude projects folder", "opencode_db": "OpenCode database",
 	]
 	static let healthSourceReason = "The file could not be read."
 	static let healthSourceReasonKeys: [String: String] = [
+		"opencode_unsupported_schema": "OpenCode database format is not supported.",
 		"rollout_invalid": "The file is damaged.",
 		"rollout_truncated_or_empty": "The file is incomplete or empty.",
 		"rollout_limit_exceeded": "The file exceeds the size limit.",

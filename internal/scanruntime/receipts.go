@@ -71,12 +71,27 @@ type scanReceipt struct {
 	// means that none was yet. Once set it never changes, and the terminal
 	// state clears it. There is one OpenCode slot per home.
 	Sweep string `json:"opencode_sweep,omitempty"`
+	// Refresh makes the ID a replay generation: see Client.Refresh. It is
+	// durable, so that a restarted worker does not take the request for a
+	// report, nor one attempt for none.
+	Refresh bool `json:"refresh,omitempty"`
 }
 
 // awaitsSweep reports an accepted request whose usage waits for OpenCode when
 // the round's plan has its slot.
 func (r scanReceipt) awaitsSweep() bool {
 	return r.State == receiptAccepted && r.Scope != ScopeSession
+}
+
+// usageRescan is the usage part of an explicit scan whose caller only waits
+// for sessions. Its round scans usage as well, so the usage is a rescan too.
+// The receipt has a wait of its own: the caller's still ends with the sessions.
+func (r scanReceipt) usageRescan() (scanReceipt, bool) {
+	if !r.Refresh || r.Scope != ScopeSession || r.AppOwned {
+		return scanReceipt{}, false
+	}
+	r.ID, r.Scope = r.ID+".usage", ScopeUsage
+	return r, true
 }
 
 type receiptJournal struct {
@@ -143,22 +158,28 @@ func (j *receiptJournal) get(id string) (scanReceipt, bool) {
 	return receipt, found
 }
 
-func (j *receiptJournal) accept(receipt scanReceipt) error {
-	if receipt.ID == "" || receipt.StateID == "" || receipt.RoundID == "" || !receipt.Scope.valid() {
-		return errors.New("invalid accepted scan receipt")
-	}
-	if _, exists := j.entries[receipt.ID]; exists {
-		return errors.New("scan receipt already exists")
-	}
+// accept adds the receipts of one request in one replacement of the journal.
+func (j *receiptJournal) accept(receipts ...scanReceipt) error {
 	before := cloneReceiptEntries(j.entries)
-	if err := j.makeRoom(); err != nil {
-		return err
+	for _, receipt := range receipts {
+		var err error
+		if receipt.ID == "" || receipt.StateID == "" || receipt.RoundID == "" || !receipt.Scope.valid() {
+			err = errors.New("invalid accepted scan receipt")
+		} else if _, exists := j.entries[receipt.ID]; exists {
+			err = errors.New("scan receipt already exists")
+		} else {
+			err = j.makeRoom()
+		}
+		if err != nil {
+			j.entries = before
+			return err
+		}
+		if receipt.AcceptedAt.IsZero() {
+			receipt.AcceptedAt = time.Now().UTC()
+		}
+		receipt.State = receiptAccepted
+		j.entries[receipt.ID] = receipt
 	}
-	if receipt.AcceptedAt.IsZero() {
-		receipt.AcceptedAt = time.Now().UTC()
-	}
-	receipt.State = receiptAccepted
-	j.entries[receipt.ID] = receipt
 	if installed, err := j.save(); err != nil {
 		if !installed {
 			j.entries = before

@@ -569,8 +569,9 @@ func TestServingWithdrawsAReplacedContainer(t *testing.T) {
 // recordedRequests asks for nothing and keeps what the rounds left.
 type recordedRequests struct{ duties []sweepDuty }
 
-func (*recordedRequests) waiting() bool       { return false }
-func (*recordedRequests) freeze(string) error { return nil }
+func (*recordedRequests) waiting() bool         { return false }
+func (*recordedRequests) refresh(string) string { return "" }
+func (*recordedRequests) freeze(string) error   { return nil }
 func (r *recordedRequests) handOver(duty sweepDuty) []string {
 	r.duties = append(r.duties, duty)
 	return nil

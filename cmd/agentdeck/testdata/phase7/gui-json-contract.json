@@ -92,6 +92,7 @@
     "usage.hook.setup",
     "usage.hook.status",
     "usage.rebuild",
+    "usage.reconcile",
     "usage.scan",
     "usage.sessions",
     "usage.signals",
@@ -7990,6 +7991,62 @@
       },
       "error_code": "invalid_argument",
       "error_command": "usage.rebuild"
+    },
+    "usage.reconcile": {
+      "success_schema": {
+        "command": "string",
+        "data": {
+          "coverage": {
+            "pending": null,
+            "unattributed": null,
+            "without_usage_date": null
+          },
+          "filters": {
+            "client": "string"
+          },
+          "group_by": "string",
+          "limit": "number",
+          "page": "number",
+          "rows": [],
+          "source": {
+            "as_of": null,
+            "cached": "boolean",
+            "history_coverage": {
+              "as_of": null,
+              "state": "string"
+            },
+            "reason": "string",
+            "reconciliation": {
+              "as_of": null,
+              "pending_count": null,
+              "reason": "string",
+              "snapshot_as_of": null,
+              "state": "string",
+              "unavailable_count": null
+            },
+            "state": "string"
+          },
+          "total_rows": "number"
+        },
+        "generated_at": "string",
+        "partial": "boolean",
+        "schema_version": "number",
+        "warnings": []
+      },
+      "error_schema": {
+        "command": "string",
+        "data": null,
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "generated_at": "string",
+        "partial": "boolean",
+        "schema_version": "number",
+        "warnings": []
+      },
+      "error_code": "invalid_argument",
+      "error_command": "usage.reconcile"
     },
     "usage.scan": {
       "success_schema": {

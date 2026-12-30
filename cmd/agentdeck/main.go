@@ -130,6 +130,9 @@ type commandOptions struct {
 	ownershipPredates bool
 	// readsOlderState tells that openQueryStore found an older core.
 	readsOlderState bool
+	// explicitScan is set by the commands whose purpose is a scan. Reports that
+	// scan first must not go around a retry delay.
+	explicitScan bool
 }
 
 type inputError struct {
@@ -1071,6 +1074,7 @@ func applyHelpCatalog(root *cobra.Command) {
 		"usage scan":        {short: "Incrementally import local usage events"},
 		"usage summary":     {short: "Summarize local usage and cost", long: argumentHelp("Summarize all history or a local calendar period.", "  period  Optional daily, weekly, or monthly shortcut."), example: "  agentdeck usage summary weekly"},
 		"usage stats":       {short: "Show usage, cache hits, models, and activity", long: "Show responsive usage analytics. Use --model with --activity for safe model-level tool summaries.", example: "  agentdeck usage stats --model gpt-5.4 --activity"},
+		"usage reconcile":   {short: "Compare OpenCode totals with its attributed usage", long: "Compare the totals that the OpenCode database keeps for its projects and sessions with the usage of the messages it still has. Usage retained from deleted messages is listed apart. Providers, models and days list attributed usage only.", example: "  agentdeck usage reconcile --client opencode\n  agentdeck usage reconcile --client opencode --group-by session --project project-01\n  agentdeck usage reconcile --client opencode --group-by model --no-scan --format json"},
 		"usage sessions":    {short: "List session-level usage and cost"},
 		"usage diagnose":    {short: "Diagnose usage attribution and source coverage"},
 		"usage rebuild":     {short: "Rebuild usage metadata from local sources"},
@@ -1930,6 +1934,7 @@ func requestScanRoundWithProgress(ctx context.Context, opts *commandOptions, sco
 		Executable: scanRuntimeExecutable(),
 		ForceLocal: scanRuntimeForceLocal(),
 		Now:        commandNow,
+		Refresh:    opts.explicitScan,
 	}
 	var result scanruntime.Result
 	if onProgress != nil {
@@ -2056,7 +2061,7 @@ func persistedSessionWatchFingerprint(ctx context.Context, stateRoot string) (st
 		return "", err
 	}
 	defer core.Close()
-	fingerprint, found, err := core.Setting(ctx, "watch.fingerprint.session")
+	fingerprint, found, err := storedWatchFingerprint(ctx, core, "session")
 	if err != nil {
 		return "", err
 	}
@@ -2106,6 +2111,7 @@ func newScanCommand(opts *commandOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			opts.explicitScan = true
 			progress := newScanProgress(opts.stderr, opts.quiet || opts.format == "ndjson", scope)
 			var streamErr error
 			result, err := requestScanRoundWithProgress(command.Context(), opts, scope, func(value scanruntime.Progress) {
@@ -3647,6 +3653,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				if !proofs.BindLocal(ctx, sessions) {
 					return store.ErrAntigravityProofUnavailable
 				}
+				native, nativeErr := watch.AntigravityFingerprint(ctx, home)
 				sources, err := discoverSessionInventory(home)
 				if err != nil {
 					return err
@@ -3691,7 +3698,11 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				if ingest.NeedsRetry(scanErr) {
 					return nil
 				}
-				return core.SetSetting(ctx, "watch.fingerprint.session", classified.Checkpoint(fingerprint))
+				settled := map[string]string{"watch.fingerprint.session": classified.Checkpoint(fingerprint)}
+				if nativeErr == nil {
+					settled[sessionorigin.AntigravityWatchFingerprint] = native
+				}
+				return core.SetSettings(ctx, settled)
 			})
 			if err != nil {
 				return err
@@ -4138,12 +4149,15 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 		}
 		var usageInventory usage.Inventory
 		var usageSources []ingest.Source
+		var usageCheckpoint map[string]string
 		if requested["usage"] {
+			databases := scanruntime.NewHeldDatabases(stateDir, home)
 			filtered = append(filtered, watch.Source{Domain: "usage", Snapshot: func(ctx context.Context) (string, error) {
 				if err := openCore(ctx); err != nil {
 					return "", err
 				}
-				return observeStableInventory(ctx, home, func() (string, error) {
+				observed := databases.Observe()
+				files, native, err := observeStableInventory(ctx, home, func() (string, error) {
 					var inventoryErr error
 					usageSources, inventoryErr = usageWatchSources(ctx, database, home, requested["session"])
 					if inventoryErr != nil {
@@ -4154,6 +4168,8 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 					usageInventory, inventoryErr = service.Inventory(ctx)
 					return usageInventory.Fingerprint, inventoryErr
 				})
+				usageCheckpoint = map[string]string{usage.WatchFingerprint: files, usage.AntigravityWatchFingerprint: native, usage.OpenCodeWatchFingerprint: observed}
+				return files + native + observed, err
 			}, Scan: func(ctx context.Context) (int, error) {
 				if err := bind(ctx, ingest.AntigravityProofUsage); err != nil {
 					return 0, err
@@ -4166,15 +4182,26 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 						return 0, err
 					}
 				}
-				return result["imported"] + result["updated"] + result["removed"], scanErr
+				if scanErr != nil && !ingest.IsSourceReadError(scanErr) {
+					return 0, scanErr
+				}
+				more, databaseErr := databases.Scan(ctx, scanruntime.HeldScan{Core: database, Sources: usageSources, Failures: access.UsageFailures, Proofs: proofs})
+				if databaseErr != nil && !ingest.IsSourceReadError(databaseErr) {
+					return 0, databaseErr
+				}
+				changes := 0
+				for _, key := range []string{"imported", "updated", "removed"} {
+					changes += result[key] + more[key]
+				}
+				return changes, errors.Join(scanErr, databaseErr)
 			}})
 		}
 		if requested["session"] {
 			var sessionInventory []ingest.Source
-			var inventoryFingerprint string
+			var inventoryFingerprint, native string
 			filtered = append(filtered, watch.Source{Domain: "session", Snapshot: func(ctx context.Context) (string, error) {
 				var observeErr error
-				inventoryFingerprint, observeErr = observeStableInventory(ctx, home, func() (string, error) {
+				inventoryFingerprint, native, observeErr = observeStableInventory(ctx, home, func() (string, error) {
 					var discoverErr error
 					sessionInventory, discoverErr = discoverSessionInventory(home)
 					if discoverErr != nil {
@@ -4186,7 +4213,7 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				if observeErr != nil {
 					return "", observeErr
 				}
-				current, err := sessionWatchFingerprintFromRaw(ctx, stateDir, inventoryFingerprint)
+				current, err := sessionWatchFingerprintFromRaw(ctx, stateDir, inventoryFingerprint+native)
 				sessionChanged = current != sessionCheckpoint
 				return current, err
 			}, Scan: func(ctx context.Context) (int, error) {
@@ -4224,7 +4251,7 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				}
 				checkpoint, checkpointErr := sessionCheckpointFingerprintFromRaw(ctx, sessions, inventoryFingerprint)
 				if checkpointErr == nil {
-					checkpointErr = database.SetSetting(ctx, "watch.fingerprint.session", classified.Checkpoint(checkpoint))
+					checkpointErr = database.SetSettings(ctx, map[string]string{"watch.fingerprint.session": classified.Checkpoint(checkpoint), sessionorigin.AntigravityWatchFingerprint: native})
 				}
 				if checkpointErr != nil {
 					return 0, checkpointErr
@@ -4274,6 +4301,13 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				if err := openCore(ctx); err != nil {
 					return err
 				}
+				switch domain {
+				case "usage":
+					return database.SetSettings(ctx, usageCheckpoint)
+				case "session":
+					// Its scan kept the parts of the checkpoint already.
+					return nil
+				}
 				return persistWatchFingerprint(ctx, database, domain, value)
 			},
 		}
@@ -4296,8 +4330,8 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 // while the native sources keep changing underneath it.
 const watchSnapshotAttempts = 3
 
-// observeStableInventory returns the inventory fingerprint joined with the
-// native Antigravity fingerprint, both describing the sources as they were for
+// observeStableInventory returns the inventory fingerprint and the native
+// Antigravity fingerprint, both describing the sources as they were for
 // the inventory that observe left in the caller's variables. The native
 // fingerprint brackets observe: when it differs before and after, a source
 // changed during the observation, so the inventory is observed again rather
@@ -4306,25 +4340,23 @@ const watchSnapshotAttempts = 3
 // before it was observed: that value no longer matches the sources, so the next
 // poll detects a difference and scans again instead of acknowledging native
 // state the inventory may not have seen.
-func observeStableInventory(ctx context.Context, home string, observe func() (string, error)) (string, error) {
-	var inventory, before string
+func observeStableInventory(ctx context.Context, home string, observe func() (string, error)) (inventory, before string, err error) {
 	for attempt := 0; attempt < watchSnapshotAttempts; attempt++ {
-		var err error
 		if before, err = watch.AntigravityFingerprint(ctx, home); err != nil {
-			return "", err
+			return "", "", err
 		}
 		if inventory, err = observe(); err != nil {
-			return "", err
+			return "", "", err
 		}
 		after, err := watch.AntigravityFingerprint(ctx, home)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		if after == before {
 			break
 		}
 	}
-	return inventory + before, nil
+	return inventory, before, nil
 }
 
 func persistWatchFingerprint(ctx context.Context, database *store.Store, domain, value string) error {
@@ -4370,6 +4402,30 @@ func extensionWatchRoots(home, workdir string) []string {
 	return []string{filepath.Join(home, ".codex", "config.toml"), filepath.Join(home, ".codex", "skills"), filepath.Join(home, ".codex", "plugins", "cache"), filepath.Join(home, ".claude.json"), filepath.Join(home, ".claude", "skills"), filepath.Join(home, ".claude", "plugins", "installed_plugins.json"), filepath.Join(workdir, ".codex", "config.toml"), filepath.Join(workdir, ".codex", "skills"), filepath.Join(workdir, ".codex", "plugins"), filepath.Join(workdir, ".claude", "skills"), filepath.Join(workdir, ".mcp.json")}
 }
 
+// storedWatchFingerprint joins the parts of a domain's checkpoint as its watch
+// compares them. Before they were apart, the first one held the Antigravity
+// part as well, which gives the same value.
+func storedWatchFingerprint(ctx context.Context, database *store.Store, domain string) (string, bool, error) {
+	value, found, err := database.Setting(ctx, "watch.fingerprint."+domain)
+	if err != nil || !found {
+		return "", false, err
+	}
+	part := func(key string) string {
+		var stored string
+		if err == nil {
+			stored, _, err = database.Setting(ctx, key)
+		}
+		return stored
+	}
+	switch domain {
+	case "usage":
+		value += part(usage.AntigravityWatchFingerprint) + part(usage.OpenCodeWatchFingerprint)
+	case "session":
+		value = sessionorigin.JoinWatchFingerprint(value, part(sessionorigin.AntigravityWatchFingerprint))
+	}
+	return value, err == nil, err
+}
+
 func loadWatchFingerprints(ctx context.Context, stateDir string) (map[string]string, error) {
 	path := filepath.Join(stateDir, "agentdeck.sqlite3")
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
@@ -4390,7 +4446,14 @@ func loadWatchFingerprints(ctx context.Context, stateDir string) (map[string]str
 		} else if failures.NeedsRetry() {
 			continue
 		}
-		if value, found, settingErr := database.Setting(ctx, "watch.fingerprint."+domain); settingErr != nil {
+		if domain == "usage" {
+			if failures, err := database.LoadSourceFailures(ctx, store.DatabaseFailures); err != nil {
+				return nil, err
+			} else if failures.NeedsRetry() {
+				continue
+			}
+		}
+		if value, found, settingErr := storedWatchFingerprint(ctx, database, domain); settingErr != nil {
 			return nil, settingErr
 		} else if found {
 			fingerprints[domain] = value
@@ -5083,8 +5146,8 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	var statsTop int
 	var statsScope sessionScopeFlag
 	stats := &cobra.Command{Use: "stats", Args: cobra.NoArgs, RunE: withUsage(func([]string) error {
-		if statsClient != "" && !sessionorigin.KnownClient(statsClient) {
-			return &inputError{err: fmt.Errorf("usage stats client must be codex, claude or antigravity")}
+		if statsClient != "" && !usage.KnownUsageClient(statsClient) {
+			return &inputError{err: fmt.Errorf("usage stats client must be codex, claude, antigravity or opencode")}
 		}
 		if statsMetric != "tokens" && statsMetric != "cost" && statsMetric != "sessions" {
 			return &inputError{err: fmt.Errorf("usage stats metric must be tokens, cost, or sessions")}
@@ -5116,11 +5179,20 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		options := usage.StatsOptions{From: from, To: to, GroupBy: group, Metric: statsMetric, Client: statsClient, Model: statsModel, Provider: statsProvider, Timezone: displayTimezoneName(location, now), Location: location, Activity: statsActivity}
 		if statsInteractive {
 			data, err := s.Stats(ctx, options)
+			if err == nil && statsClient == openCodeClient {
+				data.Warnings = append(data.Warnings, usageWarningWorkSignals)
+			}
 			return data, false, data.Warnings, err
 		}
 		data, catalog, err := s.StatsWithPriceCatalog(ctx, options)
 		if err != nil {
 			return nil, false, nil, err
+		}
+		if statsClient == openCodeClient {
+			// No session of OpenCode is classified, so there is no selection to
+			// make and no signal to query.
+			data.Warnings = append(data.Warnings, usageWarningWorkSignals)
+			return usageReportWithPriceCatalog{data: data, catalog: catalog}, false, data.Warnings, nil
 		}
 		// The scope selects only the work-analysis signals; totals,
 		// tokens and costs stay all and are labeled separately.
@@ -5143,9 +5215,9 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 	stats.Flags().StringVar(&statsTo, "to", "", "Inclusive local end date in YYYY-MM-DD")
 	stats.Flags().StringVar(&statsGroup, "group-by", "auto", "Buckets: auto, hour, day, week, or month")
 	stats.Flags().StringVar(&statsMetric, "metric", "tokens", "Trend metric: tokens, cost, or sessions")
-	stats.Flags().StringVar(&statsClient, "client", "", "Filter by codex, claude or antigravity")
+	stats.Flags().StringVar(&statsClient, "client", "", "Filter by codex, claude, antigravity or opencode")
 	stats.Flags().StringVar(&statsModel, "model", "", "Filter by exact model name")
-	stats.Flags().StringVar(&statsProvider, "provider", "", "Open-set exact runtime provider; values are not enumerated; unknown selects unattributed events")
+	stats.Flags().StringVar(&statsProvider, "provider", "", "Open-set exact runtime provider; values are not enumerated; unknown selects unattributed events; with --client opencode, the exact native provider ID")
 	stats.Flags().BoolVar(&statsActivity, "activity", false, "Show safe activity and tool summaries for the selected model")
 	stats.Flags().Bool("no-scan", false, "Use stored aggregate without scanning sources")
 	stats.Flags().BoolVar(&statsInteractive, "interactive", false, "Open a read-only terminal usage viewer")
@@ -5196,6 +5268,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		newUsageHookCommand(opts),
 		&cobra.Command{Use: "scan", Args: cobra.NoArgs, RunE: func(command *cobra.Command, _ []string) error {
 			var issues []ingest.SourceIssue
+			opts.explicitScan = true
 			data, err := runUsageScanRound(command.Context(), opts, newUsageProgress(opts.stderr, opts.quiet), &issues)
 			if err != nil {
 				return err
@@ -5205,6 +5278,7 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 		summary,
 		stats,
 		signals,
+		newUsageReconcileCommand(opts),
 		&cobra.Command{Use: "sessions", Args: cobra.NoArgs, RunE: withUsage(nil, func(ctx context.Context, s *usage.Service, _ *store.Store, _ []string) (any, bool, []string, error) {
 			rows, catalog, err := s.ReadSessionRowsWithPriceCatalog(ctx, usage.SessionRowsOptions{})
 			if err != nil {
@@ -5259,6 +5333,17 @@ func newUsageCommand(opts *commandOptions) *cobra.Command {
 				}
 				service.Failures = access.UsageFailures
 				service.Progress = newUsageProgress(opts.stderr, opts.quiet)
+				databases := scanruntime.NewHeldDatabases(stateRoot, home)
+				service.WatchParts = map[string]string{}
+				if native, err := watch.AntigravityFingerprint(ctx, home); err == nil {
+					service.WatchParts[usage.AntigravityWatchFingerprint] = native
+				}
+				if observed := databases.Observe(); observed != "" {
+					service.WatchParts[usage.OpenCodeWatchFingerprint] = observed
+				}
+				service.RebuildDatabases = func(ctx context.Context, sources []ingest.Source) (map[string]int, error) {
+					return databases.Rebuild(ctx, scanruntime.HeldScan{Core: core, Sources: sources, Failures: access.UsageFailures, Proofs: service.ProofRound})
+				}
 				data, warnings, err = service.Rebuild(ctx)
 				return err
 			})
@@ -7146,6 +7231,8 @@ func renderUsageTextWithOptions(w io.Writer, command string, data any, renderOpt
 		return renderUsageFamilySessions(w, v, renderOptions)
 	case usageSessionsReport:
 		return renderUsageSessionsReport(w, v, renderOptions)
+	case reconcileReport:
+		return renderUsageReconcile(w, v, renderOptions)
 	default:
 		return fmt.Errorf("no usage text renderer for %s (%T)", command, data)
 	}

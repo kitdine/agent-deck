@@ -56,24 +56,24 @@ func usageAlignColumnRows(rows [][]usageAlignedColumn) {
 }
 
 func newUsageTextPrimitives(w io.Writer, noColor bool) usageTextPrimitives {
-	width := statsDefaultWidth
-	terminal := false
-	if file, ok := w.(*os.File); ok {
-		terminal = term.IsTerminal(int(file.Fd()))
-		if terminal {
-			if columns, _, err := term.GetSize(int(file.Fd())); err == nil && columns > 0 {
-				width = columns
-			}
-		}
-	}
-	if raw := os.Getenv("COLUMNS"); raw != "" {
-		if columns, err := strconv.Atoi(raw); err == nil && columns > 0 {
-			width = columns
-		}
-	}
-	width = min(max(width, statsMinWidth), statsMaxWidth)
+	file, ok := w.(*os.File)
+	terminal := ok && term.IsTerminal(int(file.Fd()))
+	width := min(max(usageTerminalWidth(w), statsMinWidth), statsMaxWidth)
 	color := terminal && !noColor && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
 	return usageTextPrimitives{width: width, color: color}
+}
+
+// usageTerminalWidth is the real width, however narrow the terminal is.
+func usageTerminalWidth(w io.Writer) int {
+	if columns, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && columns > 0 {
+		return columns
+	}
+	if file, ok := w.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
+		if columns, _, err := term.GetSize(int(file.Fd())); err == nil && columns > 0 {
+			return columns
+		}
+	}
+	return statsDefaultWidth
 }
 
 func (p usageTextPrimitives) sectionTitle(label string, width int, color string) string {

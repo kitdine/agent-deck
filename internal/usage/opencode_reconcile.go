@@ -103,6 +103,16 @@ type OpenCodeReconcileReport struct {
 	Sessions                  []OpenCodeReconcileSession
 	Projects                  []OpenCodeReconcileProject
 	Providers, Models, Days   []OpenCodeReconcileDetail
+	Stored                    OpenCodeReconcileStored
+}
+
+// OpenCodeReconcileStored adds up what the sessions had when they were last
+// finalized, whether or not that is still current. Times are of that view. A
+// session that is confirmed absent only adds what it retained.
+type OpenCodeReconcileStored struct {
+	ObservedAt              string
+	Projects                map[string]OpenCodeReconcileScope
+	Providers, Models, Days []OpenCodeReconcileDetail
 }
 
 // ReadOpenCodeReconciliation only reads the AgentDeck core database. The caller's
@@ -171,11 +181,11 @@ func ReadOpenCodeReconciliation(ctx context.Context, tx *sql.Tx, container inges
 		sessions = slices.DeleteFunc(sessions, func(s openCodeReconcileSession) bool { return s.row.ProjectID != projectID })
 	}
 	location := cmp.Or(options.Location, time.Local)
-	details := make(map[openCodeDetailKey]*openCodeDetailFold)
-	if err := readOpenCodeReconcileRecords(ctx, tx, sessions, location, details); err != nil {
+	details, stored := openCodeDetails{}, openCodeDetails{}
+	if err := readOpenCodeReconcileRecords(ctx, tx, sessions, location, details, stored); err != nil {
 		return OpenCodeReconcileReport{}, err
 	}
-	report := openCodeReconcileReport(sessions, details, rosterKnown, projectRosterKnown, empty, options)
+	report := openCodeReconcileReport(sessions, details, stored, rosterKnown, projectRosterKnown, empty, options)
 	report.Timezone = location.String()
 	return report, nil
 }
@@ -289,7 +299,7 @@ func resolveOpenCodeReconcileID(sessions []openCodeReconcileSession, filter stri
 	return cmp.Or(matched, filter), nil
 }
 
-func readOpenCodeReconcileRecords(ctx context.Context, tx *sql.Tx, sessions []openCodeReconcileSession, location *time.Location, details map[openCodeDetailKey]*openCodeDetailFold) error {
+func readOpenCodeReconcileRecords(ctx context.Context, tx *sql.Tx, sessions []openCodeReconcileSession, location *time.Location, details, stored openCodeDetails) error {
 	if len(sessions) == 0 {
 		return nil
 	}
@@ -332,19 +342,16 @@ func readOpenCodeReconcileRecords(ctx context.Context, tx *sql.Tx, sessions []op
 			}
 			continue
 		}
-		session.addCurrent(classification, provider, model, at, tokens, location, details)
+		session.addCurrent(classification, provider, model, at, tokens, location, details, stored)
 	}
 	return rows.Err()
 }
 
-func (s *openCodeReconcileSession) addCurrent(classification, provider, model, at string, tokens NativeTokens, location *time.Location, details map[openCodeDetailKey]*openCodeDetailFold) {
+func (s *openCodeReconcileSession) addCurrent(classification, provider, model, at string, tokens NativeTokens, location *time.Location, details, stored openCodeDetails) {
 	ready := s.row.Status == LogicalCurrentReady
 	switch {
 	case classification == LogicalCurrentAttributed && provider != "" && model != "":
 		s.attributed.addRecord(tokens)
-		if !ready {
-			return
-		}
 	case !ready || classification == string(ingest.OpenCodeInherited):
 		return
 	case classification == string(ingest.OpenCodePendingCompletion):
@@ -357,14 +364,18 @@ func (s *openCodeReconcileSession) addCurrent(classification, provider, model, a
 		s.coverage.Unattributed++
 		return
 	}
-	addOpenCodeDetail(details, openCodeDetailKey{provider: provider}, tokens, s.row.VerifiedAt)
-	addOpenCodeDetail(details, openCodeDetailKey{provider: provider, model: model}, tokens, s.row.VerifiedAt)
-	when, err := time.Parse(time.RFC3339Nano, at)
-	if err != nil || when.IsZero() {
+	day := ""
+	if when, err := time.Parse(time.RFC3339Nano, at); err == nil && !when.IsZero() {
+		day = when.In(location).Format(time.DateOnly)
+	} else {
 		s.coverage.WithoutUsageDate++
-		return
 	}
-	addOpenCodeDetail(details, openCodeDetailKey{day: when.In(location).Format(time.DateOnly)}, tokens, s.row.VerifiedAt)
+	if ready {
+		details.add(provider, model, day, tokens, s.row.VerifiedAt)
+	}
+	if s.row.Status != LogicalCurrentAbsent {
+		stored.add(provider, model, day, tokens, s.snapshot.ObservedAt)
+	}
 }
 
 func (s *openCodeReconcileSession) result() OpenCodeReconcileSession {
@@ -385,6 +396,21 @@ func (s *openCodeReconcileSession) result() OpenCodeReconcileSession {
 		row.Retained = s.absent.records()
 	}
 	return row
+}
+
+// stored is the session as it was when it was last finalized.
+func (s OpenCodeReconcileSession) stored() OpenCodeReconcileSession {
+	switch {
+	case s.Status == LogicalCurrentReady:
+		s.VerifiedAt = s.ObservedAt
+	case s.Status == LogicalCurrentAbsent || s.LastSnapshot == nil:
+	default:
+		s.OpenCodeReconcileAmounts = s.LastSnapshot.OpenCodeReconcileAmounts
+		s.Status, s.VerifiedAt, s.RetainedAt = LogicalCurrentReady, s.LastSnapshot.ObservedAt, s.LastSnapshot.ObservedAt
+		// The coverage of an earlier view is not known.
+		s.Coverage = new(OpenCodeReconcileCoverage)
+	}
+	return s
 }
 
 // Nonnegative native counts make subtraction safe, but not addition. A
@@ -560,23 +586,57 @@ type openCodeDetailFold struct {
 	verifiedAt string
 }
 
-func addOpenCodeDetail(details map[openCodeDetailKey]*openCodeDetailFold, key openCodeDetailKey, tokens NativeTokens, verifiedAt string) {
-	fold := details[key]
-	if fold == nil {
-		fold = new(openCodeDetailFold)
-		details[key] = fold
+type openCodeDetails map[openCodeDetailKey]*openCodeDetailFold
+
+// add counts a record for its provider, its model and its day, if it has one.
+func (d openCodeDetails) add(provider, model, day string, tokens NativeTokens, verifiedAt string) {
+	keys := []openCodeDetailKey{{provider: provider}, {provider: provider, model: model}}
+	if day != "" {
+		keys = append(keys, openCodeDetailKey{day: day})
 	}
-	fold.tokens.addRecord(tokens)
-	fold.verifiedAt = earliestOpenCodeTime(fold.verifiedAt, verifiedAt)
+	for _, key := range keys {
+		fold := d[key]
+		if fold == nil {
+			fold = new(openCodeDetailFold)
+			d[key] = fold
+		}
+		fold.tokens.addRecord(tokens)
+		fold.verifiedAt = earliestOpenCodeTime(fold.verifiedAt, verifiedAt)
+	}
 }
 
-func openCodeReconcileReport(sessions []openCodeReconcileSession, details map[openCodeDetailKey]*openCodeDetailFold, rosterKnown, projectRosterKnown, empty bool, options OpenCodeReconcileOptions) OpenCodeReconcileReport {
+// groups sorts providers and models by their IDs, and days from the latest.
+func (d openCodeDetails) groups() (providers, models, days []OpenCodeReconcileDetail) {
+	providers, models, days = []OpenCodeReconcileDetail{}, []OpenCodeReconcileDetail{}, []OpenCodeReconcileDetail{}
+	for key, fold := range d {
+		detail := OpenCodeReconcileDetail{ProviderID: key.provider, ModelID: key.model, Day: key.day, Attributed: *fold.tokens.tokens(), VerifiedAt: fold.verifiedAt}
+		switch {
+		case key.day != "":
+			days = append(days, detail)
+		case key.model != "":
+			models = append(models, detail)
+		default:
+			providers = append(providers, detail)
+		}
+	}
+	byProvider := func(a, b OpenCodeReconcileDetail) int {
+		return cmp.Or(cmp.Compare(a.ProviderID, b.ProviderID), cmp.Compare(a.ModelID, b.ModelID))
+	}
+	slices.SortFunc(providers, byProvider)
+	slices.SortFunc(models, byProvider)
+	slices.SortFunc(days, func(a, b OpenCodeReconcileDetail) int { return cmp.Compare(b.Day, a.Day) })
+	return providers, models, days
+}
+
+func openCodeReconcileReport(sessions []openCodeReconcileSession, details, stored openCodeDetails, rosterKnown, projectRosterKnown, empty bool, options OpenCodeReconcileOptions) OpenCodeReconcileReport {
 	report := OpenCodeReconcileReport{RosterKnown: rosterKnown, CurrentEmpty: empty,
 		Sessions: make([]OpenCodeReconcileSession, 0, len(sessions)), Projects: []OpenCodeReconcileProject{},
-		Providers: []OpenCodeReconcileDetail{}, Models: []OpenCodeReconcileDetail{}, Days: []OpenCodeReconcileDetail{}}
+		Stored: OpenCodeReconcileStored{Projects: map[string]OpenCodeReconcileScope{}}}
+	report.Providers, report.Models, report.Days = details.groups()
+	report.Stored.Providers, report.Stored.Models, report.Stored.Days = stored.groups()
 	type projectFold struct {
 		nativeID, label string
-		totals          openCodeScopeFold
+		totals, stored  openCodeScopeFold
 	}
 	projects := make(map[string]*projectFold)
 	var totals openCodeScopeFold
@@ -584,6 +644,8 @@ func openCodeReconcileReport(sessions []openCodeReconcileSession, details map[op
 		session := sessions[i].result()
 		report.Sessions = append(report.Sessions, session)
 		totals.add(session)
+		snapshot := session.stored()
+		report.Stored.ObservedAt = earliestOpenCodeTime(report.Stored.ObservedAt, snapshot.VerifiedAt)
 		if session.ProjectID != "" {
 			project := projects[session.ProjectID]
 			if project == nil {
@@ -591,6 +653,7 @@ func openCodeReconcileReport(sessions []openCodeReconcileSession, details map[op
 				projects[session.ProjectID] = project
 			}
 			project.totals.add(session)
+			project.stored.add(snapshot)
 		}
 	}
 	totalsRosterKnown := rosterKnown
@@ -602,17 +665,7 @@ func openCodeReconcileReport(sessions []openCodeReconcileSession, details map[op
 		report.Projects = append(report.Projects, OpenCodeReconcileProject{
 			ID: id, NativeID: project.nativeID, Label: project.label, OpenCodeReconcileScope: project.totals.result(projectRosterKnown, false),
 		})
-	}
-	for key, fold := range details {
-		detail := OpenCodeReconcileDetail{ProviderID: key.provider, ModelID: key.model, Day: key.day, Attributed: *fold.tokens.tokens(), VerifiedAt: fold.verifiedAt}
-		switch {
-		case key.day != "":
-			report.Days = append(report.Days, detail)
-		case key.model != "":
-			report.Models = append(report.Models, detail)
-		default:
-			report.Providers = append(report.Providers, detail)
-		}
+		report.Stored.Projects[id] = project.stored.result(false, false)
 	}
 	slices.SortFunc(report.Sessions, func(a, b OpenCodeReconcileSession) int {
 		return cmp.Or(cmp.Compare(a.NativeID, b.NativeID), cmp.Compare(a.ID, b.ID))
@@ -620,11 +673,5 @@ func openCodeReconcileReport(sessions []openCodeReconcileSession, details map[op
 	slices.SortFunc(report.Projects, func(a, b OpenCodeReconcileProject) int {
 		return cmp.Or(cmp.Compare(a.Label, b.Label), cmp.Compare(a.NativeID, b.NativeID), cmp.Compare(a.ID, b.ID))
 	})
-	byProvider := func(a, b OpenCodeReconcileDetail) int {
-		return cmp.Or(cmp.Compare(a.ProviderID, b.ProviderID), cmp.Compare(a.ModelID, b.ModelID))
-	}
-	slices.SortFunc(report.Providers, byProvider)
-	slices.SortFunc(report.Models, byProvider)
-	slices.SortFunc(report.Days, func(a, b OpenCodeReconcileDetail) int { return cmp.Compare(b.Day, a.Day) })
 	return report
 }

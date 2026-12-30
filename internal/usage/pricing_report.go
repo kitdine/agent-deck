@@ -316,7 +316,7 @@ func (r *PricingReport) setCost(p InvocationPricing) {
 	if p.APIEquivalent.Status != pricingComplete && p.ObservedModel != "" {
 		model := p.ObservedModel
 		if p.Client == openCodeUsageClient {
-			model = qualifiedOpenCodeModel(p.ProviderID, model)
+			model = QualifiedOpenCodeModel(p.ProviderID, model)
 		}
 		r.UnpricedModels = []string{model}
 	}

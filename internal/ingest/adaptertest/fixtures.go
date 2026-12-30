@@ -16,6 +16,7 @@ import (
 var builtinFixtures = map[sourceid.Client]Fixture{
 	sourceid.Codex: {
 		Name: "Codex", Client: sourceid.Codex, OtherClient: sourceid.Claude, Install: codexFixture,
+		ForcedUsageReplacements: 1,
 		Correction: func(r Record) (Record, Record, int64, int64) {
 			// A changed vector with the same response ID does not by itself
 			// prove a correction of a previously measured Codex response.
@@ -25,8 +26,9 @@ var builtinFixtures = map[sourceid.Client]Fixture{
 	},
 	sourceid.Claude: {
 		Name: "Claude", Client: sourceid.Claude, OtherClient: sourceid.Antigravity, Install: claudeFixture,
-		IndexReplica: true,
-		Correction:   outputCorrection,
+		ForcedUsageReplacements: 1,
+		IndexReplica:            true,
+		Correction:              outputCorrection,
 	},
 	sourceid.Antigravity: {
 		Name: "Antigravity", Client: sourceid.Antigravity, OtherClient: sourceid.Codex, Install: antigravityFixture,

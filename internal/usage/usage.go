@@ -445,7 +445,13 @@ type Service struct {
 	CoverageInventoryID string
 	CoverageBatch       bool
 	// ReduceWorkers overrides ingest.ReduceWorkers when positive.
-	ReduceWorkers        int
+	ReduceWorkers int
+	// RebuildDatabases reads the databases of a rebuild again, after its files,
+	// which it is given. Its failures leave the rebuild partial like theirs.
+	RebuildDatabases func(context.Context, []ingest.Source) (map[string]int, error)
+	// WatchParts are the other parts of the watch checkpoint, each from before
+	// its sources were listed. They settle together with the inventory.
+	WatchParts           map[string]string
 	machineIdentityOnce  sync.Once
 	machineIdentityValue string
 	Failures             *ingest.FailureCache
@@ -1023,6 +1029,23 @@ func (s *Service) Rebuild(ctx context.Context) (map[string]int, []string, error)
 			s.Progress.Update(ScanProgress{Processed: processed, Total: len(inventory.Entries)})
 		}
 		mergeScanResult(out, stats)
+	}
+	if s.RebuildDatabases != nil {
+		stats, err := s.RebuildDatabases(ctx, inventory.sources())
+		mergeScanResult(out, stats)
+		if err != nil && !ingest.IsSourceReadError(err) {
+			return out, nil, err
+		}
+		if err != nil {
+			warning := "usage_source_rebuild_failed"
+			if errors.Is(err, ingest.ErrSourceChanged) {
+				warning = "usage_source_unstable"
+			}
+			warningSet[warning] = true
+			for _, issue := range ingest.SourceIssues(err, s.Home) {
+				warningSet[issue.Category+" "+issue.String()] = true
+			}
+		}
 	}
 	complete := len(warningSet) == 0
 	// These sources were read, but requests they hold need another replay. It
@@ -1746,7 +1769,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 			activityParser = activity.NewParser(client, path)
 			activityParser.SetMachineIdentity(s.activityMachineIdentity(ctx))
 			capture, err = read(0, nil, true)
-			if reset && (reparse || sourceMutated || p.codexReread) {
+			if reset && (reparse || sourceMutated || p.codexReread || entry.commandRebuild) {
 				r["replaced"]++
 			}
 			if sourceMutated {
@@ -1850,7 +1873,7 @@ func (s *Service) prepareSourceWithReplay(ctx context.Context, entry InventoryEn
 		if sourceMutated {
 			r["source_resets"]++
 		}
-		if reparse || sourceMutated || p.codexReread {
+		if reparse || sourceMutated || p.codexReread || entry.commandRebuild {
 			r["replaced"]++
 		}
 	} else if backfill {
@@ -5242,7 +5265,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 			own.pricing.add(projection)
 			name := event.Model
 			if event.Client == openCodeUsageClient {
-				name = qualifiedOpenCodeModel(event.ProviderID, name)
+				name = QualifiedOpenCodeModel(event.ProviderID, name)
 			}
 			own.models[name] = struct{}{}
 			// The pricing visit is chronological, including fractional

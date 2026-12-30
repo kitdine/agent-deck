@@ -141,11 +141,7 @@ func openCodePutMessage(t *testing.T, db *sql.DB, session, id string, seq, creat
 
 func openCodeTestAdapter(t *testing.T, home string, found bool) (*OpenCodeAdapter, Container) {
 	t.Helper()
-	registry, err := RegisterOpenCodeFormat(DefaultRegistry())
-	if err != nil {
-		t.Fatal(err)
-	}
-	adapter, container, discovered, err := DiscoverOpenCode(home, registry)
+	adapter, container, discovered, err := DiscoverOpenCode(home, DefaultRegistry())
 	if err != nil || discovered != found || adapter == nil {
 		t.Fatalf("discover: found=%v adapter=%v err=%v", discovered, adapter != nil, err)
 	}
@@ -202,15 +198,9 @@ func TestOpenCodeSnapshotDiscoveryAndRegistration(t *testing.T) {
 	openCodeWatchedConnections.Store(watched)
 	t.Cleanup(func() { openCodeWatchedConnections.Store(nil) })
 
-	reg, err := RegisterOpenCodeFormat(DefaultRegistry())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := RegisterOpenCodeFormat(reg); err == nil {
-		t.Fatal("duplicate format registration succeeded")
-	}
-	if _, found := DefaultRegistry().DefaultFormat(sourceid.OpenCode); found {
-		t.Fatal("modified the shared registry")
+	reg := DefaultRegistry()
+	if format, found := reg.DefaultFormat(sourceid.OpenCode); !found || format.ID != FormatOpenCodeSQLite {
+		t.Fatalf("default OpenCode format = %q %t", format.ID, found)
 	}
 	format, found := reg.Resolve(sourceid.OpenCode, FormatOpenCodeSQLite)
 	if !found || format.Kind != sourceid.DBSession || !format.Serves(DomainUsage) || format.Serves(DomainSession) {
@@ -2084,5 +2074,30 @@ func TestOpenCodeSegmentsScalarClasses(t *testing.T) {
 		if name, count := openCodeScalar(nk, nv), openCodeScalar(ck, cv); name != test.name || count != test.count {
 			t.Fatalf("name=%+v count=%+v want %+v %+v", name, count, test.name, test.count)
 		}
+	}
+}
+
+func TestOpenCodeFingerprint(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	if got := OpenCodeFingerprint(home); got != "" {
+		t.Fatalf("without a database: %q", got)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{"": true}
+	for _, step := range []struct {
+		name, suffix, content string
+		changes               bool
+	}{{"database", "", "one", true}, {"log", "-wal", "one", true}, {"longer log", "-wal", "one two", true}, {"shared memory", "-shm", "one", false}, {"longer database", "", "one two", true}} {
+		if err := os.WriteFile(path+step.suffix, []byte(step.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := OpenCodeFingerprint(home)
+		if seen[got] == step.changes || got != OpenCodeFingerprint(home) {
+			t.Fatalf("%s: fingerprint %q, seen %v", step.name, got, seen)
+		}
+		seen[got] = true
 	}
 }

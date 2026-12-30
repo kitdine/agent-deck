@@ -230,7 +230,7 @@ func TestClaudeNoWithdrawalReplayPreservesHistoryAndOriginalKey(t *testing.T) {
 		t.Fatalf("Claude conflict evidence count = %d", n)
 	}
 	if changes, warnings, err := s.Rebuild(t.Context()); err != nil || len(warnings) != 0 ||
-		changes["imported"]+changes["updated"]+changes["replaced"] != 0 {
+		changes["imported"]+changes["updated"] != 0 || changes["replaced"] != 1 {
 		t.Fatalf("forced replay changed the pending source: %v, %v, %v", changes, warnings, err)
 	}
 	if n := identityCount(t, s, "SELECT sum(input_tokens) FROM usage_events"); n != 30 {
@@ -255,7 +255,7 @@ func TestClaudeNoWithdrawalReplayPreservesHistoryAndOriginalKey(t *testing.T) {
 		}
 	}
 	if result, warnings, err := s.Rebuild(t.Context()); err != nil || len(warnings) > 0 ||
-		result["imported"]+result["updated"]+result["replaced"] != 0 {
+		result["imported"]+result["updated"] != 0 || result["replaced"] != 1 {
 		t.Fatalf("identical forced replay: %v %v %v", result, warnings, err)
 	}
 }
@@ -438,7 +438,7 @@ func TestClaudeReplayUsesFinalMessageRevision(t *testing.T) {
 		t.Fatalf("revised output = %d", n)
 	}
 	if changes, warnings, err := s.Rebuild(t.Context()); err != nil || len(warnings) != 0 ||
-		changes["imported"]+changes["updated"]+changes["replaced"] != 0 {
+		changes["imported"]+changes["updated"] != 0 || changes["replaced"] != 1 {
 		t.Fatalf("identical replay changed its final message: %v, %v, %v", changes, warnings, err)
 	}
 }

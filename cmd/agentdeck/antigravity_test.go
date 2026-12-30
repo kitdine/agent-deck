@@ -120,7 +120,7 @@ func TestObserveStableInventoryReobservesAndStaysBounded(t *testing.T) {
 	touch := func(body string) { writeCohortFile(t, settings, body) }
 	t.Run("settles after one change", func(t *testing.T) {
 		calls := 0
-		got, err := observeStableInventory(t.Context(), home, func() (string, error) {
+		files, got, err := observeStableInventory(t.Context(), home, func() (string, error) {
 			calls++
 			if calls == 1 {
 				touch("{\"first\":true}\n")
@@ -128,14 +128,14 @@ func TestObserveStableInventoryReobservesAndStaysBounded(t *testing.T) {
 			return "inv", nil
 		})
 		native, nativeErr := watch.AntigravityFingerprint(t.Context(), home)
-		if err != nil || nativeErr != nil || calls != 2 || got != "inv"+native {
+		if err != nil || nativeErr != nil || calls != 2 || files != "inv" || got != native {
 			t.Fatalf("got %q calls=%d err=%v/%v, want one re-observation matching %q", got, calls, err, nativeErr, native)
 		}
 	})
 	t.Run("bounded when never stable", func(t *testing.T) {
 		calls := 0
 		var lastBefore string
-		got, err := observeStableInventory(t.Context(), home, func() (string, error) {
+		files, got, err := observeStableInventory(t.Context(), home, func() (string, error) {
 			calls++
 			// Runs right after the helper's own "before" observation and
 			// before this attempt changes the source.
@@ -152,7 +152,7 @@ func TestObserveStableInventoryReobservesAndStaysBounded(t *testing.T) {
 		}
 		// The unstable pair must not look settled: the fingerprint is the one
 		// from before the last observation, which the sources no longer match.
-		if got != "inv"+lastBefore || lastBefore == current {
+		if files != "inv" || got != lastBefore || lastBefore == current {
 			t.Fatalf("exhausted result %q, want inventory with the pre-observation fingerprint %q (current %q)", got, lastBefore, current)
 		}
 	})

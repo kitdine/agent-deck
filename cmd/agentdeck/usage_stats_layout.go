@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -43,9 +44,15 @@ func (r statsTextRenderer) renderResponsive() string {
 	}
 	writeStatsLines(&out, joinStatsColumns(layout.columns, layout.widths, statsResponsiveColumnGap))
 
-	if r.report.ShowModelActivity && len(r.report.Models) == 1 {
-		out.WriteByte('\n')
-		writeStatsLines(&out, r.modelActivityLines(r.report.Models[0]))
+	if r.report.ShowModelActivity {
+		if len(r.report.Models) == 1 {
+			out.WriteByte('\n')
+			writeStatsLines(&out, r.modelActivityLines(r.report.Models[0]))
+		} else if slices.ContainsFunc(r.report.Models, func(model usage.StatsDimension) bool { return model.Client == openCodeClient }) {
+			// Several providers can have a model of the same name.
+			out.WriteByte('\n')
+			writeStatsLines(&out, r.openCodeActivityLines("OpenCode"))
+		}
 	}
 	out.WriteByte('\n')
 	writeStatsLines(&out, r.activityLines())
@@ -67,7 +74,7 @@ func (r statsTextRenderer) renderResponsive() string {
 		out.WriteString(r.sectionTitle("⚠ WARNINGS", r.width, usageColorWarning))
 		out.WriteByte('\n')
 		for _, warning := range r.report.Warnings {
-			writeStatsLines(&out, statsWrap("! "+warning, r.width))
+			writeStatsLines(&out, statsWrap("! "+usageStatsWarningText(warning), r.width))
 		}
 	}
 	return out.String()
@@ -416,7 +423,7 @@ func (r statsTextRenderer) responsiveLegacyCoverageLines(width int) []string {
 	}
 	lines = append(lines, "", r.style("UNPRICED MODELS", usageColorWarning))
 	for _, model := range shown {
-		entry := fmt.Sprintf("%s/%s · %s", statsTitle(model.Client), shownModelName(model.Model), strings.Join(model.Components, ", "))
+		entry := fmt.Sprintf("%s/%s · %s", statsTitle(model.Client), usageModelName(model.Client, model.ProviderID, model.Model), strings.Join(model.Components, ", "))
 		lines = append(lines, statsWrap(entry, width)...)
 	}
 	return append(lines, r.topNFooterLine(len(r.report.UnpricedModels), len(shown), "unpriced model")...)

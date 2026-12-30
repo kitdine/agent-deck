@@ -20,10 +20,7 @@ func TestOpenCodeRoundHandles(t *testing.T) {
 	s.seed(1, 1)
 	a := s.adapter
 	for i, serving := range []bool{false, true, false} {
-		reg, err := ingest.RegisterOpenCodeFormat(ingest.DefaultRegistry())
-		if err != nil {
-			t.Fatal(err)
-		}
+		reg := ingest.MustRegistry(ingest.DefaultRegistry().Formats()...)
 		var opened *store.Store
 		used := false
 		a.observe = func(u openCodeUnit) {

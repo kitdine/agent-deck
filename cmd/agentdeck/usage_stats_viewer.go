@@ -244,7 +244,7 @@ func (s *usageViewerState) reportRows() []usageViewerRow {
 				name = statsTitle(d.Name)
 				client = d.Name
 			case s.section == usageViewerModels:
-				name = shownModelName(d.Name)
+				name = usageModelName(d.Client, d.ProviderID, d.Name)
 			case s.section == usageViewerProviders && d.Client != "":
 				name = statsTitle(d.Client) + "/" + d.Name
 			}
@@ -259,7 +259,7 @@ func (s *usageViewerState) reportRows() []usageViewerRow {
 				valueColor = usageColorWarning
 			}
 			rows = append(rows, usageViewerRow{
-				identity:   d.Client + "\x00" + d.Name,
+				identity:   usageViewerDimensionIdentity(d),
 				label:      name,
 				value:      shareLabel,
 				bar:        share / 100,
@@ -320,6 +320,16 @@ func (s *usageViewerState) reportRows() []usageViewerRow {
 	default:
 		return nil
 	}
+}
+
+// usageViewerDimensionIdentity tells two OpenCode models of the same name
+// apart by their Provider. No other client's rows have one.
+func usageViewerDimensionIdentity(d usage.StatsDimension) string {
+	identity := d.Client + "\x00" + d.Name
+	if d.ProviderID != "" {
+		identity += "\x00" + d.ProviderID
+	}
+	return identity
 }
 
 func (s *usageViewerState) activityRows() []usageViewerRow {
@@ -473,7 +483,7 @@ func usageViewerWarningsDetail(warnings []string) terminalDetailModel {
 		if strings.TrimSpace(warning) == "" {
 			continue
 		}
-		detail.notes = append(detail.notes, terminalDetailNote{text: warning, status: "WARNING", role: terminalDetailRoleWarning, priority: terminalDetailPriorityPrimary})
+		detail.notes = append(detail.notes, terminalDetailNote{text: usageStatsWarningText(warning), status: "WARNING", role: terminalDetailRoleWarning, priority: terminalDetailPriorityPrimary})
 	}
 	return detail
 }

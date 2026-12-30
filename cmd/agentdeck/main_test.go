@@ -4889,6 +4889,8 @@ func TestOnlyWritingCommandsUpgradeOldState(t *testing.T) {
 		{keep, fails, "usage stats --client other", ""}, {keep, fails, "usage stats --period never", ""}, {keep, fails, "usage stats --from 2026-12-01", ""},
 		{keep, fails, "usage stats --group-by never", ""}, {upgrade, ok, "usage stats", ""},
 		{keep, fails, "usage signals --kind other", ""}, {keep, fails, "usage signals --activity other", ""}, {upgrade, ok, "usage signals", ""},
+		{keep, ok, "usage reconcile --client opencode --no-scan", ""}, {keep, fails, "usage reconcile", ""}, {keep, fails, "usage reconcile --client codex", ""},
+		{upgrade, ok, "usage reconcile --client opencode", ""}, {keep, ok, "usage stats --client opencode --no-scan", ""}, {upgrade, ok, "usage stats --client opencode", ""},
 		{keep, ok, "usage sessions", ""}, {keep, ok, "usage diagnose", ""}, {upgrade, ok, "usage scan", ""}, {upgrade, ok, "usage rebuild", ""},
 		{keep, fails, "scan --scope other", ""}, {upgrade, ok, "scan", ""}, {upgrade, ok, "scan --format ndjson", ""},
 

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/telemetry"
 	"github.com/kitdine/agent-deck/internal/usagehook"
@@ -144,6 +145,8 @@ func TestHealthVocabularyMatchesTheDesktopFixture(t *testing.T) {
 	matches("../extension/extension.go", regexp.MustCompile(`^prereq_`), "ManualPrerequisite")
 	matches("../ingest/source_failure.go", regexp.MustCompile(`^(rollout|source)_[a-z_]+$`), "Reason")
 	matches("../ingest/source_failure.go", regexp.MustCompile(`^(transcript|codex_active|codex_archive|claude_project)$`), "Resource")
+	sets["Resource"][ingest.OpenCodeIssueCategory] = true
+	sets["Reason"][ingest.ErrOpenCodeUnsupportedSchema.Error()] = true
 	matches("../platform/state_ownership.go", regexp.MustCompile(`^(receipt|real_root|state_path|ownership)_[a-z_]+$`), "Reason")
 	for _, path := range []string{"../extension/extension.go", "../installation/installation.go", "../installation/receipt.go"} {
 		ast.Inspect(parse(path), func(node ast.Node) bool {

@@ -148,8 +148,23 @@ var nonAntigravityRuleVersions = slices.DeleteFunc(slices.Clone(ruleVersions), f
 // WatchFingerprint binds a completed session inventory to its rule policy.
 // A rule upgrade schedules classification even when source files are unchanged.
 func WatchFingerprint(epoch int64, sourceFingerprint string) string {
-	return "v2:" + strconv.FormatInt(epoch, 10) + ":" + sourceFingerprint +
-		":" + ReducerVersion + ":" + strings.Join(ruleVersions, ",")
+	return "v2:" + strconv.FormatInt(epoch, 10) + ":" + sourceFingerprint + rulePolicy
+}
+
+var rulePolicy = ":" + ReducerVersion + ":" + strings.Join(ruleVersions, ",")
+
+// AntigravityWatchFingerprint is the setting with the part of the session watch
+// checkpoint that the inventory does not tell: the Antigravity roots.
+const AntigravityWatchFingerprint = "watch.fingerprint.session.antigravity"
+
+// JoinWatchFingerprint adds that part to the sources of a stored checkpoint, as
+// if WatchFingerprint had got both. A checkpoint of another rule policy matches
+// no current one and stays as it is.
+func JoinWatchFingerprint(checkpoint, part string) string {
+	if sources, found := strings.CutSuffix(checkpoint, rulePolicy); found {
+		return sources + part + rulePolicy
+	}
+	return checkpoint
 }
 
 // Checkpoint is the watch checkpoint of a finished pass. A pass that left

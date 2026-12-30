@@ -346,6 +346,7 @@ func builtinFormats() []Format {
 			Revisions: map[Domain]Revision{DomainSession: {Current: 6, CompatibleSince: 6}},
 			Category:  formatIssueCategory, Display: formatIssueDisplay,
 		},
+		openCodeFormat(),
 	}
 }
 

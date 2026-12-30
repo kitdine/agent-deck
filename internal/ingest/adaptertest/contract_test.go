@@ -515,7 +515,8 @@ func TestSessionReplayCompletesThroughItsRegistry(t *testing.T) {
 	format := fixtureFormat(sourceid.OpenCode, sourceid.DBSession, databaseFormat)
 	format.Domains = append(format.Domains, ingest.DomainSession)
 	format.Revisions[ingest.DomainSession] = ingest.Revision{Current: 1, CompatibleSince: 1}
-	registry := ingest.MustRegistry(append(ingest.DefaultRegistry().Formats(), format)...)
+	// The rows name no format, so the client's first registered one serves them.
+	registry := ingest.MustRegistry(append([]ingest.Format{format}, ingest.DefaultRegistry().Formats()...)...)
 	_, state := isolated(t)
 	db, err := store.OpenSessions(t.Context(), state)
 	if err != nil {
