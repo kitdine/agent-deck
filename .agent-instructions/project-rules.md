@@ -87,10 +87,11 @@ Do not rerun merely to recover output that is already in that log.
   one in an author's or reviewer's done-when. A FAIL changes the candidate and
   voids the result.
 - Run the selected broader set once, after the final relevant change and the
-  review PASS. When the pull request CI runs the same suite on the exact commit,
-  CI is that run and the local one is skipped; the L4 aggregate belongs to the
-  release preflight. Do not run aggregate gates and all their components again
-  without a new failure or unresolved question.
+  review PASS. CI on the exact commit counts when it runs the same suite.
+  See [Pull request delivery](branching.md#pull-request-delivery) for branch
+  CI and GitHub review. The L4 aggregate belongs to the release preflight.
+  Do not run aggregate gates and all their components again without a new
+  failure or unresolved question.
 - Reuse evidence when its command/result and exact content identity are available
   and the relevant tests, dependencies, configuration, toolchain, generated files,
   and environment remain valid. Refresh only the uncertain or changed premise;
