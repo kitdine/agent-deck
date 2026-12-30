@@ -1468,12 +1468,11 @@ class DiffClassificationTest(GitFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('docs_only=false', output.read_text())
 
-    def run_classify_step(self, before, after):
-        event = {'before': before, 'after': after}
+    def run_classify_step(self, event, name, head):
         event_path = self.root / 'event.json'
         event_path.write_text(json.dumps(event))
         output = self.root / 'output'
-        github = {'event_name': 'push', 'event': event, 'sha': after}
+        github = {'event_name': name, 'event': event, 'sha': head}
         settings = workflow_run_settings('classify', 'Classify using the trusted base script', contexts={'github': github})
         with interfering_host_bash_env(self.root):
             result = run_workflow_script(settings, workspace=self.root,
@@ -1483,13 +1482,62 @@ class DiffClassificationTest(GitFixture):
 
     def test_ci_first_deployment_establishes_doc_range_without_base_classifier(self):
         head = self.state({'docs/README.md': '# Doc\n', 'cmd/main.go': 'changed code\n'}, self.base)
-        values, _ = self.run_classify_step(self.base, head)
+        values, _ = self.run_classify_step({'before': self.base, 'after': head}, 'push', head)
         self.assertEqual(values['docs_only'], 'false')
         self.assertEqual(values['doc_base'], self.base)
         self.assertEqual(values['doc_head'], head)
 
     def test_ci_new_branch_without_trusted_default_reports_unknown(self):
-        values, stdout = self.run_classify_step('0' * 40, self.base)
+        event = {'before': '0' * 40, 'after': self.base}
+        values, stdout = self.run_classify_step(event, 'push', self.base)
+        self.assertEqual(values['docs_only'], 'false')
+        self.assertEqual(values['doc_scope_known'], 'false')
+        self.assertIn('范围未知', stdout)
+
+    def test_ci_manual_dispatch_runs_full_checks_for_docs_changes(self):
+        head = self.state({'docs/README.md': '# Doc\n', 'cmd/main.go': 'package main\n',
+                           'docs/specs/cli-design.md': '# Original\n'}, self.base)
+        base_tip = self.state({'cmd/main.go': 'new product code\n',
+                               'docs/specs/cli-design.md': '# Original\n'}, self.base)
+        DIFF.git('update-ref', 'HEAD', head)
+        DIFF.git('update-ref', 'refs/remotes/origin/main', base_tip)
+
+        values, _ = self.run_classify_step({'ref': 'refs/heads/feature/docs'}, 'workflow_dispatch', head)
+        self.assertEqual(values['docs_only'], 'false')
+        self.assertEqual(values['doc_scope_known'], 'true')
+        self.assertEqual(values['doc_base'], self.base)
+        self.assertEqual(values['doc_baseline_sha'], base_tip)
+        self.assertEqual(values['doc_head'], head)
+
+    def test_ci_manual_dispatch_on_main_has_empty_document_diff(self):
+        DIFF.git('symbolic-ref', 'HEAD', 'refs/heads/main')
+        DIFF.git('update-ref', 'HEAD', self.base)
+        DIFF.git('update-ref', 'refs/remotes/origin/main', self.base)
+
+        values, _ = self.run_classify_step({'ref': 'refs/heads/main'}, 'workflow_dispatch', self.base)
+        self.assertEqual(values['docs_only'], 'false')
+        self.assertEqual(values['doc_scope_known'], 'true')
+        self.assertEqual(values['doc_base'], self.base)
+        self.assertEqual(values['doc_head'], self.base)
+        self.assertEqual(DOCS.changed_paths(values['doc_base'], values['doc_head']), [])
+
+    def test_ci_manual_dispatch_on_release_scopes_changes_since_integration_fork(self):
+        original = {'docs/specs/cli-design.md': '# Original\n', 'cmd/main.go': 'package main\n'}
+        head = self.state({**original, 'docs/release-notes.md': '# Release only\n'}, self.base)
+        main_tip = self.state({**original, 'docs/main-notes.md': '# Main only\n'}, self.base)
+        DIFF.git('update-ref', 'HEAD', head)
+        DIFF.git('update-ref', 'refs/remotes/origin/main', main_tip)
+        DIFF.git('update-ref', 'refs/remotes/origin/release/v0.6.x', head)
+
+        values, _ = self.run_classify_step({'ref': 'refs/heads/release/v0.6.x'}, 'workflow_dispatch', head)
+        self.assertEqual(values['doc_scope_known'], 'true')
+        self.assertEqual(values['doc_base'], self.base)
+        self.assertEqual(values['doc_head'], head)
+        self.assertEqual(DOCS.changed_paths(values['doc_base'], values['doc_head']), ['docs/release-notes.md'])
+
+    def test_ci_manual_dispatch_without_origin_main_reports_unknown(self):
+        DIFF.git('update-ref', 'HEAD', self.base)
+        values, stdout = self.run_classify_step({}, 'workflow_dispatch', self.base)
         self.assertEqual(values['docs_only'], 'false')
         self.assertEqual(values['doc_scope_known'], 'false')
         self.assertIn('范围未知', stdout)
@@ -1646,9 +1694,10 @@ class CIWorkflowPathTest(unittest.TestCase):
                 result = run_workflow_script(workflow_run_settings(job, step, needs=needs))
                 self.assertEqual(result.returncode == 0, status == 'success')
 
-    def test_ci_triggers_push_only_on_integration_branches_and_keeps_pull_request(self):
-        on_section = workflow_on('ci.yml')
-        self.assertIn('  pull_request:', on_section)
+    def test_ci_limits_push_and_keeps_pull_request_and_manual_dispatch_unfiltered(self):
+        events = re.findall(r'^  ([a-z_]+):', workflow_on('ci.yml'), re.M)
+        self.assertCountEqual(events, ['push', 'pull_request', 'workflow_dispatch'])
+        self.assertEqual(workflow_event_block('ci.yml', 'workflow_dispatch').strip(), '')
         push_block = workflow_event_block('ci.yml', 'push')
         pr_block = workflow_event_block('ci.yml', 'pull_request')
         self.assertIsNotNone(push_block)
@@ -1664,6 +1713,27 @@ class CIWorkflowPathTest(unittest.TestCase):
             self.assertTrue(workflow_event_triggers('ci.yml', 'pull_request', branch, ['cmd/main.go']))
         for branch in ('feature/demo', 'fix/ci-duplicate-runs-and-macos-concurrency'):
             self.assertFalse(workflow_event_triggers('ci.yml', 'push', branch, ['cmd/main.go']))
+            self.assertTrue(workflow_event_triggers('ci.yml', 'workflow_dispatch', branch, []))
+
+    def test_manual_dispatch_routes_to_all_ci_jobs_except_pr_reuse(self):
+        workflow = parsed_workflow()
+        needs = {'classify': {'result': 'success', 'outputs': {'docs_only': 'false'}},
+                 'reuse_pr_checks': {'result': 'skipped', 'outputs': {}}}
+        for ref in ('refs/heads/feature/docs', 'refs/heads/main'):
+            github = {'workflow': 'CI', 'event_name': 'workflow_dispatch', 'ref': ref,
+                      'run_attempt': 1, 'event': {}}
+            contexts = {'github': github}
+            for name, job in workflow['jobs'].items():
+                with self.subTest(ref=ref, job=name):
+                    self.assertEqual(evaluate_workflow_if(job.get('if'), needs if job.get('needs') else {},
+                                                          contexts=contexts), name != 'reuse_pr_checks')
+            with self.subTest(ref=ref):
+                desktop = workflow['jobs']['desktop']
+                self.assertEqual(evaluate_github_expression(desktop['runs-on'], needs=needs,
+                                                            workflow_key='jobs.<job_id>.runs-on'), 'macos-26')
+                self.assertEqual(resolve_github_expression(workflow['concurrency']['group'], contexts,
+                                                          workflow_key='concurrency'),
+                                 f'ci-CI-workflow_dispatch-{ref}')
 
     def test_split_product_jobs_require_a_trusted_documentation_only_classification_to_skip(self):
         for job in ('portable', 'go_checks', 'race'):
@@ -1704,8 +1774,13 @@ class CIWorkflowPathTest(unittest.TestCase):
         self.assertEqual(inventory['runs-on'], '${{ inputs.runner }}')
         self.assertEqual(tests['runs-on'], '${{ inputs.runner }}')
         self.assertEqual(tests['strategy'], {
-            'fail-fast': 'false', 'matrix': {'shard': '${{ fromJSON(needs.inventory.outputs.indices) }}'},
+            'fail-fast': 'false',
+            'max-parallel': "${{ startsWith(inputs.runner, 'macos-') && 3 || inputs.shards }}",
+            'matrix': {'shard': '${{ fromJSON(needs.inventory.outputs.indices) }}'},
         })
+        self.assertEqual(evaluate_github_expression(
+            tests['strategy']['max-parallel'], contexts={'inputs': {'runner': 'ubuntu-latest', 'shards': 8}},
+        ), 8)
         for item in (inventory, tests):
             checkout = named_step(item, 'Check out exact target')
             self.assertEqual(checkout['uses'], 'actions/checkout@v4')
@@ -1857,13 +1932,19 @@ class CIWorkflowPathTest(unittest.TestCase):
             )
             self.assertEqual(checked.returncode, 0, checked.stderr)
 
-    def test_release_evidence_requires_all_three_race_shards_and_both_preflight_jobs(self):
+    def test_release_evidence_requires_all_six_race_shards_and_both_preflight_jobs(self):
         filename = 'release-preflight.yml'
         jobs = parsed_workflow(filename)['jobs']
         self.assertEqual(jobs['race'], {
             'name': 'Release race', 'uses': './.github/workflows/go-race.yml',
-            'with': {'runner': 'macos-26', 'target_sha': '${{ inputs.target_sha }}', 'shards': '3', 'workers': '2'},
+            'with': {'runner': 'macos-26', 'target_sha': '${{ inputs.target_sha }}', 'shards': '6', 'workers': '2'},
         })
+        shared = parsed_workflow('go-race.yml')['jobs']['tests']
+        self.assertEqual(evaluate_github_expression(
+            shared['strategy']['max-parallel'], contexts={'inputs': {
+                'runner': jobs['race']['with']['runner'], 'shards': int(jobs['race']['with']['shards']),
+            }},
+        ), 3)
         self.assertEqual(named_step(jobs['preflight'], 'Run technical preflight')['run'],
                          'make release-verify-without-race')
         evidence = jobs['evidence']
@@ -1888,9 +1969,9 @@ class CIWorkflowPathTest(unittest.TestCase):
             'PREFLIGHT_RESULT': '${{ needs.preflight.result }}',
             'DESKTOP_RESULT': '${{ needs.desktop.result }}',
             'RACE_RESULT': '${{ needs.race.result }}',
-            **{f'RACE_SHARD_{i}': f'${{{{ needs.race.outputs.shard_{i} }}}}' for i in range(3)},
+            **{f'RACE_SHARD_{i}': f'${{{{ needs.race.outputs.shard_{i} }}}}' for i in range(6)},
         })
-        markers = {f'shard_{i}': 'success' for i in range(3)}
+        markers = {f'shard_{i}': 'success' for i in range(6)}
         needs = {'preflight': {'result': 'success'}, 'desktop': {'result': 'success'},
                  'race': {'result': 'success', 'outputs': markers}}
 
