@@ -2117,65 +2117,200 @@ def hosted_signatures(root, inventory, *, checks):
     return inspect_products(root, inventory, checks, hosted=True)
 
 
+PLAN_ISSUE_REASONS = {
+    "native xctestrun count", "unsafe plan source", "invalid plan plist", "unsupported plan version",
+    "native test configuration count", "disabled test configuration", "incomplete native test plan",
+    "filtered or unsupported test target", "unexpected XCTest bundle", "unexpected App test host",
+    "unexpected logic test host", "unexpected target dependency", "unresolved test dependency",
+    "missing plan path", "non-canonical plan path", "test environment overrides isolation", "missing plan key",
+}
+PLAN_ISSUE_TARGETS = {"plan", *HOSTED_TARGETS}
+PLAN_ISSUE_DETAILS = {
+    "none", "OnlyTestIdentifiers", "SkipTestIdentifiers", "OnlyTesting", "SkipTesting",
+    "UITargetAppBundleIdentifier", "IsUITestBundle", "UITargetAppPath", "CommandLineArguments",
+    "IsSkipped", "IsEnabled", "TestBundlePath", "TestHostPath", "DependentProductPaths",
+    "EnvironmentVariables", "TestingEnvironmentVariables", "TestConfigurations", "TestTargets",
+    "BlueprintName", "FormatVersion", "outside-products", "unlisted-product",
+    "sourcepackages-sparkle", "sourcepackages-other",
+    "runner-key", "agentdeck-prefix", "test-runner-prefix", "homebrew-prefix",
+    "app-hosted-flag", "non-xctest-host", "outside-developer", "non-file-host", "non-app-host",
+    "wrong-bundle-path", "non-dir-bundle", "format-1", "format-2", "format-other",
+}
+
+
+class PlanError(ValueError):
+    def __init__(self, reason, *, target="plan", detail="none", message=None):
+        super().__init__(message or reason)
+        self.reason = reason
+        self.target = target
+        self.detail = detail
+
+    def summary(self):
+        return dict(reason=self.reason, target=self.target, detail=self.detail)
+
+
 def hosted_plans(root, developer, plan):
     projected = copy.deepcopy(plan)
+    if not isinstance(projected, dict):
+        raise PlanError("invalid plan plist")
     if "__xctestrun_metadata__" in projected:
-        version = projected["__xctestrun_metadata__"]["FormatVersion"]
-        require(version == (2 if "TestConfigurations" in projected else 1), "unsupported plan version")
+        metadata = projected["__xctestrun_metadata__"]
+        if not isinstance(metadata, dict) or "FormatVersion" not in metadata:
+            raise PlanError("missing plan key", detail="FormatVersion")
+        version = metadata["FormatVersion"]
+        expected_version = 2 if "TestConfigurations" in projected else 1
+        if version != expected_version:
+            detail = "format-1" if version == 1 else ("format-2" if version == 2 else "format-other")
+            raise PlanError("unsupported plan version", detail=detail)
     if "TestConfigurations" in projected:
         configs = projected["TestConfigurations"]
-        require(len(configs) == 1, f"native test configuration count={len(configs)} expected=1")
+        if not isinstance(configs, list):
+            raise PlanError("missing plan key", detail="TestConfigurations")
+        if len(configs) != 1:
+            raise PlanError("native test configuration count", detail="TestConfigurations",
+                            message=f"native test configuration count={len(configs)} expected=1")
         config = configs[0]
-        require(config.get("IsEnabled", True), "disabled test configuration")
+        if not isinstance(config, dict):
+            raise PlanError("missing plan key", detail="TestConfigurations")
+        if not config.get("IsEnabled", True):
+            raise PlanError("disabled test configuration", detail="IsEnabled")
+        if "TestTargets" not in config or not isinstance(config["TestTargets"], list):
+            raise PlanError("missing plan key", detail="TestTargets")
         targets = config["TestTargets"]
-        config["TestTargets"] = [t for t in targets if t.get("BlueprintName") == SHARED]
+        config["TestTargets"] = [t for t in targets if isinstance(t, dict) and t.get("BlueprintName") == SHARED]
+        plan_format = "format-2"
     else:
-        targets = [dict(v, BlueprintName=k) for k, v in projected.items() if not k.startswith("__")]
+        non_meta = [(k, v) for k, v in projected.items() if not k.startswith("__")]
+        if not all(isinstance(v, dict) for _, v in non_meta):
+            raise PlanError("incomplete native test plan", detail="format-1")
+        targets = [dict(v, BlueprintName=k) for k, v in non_meta]
         for key in (APP_TESTS, WIDGET_TESTS):
-            del projected[key]
-    require(len(targets) == 3 and {t["BlueprintName"] for t in targets} == set(HOSTED_TARGETS),
-            "incomplete native test plan")
+            if key in projected:
+                del projected[key]
+        plan_format = "format-1"
+    if (len(targets) != 3 or not all(isinstance(t, dict) and isinstance(t.get("BlueprintName"), str) for t in targets)
+            or {t["BlueprintName"] for t in targets} != set(HOSTED_TARGETS)):
+        raise PlanError("incomplete native test plan", detail=plan_format)
     app = root / APP_PRODUCT
     products = app.parent
-    def resolve(raw):
-        value = raw.replace("__TESTROOT__", str(products.parent)).replace("__TESTHOST__", str(app))
-        value = value.replace("__PLATFORMS__", str(developer / "Platforms"))
-        require(Path(value).is_absolute(), "unresolved test dependency")
-        return canonical(Path(value))
+    sparkle_pkg = root / "build/DerivedData" / OFFLINE_PACKAGE
+    allowed_dependencies = {
+        app,
+        products / "AgentDeckShared.framework",
+        products / WIDGET,
+        app / "Contents/PlugIns" / WIDGET,
+        products / "Sparkle.framework",
+        *(products / (item + ".xctest") for item in HOSTED_TARGETS),
+        app / "Contents/PlugIns" / (APP_TESTS + ".xctest"),
+    }
+    shared_dependencies = {
+        products / (SHARED + ".xctest"),
+        products / "AgentDeckShared.framework",
+    }
+
+    def resolve(raw, *, target_name, field):
+        if not isinstance(raw, str):
+            raise PlanError("unresolved test dependency", target=target_name, detail=field)
+        value = raw.replace("__TESTROOT__", str(products.parent))
+        if field == "TestHostPath":
+            value = value.replace("__PLATFORMS__", str(developer / "Platforms"))
+        elif target_name == APP_TESTS:
+            value = value.replace("__TESTHOST__", str(app))
+        expanded = Path(value)
+        if not expanded.is_absolute() or re.search(r"__[A-Z0-9_]+__", value):
+            raise PlanError("unresolved test dependency", target=target_name, detail=field)
+        if ".." in expanded.parts:
+            raise PlanError("non-canonical plan path", target=target_name, detail=field)
+        try:
+            resolved = canonical(expanded)
+        except OSError as error:
+            raise PlanError("missing plan path", target=target_name, detail=field) from error
+        if str(expanded) != str(resolved):
+            raise PlanError("non-canonical plan path", target=target_name, detail=field)
+        return resolved
 
     home = root / "home"
     runner = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(root / "tmp") + "/",
                   AGENTDECK_TEST_HOME=str(home), AGENTDECK_RESIDENT_XCTEST_ROOT=str(root),
                   AGENTDECK_RESIDENT_XCTEST_ROOT_ID=root_identity(root),
                   AGENTDECK_RESIDENT_EMBEDDED_SHA256=sha(root / INNER_HELPER))
+    banned_keys = ("OnlyTestIdentifiers", "SkipTestIdentifiers", "OnlyTesting", "SkipTesting",
+                   "UITargetAppBundleIdentifier", "IsUITestBundle", "UITargetAppPath",
+                   "CommandLineArguments", "IsSkipped")
     for target in targets:
         name = target["BlueprintName"]
-        require(not any(target.get(key) for key in ("OnlyTestIdentifiers", "SkipTestIdentifiers",
-                "OnlyTesting", "SkipTesting", "UITargetAppBundleIdentifier", "IsUITestBundle",
-                "UITargetAppPath", "CommandLineArguments", "IsSkipped")) and
-                target.get("IsEnabled", True), "filtered or unsupported test target")
-        bundle = resolve(target["TestBundlePath"])
+        for key in banned_keys:
+            if target.get(key):
+                raise PlanError("filtered or unsupported test target", target=name, detail=key)
+        if not target.get("IsEnabled", True):
+            raise PlanError("filtered or unsupported test target", target=name, detail="IsEnabled")
+        if "TestBundlePath" not in target:
+            raise PlanError("missing plan key", target=name, detail="TestBundlePath")
+        bundle = resolve(target["TestBundlePath"], target_name=name, field="TestBundlePath")
         expected = {products / (name + ".xctest")}
         if name == APP_TESTS:
             expected.add(app / "Contents/PlugIns" / (name + ".xctest"))
-        require(bundle in expected and bundle.is_dir(), "unexpected XCTest bundle")
-        host = resolve(target["TestHostPath"])
+        if bundle not in expected:
+            raise PlanError("unexpected XCTest bundle", target=name, detail="wrong-bundle-path")
+        if not bundle.is_dir():
+            raise PlanError("unexpected XCTest bundle", target=name, detail="non-dir-bundle")
+        if "TestHostPath" not in target:
+            raise PlanError("missing plan key", target=name, detail="TestHostPath")
+        host = resolve(target["TestHostPath"], target_name=name, field="TestHostPath")
         if name == APP_TESTS:
-            require(host in (app, app / "Contents/MacOS/AgentDeck"), "unexpected App test host")
+            if host not in (app, app / "Contents/MacOS/AgentDeck"):
+                raise PlanError("unexpected App test host", target=name, detail="non-app-host")
         else:
-            require(not target.get("IsAppHostedTestBundle") and host.name == "xctest"
-                    and host.is_relative_to(developer) and host.is_file(), "unexpected logic test host")
+            if target.get("IsAppHostedTestBundle"):
+                raise PlanError("unexpected logic test host", target=name, detail="app-hosted-flag")
+            if host.name != "xctest":
+                raise PlanError("unexpected logic test host", target=name, detail="non-xctest-host")
+            if not host.is_relative_to(developer):
+                raise PlanError("unexpected logic test host", target=name, detail="outside-developer")
+            if not host.is_file():
+                raise PlanError("unexpected logic test host", target=name, detail="non-file-host")
+        # Xcode populates DependentProductPaths from the combined scheme's
+        # buildables for every test target, including AgentDeckSharedTests.
+        # Require every entry to resolve directly (no aliases or traversal) to
+        # the exact verified scheme products, then write verified canonical
+        # paths for SharedTests' own closure into the projected resident plan.
+        shared_canonical_deps = []
         for raw in target.get("DependentProductPaths", []):
-            dependency = resolve(raw)
-            require(dependency.is_relative_to(products) and (name != SHARED or
-                    not re.search(r"[.](app|appex)(/|$)", str(dependency))), "unexpected target dependency")
+            dependency = resolve(raw, target_name=name, field="DependentProductPaths")
+            if not dependency.is_relative_to(products):
+                if dependency == sparkle_pkg or dependency.is_relative_to(sparkle_pkg):
+                    detail = "sourcepackages-sparkle"
+                elif "SourcePackages" in dependency.parts:
+                    detail = "sourcepackages-other"
+                else:
+                    detail = "outside-products"
+                raise PlanError("unexpected target dependency", target=name, detail=detail)
+            if dependency not in allowed_dependencies:
+                raise PlanError("unexpected target dependency", target=name, detail="unlisted-product")
+            if name == SHARED and dependency in shared_dependencies:
+                dep_path = str(dependency)
+                if dep_path not in shared_canonical_deps:
+                    shared_canonical_deps.append(dep_path)
         for key in ("EnvironmentVariables", "TestingEnvironmentVariables"):
             env = target.get(key, {})
-            require(not any(k in runner or k.startswith(("AGENTDECK_", "TEST_RUNNER_", "HOMEBREW_AGENTDECK_"))
-                            for k in env), "test environment overrides isolation")
+            if not isinstance(env, dict):
+                raise PlanError("missing plan key", target=name, detail=key)
+            for env_key in env:
+                if env_key in runner:
+                    raise PlanError("test environment overrides isolation", target=name, detail="runner-key")
+                if env_key.startswith("AGENTDECK_"):
+                    raise PlanError("test environment overrides isolation", target=name, detail="agentdeck-prefix")
+                if env_key.startswith("TEST_RUNNER_"):
+                    raise PlanError("test environment overrides isolation", target=name, detail="test-runner-prefix")
+                if env_key.startswith("HOMEBREW_AGENTDECK_"):
+                    raise PlanError("test environment overrides isolation", target=name, detail="homebrew-prefix")
         if name == SHARED:
             selected = target if "TestConfigurations" in projected else projected[SHARED]
+            selected["TestBundlePath"] = str(bundle)
+            selected["TestHostPath"] = str(host)
             selected.setdefault("EnvironmentVariables", {}).update(runner)
+            if "DependentProductPaths" in selected:
+                selected["DependentProductPaths"] = shared_canonical_deps
     return projected, runner
 
 
@@ -2245,10 +2380,21 @@ def hosted_env(root, developer):
 def project_hosted_plan(root, developer):
     products = (root / APP_PRODUCT).parent.parent
     originals = list(products.glob("*.xctestrun"))
-    require(len(originals) == 1, f"native xctestrun count={len(originals)} expected=1")
+    if len(originals) != 1:
+        raise PlanError("native xctestrun count",
+                        message=f"native xctestrun count={len(originals)} expected=1")
     original = originals[0]
-    require(canonical(original) == original, "unsafe plan source")
-    plan, runner = hosted_plans(root, developer, plistlib.loads(original.read_bytes()))
+    try:
+        is_canonical = canonical(original) == original
+    except OSError as error:
+        raise PlanError("unsafe plan source") from error
+    if not is_canonical:
+        raise PlanError("unsafe plan source")
+    try:
+        loaded = plistlib.loads(original.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError) as error:
+        raise PlanError("invalid plan plist") from error
+    plan, runner = hosted_plans(root, developer, loaded)
     projected = products / "Resident.checked.xctestrun"
     with projected.open("xb") as stream:
         plistlib.dump(plan, stream)
@@ -2261,6 +2407,11 @@ def seal_products(root, evidence, developer):
     with checks.checking(root, "invalid native test plan"):
         try:
             plans = project_hosted_plan(root, developer)
+        except PlanError as error:
+            dump(evidence / "plan-issue.json", error.summary())
+            if re.fullmatch(r"native (xctestrun|test configuration) count=\d{1,6} expected=1", str(error)):
+                print("resident XCTest guard:", error, file=sys.stderr)
+            raise
         except ValueError as error:
             if re.fullmatch(r"native (xctestrun|test configuration) count=\d{1,6} expected=1", str(error)):
                 print("resident XCTest guard:", error, file=sys.stderr)
@@ -2588,6 +2739,46 @@ def public_input_drift(path):
     return dict(keys=keys, source_changes=rows)
 
 
+def public_plan_issue(path):
+    data = load(path)
+    if not isinstance(data, dict):
+        return dict(reason="invalid", target="plan", detail="none")
+    reason = data.get("reason") if data.get("reason") in PLAN_ISSUE_REASONS else "invalid"
+    target = data.get("target") if data.get("target") in PLAN_ISSUE_TARGETS else "plan"
+    detail = data.get("detail") if data.get("detail") in PLAN_ISSUE_DETAILS else "none"
+    return dict(reason=reason, target=target, detail=detail)
+
+
+def public_phase_results(path):
+    counts = dict(passed=0, failed=0, skipped=0, other=0)
+    try:
+        data = load(path)
+    except (OSError, json.JSONDecodeError, UnicodeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("testNodes"), list):
+        return None
+
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        if node.get("nodeType") == "Test Case":
+            outcome = node.get("result")
+            if outcome == "Passed":
+                counts["passed"] += 1
+            elif outcome == "Failed":
+                counts["failed"] += 1
+            elif outcome == "Skipped":
+                counts["skipped"] += 1
+            else:
+                counts["other"] += 1
+        for child in node.get("children", ()):
+            visit(child)
+
+    for item in data["testNodes"]:
+        visit(item)
+    return counts
+
+
 def hosted_diagnostics(evidence):
     # Stage stderr stays private. Export only fixed categories and counts.
     result = {}
@@ -2595,7 +2786,9 @@ def hosted_diagnostics(evidence):
         result["product_issues"] = public_product_issues(evidence / "product-issues.json")
     if (evidence / "input-drift.json").is_file():
         result["input_drift"] = public_input_drift(evidence / "input-drift.json")
-    for stage in ("prepare", "nested", "resident-stage", "ordinary-stage", "cleanup", "app-build"):
+    if (evidence / "plan-issue.json").is_file():
+        result["plan_issue"] = public_plan_issue(evidence / "plan-issue.json")
+    for stage in ("prepare", "nested", "resident-stage", "fixtures", "ordinary-stage", "cleanup", "app-build"):
         path = evidence / (stage + ".log")
         if not path.is_file():
             continue
@@ -2617,6 +2810,13 @@ def hosted_diagnostics(evidence):
                    "unexpected Sparkle source links", "hosted project preparation failed",
                    "wrong hosted build", "unsafe plan source", "plan version", "filtered or unsupported",
                    "test environment overrides", "not a verified", "unexpected executable bundle",
+                   "changed test plan", "inherited policy inputs changed", "unexpected stale handshake proof",
+                   "missing in-process inheritance and handshake proof", "stale result bundle",
+                   "unexpected registration or policy task", "unexpected product work during test",
+                   "unexpected or duplicate XCTest result", "selected resident cases are missing or did not all pass",
+                   "duplicate XCTest", "missing or failed ordinary test group", "missing or skipped restart",
+                   "missing native fixture", "fixture registration did not run", "resident gate missing",
+                   "live private processes after XCTest", "unverified native product or build node during cleanup",
                    "FileNotFoundError", "No such file", "Permission denied", "Operation not permitted")
         result[stage] = [key for key in markers if key in text]
         if stage == "resident-stage":
@@ -2646,6 +2846,28 @@ def hosted_diagnostics(evidence):
             result["node_lines"] = {node: sum(line.lstrip().startswith(node + " ") for line in text.splitlines())
                                     for node in (LS_NODE, POLICY_NODE)}
             result["policy_skips"] = text.count(POLICY_SKIPPED)
+    phase_markers = ("TEST FAILED", "TEST SUCCEEDED", "Test Suite", "Operation not permitted",
+                     "Permission denied", "No such file", "sandbox", "timed out", "crashed",
+                     "signal", "Failed to", "Error:", "error:", "not found", "exceeded",
+                     "preconditionFailure")
+    phase_results = {}
+    phase_logs = {}
+    for phase in PHASES:
+        res_path = evidence / (phase + "-results.json")
+        if res_path.is_file():
+            summary = public_phase_results(res_path)
+            if summary is not None:
+                phase_results[phase] = summary
+        for log_name in (phase, phase + "-parse"):
+            exit_path = evidence / (log_name + ".exit")
+            log_path = evidence / (log_name + ".log")
+            if exit_path.is_file() and log_path.is_file() and exit_path.read_text().strip() != "0":
+                text = log_path.read_text(errors="replace")
+                phase_logs[log_name] = [key for key in phase_markers if key in text]
+    if phase_results:
+        result["phase_results"] = phase_results
+    if phase_logs:
+        result["phase_logs"] = phase_logs
     return result
 
 

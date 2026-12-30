@@ -671,10 +671,12 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(len(env), 7)
 
     def test_plan_rejects_filters_hosts_dependencies_and_missing_targets(self):
+        foreign_app = self.products / "Foreign.app"
+        foreign_app.mkdir()
         with patch.object(g, "root_identity", return_value="private"):
             for override in (dict(SkipTestIdentifiers=["x"]), dict(OnlyTestIdentifiers=["x"]),
                              dict(TestHostPath=str(self.r / g.APP_PRODUCT)),
-                             dict(DependentProductPaths=[str(self.r / g.APP_PRODUCT)]),
+                             dict(DependentProductPaths=[str(foreign_app)]),
                              dict(EnvironmentVariables={"AGENTDECK_ALLOW_DEBUG_REAL_STATE": "1"}),
                              dict(TestBundlePath=str(self.products / (g.APP_TESTS + ".xctest")))):
                 with self.subTest(change=override):
@@ -685,6 +687,219 @@ class HostedTests(unittest.TestCase):
             self.targets.pop()
             with self.assertRaises(ValueError):
                 g.hosted_plans(self.r, self.dev, self.plan)
+
+    def test_hosted_plan_accepts_scheme_wide_dependencies_and_prunes_resident_projection(self):
+        (self.products / "AgentDeckShared.framework").mkdir()
+        (self.products / g.WIDGET).mkdir()
+        (self.products / "Sparkle.framework").mkdir()
+        embedded_app_tests = self.r / g.APP_PRODUCT / "Contents/PlugIns" / (g.APP_TESTS + ".xctest")
+        embedded_app_tests.mkdir(parents=True)
+        base_deps = [
+            "__TESTROOT__/Debug/AgentDeck.app",
+            "__TESTROOT__/Debug/AgentDeckWidget.appex",
+            "__TESTROOT__/Debug/AgentDeckShared.framework",
+            "__TESTROOT__/Debug/Sparkle.framework",
+            "__TESTROOT__/Debug/AgentDeckSharedTests.xctest",
+            "__TESTROOT__/Debug/AgentDeckWidgetTests.xctest",
+        ]
+        v2_targets = []
+        for t in self.targets:
+            item = dict(t)
+            if item["BlueprintName"] == g.APP_TESTS:
+                item["TestBundlePath"] = "__TESTHOST__/Contents/PlugIns/AgentDeckAppTests.xctest"
+                item["DependentProductPaths"] = base_deps + ["__TESTHOST__/Contents/PlugIns/AgentDeckAppTests.xctest"]
+            else:
+                item["DependentProductPaths"] = base_deps + [
+                    "__TESTROOT__/Debug/AgentDeck.app/Contents/PlugIns/AgentDeckAppTests.xctest"
+                ]
+            v2_targets.append(item)
+        v2_plan = {
+            "__xctestrun_metadata__": {"FormatVersion": 2},
+            "TestConfigurations": [{"Name": "Config 1", "IsEnabled": True, "TestTargets": v2_targets}],
+        }
+        v1_plan = {
+            "__xctestrun_metadata__": {"FormatVersion": 1},
+            **{t["BlueprintName"]: {k: v for k, v in t.items() if k != "BlueprintName"} for t in v2_targets},
+        }
+        for label, plan in (("v2", v2_plan), ("v1", v1_plan)):
+            with self.subTest(format=label), patch.object(g, "root_identity", return_value="private"):
+                original = copy.deepcopy(plan)
+                projected, env = g.hosted_plans(self.r, self.dev, plan)
+                self.assertEqual(plan, original)
+                selected = (projected["TestConfigurations"][0]["TestTargets"][0]
+                            if label == "v2" else projected[g.SHARED])
+                self.assertEqual(selected["DependentProductPaths"], [
+                    str(self.products / "AgentDeckShared.framework"),
+                    str(self.products / "AgentDeckSharedTests.xctest"),
+                ])
+                self.assertEqual(selected["TestBundlePath"], str(self.products / "AgentDeckSharedTests.xctest"))
+                self.assertEqual(selected["TestHostPath"], str(self.dev / "xctest"))
+                self.assertEqual(selected["EnvironmentVariables"], env)
+                if label == "v1":
+                    self.assertNotIn(g.APP_TESTS, projected)
+                    self.assertNotIn(g.WIDGET_TESTS, projected)
+
+    def test_hosted_plan_rejects_unlisted_external_missing_and_hosted_shared_entries(self):
+        foreign_app = self.products / "Foreign.app"
+        foreign_fw = self.products / "Foreign.framework"
+        sparkle_pkg = self.r / "build/DerivedData" / g.OFFLINE_PACKAGE / g.SPARKLE_SLICE
+        other_pkg = self.r / "build/DerivedData/SourcePackages/artifacts/other/Other.xcframework"
+        outside = self.r / "source/secret-outside"
+        for path in (foreign_app, foreign_fw, sparkle_pkg, other_pkg, outside):
+            path.mkdir(parents=True, exist_ok=True)
+        cases = [
+            (g.SHARED, {"DependentProductPaths": [str(foreign_app)]},
+             dict(reason="unexpected target dependency", target=g.SHARED, detail="unlisted-product")),
+            (g.APP_TESTS, {"DependentProductPaths": [str(foreign_fw)]},
+             dict(reason="unexpected target dependency", target=g.APP_TESTS, detail="unlisted-product")),
+            (g.SHARED, {"DependentProductPaths": [str(sparkle_pkg)]},
+             dict(reason="unexpected target dependency", target=g.SHARED, detail="sourcepackages-sparkle")),
+            (g.SHARED, {"DependentProductPaths": [str(other_pkg)]},
+             dict(reason="unexpected target dependency", target=g.SHARED, detail="sourcepackages-other")),
+            (g.WIDGET_TESTS, {"DependentProductPaths": [str(outside)]},
+             dict(reason="unexpected target dependency", target=g.WIDGET_TESTS, detail="outside-products")),
+            (g.SHARED, {"DependentProductPaths": ["__TESTROOT__/Debug/Missing.framework"]},
+             dict(reason="missing plan path", target=g.SHARED, detail="DependentProductPaths")),
+            (g.SHARED, {"IsAppHostedTestBundle": True},
+             dict(reason="unexpected logic test host", target=g.SHARED, detail="app-hosted-flag")),
+            (g.APP_TESTS, {"CommandLineArguments": ["-NSTreatUnknownArgumentsAsOpen", "NO"]},
+             dict(reason="filtered or unsupported test target", target=g.APP_TESTS, detail="CommandLineArguments")),
+            (g.SHARED, {"TestingEnvironmentVariables": {"HOME": "/private/secret"}},
+             dict(reason="test environment overrides isolation", target=g.SHARED, detail="runner-key")),
+        ]
+        with patch.object(g, "root_identity", return_value="private"):
+            for target_name, override, expected in cases:
+                with self.subTest(target=target_name, override=override):
+                    bad = copy.deepcopy(self.plan)
+                    for item in bad["TestConfigurations"][0]["TestTargets"]:
+                        if item["BlueprintName"] == target_name:
+                            item.update(override)
+                    with self.assertRaises(g.PlanError) as caught:
+                        g.hosted_plans(self.r, self.dev, bad)
+                    self.assertEqual(caught.exception.summary(), expected)
+
+    def test_hosted_plan_rejects_aliases_dotdot_and_misplaced_testhost(self):
+        fw = self.products / "AgentDeckShared.framework"
+        fw.mkdir()
+        (self.r / "tmp").mkdir()
+        alias_fw = self.r / "tmp/Alias.framework"
+        alias_fw.symlink_to(fw)
+        alias_bundle = self.r / "tmp/AliasTests.xctest"
+        alias_bundle.symlink_to(self.products / (g.SHARED + ".xctest"))
+        alias_host = self.r / "tmp/AliasApp.app"
+        alias_host.symlink_to(self.r / g.APP_PRODUCT)
+        embedded_app_tests = self.r / g.APP_PRODUCT / "Contents/PlugIns" / (g.APP_TESTS + ".xctest")
+        embedded_app_tests.mkdir(parents=True)
+        cases = [
+            (g.SHARED, {"DependentProductPaths": [str(alias_fw)]},
+             dict(reason="non-canonical plan path", target=g.SHARED, detail="DependentProductPaths")),
+            (g.APP_TESTS, {"DependentProductPaths": [str(alias_fw)]},
+             dict(reason="non-canonical plan path", target=g.APP_TESTS, detail="DependentProductPaths")),
+            (g.SHARED, {"TestBundlePath": str(alias_bundle)},
+             dict(reason="non-canonical plan path", target=g.SHARED, detail="TestBundlePath")),
+            (g.APP_TESTS, {"TestHostPath": str(alias_host)},
+             dict(reason="non-canonical plan path", target=g.APP_TESTS, detail="TestHostPath")),
+            (g.SHARED, {"DependentProductPaths": ["__TESTROOT__/Debug/../Debug/AgentDeckShared.framework"]},
+             dict(reason="non-canonical plan path", target=g.SHARED, detail="DependentProductPaths")),
+            (g.SHARED, {"DependentProductPaths": ["__TESTHOST__/Contents/PlugIns/AgentDeckAppTests.xctest"]},
+             dict(reason="unresolved test dependency", target=g.SHARED, detail="DependentProductPaths")),
+            (g.SHARED, {"TestBundlePath": "__TESTHOST__/Contents/PlugIns/AgentDeckAppTests.xctest"},
+             dict(reason="unresolved test dependency", target=g.SHARED, detail="TestBundlePath")),
+            (g.WIDGET_TESTS, {"DependentProductPaths": ["__TESTHOST__/Contents/PlugIns/AgentDeckAppTests.xctest"]},
+             dict(reason="unresolved test dependency", target=g.WIDGET_TESTS, detail="DependentProductPaths")),
+            (g.APP_TESTS, {"TestHostPath": "__TESTHOST__"},
+             dict(reason="unresolved test dependency", target=g.APP_TESTS, detail="TestHostPath")),
+            (g.SHARED, {"DependentProductPaths": ["__PLATFORMS__/MacOSX.platform"]},
+             dict(reason="unresolved test dependency", target=g.SHARED, detail="DependentProductPaths")),
+        ]
+        with patch.object(g, "root_identity", return_value="private"):
+            for target_name, override, expected in cases:
+                with self.subTest(target=target_name, override=override):
+                    bad = copy.deepcopy(self.plan)
+                    for item in bad["TestConfigurations"][0]["TestTargets"]:
+                        if item["BlueprintName"] == target_name:
+                            item.update(override)
+                    with self.assertRaises(g.PlanError) as caught:
+                        g.hosted_plans(self.r, self.dev, bad)
+                    self.assertEqual(caught.exception.summary(), expected)
+
+    def test_plan_issue_diagnostic_is_recorded_and_redacted(self):
+        self.build_products()
+        self.inner.write_bytes(macho(2))
+        self.fixed.write_bytes(self.inner.read_bytes())
+        g.pin_helper(self.r, self.e)
+        bad = copy.deepcopy(self.plan)
+        bad["TestConfigurations"][0]["TestTargets"][1]["CommandLineArguments"] = ["private-secret-arg"]
+        (self.products.parent / "AgentDeck.xctestrun").write_bytes(plistlib.dumps(bad))
+        (self.e / "invocation.exit").write_text("1")
+        with patch.object(g, "hosted_seal", side_effect=lambda root, e: g.seal_products(root, e, self.dev)), \
+             patch.object(g, "root_identity", return_value="fixture"), \
+             patch.object(g.subprocess, "run", side_effect=self.signature_tool), \
+             (self.e / "resident-stage.log").open("w") as log, contextlib.redirect_stderr(log), \
+             self.assertRaises(g.ProductError):
+            g.hosted_groups(self.r, self.e, self.f, True)
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        self.assertNotIn("private-secret-arg", public.getvalue())
+        self.assertNotIn(str(self.base), public.getvalue())
+        diag = json.loads(public.getvalue())["diagnostics"]
+        self.assertEqual(diag["plan_issue"], dict(
+            reason="filtered or unsupported test target", target=g.APP_TESTS, detail="CommandLineArguments"))
+        # Untrusted values in plan-issue.json must be sanitized by the allowlist.
+        g.dump(self.e / "plan-issue.json", dict(reason="private-reason", target="/private/path", detail="private-detail"))
+        sanitized = g.hosted_diagnostics(self.e)["plan_issue"]
+        self.assertEqual(sanitized, dict(reason="invalid", target="plan", detail="none"))
+        self.assertNotIn("private-", str(sanitized))
+
+    def test_post_seal_failure_diagnostics_export_counts_and_safe_markers(self):
+        (self.e / "invocation.exit").write_text("65")
+        (self.e / "fixtures.log").write_text("go build: /private/secret/path: Permission denied\n")
+        (self.e / "resident-stage.log").write_text("resident XCTest guard: missing in-process inheritance and handshake proof\n")
+        (self.e / "resident.exit").write_text("65")
+        (self.e / "resident.log").write_text("Test Suite 'private-suite' failed\n** TEST FAILED ** /private/secret\nOperation not permitted\n")
+        g.dump(self.e / "resident-results.json", {"testNodes": [{"name": g.SHARED, "children": [{
+            "name": "ResidentHelperSessionTests", "children": [
+                {"name": "testPrivateOne()", "nodeType": "Test Case", "result": "Passed"},
+                {"name": "testPrivateTwo()", "nodeType": "Test Case", "result": "Failed"},
+                {"name": "testPrivateThree()", "nodeType": "Test Case", "result": "Skipped"},
+            ]}]}]})
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        text = public.getvalue()
+        for forbidden in ("/private/secret", "private-suite", "testPrivateOne", "testPrivateTwo"):
+            self.assertNotIn(forbidden, text)
+        diag = json.loads(text)["diagnostics"]
+        self.assertEqual(diag["fixtures"], ["Permission denied"])
+        self.assertIn("missing in-process inheritance and handshake proof", diag["resident-stage"])
+        self.assertEqual(diag["phase_results"]["resident"], dict(passed=1, failed=1, skipped=1, other=0))
+        self.assertEqual(diag["phase_logs"]["resident"], ["TEST FAILED", "Test Suite", "Operation not permitted"])
+
+    def test_parse_stage_failure_exports_redacted_markers(self):
+        (self.e / "invocation.exit").write_text("65")
+        (self.e / "resident-stage.exit").write_text("65")
+        (self.e / "resident-stage.log").write_text("")
+        (self.e / "resident.exit").write_text("0")
+        (self.e / "resident.log").write_text("Test Suite passed\n")
+        (self.e / "resident-parse.exit").write_text("65")
+        (self.e / "resident-parse.log").write_text(
+            "Error: /private/secret/resident.xcresult: Permission denied\nOperation not permitted\n"
+        )
+        (self.e / "routing-parse.exit").write_text("0")
+        (self.e / "routing-parse.log").write_text("Permission denied\n")
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        text = public.getvalue()
+        self.assertNotIn("/private/secret", text)
+        self.assertNotIn("resident.xcresult", text)
+        diag = json.loads(text)["diagnostics"]
+        self.assertNotIn("resident", diag["phase_logs"])
+        self.assertNotIn("routing-parse", diag["phase_logs"])
+        self.assertEqual(diag["phase_logs"]["resident-parse"], [
+            "Operation not permitted", "Permission denied", "Error:",
+        ])
 
     def signature_tool(self, command, *, display=None, rc=0, verify=0, arch="arm64", **kwargs):
         if "--display" in command:
