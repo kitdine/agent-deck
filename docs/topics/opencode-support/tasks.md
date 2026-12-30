@@ -41,7 +41,7 @@ updated: 2026-12-24
 | 3a. `segmented-capture` | [x] | [x] |
 | 4. `reconcile-projection` | [x] | [x] |
 | 5. `combined-usage` | [x] | [x] |
-| 6. `cli-reconcile` | [ ] | [ ] |
+| 6. `cli-reconcile` | [x] | [x] |
 | 7. `desktop-usage-wire` | [ ] | [ ] |
 | 8. `menubar-usage` | [ ] | [ ] |
 | 9. `widget-usage` | [ ] | [ ] |
@@ -274,7 +274,7 @@ OpenCode，也不重写 Antigravity 归档清单或图片；本专题单独验�
   以及 `internal/ingest/format.go` 与 `internal/ingest/opencode_snapshot_test.go`（默认格式注册）。
   普通、JSON 和交互共用用量准入，OpenCode 单端绕过工作信号查询；
   保持 `usage signals` 和 `internal/usage/signals_report.go` 的客户端准入。
-- 公共文档交接（由任务 10 统一落笔）：[cli-manual.md 命令表](../../specs/cli-manual.md#L521-L528)和
+- 公共文档交接（由任务 10 统一落笔）：见[任务 6 公共契约条款稿](#任务-6-公共契约条款稿)。核对[cli-manual.md 命令表](../../specs/cli-manual.md#L521-L528)和
   [读取根](../../specs/cli-manual.md#L529-L541)。`usage scan` 增列 OpenCode，
   写明仅读 `$HOME/.local/share/opencode/opencode.db`，不读 `XDG_DATA_HOME` 改道位置；
   补 `usage reconcile` 必选客户端、分组、过滤、分页、`--no-scan`、文本与 JSON 示例。
@@ -309,6 +309,195 @@ OpenCode，也不重写 Antigravity 归档清单或图片；本专题单独验�
   逐项核对本任务交给任务 10 的手册与规格条款稿，包括 scan 四端、标准根及任务 1 改道负例、reconcile 示例、
   stats 可用、signals 拒绝和同名模型按 Provider 分开。正式手册及规格由任务 10 核对；
   执行 `python3 scripts/check-docs.py`。
+
+#### 任务 6 公共契约条款稿
+
+正式手册与规格由任务 10 落笔。下文按落点列出。带「核对」的句子注明对应用例，用例均在 `cmd/agentdeck`。
+
+##### `docs/specs/cli-manual.md`
+
+###### 命令表
+
+`usage scan` 行改为：
+
+> 增量扫描本地 Codex、Claude（含 compact 伴随记录）、Antigravity 和 OpenCode（macOS）用量来源
+
+新增一行：
+
+> | `usage reconcile` | 对照 OpenCode 数据库自己保存的全历史累计与仍在库中的消息明细，并另列已从库中删除、但已计入的留存用量 | `--client`、`--group-by`、`--project`、`--session`、`--page`、`--limit`、`--no-scan` | `--client opencode` 必填，其他客户端按参数错误拒绝；`--group-by` 为 `project`（默认）、`session`、`provider`、`model` 或 `day`；`--page` 从 1 起，默认 1；`--limit` 为 1–200，默认 20；`--no-scan` 只读已存结果，不打开 OpenCode 数据库 | `agentdeck usage reconcile --client opencode --group-by session` |
+
+`usage stats` 行补一句：
+
+> `--client opencode` 可用，但没有工作信号。
+
+核对：`TestUsageReconcileOpenCodeArguments`、`TestUsageStatsOpenCodeKeepsOtherClients`。
+
+###### 客户端与读取根
+
+原句「`usage stats|signals --client` 接受 `codex`、`claude`、`antigravity`」拆成两句：
+
+> `usage stats --client` 接受 `codex`、`claude`、`antigravity`、`opencode`。`usage signals --client` 接受前三个，传入 `opencode` 按参数错误拒绝，退出码 `2`。
+
+新增 OpenCode 段：
+
+> OpenCode 只读取 `$HOME/.local/share/opencode/opencode.db`，不读 `XDG_DATA_HOME` 改道后的数据库。读取以只读方式进行。库缺失时不报错，已计用量保留。升级前的旧状态可用 `--no-scan` 读取，显示没有缓存，不触发升级。数据库内的提示词、标题和项目路径不写入 AgentDeck，也不输出。OpenCode 来源目前只在 macOS 上读取。
+
+核对：`TestUsageReconcileOpenCodeStandardRootOnly`、`TestUsageReconcileOpenCodeOlderState`、`TestUsageReconcileOpenCodeSourceStates`、`TestUsageReconcileOpenCodeJSON`。
+
+###### 显式扫描与重试
+
+> OpenCode 会话的当前对账若因读取超时等原因未完成，会按退避时间重试。`agentdeck scan` 与 `usage scan` 会让每个等待中的会话立即重试一次，同一次请求不会重复重试。`agentdeck scan --scope session` 也读取用量，因此同样重试，但命令只等会话部分完成。报表自带的扫描、`session scan`、`watch` 和 App 刷新都按退避时间等待，重启后的读取超时也不提前消耗等待中的重试。未变化的会话仍只核对头部，不重读正文。
+
+核对：`TestUsageReconcileOpenCodeRetryDelay`；同一请求只试一次、不重读正文、`--scope session` 与重启后的退避由 `internal/scanruntime` 的 `TestOpenCodeScanRefresh*`、`TestOpenCodeScanHeadTimeoutKeepsPersistedDelay` 核对。
+
+> `usage scan` 与 `usage rebuild` 输出的 `imported` 包含 OpenCode 新计入的用量记录，`updated` 包含被更正的记录。每条更正同时计入 JSON 的 `replaced`；与 Antigravity 相同，OpenCode 来源只经被更正的记录计入 `replaced`，重建重读未变的会话不计。来源删除后用量仍保留，`removed` 恒为 0。`files` 仍只计日志文件，不含 OpenCode 数据库。
+
+核对：`TestUsageCountsOpenCodeCorrections`。
+
+###### `usage rebuild` 与前台 `watch`
+
+> `usage rebuild` 从头重读 OpenCode 数据库的全部会话。已计用量不撤回，只按来源的新值更正。数据库读不了或格式不受支持时，命令成功返回 `partial: true`，警告为 `usage_source_rebuild_failed`（读取期间来源变化时为 `usage_source_unstable`）及具体来源原因；已计用量和 watch 检查点保持原样，后续扫描会读完余下部分。数据库已不存在时与缺失的日志文件一样，不算失败。
+>
+> 前台 `watch` 的 `usage` 域包含 OpenCode。它按数据库文件与 WAL 的元数据判断变化，不为此打开数据库。格式不受支持或数据库消失时报告一次 `source_unreadable`，直到来源变化；其他读取失败报告 `scan_pending` 并在下一轮重试。来源没有变化时不扫描、不写库；等待重试的会话在 OpenCode 下一次变化或下一次查询时再试。`changes` 按用量记录计数，含 OpenCode 新计入和更正的记录，不计会话数或数据库数。
+>
+> OpenCode 未变时前台 `watch` 不重新读取它，其他来源变化、`watch` 重启，或之前运行过 `usage scan`、报表自带的扫描、`usage rebuild`，都不改变这一点。唯一例外是上次读取失败且仍需重试，此时下一轮扫描会再读。
+>
+> OpenCode 的检查点单独保存。扫描和重建只在数据库完整读完后更新它；仍有内容待读或读取失败时不更新。前台 `watch` 另有一种情况也会更新：数据库处于已记住的终态不可读（格式不受支持、数据库消失），报告一次后不再重试，直到来源变化。部分失败的重建不移动任何检查点。
+>
+> 存在 Antigravity 目录时同样如此：`usage` 与 `session` 两个域的检查点各自单独保存 Antigravity 部分，`scan`、`usage scan`、`session scan`、`usage rebuild` 与 `session rebuild` 之后，来源未变就不再扫描、不写库。旧版本留下的检查点继续有效；若旧版本的扫描已丢掉其中的 Antigravity 部分，升级后首轮多扫描一次。
+>
+> `--domains usage` 的各轮扫描不打开也不创建会话数据库。唯一例外是首轮之前：旧版本状态需要升级时，与其他写命令一样完成升级，这时可能读取或升级已有的会话数据库，但不会新建。
+
+核对：`TestUsageRebuildReadsOpenCode`、`TestUsageRebuildKeepsUnreadOpenCode`、`TestWatchReadsOpenCode`、`TestWatchRetriesUnreadableOpenCode`、`TestWatchCheckpointOutlivesScans`、`TestWatchReadsOnlyChangedOpenCode`、`TestWatchCheckpointKeepsAntigravity`、`TestOpenCodeScanHeldRebuildGoesOn`、`TestOpenCodeScanSettlesWatchFingerprint`。
+
+###### `doctor` 与健康状态
+
+> 最近一次扫描读不了 OpenCode 数据库时，`doctor` 与 App 健康列表显示 `source_unreadable`，`resource` 为 `opencode_db`，`reason` 说明原因，格式不受支持时为 `opencode_unsupported_schema`。不显示文件路径。重新读完数据库后消失。从未有过数据库不算问题。
+
+核对：`TestOpenCodeSourceFailureReachesHealth`、`TestOpenCodeScanFailureIsKeptForHealth`、`TestHealthVocabularyMatchesTheDesktopFixture`。
+
+###### `usage reconcile` 说明（新小节）
+
+> 项目与会话分组列出五列 Token：Input、Output、Reasoning、Cache read、Cache write。每列有三个数：
+>
+> - `Database total`：OpenCode 为该会话保存的累计。
+> - `Attributed`：仍在库中、已完成且可归属的消息合计。
+> - `Difference`：前者减后者。正数带 `+`，负数带 `-`。它不是漏计量，也不加入任何用量总数。
+>
+> `Retained usage` 是消息或会话从库中删除后，AgentDeck 保留的已计用量，单独列出，不参与差额。`provider`、`model`、`day` 分组只列 `Attributed`。模型行写成 `provider/model`，不同 Provider 的同名模型分行。日期按本机时区。
+>
+> `--project` 与 `--session` 接受原生 ID，也接受 JSON 中的完整限定 ID。原生 ID 对应多个对象时按参数错误拒绝，需改用限定 ID。先筛选，再分组和排序，最后分页。没有匹配时退出 `0`，显示 `No matching rows on this page.`。
+>
+> 标题下依次是历史覆盖与当前对账两个状态，各有自己的时间。会话暂时无法对账时，当前各列为 `n/a`，上次完整对账的数值以 `Cached …` 另列并带时间。数据库缺失、不可读或格式不受支持时同样如此，不会显示成空库。
+>
+> `--no-scan` 没有核对来源，因此各分组的当前数值也是 `n/a`，已存数值以 `Cached …` 另列。上次扫描确认为空库时也不显示 `No OpenCode usage in this database.`，只显示 `Stored results` 与 `No matching rows on this page.`；该空库文案只用于本次扫描刚确认的结果。已确认从库中消失的会话仍显示 `Source row not present` 与留存用量。
+
+文本示例（合成数据，非终端输出；完成扫描后的当前结果）：
+
+```text
+$ agentdeck usage reconcile --client opencode --group-by session
+OpenCode usage - All history - Session
+History coverage: complete | 2026-08-18 07:00:00 America/Los_Angeles
+Current reconciliation | Checked: 2026-08-18 07:01:00 America/Los_Angeles
+
+session-02 (Project Alpha | project-01)
+Token column        Database total   Attributed    Difference
+Input                          120          100           +20
+Output                          19           24            -5
+Reasoning                        3            3             0
+Cache read                      64           64             0
+Cache write                      0            0             0
+Comparison: mixed
+Checked: 2026-08-18 07:01:00 America/Los_Angeles
+Retained usage (separate): Input 25; Output 4; Reasoning 0; Cache read 10; Cache write 0
+Coverage: 0 pending, 0 unattributed, 0 without a usage date
+
+Difference = database total - attributed.
+Coverage: 0 pending, 0 unattributed, 0 without a usage date
+Page 1 | 1 result
+```
+
+同一数据加 `--no-scan --group-by model`：
+
+```text
+$ agentdeck usage reconcile --client opencode --group-by model --no-scan
+OpenCode usage - All history - Model
+History coverage: complete | 2026-08-18 07:00:00 America/Los_Angeles
+Stored results | Sources were not scanned (--no-scan).
+Current reconciliation unavailable: Sources were not scanned (--no-scan).
+Attributed only
+Current attributed: n/a
+Last complete reconciliation | 2026-08-18 07:00:00 America/Los_Angeles
+Cached provider-a/model-x  Input 40  Output 10  Reasoning 2  Cache read 24  Cache write 0
+Cached provider-b/model-x  Input 60  Output 14  Reasoning 1  Cache read 40  Cache write 0
+Coverage: n/a pending, n/a unattributed, n/a without a usage date
+Page 1 | 2 results
+```
+
+彩色终端用 `—` 与 `·` 作分隔，无色输出用 ASCII。少于 80 列或表格放不下时逐列堆叠，不截断 ID。
+
+JSON 示例（`--group-by model --no-scan` 的 `data`）：
+
+```json
+{
+  "source": {
+    "state": "cached", "reason": "no_scan", "cached": true, "as_of": "2026-08-18T14:00:00Z",
+    "history_coverage": {"state": "complete", "as_of": "2026-08-18T14:00:00Z"},
+    "reconciliation": {"state": "unavailable", "reason": "no_scan", "as_of": null, "snapshot_as_of": null, "pending_count": null, "unavailable_count": null}
+  },
+  "group_by": "model",
+  "filters": {"client": "opencode"},
+  "page": 1, "limit": 20, "total_rows": 2,
+  "coverage": {"pending": null, "unattributed": null, "without_usage_date": null},
+  "rows": [
+    {"provider_id": "provider-a", "model_id": "model-x", "attributed": null, "last_snapshot": {"as_of": "2026-08-18T14:00:00Z", "attributed": {"input": 40, "output": 10, "reasoning": 2, "cache_read": 24, "cache_write": 0}}},
+    {"provider_id": "provider-b", "model_id": "model-x", "attributed": null, "last_snapshot": {"as_of": "2026-08-18T14:00:00Z", "attributed": {"input": 60, "output": 14, "reasoning": 1, "cache_read": 40, "cache_write": 0}}}
+  ]
+}
+```
+
+> `command` 为 `usage.reconcile`，时间固定 UTC。`source.state` 取 `current`、`cached`、`absent`、`unsupported`、`unavailable`、`not_scanned`。有旧结果时为 `cached`，`reason` 说明原因：`no_scan`、`scan_incomplete`、`missing`、`unreadable`、`unproven`、`opencode_unsupported_schema`。`cached` 时各行的当前数值为 `null`，旧值与时间在该行的 `last_snapshot`；项目行的快照是各会话最后定稿之和，另有 `retained_as_of`。Provider、模型、日行只在有旧值时才有 `last_snapshot`。未知数值为 `null`，不写成 `0`。`rows` 始终是数组。扫描失败时 `partial: true` 并带 `scan_incomplete`；历史未读全时带 `source_coverage_partial`。单个会话无法对账不算 `partial`。
+
+核对：`TestUsageReconcileOpenCodeText`、`…JSON`、`…LastSnapshot`、`…MixedScope`、`…SourceStates`、`…FiltersAndPages`、`…Widths`、`…Streams`。
+
+###### 报表、Provider 与活动
+
+> OpenCode 计入 `usage summary`、`usage stats` 与 `usage sessions`。它的 Provider 是客户端记录的原生 ID。`usage stats --client opencode --provider <id>` 按原生 ID 精确匹配；其他客户端和未限定客户端时，`--provider` 仍是运行时 Provider 名称。模型行、映射行与缺价行写成 `provider/model`，同名模型不合并，一侧缺价不影响另一侧。JSON 另有 `provider_id`。
+>
+> OpenCode 没有工作信号。`usage stats --client opencode` 的文本在 `WARNINGS` 显示 `Work signals unavailable for OpenCode.`；JSON 没有工作信号，也不带描述信号会话范围的 `session_selection`，`warnings` 含 `work_signals_unavailable`，不因此标记 `partial`；交互视图在 `COVERAGE → WARNINGS` 的详情里显示同一句。`--activity` 仍须与 `--model` 同用，OpenCode 模型显示 `Tool activity unavailable for OpenCode.`，多个 Provider 有同名模型时也只显示一次。未限定客户端时，工作信号只统计原三端。
+
+核对：`TestUsageStatsOpenCodeText`、`…JSON`、`…Interactive`、`…MissingPriceKeys`、`…KeepsOtherClients`、`TestUsageSummaryOpenCode`。
+
+##### `docs/specs/cli-design.md`
+
+- **产品范围与目标**：OpenCode（客户端 ID `opencode`，显示名 `OpenCode`）只加入本地用量与计价。它不是 JSONL 来源，不加入会话正文与搜索、工作信号、Hook、Provider 切换、`run`、`shell` 和订阅额度。
+- **命令总览**：`agentdeck usage scan|summary|stats|signals|reconcile|sessions|diagnose|rebuild`。
+- **行式报表范围**：`usage reconcile` 用行式文本，不用 ASCII 网格。不截断，宽度不足时堆叠。
+- **来源和准入**：唯一来源是 `$HOME/.local/share/opencode/opencode.db`，只读打开，不接受改道位置。需要文件创建时间作对象证明，目前只有 macOS 提供。
+- **客户端边界**：`usage stats` 四端，`usage signals` 三端。
+- **扫描与只读报告**：`scan` 与 `usage scan` 是用户的显式刷新，请求 ID 作为重放代：每个等待中的会话在一次请求内最多立即重试一次，进程中断后续接也不再加一次。`scan --scope session` 的用量部分同样如此，调用方只等会话。隐式扫描遵守退避。`--no-scan` 不打开来源，已存数值只作旧快照。
+- **重建、watch 与诊断**：同上文「`usage rebuild` 与前台 `watch`」及「`doctor` 与健康状态」。一次重建分配新的重放代并持久保存，中断或失败后由后续扫描在同一代内读完，不重复读取。Foreground Watch 一节「只在来源变化后打开写库」不变，会话重试到期不算来源变化。`--domains usage` 的旧状态升级例外沿用「No round of `watch --domains usage` opens…」一段的原文，不改。
+- **计数**：`replaced` 一段（`cli-design.md` 的 `usage scan`/`usage rebuild` JSON 计数，手册计数表）把「an Antigravity source adds to it only through updated events」扩为包括 OpenCode。同段“强制重建的 Codex 与 Claude 来源计入 `replaced`”原文不变，代码已与它一致（`TestRebuildCountsCheckpointedSourcesAsReplaced`）。
+- **统计、信号和筛选**：同上文「报表、Provider 与活动」。
+- **对账口径**：五列为 Input、Output、Reasoning、Cache read、Cache write，按 OpenCode 原始列，不按计价口径合并 Reasoning。`Difference = Database total − Attributed`。留存独立，不进差额。对账数值不进入任何综合总量和金额。
+- **模型活动**：OpenCode 模型没有工具明细，显示不可用，不显示 0 次。
+
+#### 评审与复评修复范围
+
+范围补充（R5-01 评审与复评修复）：打开默认采集入口后，本任务同时负责 OpenCode 的全量重建、前台监视与来源健康，并收敛与之共用的检查点和重建计数。
+
+- `agentdeck usage rebuild` 用任务 3a 的分段重放从头重读 OpenCode 数据库。失败时返回 `partial` 与来源原因，保留旧事实和 watch 检查点，后续扫描读完同一重放代；数据库不存在不算失败。
+- `usage scan` 与 `usage rebuild` 的 `imported`、`updated` 包含 OpenCode 用量记录，每条更正同时计入 `replaced`；`removed` 恒为 0，`files` 不含数据库。
+- 前台 `agentdeck watch` 的 `usage` 域按主库与 WAL 元数据观察 OpenCode，经分段入口写入。已有可用且已确认的 OpenCode 指纹时，稳态元数据未变就跳过读库，包括重启后只有其他来源变化的情况。上次读取失败且仍需重试时继续读库。`changes` 按新计入和更正的用量记录计数。等待重试的会话在 OpenCode 下一次变化或下一次查询时再试。
+- OpenCode 的检查点单独保存。扫描与重建只在数据库完整读完后更新；前台 `watch` 还会在确认已记住的终态不可读（格式不受支持、数据库消失）后更新，报告一次即停。普通扫描与重建不得使其失效，部分失败的重建不移动任何检查点。
+- 并入：Antigravity 部分在 `usage` 与 `session` 两个域的检查点中同样单独保存，普通扫描与重建不得覆盖。具有可用且已确认的来源指纹时，稳态重启 `watch` 不触发扫描，也不写检查点或库存。完整的旧单键检查点可直接参与比较，稳定时静默兼容。旧单键已经丢失 Antigravity 片段时，首轮只为补确认扫描一次，之后按稳态判断。
+- 并入：强制重建从头重读的已有 Codex 与 Claude 来源按 `cli-design.md` 计入 `replaced`，来源首次读取不计。只改计数条件，不改契约。
+- `--domains usage` 的各轮扫描不打开会话数据库；唯一例外是首轮之前的旧状态升级，与主契约一致。App 的 FSEvents 监视仍归任务 9。
+- `--no-scan` 与扫描失败时不得把已存的空库当作当前空库陈述。
+- 最近一次扫描的 OpenCode 数据库故障持久保存，进入 `doctor` 与桌面健康；`opencode_db`、`opencode_unsupported_schema` 在 Go、共用夹具和 Swift 词表同步登记。托管原生须实际执行 `DesktopWireTests/testEveryHealthValueGoEmitsDecodesUnchanged`、`DesktopWireTests/testHealthCheckPrivacyAssertions`、`MenuBarViewModelTests/testUnreadableSessionFilesShowLocationAndReasonInBothLanguages`。
+- 增加文件：`internal/scanruntime/{held_databases,receipts}.go`、`internal/store/source_failures.go`、`internal/usage/{usage,opencode_reconcile,claude_model_calls}.go`、`internal/sessionorigin/reducer.go`、`internal/ingest/opencode_snapshot.go`、`internal/doctor/vocabulary_test.go`、`desktop/fixtures/v1/health-vocabulary.json`、`apps/macos/AgentDeckShared/DesktopWire.swift`、`apps/macos/AgentDeckApp/{DesktopCopy.swift,Localizable.xcstrings}`、`apps/macos/AgentDeckAppTests/MenuBarViewModelTests.swift`，及测试 `cmd/agentdeck/{usage_open_code_sources,watch_antigravity_checkpoint,antigravity,antigravity_acp}_test.go`、`internal/scanruntime/{held_databases,opencode_scan_refresh}_test.go`、`internal/usage/{rebuild_counts,no_withdrawal}_test.go`、`internal/ingest/adaptertest/{fixtures.go,contract_test.go}`。
+- 增加定向：`scripts/run-go-test.sh ./cmd/agentdeck -run '^Test(OpenCodeSourceFailureReachesHealth|UsageRebuild(Reads|KeepsUnread)OpenCode|UsageCountsOpenCodeCorrections|Watch(Reads|RetriesUnreadable|ReadsOnlyChanged)OpenCode|WatchCheckpoint(OutlivesScans|KeepsAntigravity))$'`、`scripts/run-go-test.sh ./internal/usage -run '^Test(RebuildCounts|Claude(NoWithdrawalReplay|Replay)|.*Conformance)'`、`scripts/run-go-test.sh ./internal/doctor ./internal/sessionorigin ./internal/ingest/adaptertest`。`internal/scanruntime` 与 `internal/ingest` 的新用例落在原选择器内。
+- 任务 10 按[任务 6 公共契约条款稿](#任务-6-公共契约条款稿)更新两份公共文档的 rebuild、watch、扫描计数与健康说明，并做四端组合验收。
 
 ### 7. `desktop-usage-wire`
 
@@ -500,7 +689,8 @@ XCTest 命令分别执行以下新增选择器，真实文件事件仅用临时 
 
 - 文件：`cmd/agentdeck/opencode_acceptance_test.go`、`cmd/agentdeck/testdata/opencode/`，以及本专题对
   `docs/specs/cli-design.md`、`docs/specs/cli-manual.md` 的公共说明。任务 6–9 各交对应条款，
-  只有本任务写这两份公共文档。保留 fixture 预期和独立 SQL/手算对账；同一冻结候选的结果交主控，
+  只有本任务写这两份公共文档。CLI 输入见[任务 6 公共契约条款稿](#任务-6-公共契约条款稿)。
+  保留 fixture 预期和独立 SQL/手算对账；同一冻结候选的结果交主控，
   本任务不修改版本契约或全局状态。
 - 依赖：任务 1–9（含 3a）及稳定的 T1/T2/T5 组合候选。
 - L3 定向：`scripts/run-go-test.sh ./cmd/agentdeck -run '^TestOpenCodeAcceptance'`。
