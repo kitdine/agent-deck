@@ -6,6 +6,8 @@ import io
 import json
 import os
 import plistlib
+import random
+import re
 import shutil
 import struct
 import subprocess
@@ -900,6 +902,298 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(diag["phase_logs"]["resident-parse"], [
             "Operation not permitted", "Permission denied", "Error:",
         ])
+        self.assertEqual(diag.get("phase_facts"), {"resident-parse": [
+            dict(line=1, count=1, errors=["EACCES"], paths=["<other-path>"]),
+            dict(line=2, count=1, errors=["EPERM"]),
+        ]})
+        self.assertEqual(diag["phase_exit"], {"resident-parse": dict(
+            exit_code=65, lines=2, rows=2, omitted_rows=0, unclassified_failures=0)})
+
+    def phase_diagnostics(self, log, name="resident", code="65"):
+        (self.e / "invocation.exit").write_text("65")
+        (self.e / (name + ".exit")).write_text(code)
+        (self.e / (name + ".log")).write_text(log)
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        return public.getvalue(), json.loads(public.getvalue())["diagnostics"]
+
+    def assert_closed_vocabulary(self, facts):
+        # Independent of the parser: the whole result is a listed constant or a number.
+        labels = {label for label, _ in g.PHASE_PATH_BASES} | {"<other-path>", "...", "<root>", "<other-xctest-root>"}
+        names = labels | g.PHASE_PATH_NAMES | {"*", "", *g.PHASE_FOLDER_NAMES} | {"*" + suffix for suffix in g.PHASE_PATH_SUFFIXES}
+        allowed = dict(
+            errors={name for name, _ in g.PHASE_ERRORS} | {"unclassified"},
+            operations={name for name, _ in g.PHASE_OPERATIONS}, objects={name for name, _ in g.PHASE_OBJECTS},
+            identifiers=set(g.PHASE_IDENTIFIERS) | {"com.apple.*"}, tools=set(g.PHASE_TOOLS), denied=g.PHASE_SBPL | {"other"},
+        )
+        for row in facts:
+            self.assertLessEqual(set(row), {"line", "count", "domains", "paths", *allowed})
+            self.assertTrue(type(row["line"]) is int and type(row["count"]) is int)
+            for key, values in allowed.items():
+                self.assertLessEqual(set(row.get(key, ())), values)
+            for item in row.get("domains", ()):
+                self.assertIn(item["domain"], g.PHASE_DOMAINS | {"other"})
+                self.assertLessEqual(set(item), {"domain", "code"})
+                self.assertIn(item.get("code", "other"), {"other", *g.PHASE_CODES.get(item["domain"], ())})
+            for path in row.get("paths", ()):
+                label = next((label for label in sorted(labels, key=len, reverse=True)
+                              if path == label or path.startswith(label + "/")), None)
+                self.assertIsNotNone(label, path)
+                self.assertLessEqual(set(path.removeprefix(label).split("/")), names)
+
+    def test_phase_facts_never_publish_log_text(self):
+        # Real framework shapes. Every CANARY part is private text: a credential,
+        # a path component, a host, a test name or arbitrary prose.
+        shapes = [
+            "error: Failed to save '/Users/CANARYuser/Library/Caches/CANARYdir/CANARYfile.log': Operation not permitted",
+            "error: open /private/var/folders/24/CANARYhash/T/CANARYchild/CANARY.db failed",
+            "error: /private/CANARY one/CANARY two/CANARY.json: Permission denied",
+            "error: \"/private/CANARY:colon/CANARY.txt\" couldn\u2019t be opened",
+            "error: headers {\"Authorization\": \"CANARYvalue\", \"api_key\" : \"CANARY value\", 'cookie': 'CANARY'}",
+            "error: GITHUB_TOKEN=CANARYtoken Authorization: Bearer CANARY.CANARY.CANARY password='CANARY pass'",
+            "error: HTTPS://CANARY.example/dl?sig=CANARY ssh://CANARY@CANARY/x \x1b]8;;https://e/?t=CANARY\x07link\x1b]8;;\x07",
+            "error: file:///private/CANARY/leak.db and https://user:CANARY@example.com/dev/null",
+            "Test Suite 'CANARYSuite' started at 2026-12-30", "Test Case '-[CANARYSuite testCANARY]' failed (0.1 seconds).",
+            "/Users/CANARY/x.swift:12: error: -[CANARYSuite testCANARY] : XCTAssertEqual failed: (\"CANARY\") - CANARY",
+            "Testing failed:", "\tCANARYSuite.testCANARY()", "\t\tCANARY encountered an error (CANARY)", "CANARY tail text",
+            "Error Domain=CANARYErrorDomain Code=77 \"CANARY\" UserInfo={NSFilePath=/Users/CANARY/a, NSCANARY=CANARY}",
+            "Error Domain=NSCocoaErrorDomain Code=513 \"You don\u2019t have permission to save the file \u201cCANARY\u201d in the "
+            "folder \u201cCANARYfolder\u201d.\" UserInfo={NSURL=file:///private/CANARY, NSUserStringVariant=(CANARY)}",
+            "Sandbox: CANARY(12) deny(1) mach-lookup com.apple.CANARY.service", "deny(1) CANARY-op /private/CANARY",
+            "deny(1) canary-op CANARY", "error: lookup com.apple.lsd.CANARY and com.apple.CANARY failed",
+            "error: agentdeck-macos-xctest.CANARY and \u201cagentdeck-macos-xctest.CANARY\u201d",
+            "error: ~/CANARY/x ~CANARY/x /tmp/agentdeck-macos-xctest.CANARY/CANARY/tmp /Applications/CANARY.app/Contents",
+            "error: CANARY \"\" '' \u201c\u201d Error Domain= Code= deny(1) com.apple. / ~ // \"/\"",
+            "error: {\"path\":\"\\/Users\\/CANARY\\/x\"} C:\\CANARY \\u0043ANARY",
+        ]
+        text, diag = self.phase_diagnostics("\n".join(shapes) + "\n")
+        self.assertNotIn("canary", text.lower())
+        self.assert_closed_vocabulary(diag["phase_facts"]["resident"])
+        for index, shape in enumerate(shapes):
+            with self.subTest(shape=index):
+                facts, _ = g.public_phase_facts(shape)
+                self.assertNotIn("canary", json.dumps(facts).lower())
+                self.assert_closed_vocabulary(facts)
+        # Unseen shapes: recombine fragments without regard for any grammar.
+        rng = random.Random(20261230)
+        fragments = [piece for shape in shapes for piece in re.findall(r"\s+|[^\s\w]+|\w+", shape)]
+        for _ in range(300):
+            facts, _ = g.public_phase_facts("error: " + "".join(rng.choices(fragments, k=40)))
+            self.assertNotIn("canary", json.dumps(facts).lower())
+            self.assert_closed_vocabulary(facts)
+
+    def test_phase_facts_tell_the_eperm_candidates_apart(self):
+        temp = "/private/var/folders/24/8k48jl6d249/T"
+        root = "/private/tmp/agentdeck-macos-xctest.Ab12Cd34"
+        fixture = "/private/tmp/agentdeck-macos-xctest.Ef56Gh78"
+        cases = [
+            # C1: a write outside the private root.
+            ("sh: /dev/null: Operation not permitted", dict(errors=["EPERM"], paths=["/dev/null"])),
+            (f"Failed to create directory \"{temp}/com.apple.dt.xcodebuild/x\". Error: Operation not permitted",
+             dict(errors=["EPERM"], paths=["<darwin-temp>/com.apple.dt.xcodebuild/*"], operations=["create"],
+                  objects=["directory"])),
+            (f"error: cache {temp[:-1]}C/com.apple.DeveloperTools/a/b.db: Operation not permitted",
+             dict(errors=["EPERM"], paths=["<darwin-cache>/com.apple.DeveloperTools/*/*.db"])),
+            ("Unable to create log store directory at '/Users/runner/Library/Developer/Xcode/x': (1) Operation not permitted",
+             dict(errors=["EPERM"], paths=["<user-home>/Library/Developer/Xcode/*"], operations=["create"],
+                  objects=["directory", "log"])),
+            (f"error: open {fixture}/tmp/x: Operation not permitted",
+             dict(errors=["EPERM"], paths=["<other-xctest-root>/tmp/*"], operations=["open"])),
+            # C2: a local socket or the network.
+            (f"Unable to create a unix domain socket at path {root}/tmp/x.sock: 1 Operation not permitted",
+             dict(errors=["EPERM"], paths=["<root>/tmp/*.sock"], operations=["create"], objects=["socket"])),
+            ("Sandbox: xctest(12) deny(1) network-bind local:*:0",
+             dict(errors=["sandbox-deny"], denied=["network-bind"], objects=["sandbox"], tools=["xctest"])),
+            # C3: a denied service or tool.
+            ("deny(1) mach-lookup com.apple.lsd.mapdb",
+             dict(errors=["sandbox-deny"], denied=["mach-lookup"], identifiers=["com.apple.lsd.mapdb"])),
+            ("Failed to posix_spawn process at path /usr/bin/codesign with error: Operation not permitted",
+             dict(errors=["EPERM"], paths=["/usr/bin/codesign"], operations=["launch"])),
+            # C4: a write to the sealed products.
+            (f"error: Failed to write {root}/build/DerivedData/Build/Products/Resident.checked.xctestrun: Operation not permitted",
+             dict(errors=["EPERM"], paths=["<root>/build/DerivedData/Build/Products/Resident.checked.xctestrun"],
+                  operations=["write"])),
+            ("You don\u2019t have permission to save the file \u201cx.plist\u201d in the folder \u201cProducts\u201d.",
+             dict(errors=["no-permission"], paths=[".../*.plist", ".../Products"], operations=["write"], objects=["directory"])),
+            # C5: read-only inputs or a nested sandbox.
+            ("sandbox-exec: sandbox_apply: Operation not permitted",
+             dict(errors=["EPERM"], operations=["sandbox-apply"], tools=["sandbox-exec"])),
+            (f"error: open {root}/source/apps/x: Operation not permitted",
+             dict(errors=["EPERM"], paths=["<root>/source/apps/*"], operations=["open"])),
+            # C6: runner policy.
+            ("error: TCC access not authorized", dict(errors=["not-authorized"], objects=["tcc"])),
+            ("xctest: Library not loaded: code signature rejected by security policy",
+             dict(errors=["library-not-loaded", "code-signature-invalid"], operations=["load"],
+                  objects=["code-signature", "policy"], tools=["xctest"])),
+        ]
+        seen = []
+        for line, expected in cases:
+            with self.subTest(line=line):
+                rows, info = g.public_phase_facts(line + "\n", root.removeprefix("/private"))
+                self.assertEqual(rows, [dict(line=1, count=1, **expected)])
+                self.assertEqual(info["unclassified_failures"], 0)
+                self.assertNotIn(expected, seen)
+                seen.append(expected)
+
+    def test_phase_facts_tell_the_sandbox_exec_stages_apart(self):
+        # Messages recorded from the real tool with inert targets.
+        for line, expected in (
+            ("sandbox-exec: syntax error: expecting ')'", dict(errors=["unclassified"], operations=["sandbox-profile"])),
+            ("sandbox-exec: unbound variable: x at <input string>, line 1, column 19", None),
+            ("sandbox-exec: /private/tmp/x/none.sb: No such file or directory", dict(errors=["ENOENT"], paths=["/tmp/*/*.sb"])),
+            ("sandbox-exec: sandbox_apply: Operation not permitted", dict(errors=["EPERM"], operations=["sandbox-apply"])),
+            ("sandbox-exec: execvp() of '/usr/bin/xctest' failed: Operation not permitted",
+             dict(errors=["EPERM"], paths=["/usr/bin/xctest"], operations=["launch"])),
+            ("sandbox-exec: execvp() of '/nope/x' failed: No such file or directory",
+             dict(errors=["ENOENT"], paths=["<other-path>"], operations=["launch"])),
+            # An unknown stage names the tool and nothing else.
+            ("sandbox-exec: Operation not permitted", dict(errors=["EPERM"])),
+        ):
+            with self.subTest(line=line):
+                if expected is None:
+                    self.assertEqual(g.public_line_facts(line), dict(operations=["sandbox-profile"], tools=["sandbox-exec"]))
+                else:
+                    self.assertEqual(g.public_line_facts(line), dict(expected, tools=["sandbox-exec"]))
+
+    def test_phase_facts_do_not_label_lookalikes(self):
+        for line, expected in (
+            ("** TEST EXECUTE FAILED **", dict(errors=["test-failure"])),
+            ("x: No such file or directory", dict(errors=["ENOENT"])),
+            ("x: Read-only file system", dict(errors=["EROFS"])),
+            ("The test runner crashed before establishing connection", dict(
+                errors=["no-connection", "crashed"], objects=["test-runner"])),
+            ("Failed to establish connection to the IDE", dict(errors=["unclassified"], operations=["connect"])),
+            ("Restarting after unexpected exit, crash, or test timeout", dict(errors=["restarted"])),
+            ("error: scheme does not exist", dict(errors=["missing"])),
+            ("Test timed out", dict(errors=["timed-out"])), ("read: Operation timed out", dict(
+                errors=["ETIMEDOUT"], operations=["read"])),
+            ("dlopen checks the code signature", dict(operations=["load"], objects=["code-signature"])),
+            ("error: bundle com.apple.dt.xcodebuild", dict(errors=["unclassified"], identifiers=["com.apple.dt.xcodebuild"])),
+            ("XCTAssertEqual failed: (\"T\") is not (\"Products\")", dict(errors=["unclassified"])),
+            ("error: \u201cT\u201d", dict(errors=["unclassified"], paths=[".../T"])),
+            ("error: /Users/Shared/x ~/Library/x", dict(errors=["unclassified"], paths=["/Users/Shared/*", "~/Library/*"])),
+            ("Failed to roll log file", dict(errors=["unclassified"], operations=["rotate"], objects=["log"])),
+            ("error: x.open-file save.x", dict(errors=["unclassified"])),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(g.public_line_facts(line), expected)
+
+    def test_phase_root_is_told_from_the_fixture_root(self):
+        root, fixture = ("/private/tmp/agentdeck-macos-xctest." + name for name in ("Ab12Cd34", "Ef56Gh78"))
+        log = f"error: {root}/tmp/a {fixture}/tmp/b \u201cagentdeck-macos-xctest.Ef56Gh78\u201d\n"
+
+        def paths():
+            text, diag = self.phase_diagnostics(log)
+            self.assertNotIn("Ab12", text)
+            self.assertNotIn("Ef56", text)
+            return diag["phase_facts"]["resident"][0]["paths"]
+
+        unknown = [".../<xctest-root>", "<xctest-root>/tmp/*"]
+        self.assertEqual(paths(), unknown)
+        argv = self.e / "resident.argv.json"
+        argv.write_text(json.dumps(["/usr/bin/sandbox-exec", "-f", root + "/test-run.sb", "xcodebuild"]))
+        self.assertEqual(paths(), [".../<other-xctest-root>", "<root>/tmp/*", "<other-xctest-root>/tmp/*"])
+        for bad in ("[]", "{}", "[1, \"-f\", 2]", "not json", json.dumps(["x", "-p", root + "/a"]), json.dumps(["x", "-f", "/a/b"])):
+            argv.write_text(bad)
+            self.assertEqual(paths(), unknown, bad)
+
+    def test_phase_facts_read_nserror_domains_and_codes(self):
+        line = ('error = Error Domain=NSCocoaErrorDomain Code=513 "You don\u2019t have permission to save in \u201cT\u201d." '
+                "UserInfo={NSFilePath=/dev/null, NSUnderlyingError=0x1 {Error Domain=NSPOSIXErrorDomain Code=1 "
+                '"Operation not permitted"}}\n')
+        rows, _ = g.public_phase_facts(line)
+        self.assertEqual(rows, [dict(
+            line=1, count=1, errors=["EPERM", "no-permission"],
+            domains=[dict(domain="NSCocoaErrorDomain", code=513), dict(domain="NSPOSIXErrorDomain", code=1)],
+            paths=[".../T", "/dev/null"], operations=["write"])])
+
+    def test_phase_facts_take_codes_only_from_listed_values_in_nserror_positions(self):
+        def domains(line):
+            return g.public_line_facts(line).get("domains", [])
+
+        posix = dict(domain="NSPOSIXErrorDomain", code=1)
+        cocoa = dict(domain="NSCocoaErrorDomain", code=513)
+        # Free text cannot supply a code, listed or not.
+        for text in ("Error Domain=NSPOSIXErrorDomain Code=963214", "Error Domain=NSPOSIXErrorDomain Code=1",
+                     "NSPOSIXErrorDomain error 963214", "NSPOSIXErrorDomain, code: 1"):
+            for line in (f'Error Domain=NSCocoaErrorDomain Code=513 "{text}" UserInfo={{}}',
+                         f"Error Domain=NSCocoaErrorDomain Code=513 \"x\" UserInfo={{NSLocalizedDescription={text}}}"):
+                with self.subTest(line=line):
+                    self.assertEqual(domains(line), [cocoa])
+        for line, expected in (
+            ("12:00 xcodebuild[1:2] [MT] Error: Error Domain=NSPOSIXErrorDomain Code=1 \"x\"", [posix]),
+            ("NSUnderlyingError=0x6f {Error Domain=NSPOSIXErrorDomain Code=1 \"x\"}", [posix]),
+            ("The operation couldn\u2019t be completed. (NSPOSIXErrorDomain error 1.)", [posix]),
+            ("The operation couldn\u2019t be completed. (NSPOSIXErrorDomain error 1 - Operation not permitted)", [posix]),
+            ("NSLocalizedDescription = Error Domain=NSPOSIXErrorDomain Code=1", []),
+            ("(NSPOSIXErrorDomain error 1.)", []),
+            # A number without a listed meaning stays unpublished in any position.
+            ("Error Domain=NSPOSIXErrorDomain Code=963214 \"x\"", [dict(domain="NSPOSIXErrorDomain", code="other")]),
+            ("Error Domain=NSCocoaErrorDomain Code=1 \"x\"", [dict(domain="NSCocoaErrorDomain", code="other")]),
+            ("Error Domain=NSPOSIXErrorDomain Code=01 \"x\"", [dict(domain="NSPOSIXErrorDomain", code="other")]),
+            ("Error Domain=XCTHTestRunnerErrorDomain Code=7 \"x\"", [dict(domain="XCTHTestRunnerErrorDomain", code="other")]),
+            ("Error Domain=Private.Domain Code=1 \"x\"", [dict(domain="other")]),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(domains(line), expected)
+        text, _ = self.phase_diagnostics(
+            'Error Domain=NSCocoaErrorDomain Code=963214 "NSCocoaErrorDomain error 963214" '
+            "UserInfo={NSLocalizedDescription=Error Domain=NSCocoaErrorDomain Code=963214}\n")
+        self.assertNotIn("963214", text)
+
+    def test_phase_facts_survive_empty_quotes(self):
+        try:
+            facts = g.public_line_facts('x "" \'\' \u201c\u201d: Operation not permitted')
+        except TypeError:
+            self.fail("empty quotes must not abort the summary")
+        self.assertEqual(facts, dict(errors=["EPERM"]))
+
+    def test_phase_facts_keep_decisive_lines_in_any_position(self):
+        denial = dict(errors=["EPERM"], paths=["/dev/null"], operations=["open"])
+
+        def rows(*lines):
+            return [{key: value for key, value in row.items() if key not in ("line", "count")}
+                    for row in g.public_phase_facts("\n".join(lines))[0]]
+
+        self.assertIn(denial, rows("Test Case '-[A b]' failed: open /dev/null: Operation not permitted"))
+        self.assertIn(dict(paths=["/dev/null"]), rows("Testing failed:", "  one", "  two", "  /dev/null"))
+        self.assertIn(dict(paths=["/dev/null"]), rows("Operation not permitted", "/dev/null"))
+        self.assertNotIn(dict(paths=["/dev/null"]), rows("Operation not permitted", "a", "b", "c", "/dev/null"))
+        self.assertIn(dict(errors=["EPERM"]), rows("error: " + "x" * 5000 + " Operation not permitted"))
+        # Identical facts collapse, and a denial outranks any number of other failures.
+        noise = [f"Error Domain=NSPOSIXErrorDomain Code={code} \"x\"" for code in range(40, 80)]
+        found, info = g.public_phase_facts("\n".join([*noise, "open /dev/null: Operation not permitted", *noise]))
+        self.assertEqual(len(found), g.PHASE_ROW_LIMIT)
+        self.assertIn(dict(line=41, count=1, **denial), found)
+        self.assertEqual([row["line"] for row in found], sorted(row["line"] for row in found))
+        # A denial known only by its code ranks the same.
+        for domain, code in (("NSCocoaErrorDomain", 513), ("NSPOSIXErrorDomain", 13)):
+            line = f"Error Domain={domain} Code={code} \"x\""
+            self.assertIn(41, [row["line"] for row in g.public_phase_facts("\n".join([*noise, line]))[0]])
+        self.assertEqual(info, dict(lines=81, rows=41, omitted_rows=41 - g.PHASE_ROW_LIMIT, unclassified_failures=0))
+
+    def test_phase_facts_only_count_unknown_text(self):
+        text, diag = self.phase_diagnostics("private prose one\nerror: private prose two\n", "resident-parse", "64")
+        self.assertNotIn("prose", text)
+        self.assertEqual(diag["phase_facts"]["resident-parse"], [dict(line=2, count=1, errors=["unclassified"])])
+        self.assertEqual(diag["phase_exit"]["resident-parse"], dict(
+            exit_code=64, lines=2, rows=1, omitted_rows=0, unclassified_failures=1))
+
+    def test_phase_exit_reports_a_signal_only_for_a_signalled_process(self):
+        for name, status, code, signal in (("resident", 137, 137, None), ("routing", 255, 255, None),
+                                           ("ordinary", -9, 137, 9), ("restart1", 65, 65, None)):
+            with self.subTest(status=status):
+                with patch.object(g.subprocess, "run", return_value=subprocess.CompletedProcess([], status)), \
+                        self.assertRaises(SystemExit) as caught:
+                    g.hosted_stage(self.e, name, ["tool"], g.SAFE_ENV)
+                self.assertEqual(caught.exception.code, code)
+                exit_info = g.hosted_diagnostics(self.e)["phase_exit"][name]
+                self.assertEqual(exit_info["exit_code"], code)
+                self.assertEqual(exit_info.get("signal"), signal)
+        with patch.object(g.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            g.hosted_stage(self.e, "restart2", ["tool"], g.SAFE_ENV)
+        self.assertEqual([path.name for path in self.e.glob("*.signal")], ["ordinary.signal"])
 
     def signature_tool(self, command, *, display=None, rc=0, verify=0, arch="arm64", **kwargs):
         if "--display" in command:

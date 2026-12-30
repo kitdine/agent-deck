@@ -2368,6 +2368,9 @@ def hosted_stage(evidence, name, argv, env, output=None):
         result = subprocess.run(argv, env=env, close_fds=True, stdout=output or log, stderr=log)
     code = result.returncode if result.returncode >= 0 else 128 - result.returncode
     (evidence / (name + ".exit")).write_text(str(code) + "\n")
+    if result.returncode < 0:
+        # The encoded exit alone cannot tell a signal from an ordinary exit.
+        (evidence / (name + ".signal")).write_text(str(-result.returncode) + "\n")
     if code:
         raise SystemExit(code)
 
@@ -2779,6 +2782,340 @@ def public_phase_results(path):
     return counts
 
 
+PHASE_MARKERS = (
+    "TEST FAILED", "TEST SUCCEEDED", "TEST EXECUTE FAILED", "Testing failed:",
+    "Test Suite", "Operation not permitted", "Permission denied", "No such file",
+    "sandbox", "timed out", "crashed", "signal", "Failed to", "Error:", "error:",
+    "not found", "exceeded", "preconditionFailure",
+)
+# Phase logs carry free text from Xcode, XCTest, Foundation and test processes.
+# Nothing copied from them is safe to publish, whatever redaction runs first.
+# The tables below are the complete public vocabulary: a pattern selects a
+# constant label and the matched text is dropped. Text no table knows is only
+# counted. Extend the tables to learn more; never echo a match.
+# A label must state no more than its text proves: a tool name is not an
+# operation, and a name shaped like a path is not a location.
+PHASE_ERRORS = tuple((name, re.compile(pattern, re.I)) for name, pattern in (
+    ("EPERM", r"operation not permitted|\berrno\s*[=: ]\s*1\b"),
+    ("EACCES", r"permission denied|\berrno\s*[=: ]\s*13\b"),
+    ("ENOENT", r"no such file|\berrno\s*[=: ]\s*2\b"),
+    ("missing", r"(?:does not|doesn't) exist"),
+    ("EDOM", r"numerical argument out of domain|\berrno\s*[=: ]\s*33\b"),
+    ("EROFS", r"read-only file system|\berrno\s*[=: ]\s*30\b"),
+    ("EEXIST", r"\bfile exists\b"),
+    ("ENOSPC", r"no space left on device"),
+    ("ETIMEDOUT", r"\boperation timed out\b"),
+    ("timed-out", r"(?<!operation )\btimed out\b"),
+    ("ECONNREFUSED", r"connection refused"),
+    ("no-permission", r"(?:don't|do not) have permission|not have permission"),
+    ("not-authorized", r"not authori[sz]ed|authorization denied"),
+    ("sandbox-deny", r"\bdeny\(\d+\)|sandbox (?:restriction|violation)|(?:denied|blocked|prohibited) by (?:the )?sandbox"),
+    ("connection-interrupted", r"connection (?:was )?interrupted"),
+    ("connection-invalid", r"connection (?:was )?invalid"),
+    ("connection-lost", r"lost connection to"),
+    ("early-exit", r"early unexpected exit|exited with code -?\d+ before|exited early"),
+    ("no-connection", r"before establishing connection|never finished bootstrapping"),
+    ("restarted", r"\brestarting after\b"),
+    ("crashed", r"\bcrashed\b"),
+    ("fatal-error", r"\bfatal error\b"),
+    ("library-not-loaded", r"library not loaded|image not found"),
+    ("code-signature-invalid", r"code signature (?:is )?(?:invalid|not valid|rejected)"),
+    ("test-failure", r"\btest (?:execute )?failed\b|\btesting failed\b"),
+))
+PHASE_FAILURE = re.compile(r"\berrors?\b|\bfail(?:ed|ure)\b|\bunable to\b|\b(?:could|can)(?:n't| ?not)\b", re.I)
+PHASE_DENIALS = {"EPERM", "EACCES", "EROFS", "no-permission", "not-authorized", "sandbox-deny"}
+
+
+def phase_words(*rows):
+    # Whole words only: "read-only" is not a read, nor "sandbox-exec" a sandbox.
+    return tuple((name, re.compile(r"(?<![\w.-])(?:" + pattern + r")(?![\w-]|\.\w)", re.I)) for name, pattern in rows)
+
+
+PHASE_OPERATIONS = phase_words(
+    # sandbox-exec reports three stages: reading its profile, applying it, and
+    # starting the target. Only the first two concern the sandbox itself.
+    ("sandbox-profile", r"sandbox-exec: (?:syntax error|unbound variable)"),
+    ("sandbox-apply", r"sandbox_(?:apply|init)\w*"),
+    ("launch", r"launch|launched|launching|spawn|spawned|posix_spawnp?|exec(?:l|le|lp|v|ve|vp|vpe|vP)"),
+    ("write", r"write|writing|written|save|saved|saving"),
+    ("create", r"create|creating|mkdir|mkstemp|mkdtemp"),
+    ("open", r"open|opened|opening"),
+    ("read", r"read|reading"),
+    ("load", r"load|loaded|loading|dlopen"),
+    ("remove", r"remove|removed|removing|delete|deleted|deleting|unlink"),
+    ("rename", r"move|moved|moving|rename|renamed|renaming"),
+    ("rotate", r"roll log"),
+    ("copy", r"copy|copied|copying"),
+    ("attributes", r"chmod|chown|setxattr|utimes|set(?:ting)? (?:\w+ )?attributes"),
+    ("connect", r"connect|connecting|(?<!before )establish(?:ing)? (?:a )?connection"),
+    ("bind", r"bind|listen"),
+    ("lookup", r"look ?up|bootstrap_look_up"),
+)
+PHASE_OBJECTS = phase_words(
+    ("directory", r"(?<!file or )directory|folder"),
+    ("log", r"log (?:file|store)"),
+    ("result-bundle", r"result bundle"),
+    ("socket", r"sockets?"),
+    ("loopback", r"localhost|127\.0\.0\.1"),
+    ("xpc", r"xpc"),
+    ("daemon", r"daemon"),
+    ("test-runner", r"test runner"),
+    ("sandbox", r"sandbox"),
+    ("code-signature", r"code signature|library validation"),
+    ("tcc", r"tccd?"),
+    ("policy", r"syspolicyd?|(?:execution|security) policy|gatekeeper"),
+)
+# Sandbox reports name an exact SBPL operation; keep the ones Darwin defines.
+PHASE_SBPL = frozenset((
+    "file-read-data", "file-read-metadata", "file-read-xattr", "file-write-create", "file-write-data",
+    "file-write-unlink", "file-write-mode", "file-write-owner", "file-write-flags", "file-write-times",
+    "file-write-xattr", "file-write-acl", "file-write-setugid", "file-ioctl", "file-issue-extension",
+    "file-map-executable", "file-link", "file-clone", "mach-lookup", "mach-register", "mach-priv-task-port",
+    "mach-task-name", "network-bind", "network-inbound", "network-outbound", "system-socket", "process-exec",
+    "process-exec-interpreter", "process-fork", "process-info", "signal", "sysctl-read", "sysctl-write",
+    "ipc-posix-shm-read-data", "ipc-posix-shm-write-create", "ipc-posix-shm-write-data", "ipc-posix-sem",
+    "iokit-open", "user-preference-read", "user-preference-write", "job-creation", "forbidden-sandbox-reinit",
+))
+PHASE_DOMAINS = frozenset((
+    "NSPOSIXErrorDomain", "NSCocoaErrorDomain", "NSOSStatusErrorDomain", "NSMachErrorDomain", "NSURLErrorDomain",
+    "XCTestErrorDomain", "com.apple.XCTestErrorDomain", "XCTFutureErrorDomain", "XCTHTestRunnerErrorDomain",
+    "XCTHTestRunSpecificationErrorDomain", "XCTHTestOperationCoordinatorErrorDomain",
+    "XCTHTestConfigurationBuilderErrorDomain", "XCUITestingErrorDomain", "XCTAutomationSupportErrorDomain",
+    "IDEFoundationErrorDomain", "IDETestingErrorDomain", "IDELaunchErrorDomain",
+    "IDETargetAppLaunchCoordinatorErrorDomain", "IDEFoundationSchemeActionErrorDomain",
+    "IDETestOperationsObserverErrorDomain", "FBSOpenApplicationErrorDomain",
+    "FBSOpenApplicationServiceErrorDomain", "RBSServiceErrorDomain", "RBSRequestErrorDomain",
+))
+# Codes with a documented meaning in a domain that has a stable list. Any other
+# number is text, wherever it stands.
+PHASE_CODES = {
+    "NSPOSIXErrorDomain": frozenset(range(1, 107)),
+    "NSCocoaErrorDomain": frozenset((4, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 512, 513, 514, 516, 517, 518,
+                                     640, 642, 3072, 3328, 3584, 3585, 3586, 3587, 3588, 3840, 4097, 4099, 4101, 4102)),
+    "NSOSStatusErrorDomain": frozenset((-43, -54, -61, -600, -1712, -5000, -10810, -10814, -10822, -10825, -10826,
+                                        -10827, -34018, -67030, -67050, -67054, -67056, -67061, -67062, -67068)),
+    "NSMachErrorDomain": frozenset((1, 3, 4, 5, 8, 14, 15, 1100, 1101, 1102, 1103)),
+    "NSURLErrorDomain": frozenset((-999, -1001, -1003, -1004, -1005, -1009, -1100, -1102)),
+}
+PHASE_DENIAL_CODES = {("NSPOSIXErrorDomain", 1), ("NSPOSIXErrorDomain", 13), ("NSPOSIXErrorDomain", 30),
+                      ("NSCocoaErrorDomain", 257), ("NSCocoaErrorDomain", 513), ("NSCocoaErrorDomain", 642)}
+# The places where Foundation itself prints a domain and code: the outermost
+# error, before any description; an underlying error; and the text it supplies
+# when an error has no description. A description can imitate only the last two.
+PHASE_NSERROR = re.compile(
+    r"^(?:[^\"\u201c={]*\berror ?= ?)?[^\"\u201c={]*?\bError Domain=([\w.]{1,80}) Code=(-?\d+)(?![\w.-])|"
+    r"\bNSUnderlyingError=0x[0-9a-f]+ \{Error Domain=([\w.]{1,80}) Code=(-?\d+)(?![\w.-])|"
+    r"\bcouldn't be completed\. \(([\w.]{1,80}) error (-?\d+)(?=\.\)| - )")
+# An identifier maps to its longest listed name, never to its own spelling. It
+# may name a service, a bundle or a log subsystem; the row's operation tells.
+PHASE_IDENTIFIERS = tuple(sorted((
+    "com.apple.lsd", "com.apple.lsd.mapdb", "com.apple.lsd.modifydb", "com.apple.launchservicesd",
+    "com.apple.coreservices.launchservicesd", "com.apple.coreservices.appleevents", "com.apple.LaunchServices",
+    "com.apple.security.syspolicy", "com.apple.syspolicy", "com.apple.syspolicyd", "com.apple.securityd",
+    "com.apple.secd", "com.apple.trustd", "com.apple.testmanagerd", "com.apple.dt.testmanagerd",
+    "com.apple.dt.DTXConnectionServices", "com.apple.dt.xctest", "com.apple.dt.xcodebuild", "com.apple.CoreDevice",
+    "com.apple.CoreSimulator", "com.apple.remoted", "com.apple.usbmuxd", "com.apple.tccd", "com.apple.cfprefsd",
+    "com.apple.logd", "com.apple.diagnosticd", "com.apple.runningboard", "com.apple.windowserver",
+    "com.apple.distributed_notifications", "com.apple.system.notification_center",
+    "com.apple.system.opendirectoryd", "com.apple.metadata.mds", "com.apple.FSEvents",
+), key=len, reverse=True))
+PHASE_TOOLS = ("xcodebuild", "xcresulttool", "xctest", "sandbox-exec", "testmanagerd", "xcrun", "codesign", "spctl",
+               "lsregister", "launchd", "dyld", "debugserver", "agentdeck", "resident-pipe-peer")
+# Path components that may be named. Everything else in a path becomes "*".
+PHASE_PATH_NAMES = frozenset((
+    *PHASE_TOOLS, *(target + ".xctest" for target in HOSTED_TARGETS), *(phase + ".xcresult" for phase in PHASES),
+    *(profile + ".sb" for profile in HOSTED_PROFILES), "registration.sb",
+    "null", "zero", "tty", "ptmx", "random", "urandom", "fd", "dtracehelper", "stdin", "stdout", "stderr",
+    "tmp", "var", "run", "db", "folders", "etc", "usr", "bin", "sbin", "lib", "libexec", "local", "share",
+    "home", "source", "goroot", "cache", "build", "restart", "apps", "macos", "scripts", "SourcePackages",
+    "DerivedData", "Build", "Products", "Debug", "Intermediates.noindex", "Index.noindex", "ModuleCache.noindex",
+    "SDKStatCaches.noindex", "Logs", "Test", "Launch", "Resident.checked.xctestrun", "AgentDeck.app",
+    "AgentDeckShared.framework", "AgentDeckWidget.appex", "Sparkle.framework", "Contents", "MacOS", "PlugIns",
+    "Helpers", "Resources", "Frameworks", "PrivateFrameworks", "SharedFrameworks", "Versions", "Library",
+    "System", "Developer", "Toolchains", "Platforms", "MacOSX.platform", "Agents", "Xcode", "CoreSimulator",
+    "CoreServices", "CoreServices.framework", "LaunchServices.framework", "Caches", "Preferences", "Containers",
+    "Group Containers", "Application Support", "Keychains", "Saved Application State", "DiagnosticReports",
+    "Staging", "Data", "Info.plist", "database.sqlite3", "mDNSResponder", "usbmuxd", "syslog", "dyld", "mds",
+    "com.apple.DeveloperTools", "com.apple.dt.Xcode", "com.apple.dt.xcodebuild", "com.apple.dt.XCTest",
+    "com.apple.dt.xctest.tool", "xcrun_db", "clang", "swift", "sh", "bash", "env",
+))
+PHASE_PATH_SUFFIXES = (".log", ".plist", ".xcresult", ".xctestrun", ".xctest", ".app", ".framework", ".dylib",
+                       ".db", ".sqlite", ".sqlite3", ".json", ".sb", ".sock", ".socket", ".tmp", ".lock",
+                       ".bundle", ".xpc", ".xcactivitylog")
+PHASE_PATH_BASES = tuple((label, re.compile(pattern)) for label, pattern in (
+    ("<xctest-root>", r"/tmp/agentdeck-macos-xctest\.[^/]*"),
+    ("<evidence>", r"/tmp/agentdeck-resident-evidence\.[^/]*"),
+    ("<developer>", r"/Applications/Xcode[^/]*\.app/Contents/Developer"),
+    ("<xcode>", r"/Applications/Xcode[^/]*\.app"),
+    ("<darwin-temp>", r"/var/folders/[^/]+/[^/]+/T"),
+    ("<darwin-cache>", r"/var/folders/[^/]+/[^/]+/C"),
+    ("<darwin-user>", r"/var/folders/[^/]+/[^/]+/0"),
+    ("<repo>", r"/Users/runner/work/agent-deck/agent-deck"),
+    ("/Users/Shared", r"/Users/Shared"),
+    ("<user-home>", r"/Users/[^/]+"),
+    # The runner redirects HOME, so an abbreviated home is not a real account.
+    ("~", r"~"),
+    *((name, re.escape(name)) for name in (
+        "/dev", "/System", "/usr", "/bin", "/sbin", "/Library", "/Applications", "/etc", "/var", "/tmp",
+        "/opt", "/Volumes", "/Users")),
+))
+PHASE_FOLDER_NAMES = ("T", "C")
+PHASE_ROW_LIMIT = 24
+PHASE_FIELD_LIMIT = 8
+PHASE_CONTEXT_LINES = 3
+
+
+def public_path_name(name):
+    if name in PHASE_PATH_NAMES:
+        return name
+    return next(("*" + suffix for suffix in PHASE_PATH_SUFFIXES if name.endswith(suffix)), "*")
+
+
+def public_root(path, root):
+    # The private root and the fixture root share a name template. A write to
+    # the fixture is outside the resident sandbox, so never merge the two.
+    if root is None:
+        return "<xctest-root>"
+    return "<root>" if path == root else "<other-xctest-root>"
+
+
+def public_path(text, root):
+    # Return a base label and listed component names, or a constant. The
+    # result holds no text of its own, so a misread path loses detail only.
+    path = re.sub(r"^/private(?=/)", "", re.sub(r"/{2,}", "/", text.rstrip(".")))
+    for label, pattern in PHASE_PATH_BASES:
+        match = pattern.match(path)
+        if match and path[match.end():match.end() + 1] in ("", "/"):
+            parts = []
+            for name in filter(None, path[match.end():].split("/")):
+                name = public_path_name(name)
+                if name != "*" or parts[-1:] != ["*"]:
+                    parts.append(name)
+            if label == "<xctest-root>":
+                label = public_root(match[0], root)
+            return "/".join([label, *parts[:PHASE_FIELD_LIMIT]])
+    return "<other-path>"
+
+
+def public_line_facts(line, root=None):
+    # Every string and every NSError code returned here is a table constant.
+    line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", line).replace("\u2019", "'").replace("\\/", "/")
+    domains = []
+    for match in PHASE_NSERROR.finditer(line):
+        name, code = next(pair for pair in (match.group(1, 2), match.group(3, 4), match.group(5, 6)) if pair[0])
+        if name in PHASE_DOMAINS:
+            known = [value for value in PHASE_CODES.get(name, ()) if str(value) == code]
+            domains.append(dict(domain=name, code=known[0] if known else "other"))
+        else:
+            domains.append(dict(domain="other"))
+    line = re.sub(r"(?i)\bfile://(?:localhost)?(?=/)", " ", line)
+    line = re.sub(r"(?i)\b[a-z][a-z0-9+.-]{0,40}://\S*", " ", line)
+    paths = []
+
+    def take_path(match):
+        paths.append(public_path(match[0], root))
+        return " <path> "
+
+    def take_quoted(match):
+        inner = match[1] or match[2] or ""
+        if re.match(r"~?/[^/]", inner) and not re.search(r"['\"]|\s/", inner):
+            return take_path([inner])
+        return match[0]
+
+    def take_named(match):
+        # Foundation puts a bare item or folder name in curly quotes. The name
+        # alone does not say where the item is.
+        inner = match[1]
+        if inner.startswith("agentdeck-macos-xctest."):
+            paths.append(".../" + public_root("/tmp/" + inner, root))
+        elif "/" not in inner and (inner in PHASE_FOLDER_NAMES or public_path_name(inner) != "*"):
+            paths.append(".../" + (inner if inner in PHASE_FOLDER_NAMES else public_path_name(inner)))
+        else:
+            return take_quoted(match)
+        return " <path> "
+
+    # Curly quotes nest inside straight ones in NSError descriptions.
+    line = re.sub(r"\u201c([^\u201d]*)()\u201d", take_named, line)
+    line = re.sub(r"\"([^\"]*)\"|(?<!\w)'([^']*)'", take_quoted, line)
+    line = re.sub(r"(?<![\w.~<>/-])(?:~(?=/)|/(?=[\w.]))(?:Application Support|Group Containers|"
+                  r"Saved Application State|[^\s'\"\u201c\u201d:,;(){}\[\]<>])*", take_path, line)
+    identifiers = [next((known for known in PHASE_IDENTIFIERS if name == known or name.startswith(known + ".")),
+                        "com.apple.*")
+                   for name in re.findall(r"\bcom\.apple\.[\w.-]*\w", line) if not name.endswith("ErrorDomain")]
+    denied = [name if name in PHASE_SBPL else "other"
+              for name in re.findall(r"\bdeny\(\d+\)\s+([a-z][a-z0-9-]*)", line)]
+    facts = dict(
+        errors=[name for name, pattern in PHASE_ERRORS if pattern.search(line)],
+        domains=domains, denied=denied, paths=paths, identifiers=identifiers,
+        operations=[name for name, pattern in PHASE_OPERATIONS if pattern.search(line)],
+        objects=[name for name, pattern in PHASE_OBJECTS if pattern.search(line)],
+        tools=[name for name in PHASE_TOOLS if re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-]|\.\w)", line)],
+    )
+    if not facts["errors"] and PHASE_FAILURE.search(line):
+        facts["errors"] = ["unclassified"]
+    for key, values in facts.items():
+        facts[key] = [value for index, value in enumerate(values) if value not in values[:index]][:PHASE_FIELD_LIMIT]
+    return {key: values for key, values in facts.items() if values}
+
+
+def public_phase_facts(text, root=None):
+    # Rows keep log order. A line that reports no failure is a row only next to
+    # one that does, so a path or name on a continuation line survives.
+    lines = [public_line_facts(line, root) for line in text.splitlines()]
+    targets = ("denied", "paths", "identifiers", "operations", "objects")
+    anchors = [index for index, facts in enumerate(lines) if facts.get("errors") or facts.get("domains")]
+    ranks = {}
+    for index in anchors:
+        facts = lines[index]
+        denial = (bool(PHASE_DENIALS.intersection(facts.get("errors", ()))) or
+                  any((item["domain"], item.get("code")) in PHASE_DENIAL_CODES for item in facts.get("domains", ())))
+        target = any(facts.get(key) for key in targets)
+        ranks[index] = (0 if target else 1) if denial else (2 if target else 3)
+    context = {}
+    for index in anchors:
+        for near in range(max(0, index - PHASE_CONTEXT_LINES), min(len(lines), index + PHASE_CONTEXT_LINES + 1)):
+            if near not in ranks and any(lines[near].get(key) for key in targets):
+                context[near] = min(context.get(near, 3), 1 if ranks[index] < 2 else 3)
+    ranks.update(context)
+    rows = {}
+    for index in sorted(ranks):
+        key = json.dumps(lines[index], sort_keys=True)
+        row = rows.setdefault(key, dict(line=index + 1, count=0, rank=ranks[index], facts=lines[index]))
+        row["count"] += 1
+        row["rank"] = min(row["rank"], ranks[index])
+    kept = sorted(rows.values(), key=lambda row: (row["rank"], row["line"]))[:PHASE_ROW_LIMIT]
+    public = [dict(line=row["line"], count=row["count"], **row["facts"])
+              for row in sorted(kept, key=lambda row: row["line"])]
+    unclassified = sum(facts.get("errors") == ["unclassified"] and len(facts) == 1 for facts in lines)
+    return public, dict(lines=len(lines), rows=len(rows), omitted_rows=len(rows) - len(kept),
+                        unclassified_failures=unclassified)
+
+
+def phase_root(evidence, name):
+    # hosted_run starts every phase as: sandbox-exec -f <root>/<profile>.sb ...
+    try:
+        argv = load(evidence / (name + ".argv.json"))
+        if argv[1] != "-f":
+            return None
+        root = str(Path(argv[2]).parent).removeprefix("/private")
+    except (OSError, ValueError, TypeError, LookupError):
+        return None
+    return root if re.fullmatch(r"/tmp/agentdeck-macos-xctest\.[^/]+", root) else None
+
+
+def public_phase_log_diagnostics(evidence, name, exit_text):
+    text = (evidence / (name + ".log")).read_text(errors="replace")
+    facts, exit_info = public_phase_facts(text, phase_root(evidence, name))
+    if re.fullmatch(r"\d{1,3}", exit_text):
+        exit_info["exit_code"] = int(exit_text)
+    # An ordinary exit may also be above 128. Only the recorded wait status
+    # tells a signal apart.
+    signal_path = evidence / (name + ".signal")
+    if signal_path.is_file() and re.fullmatch(r"[1-9]\d?", signal_path.read_text().strip()):
+        exit_info["signal"] = int(signal_path.read_text())
+    return [key for key in PHASE_MARKERS if key in text], facts, exit_info
+
+
 def hosted_diagnostics(evidence):
     # Stage stderr stays private. Export only fixed categories and counts.
     result = {}
@@ -2846,12 +3183,10 @@ def hosted_diagnostics(evidence):
             result["node_lines"] = {node: sum(line.lstrip().startswith(node + " ") for line in text.splitlines())
                                     for node in (LS_NODE, POLICY_NODE)}
             result["policy_skips"] = text.count(POLICY_SKIPPED)
-    phase_markers = ("TEST FAILED", "TEST SUCCEEDED", "Test Suite", "Operation not permitted",
-                     "Permission denied", "No such file", "sandbox", "timed out", "crashed",
-                     "signal", "Failed to", "Error:", "error:", "not found", "exceeded",
-                     "preconditionFailure")
     phase_results = {}
     phase_logs = {}
+    phase_facts = {}
+    phase_exit = {}
     for phase in PHASES:
         res_path = evidence / (phase + "-results.json")
         if res_path.is_file():
@@ -2861,13 +3196,19 @@ def hosted_diagnostics(evidence):
         for log_name in (phase, phase + "-parse"):
             exit_path = evidence / (log_name + ".exit")
             log_path = evidence / (log_name + ".log")
-            if exit_path.is_file() and log_path.is_file() and exit_path.read_text().strip() != "0":
-                text = log_path.read_text(errors="replace")
-                phase_logs[log_name] = [key for key in phase_markers if key in text]
+            if exit_path.is_file() and log_path.is_file():
+                exit_text = exit_path.read_text().strip()
+                if exit_text != "0":
+                    phase_logs[log_name], phase_facts[log_name], phase_exit[log_name] = \
+                        public_phase_log_diagnostics(evidence, log_name, exit_text)
     if phase_results:
         result["phase_results"] = phase_results
     if phase_logs:
         result["phase_logs"] = phase_logs
+    if phase_facts:
+        result["phase_facts"] = phase_facts
+    if phase_exit:
+        result["phase_exit"] = phase_exit
     return result
 
 
