@@ -222,8 +222,8 @@ abort "isolated desktop packaging and appcast rehearsal must render and verify u
 
 race = preflight.fetch("jobs").fetch("race")
 raise "release race must use the shared race workflow" unless race["uses"] == "./.github/workflows/go-race.yml"
-race_shards = 5
-raise "release race must cover the same target in five macOS shards" unless
+race_shards = 6
+raise "release race must cover the same target in six macOS shards" unless
   race.dig("with", "target_sha") == "${{ inputs.target_sha }}" &&
   race.dig("with", "runner") == "macos-26" && race.dig("with", "shards") == race_shards
 

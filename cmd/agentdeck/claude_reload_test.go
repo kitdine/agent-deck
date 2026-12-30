@@ -21,6 +21,7 @@ import (
 // route; and an explicit settings mismatch still records unknown/multiplier 1
 // unconditionally, exactly as before this task.
 func TestClaudeConfigChangeRecordsConfirmedFirstKeyMatchAndUnknownMismatch(t *testing.T) {
+	setHookHost(t, "claude")
 	ctx := context.Background()
 	state := filepath.Join(t.TempDir(), "state")
 	home := t.TempDir()

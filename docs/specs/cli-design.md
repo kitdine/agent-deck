@@ -1,7 +1,7 @@
 ---
 status: active
-version: 57
-updated: 2026-12-29
+version: 58
+updated: 2026-12-30
 created: 2026-07-14
 ---
 
@@ -562,7 +562,7 @@ performs no network access and no uploads.
 A manual GitHub Actions preflight (`.github/workflows/release-preflight.yml`)
 accepts an exact pushed commit SHA and an isolated-real-state evidence ID. It
 runs the checks from `make release-verify`, with the full race suite split into
-five arm64 macOS shards, at most three running concurrently, and the other
+six arm64 macOS shards, at most three running concurrently, and the other
 checks in `make release-verify-without-race`. Once those checks and the desktop
 preflight pass, it builds and verifies commit-bound candidate artifacts and
 uploads evidence without publishing a tag or release. A successful preflight
@@ -2109,8 +2109,26 @@ only known, bounded lifecycle payloads. It writes nothing to standard output
 and fails open at every step: oversized, malformed, or unrecognized input,
 unavailable state, and any recording failure all end in success without output,
 because no attribution outcome may prevent a client from starting, resuming,
-reloading settings, or exiting. An event that is about to be recorded upgrades
-older state first, as described under
+reloading settings, or exiting. Other programs, such as Cursor, also run the
+Hooks in a client's configuration, so after reading the bounded input, and before
+any state access, the handler checks the marks of its caller. They are evidence
+from the environment and the payload, not proof of which program ran it. An event
+of either client is ignored when `CURSOR_VERSION` or `CURSOR_PROJECT_DIR` is set
+to a non-empty value or the payload has a top-level `cursor_version` of any value;
+this takes precedence over an inherited `CLAUDECODE=1`. A Claude event also
+requires `CLAUDECODE=1`, which Claude Code documents for the Hook commands it
+runs. Codex documents no such variable, so none is required for its events. An
+ignored event ends in the same silent success, opens, creates, and upgrades no
+state, and writes no refusal record.
+
+The marks have two limits. A real Claude Hook that lacks `CLAUDECODE=1` is dropped
+silently and establishes no Hook boundary: attribution keeps to an exact run, an
+effective route already recorded, or the provider timeline at the session's start,
+and is unattributed where none of them applies, while ordinary scans still read
+its usage. A process that inherited `CLAUDECODE=1` and carries no Cursor mark is
+admitted. The installed command is the same in every case.
+
+An event that is about to be recorded upgrades older state first, as described under
 [Transactions, Recovery, and Concurrency](#transactions-recovery-and-concurrency),
 because no later scan can restore the provider in effect at that moment. The
 handler waits for other programs' ownership, scan and state locks for at most
@@ -5526,7 +5544,8 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
-| 57 | 2026-12-29 | Holds unexplained cumulative usage for review when one scan detects both Codex log truncation and an append. If another program truncates the live log and a scan precedes the next append, an unchanged Codex counter can cause a silent overcount that later scans and rebuilds do not correct. |
+| 58 | 2026-12-29 | Holds unexplained cumulative usage for review when one scan detects both Codex log truncation and an append. If another program truncates the live log and a scan precedes the next append, an unchanged Codex counter can cause a silent overcount that later scans and rebuilds do not correct. |
+| 57 | 2026-12-29 | Admits `usage hook event` by the marks of its caller: events with a Cursor mark are ignored for both clients, and a Claude event requires `CLAUDECODE=1`. An ignored event exits `0` without output, state access, or a refusal record, and establishes no Hook boundary, so attribution uses its existing fallbacks. The installed Hook command is unchanged. |
 | 56 | 2026-12-25 | Counts independently verified Claude compact calls once per session and request, preserves previously counted usage through source removal and compact record rewrites, and defines the first-scan history replay and existing JSON counts. The Claude request index migration preserves prior usage and requires a binary that supports the upgraded database. |
 | 55 | 2026-12-24 | Reconciles versioned-client-adapters (core schema 42): usage sources record client, kind and recognized format; formats carry their own revisions per domain; structurally unrecognized sources report `source_format_unrecognized` without losing counted facts; counted usage is never withdrawn and rewritten-away records are detached; attribution is scoped by client; per-observation JSONL/OTel replacement supersedes whole-thread retraction: per-observation settlement distinguishes independent admission, equivalent replacement, terminal suppression, and unresolved overlap, and a thread keeps its OTel marker while other OTel contributions remain; `usage rebuild` reports unrecognized sources with both the rebuild failure and the source warning; the schema 42 upgrade backfills source client from database evidence without rereading sources. |
 | 54 | 2026-12-20 | Adopts Sparkle 2 standard behavior for in-app stable updates in official release builds of the desktop app: replaces the no-update-discovery rule with consent-gated appcast/ZIP update requests, no system profiling or AgentDeck state transmission, default-off automatic download-and-install, no updater in Debug/local/test builds, no CLI `update` command, no automatic cross-schema backup or data-downgrade guarantee, tag-derived `CFBundleVersion`, per-stable-release `appcast.xml` with EdDSA ZIP signing and highest-stable-only `latest`, Cask `auto_updates true`, and distinct Homebrew `postflight` versus in-app Sparkle replacement/receipt semantics. |

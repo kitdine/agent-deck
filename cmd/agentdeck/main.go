@@ -4715,6 +4715,9 @@ func runUsageHookEvent(ctx context.Context, opts *commandOptions, client usageho
 		// never prevent the client from starting, resuming, or exiting.
 		return nil
 	}
+	if !usagehook.AdmitsHost(client, os.Getenv, contents) {
+		return nil
+	}
 	event, parseErr := usagehook.ParseEvent(client, contents)
 	if parseErr != nil {
 		return nil

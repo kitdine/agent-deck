@@ -268,14 +268,35 @@ strategy's name.
 
 ## Pull request delivery
 
-This sequence applies to every pull request into `main`. Authority differs by
-mode: traditional work authorizes each action separately, and multi-agent
-orchestration uses the standing grants in `AGENTS.md`. It does not replace
-contract selection: a feature topic still merges only as described in
-Merging is a contract topic action.
+This sequence applies to every pull request into `main`. Traditional work
+authorizes each delivery action separately. Multi-agent orchestration uses
+the standing grants in `AGENTS.md`. Feature topics follow
+[Merging is a contract topic action](#merging-is-a-contract-topic-action)
+and the explicit user authorization rule in `AGENTS.md`.
 
-1. Before opening the PR, before waiting on CI, and before merging, the head
-   must contain the current `origin/main`. Fetch first. Update a branch that
+Open one PR into `main` per version-contract member, including its acceptance
+fixes, review records, documentation, and archival. Give each independent
+`main` defect its own PR and archive the fix record in that PR.
+
+1. Open a PR, including a draft, only after independent review passes and the
+   head contains current `origin/main`. A feature PR also requires
+   version-contract selection or explicit user authorization to merge that
+   topic into `main`. Require a `VERIFIED` evidence gate before opening.
+   Permit early opening only for a declared required criterion that specifically
+   depends on a GitHub `pull_request` event and cannot be verified locally or via
+   `workflow_dispatch`, or for a criterion the user explicitly authorizes
+   leaving outstanding when opening the PR. Require passing evidence for every
+   other required criterion and a branch otherwise ready for delivery. Keep
+   the gate open until all required evidence is in place.
+   Do not open a PR, including a draft, to obtain ordinary CI results. After
+   independent review passes, run task-level full-package and `-race` checks
+   locally. Use `workflow_dispatch` on `ci.yml` as needed for required evidence
+   that cannot be obtained locally, such as Linux results or native App and
+   extension tests when the task or environment does not permit the necessary
+   local builds or test runs. Open the PR directly when the applicable evidence
+   makes the gate `VERIFIED`.
+   Fetch before opening, before waiting on CI, and before merging. At each
+   step the head must contain current `origin/main`. Update a branch that
    this delivery created by rebasing onto `origin/main`, but only when the
    remote tip equals this delivery's last push and no other Beads actor holds a
    claim on the branch. Run `git verify-commit` on every rewritten commit and
@@ -285,17 +306,22 @@ Merging is a contract topic action.
    A base update creates a new content state: classify it under Merge
    classification, send any conflict resolution to review, and re-query the
    evidence gate before merge.
-2. When the required checks are green on the head commit, comment
-   `@codex review` on the PR and wait for `chatgpt-codex-connector[bot]`'s
-   result for that head commit. No comments, or zero unresolved threads, is not
-   a review. Treat its comments as findings, repair them, and request the review
-   again on the new head.
-3. If the Codex review cannot run, report it and do not merge. Skip it only for a
-   PR whose exemption the user stated explicitly; record that decision.
-4. Merge with a merge commit (`gh pr merge --merge`). Do not change the
-   repository's merge settings. Confirm the merge, then fetch; fast-forward the
-   canonical `main` checkout only when it is clean and no other session is
-   using it.
+   See [Project Rules](project-rules.md) for reusing a passing CI run from an
+   already-open PR on the exact commit with the same suite.
+2. When the required checks are green, wait for a GitHub review conclusion
+   on the current head. ChatGPT Dot normally runs automatically and posts
+   under the repository owner's account (for example, "Dot review" or
+   "Schumi independent review"). If an automatic review does not appear or a
+   new head needs another trigger, you may use `@codex review`. Treat review
+   comments as findings, repair them, and wait for the conclusion on the new head.
+   Silence or zero unresolved threads does not satisfy the review gate.
+3. If the GitHub review cannot run, report it and do not merge. Skip it only
+   when the user explicitly exempts that PR, and record the decision.
+4. Require a `VERIFIED` evidence gate for the current head before merging.
+   Merge with a merge commit (`gh pr merge --merge`). Do not change the
+   repository's merge settings. Confirm the merge, then fetch. Fast-forward
+   the canonical `main` checkout only when it is clean and no other session
+   is using it.
 
 Cross-line rebase stays prohibited under Prohibited operations; updating a
 topic or fix branch onto the line it targets is not cross-line.

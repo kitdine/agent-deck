@@ -3548,6 +3548,7 @@ func priceTableRow(t *testing.T, out, model string) []string {
 func TestHookRefusalLifecycleBothClients(t *testing.T) {
 	for _, client := range []string{"codex", "claude"} {
 		t.Run(client, func(t *testing.T) {
+			setHookHost(t, client)
 			ctx := context.Background()
 			root, home := t.TempDir(), t.TempDir()
 			oldHome := userHomeDir
@@ -4815,6 +4816,7 @@ func execState(t *testing.T, state, name, statement string) {
 // both, and it upgrades only once its input is accepted and it is about to
 // write. The table covers the whole command tree.
 func TestOnlyWritingCommandsUpgradeOldState(t *testing.T) {
+	setHookHost(t, "claude")
 	home := t.TempDir()
 	withTestHome(t, home)
 	t.Setenv("SHELL", "/bin/zsh")
@@ -5516,6 +5518,7 @@ func hookFixture(t *testing.T) (event string) {
 
 func sendHook(t *testing.T, state, client, event string) {
 	t.Helper()
+	setHookHost(t, client)
 	var out, stderr bytes.Buffer
 	command := newRootCommandWithError(strings.NewReader(event), &out, &stderr)
 	command.SetArgs([]string{"--state-dir", state, "usage", "hook", "event", client})
@@ -5678,6 +5681,7 @@ func TestHookEventWaitsForOtherProgramsWithinItsLimit(t *testing.T) {
 	}
 	send := func(t *testing.T, state, client, event string) <-chan struct{} {
 		t.Helper()
+		setHookHost(t, client)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -5892,28 +5896,99 @@ func TestScanWorkerUpgradesOldState(t *testing.T) {
 	for name, state := range map[string]string{"old pair": copyState(t, oldState(t)), "index without a core": indexWithoutCore(t)} {
 		t.Run(name, func(t *testing.T) { scanWorkerUpgrades(t, state) })
 	}
+	t.Run("exits cleanly on idle before first poll", func(t *testing.T) {
+		state := copyState(t, oldState(t))
+		scanWorkerUpgradesWithPoll(t, state, func(done <-chan error) <-chan error {
+			// Wait deterministically for the worker to finish upgrading and exit
+			// cleanly on idle before the poll loop runs its first iteration.
+			select {
+			case err := <-done:
+				ready := make(chan error, 1)
+				ready <- err
+				return ready
+			case <-time.After(30 * time.Second):
+				t.Fatal("scan-worker did not exit on idle before deadline")
+				return done
+			}
+		})
+	})
+}
+
+func sessionUpgradePendingNote(ctx context.Context, state string) (bool, error) {
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(state, "agentdeck.sqlite3")+"?mode=ro&_pragma=busy_timeout(200)")
+	if err != nil {
+		return false, err
+	}
+	defer db.Close()
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM settings WHERE key='state.session_storage_upgrade'`).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func scanWorkerUpgrades(t *testing.T, state string) {
 	t.Helper()
+	scanWorkerUpgradesWithPoll(t, state, nil)
+}
+
+func scanWorkerUpgradesWithPoll(t *testing.T, state string, beforePoll func(done <-chan error) <-chan error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	done := make(chan error, 1)
 	command := newRootCommand(bytes.NewReader(nil), io.Discard)
 	command.SetContext(ctx)
 	command.SetArgs([]string{"--state-dir", state, "scan-worker"})
 	go func() { done <- command.Execute() }()
+	var workerDone <-chan error = done
+	if beforePoll != nil {
+		workerDone = beforePoll(done)
+	}
 	deadline := time.Now().Add(time.Minute)
-	for {
-		if pending, err := store.StateMigrationPending(t.Context(), state); err == nil && !pending || time.Now().After(deadline) {
+	exited := false
+	var workerErr error
+	settled := false
+	for !time.Now().After(deadline) {
+		select {
+		case err := <-workerDone:
+			if err != nil {
+				t.Fatalf("scan-worker exited before upgrade settled: %v", err)
+			}
+			exited = true
+			settled = true
+		default:
+		}
+		if exited {
 			break
+		}
+		if pending, err := store.StateMigrationPending(t.Context(), state); err == nil && !pending {
+			if noted, err := sessionUpgradePendingNote(t.Context(), state); err == nil && !noted {
+				settled = true
+				break
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	cancel()
-	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
+	if !settled {
+		cancel()
+		err := <-workerDone
+		t.Fatalf("scan-worker did not finish upgrade closeout before deadline: %v", err)
+	}
+	if !exited {
+		cancel()
+		workerErr = <-workerDone
+	}
+	if workerErr != nil && !errors.Is(workerErr, context.Canceled) {
+		t.Fatal(workerErr)
 	}
 	if got := stateVersions(t, state); got != [3]int{store.CurrentSchemaVersion, 2, 2} {
 		t.Fatalf("state versions %v", got)
+	}
+	if noted, err := sessionUpgradePendingNote(t.Context(), state); err != nil || noted {
+		t.Fatalf("session upgrade pending note after closeout: noted=%v err=%v", noted, err)
+	}
+	if left := leftLocks(t, state); left != nil {
+		t.Fatalf("locks were left: %v", left)
 	}
 }

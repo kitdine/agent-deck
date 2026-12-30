@@ -6,11 +6,12 @@ on:
       - main
       - 'release/**'
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# Cancel stale runs for the same event/ref without cancelling push against PR.
+# Cancel stale runs only for the same event and ref.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -40,7 +41,10 @@ jobs:
         run: |
           trusted="$(mktemp)"
           trap 'rm -f "$trusted"' EXIT
-          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            echo 'docs_only=false' >> "$GITHUB_OUTPUT"
+            echo 'Manual run requested; run full verification.'
+          elif [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
              [[ "$BASE_SHA" != 0000000000000000000000000000000000000000 ]] &&
              git show "$BASE_SHA:scripts/ci/classify_diff.py" > "$trusted"; then
             python3 "$trusted" --event "$GITHUB_EVENT_PATH" \
@@ -122,7 +126,7 @@ jobs:
   go_checks:
     needs: [classify, reuse_pr_checks]
     if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.docs_only != 'true') && needs.reuse_pr_checks.outputs.reusable != 'true' }}
-    runs-on: macos-15
+    runs-on: macos-26
     outputs:
       mac_race: ${{ steps.mac_race.outputs.mac_race }}
     env:

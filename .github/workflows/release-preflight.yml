@@ -58,7 +58,7 @@ jobs:
     with:
       runner: macos-26
       target_sha: ${{ inputs.target_sha }}
-      shards: 5
+      shards: 6
       workers: 2
 
   evidence:
@@ -76,11 +76,12 @@ jobs:
           RACE_SHARD_2: ${{ needs.race.outputs.shard_2 }}
           RACE_SHARD_3: ${{ needs.race.outputs.shard_3 }}
           RACE_SHARD_4: ${{ needs.race.outputs.shard_4 }}
+          RACE_SHARD_5: ${{ needs.race.outputs.shard_5 }}
         run: |
           test "$PREFLIGHT_RESULT" = success
           test "$DESKTOP_RESULT" = success
           test "$RACE_RESULT" = success
-          for shard in 0 1 2 3 4; do
+          for shard in 0 1 2 3 4 5; do
             result="RACE_SHARD_$shard"
             if [[ "${!result}" != success ]]; then
               echo "Release race shard $shard did not report success." >&2
