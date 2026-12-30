@@ -548,6 +548,31 @@ class HostedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 g.hosted_context(self.base)
 
+    def test_hosted_events_are_admitted_per_workflow(self):
+        # An admitted event reaches the runner check, which Linux then fails on every host.
+        prefix = "kitdine/agent-deck/.github/workflows/"
+        def admitted(workflow, event, **changes):
+            env = {"AGENTDECK_HOSTED_DESKTOP": "github-hosted", "GITHUB_REPOSITORY": "kitdine/agent-deck",
+                   "GITHUB_JOB": "desktop", "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": event,
+                   "GITHUB_WORKFLOW_REF": prefix + workflow + "@refs/heads/topic",
+                   "RUNNER_OS": "Linux", "RUNNER_ARCH": "ARM64", **changes}
+            with patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError) as refusal:
+                g.hosted_context(self.base)
+            message = str(refusal.exception)
+            self.assertIn(message, ("runner OS or ARM64 mismatch", "not a hosted AgentDeck desktop job"))
+            return message == "runner OS or ARM64 mismatch"
+
+        for workflow, events in (("ci.yml", {"push", "pull_request", "workflow_dispatch"}),
+                                 ("release-preflight.yml", {"workflow_dispatch"}), ("release.yml", set())):
+            for event in ("push", "pull_request", "workflow_dispatch", "pull_request_target", "schedule", ""):
+                with self.subTest(workflow=workflow, event=event):
+                    self.assertEqual(admitted(workflow, event), event in events)
+        for name, value in (("AGENTDECK_HOSTED_DESKTOP", "self-hosted"), ("GITHUB_REPOSITORY", "fork/agent-deck"),
+                            ("GITHUB_JOB", "verify"), ("GITHUB_ACTIONS", "false"),
+                            ("GITHUB_WORKFLOW_REF", "fork/agent-deck/.github/workflows/ci.yml@refs/heads/main")):
+            with self.subTest(manual_run_with=name):
+                self.assertFalse(admitted("ci.yml", "workflow_dispatch", **{name: value}))
+
     def prepared_profiles(self, selected, *, hosted=False):
         # Fake project and tool files; use the real preparation, policy
         # generation and fingerprinting, without starting any child.

@@ -1615,7 +1615,8 @@ def runner_worker(pid, executable, parent):
 def hosted_context(repo):
     env = os.environ
     prefix = "kitdine/agent-deck/.github/workflows/"
-    events = {"ci.yml": ("push", "pull_request"), "release-preflight.yml": ("workflow_dispatch",)}
+    events = {"ci.yml": ("push", "pull_request", "workflow_dispatch"),
+              "release-preflight.yml": ("workflow_dispatch",)}
     workflow = env.get("GITHUB_WORKFLOW_REF", "").split("@")[0].removeprefix(prefix)
     require(env.get("AGENTDECK_HOSTED_DESKTOP") == "github-hosted" and
             env.get("GITHUB_REPOSITORY") == "kitdine/agent-deck" and
