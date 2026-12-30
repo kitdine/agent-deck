@@ -80,11 +80,10 @@ LINUX_PACKAGE_WEIGHTS = {
 }
 # Spread the longest observed cases in each Linux package across its batches.
 # Refresh these rounded estimates from the per-batch timing summaries. Cases share
-# a batch only when a package has more entries than shards. The Linux CI plan warns
-# about missing cases.
+# a batch only when a package has more entries than shards. Plans report unused weights.
 LINUX_LONG_CASE_WEIGHTS = {
     "cmd/agentdeck": {
-        "TestOnlyWritingCommandsUpgradeOldState": 620,
+        "TestOnlyWritingCommandsUpgradeOldState": 910,
         "TestRunWithUnreadableSourceIsExactOnlyWhenProvenUnchanged": 360,
         "TestWatchFollowsHiddenAndReturningSources": 115,
         "TestUsageOnlyWatchUpgradesOnceAndThenLeavesTheSessionsAlone": 110,
@@ -411,17 +410,19 @@ def check_partition(tests, shards):
     require(all(shards) and actual == expected, "race shards are empty or do not cover each test exactly once")
 
 
-def warn_stale_case_weights(tests, case_weights, *, platform, full_inventory):
-    table = f"{platform.upper()}_LONG_CASE_WEIGHTS"
+def report_unused_case_weights(tests, case_weights, *, platform, full_inventory):
+    unused = []
     for package, weights in sorted(case_weights.items()):
         names = tests.get(PACKAGE_PREFIX + package)
         if names is None and not full_inventory:
             continue
         missing = sorted(weights.keys() - set(names or ()))
         if missing:
-            print(f"::warning title=Stale {platform} race test weights::{package}: "
-                  f"{', '.join(missing)} missing from the inventory. "
-                  f"Update {table} after a rename or removal.", file=sys.stderr)
+            unused.append(f"  {package}: {', '.join(missing)}")
+    if unused:
+        table = f"{platform.upper()}_LONG_CASE_WEIGHTS"
+        print(f"Unused {platform} race test weights for this inventory:", *unused,
+              f"Update {table} after a rename or removal.", sep="\n", file=sys.stderr)
 
 
 def is_serial(package):
@@ -619,11 +620,11 @@ def main():
                 require(not args.linux_ci or build["GOOS"] == "linux", "CI race inventory requires Linux")
                 tests = inventory(log, args.packages)
                 if args.linux_ci:
-                    warn_stale_case_weights(tests, LINUX_LONG_CASE_WEIGHTS, platform="Linux",
-                                            full_inventory="./..." in args.packages)
+                    report_unused_case_weights(tests, LINUX_LONG_CASE_WEIGHTS, platform="Linux",
+                                               full_inventory="./..." in args.packages)
                 elif build["GOOS"] == "darwin":
-                    warn_stale_case_weights(tests, MACOS_LONG_CASE_WEIGHTS, platform="macOS",
-                                            full_inventory="./..." in args.packages)
+                    report_unused_case_weights(tests, MACOS_LONG_CASE_WEIGHTS, platform="macOS",
+                                               full_inventory="./..." in args.packages)
                 shards, totals = make_shards(tests, args.shards, linux_ci=args.linux_ci, workers=args.workers)
                 output("indices", json.dumps(list(range(args.shards))))
                 for index, (batches, weight) in enumerate(zip(shards, totals)):
