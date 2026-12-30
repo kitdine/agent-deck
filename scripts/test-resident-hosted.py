@@ -488,6 +488,7 @@ class HostedTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
+        self.addCleanup(g.make_writable, self.base)
         self.r, self.e, self.f = (self.base / name for name in ("root", "evidence", "fixture"))
         self.dev = self.base / "developer"
         self.products = (self.r / g.APP_PRODUCT).parent
@@ -2028,6 +2029,162 @@ class HostedTests(unittest.TestCase):
                 g.hosted_nodes(self.r, self.e, "app-build", full)
         builder = Path(__file__).with_name("build-macos-app.sh").read_text()
         self.assertEqual(builder.count("DisableExecutionPolicyExceptionRegistration=YES"), 1)
+        # Hosted build-for-testing must not nest sandbox-exec around xcodebuild,
+        # because SwiftPM's manifest loader runs its own inner sandbox-exec.
+        self.assertIn('xcode_runner=("${isolated[@]}" DisableExecutionPolicyExceptionRegistration=YES "$developer/usr/bin/xcodebuild")', builder)
+
+    def test_hosted_prepare_freezes_source_and_policies_while_keeping_helper_build_writable(self):
+        root = self.prepared_profiles(g.SUITE, hosted=True)
+        config = root / "source" / g.MAC / "Config/AgentDeck.xcconfig"
+        config.parent.mkdir(parents=True)
+        config.write_text("AGENTDECK_DEVELOPMENT_TEAM = N2FZ2FNRTU")
+        workspace = root / "source" / g.PROJECT / "project.xcworkspace"
+        pin = workspace / "xcshareddata/swiftpm/Package.resolved"
+        pin.parent.mkdir(parents=True)
+        pin.write_text('{"pins": []}\n')
+        pin.chmod(0o600)
+        script = root / "source/scripts/helper.sh"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o700)
+        developer = Path("/Applications/Xcode.app/Contents/Developer")
+        with patch.object(g, "hosted_context"), patch.object(g, "prepare"), \
+             patch.object(g, "canonical", side_effect=lambda p: p), patch.object(g, "root_identity", side_effect=str):
+            g.hosted_prepare(self.r / "source", root, self.e, developer, self.f)
+        # Private source (outside apps/macos/build), configuration and all policies are read-only.
+        self.assertEqual(script.stat().st_mode & 0o777, 0o500)
+        self.assertEqual(pin.stat().st_mode & 0o777, 0o400)
+        self.assertEqual((root / "configuration.json").stat().st_mode & 0o222, 0)
+        for name in g.HOSTED_PROFILES:
+            self.assertEqual((root / f"{name}.sb").stat().st_mode & 0o222, 0)
+        with self.assertRaises(PermissionError):
+            (workspace / "xcuserdata").mkdir()
+        with self.assertRaises(PermissionError):
+            pin.write_text("rewritten")
+        # Excluded apps/macos/build and DerivedData remain writable for locks, Go helper, and Xcode outputs.
+        helper_dir = root / g.FIXED_HELPER.parent
+        self.assertEqual(helper_dir.stat().st_mode & 0o777, 0o700)
+        (helper_dir / ".agentdeck-worktree.lock").write_text("lock")
+        derived = root / "build/DerivedData/SourcePackages/marker"
+        derived.parent.mkdir(parents=True)
+        derived.write_text("ok")
+
+    def test_nested_ready_freezes_hosted_goroot_and_rejects_writable_source(self):
+        root = self.prepared_profiles(g.SUITE, hosted=True)
+        config = root / "source" / g.MAC / "Config/AgentDeck.xcconfig"
+        config.parent.mkdir(parents=True)
+        config.write_text("AGENTDECK_DEVELOPMENT_TEAM = N2FZ2FNRTU")
+        (root / "source/vendor").mkdir()
+        for name in ("go.mod", "go.sum", "vendor/inert"):
+            (root / "source" / name).touch()
+        (root / "goroot/bin").mkdir(parents=True)
+        go_bin = root / "goroot/bin/go"
+        go_bin.write_bytes(b"inert")
+        go_bin.chmod(0o700)
+        developer = Path("/Applications/Xcode.app/Contents/Developer")
+        with patch.object(g, "hosted_context"), patch.object(g, "prepare"), \
+             patch.object(g, "canonical", side_effect=lambda p: p), patch.object(g, "root_identity", side_effect=str):
+            g.hosted_prepare(self.r / "source", root, self.e, developer, self.f)
+        cfg = g.load(root / "configuration.json")
+        # Prepare a complete valid nested_ready environment, then toggle only source writability.
+        with patch.object(g, "root_identity", return_value=cfg["root_id"]), \
+             patch.object(g, "sandbox_rules", side_effect=lambda r, d, n, f: (r / f"{n}.sb").read_text()), \
+             patch.object(Path, "cwd", return_value=root / "source"), \
+             patch.dict(os.environ, {"DEVELOPER_DIR": cfg["developer"]}), \
+             patch.object(g, "verify_locks"):
+            (root / "source").chmod(0o700)
+            (root / "source/go.mod").chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "readonly private input violated"):
+                g.nested_ready(root, self.e)
+            (root / "source/go.mod").chmod(0o400)
+            (root / "source").chmod(0o500)
+            g.nested_ready(root, self.e)
+        self.assertEqual(go_bin.stat().st_mode & 0o777, 0o500)
+        self.assertEqual((root / "goroot").stat().st_mode & 0o222, 0)
+        self.assertTrue((self.e / "private-inputs.before.json").is_file())
+
+    def test_hosted_inputs_requires_readonly_and_records_redacted_drift(self):
+        root = self.prepared_profiles(g.SUITE, hosted=True)
+        (root / "goroot/bin").mkdir(parents=True)
+        (root / "goroot/bin/go").write_bytes(b"inert")
+        (root / "source/vendor").mkdir()
+        workspace = root / "source" / g.PROJECT / "project.xcworkspace"
+        workspace.mkdir(parents=True)
+        for name in ("go.mod", "go.sum", "vendor/inert"):
+            (root / "source" / name).touch()
+        (root / "ordinary.sb").write_text("(version 1)\n(allow default)\n")
+        shutil.copyfile(root / "ordinary.sb", self.e / "ordinary.sb")
+        g.freeze_tree(root / "source", excluded=g.FIXED_HELPER.parent.relative_to("source"))
+        g.freeze_tree(root / "goroot")
+        g.freeze_file(root / "configuration.json")
+        for name in g.HOSTED_PROFILES:
+            g.freeze_file(root / f"{name}.sb")
+        before, before_files = g.private_inputs(root)
+        g.dump(self.e / "private-inputs.before.json", before)
+        g.dump(self.e / "private-source.before.json", before_files)
+        g.dump(self.e / "source.json", {"tracked": ["0o644", "a" * 64]})
+        cfg = {"repo": str(self.r / "source")}
+        with patch.object(g, "hosted_binding", return_value=cfg), patch.object(g, "verify_locks"), \
+             patch.object(g, "source_files", return_value={"tracked": ["0o644", "a" * 64]}):
+            g.hosted_inputs(root, self.e)
+            # Negative case isolated to readonly check: before/after match if writable, so only readonly rejects.
+            (root / "ordinary.sb").chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "readonly private input violated"):
+                g.hosted_inputs(root, self.e)
+            g.freeze_file(root / "ordinary.sb")
+            # Simulate a process restoring write bits and creating Xcode user workspace state.
+            g.make_writable(root / "source")
+            userdata = workspace / "xcuserdata/secret-user.xcuserdatad/UserInterfaceState.xcuserstate"
+            userdata.parent.mkdir(parents=True)
+            userdata.write_text("state")
+            g.freeze_tree(root / "source", excluded=g.FIXED_HELPER.parent.relative_to("source"))
+            with self.assertRaisesRegex(ValueError, "private input or toolchain changed"):
+                g.hosted_inputs(root, self.e)
+        (self.e / "invocation.exit").write_text("1")
+        (self.e / "resident-stage.log").write_text("resident XCTest guard: private input or toolchain changed\n")
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        self.assertNotIn("secret-user", public.getvalue())
+        self.assertNotIn("UserInterfaceState", public.getvalue())
+        diag = json.loads(public.getvalue())["diagnostics"]
+        self.assertIn("private input or toolchain changed", diag["resident-stage"])
+        self.assertNotIn("private input link leaves its tree", diag["resident-stage"])
+        self.assertEqual(diag["input_drift"]["keys"], ["source"])
+        self.assertEqual(diag["input_drift"]["source_changes"],
+                         [{"area": "xcodeproj-workspace-userdata", "change": "added", "count": 3}])
+
+    def test_hosted_diagnostics_distinguishes_fingerprint_drift_from_escaping_symlink(self):
+        (self.e / "invocation.exit").write_text("1")
+        (self.e / "resident-stage.log").write_text("resident XCTest guard: private input link leaves its tree: secret/link\n")
+        public = io.StringIO()
+        with contextlib.redirect_stdout(public):
+            g.hosted_summary(self.e)
+        self.assertNotIn("secret/link", public.getvalue())
+        diag = json.loads(public.getvalue())["diagnostics"]
+        self.assertIn("private input link leaves its tree", diag["resident-stage"])
+        self.assertNotIn("private input or toolchain changed", diag["resident-stage"])
+        self.assertNotIn("input_drift", diag)
+
+    def test_cleanup_removes_readonly_root_without_chmodding_external_symlink_target(self):
+        victim_root = self.base / "agentdeck-macos-xctest.cleanup-ro"
+        external = self.base / "external-readonly"
+        external.mkdir(mode=0o700)
+        external_file = external / "keep"
+        external_file.write_text("stay")
+        external.chmod(0o500)
+        (victim_root / "source/nested").mkdir(parents=True)
+        (victim_root / "source/nested/file").write_text("frozen")
+        (victim_root / "source/escape").symlink_to(external)
+        g.freeze_tree(victim_root / "source")
+        with patch.object(g, "root_identity", return_value="wrong-id"):
+            with self.assertRaisesRegex(ValueError, "refusing cleanup"):
+                g.cleanup(victim_root, "expected-id")
+        self.assertEqual((victim_root / "source").stat().st_mode & 0o222, 0)
+        with patch.object(g, "root_identity", return_value="expected-id"):
+            g.cleanup(victim_root, "expected-id")
+        self.assertFalse(victim_root.exists())
+        self.assertEqual(external.stat().st_mode & 0o777, 0o500)
 
     def test_inheritance_missing_or_mismatch(self):
         g.inheritance_check(self.r, self.e)

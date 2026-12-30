@@ -743,6 +743,99 @@ def private_inputs(root):
     return result, files
 
 
+HOSTED_PROFILES = ("go", "build", "embedded", "test-build", "test-run", "inspect", "routing-run", "ordinary")
+
+
+def freeze_file(path):
+    info = path.lstat()
+    require(canonical(path) == path and stat.S_ISREG(info.st_mode), "unsafe readonly file")
+    path.chmod(stat.S_IMODE(info.st_mode) & ~0o222)
+
+
+def freeze_tree(directory, *, excluded=None):
+    require(canonical(directory) == directory and directory.is_dir(), "unsafe readonly root")
+    dirs_to_freeze = [directory]
+    files_to_freeze = []
+    for base, dirs, names in os.walk(directory, followlinks=False):
+        base_path = Path(base)
+        for name in list(dirs):
+            path = base_path / name
+            if excluded is not None and path.relative_to(directory) == excluded:
+                dirs.remove(name)
+                continue
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                dirs_to_freeze.append(path)
+        for name in names:
+            path = base_path / name
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                files_to_freeze.append((path, stat.S_IMODE(info.st_mode)))
+    for path, mode in files_to_freeze:
+        path.chmod(mode & ~0o222)
+    for path in reversed(dirs_to_freeze):
+        info = path.lstat()
+        path.chmod(stat.S_IMODE(info.st_mode) & ~0o222)
+
+
+def require_readonly_file(path):
+    info = path.lstat()
+    require(canonical(path) == path and stat.S_ISREG(info.st_mode) and (stat.S_IMODE(info.st_mode) & 0o222) == 0,
+            "readonly private input violated")
+
+
+def require_readonly_tree(directory, *, excluded=None):
+    info = directory.lstat()
+    require(canonical(directory) == directory and stat.S_ISDIR(info.st_mode)
+            and (stat.S_IMODE(info.st_mode) & 0o222) == 0, "readonly private input violated")
+    for base, dirs, names in os.walk(directory, followlinks=False):
+        base_path = Path(base)
+        for name in list(dirs):
+            path = base_path / name
+            if excluded is not None and path.relative_to(directory) == excluded:
+                dirs.remove(name)
+                continue
+            child = path.lstat()
+            if stat.S_ISDIR(child.st_mode):
+                require((stat.S_IMODE(child.st_mode) & 0o222) == 0, "readonly private input violated")
+        for name in names:
+            path = base_path / name
+            child = path.lstat()
+            if stat.S_ISREG(child.st_mode):
+                require((stat.S_IMODE(child.st_mode) & 0o222) == 0, "readonly private input violated")
+
+
+def require_hosted_readonly(root, *, include_goroot=True):
+    require_readonly_tree(root / "source", excluded=FIXED_HELPER.parent.relative_to("source"))
+    if include_goroot:
+        require_readonly_tree(root / "goroot")
+    require_readonly_file(root / "configuration.json")
+    for name in HOSTED_PROFILES:
+        require_readonly_file(root / f"{name}.sb")
+
+
+def make_writable(directory):
+    try:
+        info = directory.lstat()
+    except OSError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    directory.chmod(stat.S_IMODE(info.st_mode) | 0o700)
+    for base, dirs, _ in os.walk(directory, followlinks=False):
+        base_path = Path(base)
+        for name in list(dirs):
+            path = base_path / name
+            try:
+                child = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISDIR(child.st_mode):
+                path.chmod(stat.S_IMODE(child.st_mode) | 0o700)
+            else:
+                dirs.remove(name)
+
+
 def nested_ready(root, evidence):
     config = load(root / "configuration.json")
     require(root_identity(root) == config["root_id"] and canonical(evidence) == evidence
@@ -756,6 +849,12 @@ def nested_ready(root, evidence):
     for path in (root / FIXED_HELPER, root / "build/DerivedData", root / "registration.sb"):
         require(not path.exists() and not path.is_symlink(), f"unexpected preexisting private build input: {path}")
     verify_locks(root, evidence)
+    if "hosted" in config:
+        # Freeze the Go toolchain copy too, then verify every private build
+        # input is read-only before snapshotting and invoking unsandboxed Xcode
+        # (so SwiftPM keeps its own manifest sandbox without nesting Seatbelt).
+        freeze_tree(root / "goroot")
+        require_hosted_readonly(root, include_goroot=True)
     facts, source = private_inputs(root)
     dump(evidence / "private-inputs.before.json", facts)
     dump(evidence / "private-source.before.json", source)
@@ -1586,6 +1685,7 @@ def results(repo, selected, path):
 
 def cleanup(root, identity):
     require(root_identity(root) == identity, "private root identity changed; refusing cleanup")
+    make_writable(root)
     shutil.rmtree(root)
 
 
@@ -1672,7 +1772,7 @@ def hosted_prepare(repo, root, evidence, developer, fixture):
     # Both groups are denied writes to the products, source and sealed inputs.
     products = (root / APP_PRODUCT).parent.parent
     protected = [products, root / "source", root / "goroot", root / "resident-pipe-peer",
-                 root / "configuration.json", evidence, *root.glob("*.sb"), root / "ordinary.sb"]
+                 root / "configuration.json", evidence, *sorted(root.glob("*.sb")), root / "ordinary.sb"]
     ancestors = [p for p in products.parents if p.is_relative_to(root)]
     protection = ('(deny file-write* ' + subpath(*protected) + ')\n'
                   '(deny file-write-unlink ' + literals(*ancestors) + ')\n')
@@ -1681,6 +1781,18 @@ def hosted_prepare(repo, root, evidence, developer, fixture):
         base = path.read_text() if name != "ordinary" else "(version 1)\n(allow default)\n"
         path.write_text(base + protection)
         shutil.copyfile(path, evidence / path.name)
+    # Keep only the excluded Helper output directory writable. Freeze the rest
+    # of the private source snapshot, configuration, and policies read-only so
+    # Xcode cannot create workspace metadata inside the project while SwiftPM
+    # keeps its own manifest sandbox without nesting sandbox-exec.
+    helper_dir = root / FIXED_HELPER.parent
+    helper_dir.mkdir(parents=True, exist_ok=True)
+    helper_dir.chmod(0o700)
+    freeze_tree(root / "source", excluded=FIXED_HELPER.parent.relative_to("source"))
+    freeze_file(root / "configuration.json")
+    for name in HOSTED_PROFILES:
+        freeze_file(root / f"{name}.sb")
+    require_hosted_readonly(root, include_goroot=False)
 
 
 def hosted_binding(root, evidence):
@@ -1694,12 +1806,55 @@ def hosted_binding(root, evidence):
     return cfg
 
 
+def drift_area(relative):
+    project = str(PROJECT)
+    workspace = project + "/project.xcworkspace"
+    if relative == workspace + "/xcshareddata/swiftpm/Package.resolved":
+        return "xcodeproj-package-resolved"
+    if relative == workspace + "/contents.xcworkspacedata":
+        return "xcodeproj-workspace-data"
+    if relative == workspace + "/xcuserdata" or relative.startswith(workspace + "/xcuserdata/"):
+        return "xcodeproj-workspace-userdata"
+    if relative == workspace + "/xcshareddata" or relative.startswith(workspace + "/xcshareddata/"):
+        return "xcodeproj-workspace-shared"
+    if relative == project + "/xcuserdata" or relative.startswith(project + "/xcuserdata/"):
+        return "xcodeproj-userdata"
+    if relative == project or relative.startswith(project + "/"):
+        return "xcodeproj-other"
+    if relative == str(MAC) or relative.startswith(str(MAC) + "/"):
+        return "macos-other"
+    return "repo-other"
+
+
+def private_input_drift(before, after, before_files=None, after_files=None):
+    keys = sorted(key for key in (before.keys() | after.keys()) if before.get(key) != after.get(key))
+    counts = Counter()
+    if before_files is not None and after_files is not None:
+        for relative in before_files.keys() | after_files.keys():
+            if relative not in before_files:
+                counts[drift_area(relative), "added"] += 1
+            elif relative not in after_files:
+                counts[drift_area(relative), "removed"] += 1
+            elif before_files[relative] != after_files[relative]:
+                counts[drift_area(relative), "changed"] += 1
+    return dict(keys=keys, source_changes=[
+        dict(area=area, change=change, count=count)
+        for (area, change), count in sorted(counts.items())
+    ])
+
+
 def hosted_inputs(root, evidence):
     cfg = hosted_binding(root, evidence)
     verify_locks(root, evidence)
     require(source_files(Path(cfg["repo"])) == load(evidence / "source.json"), "checkout drift")
-    require(private_inputs(root)[0] == load(evidence / "private-inputs.before.json"),
-            "private input or toolchain changed")
+    after, after_files = private_inputs(root)
+    before = load(evidence / "private-inputs.before.json")
+    if after != before:
+        before_source = evidence / "private-source.before.json"
+        before_files = load(before_source) if before_source.is_file() else None
+        dump(evidence / "input-drift.json", private_input_drift(before, after, before_files, after_files))
+        raise ValueError("private input or toolchain changed")
+    require_hosted_readonly(root, include_goroot=True)
     require(sha(root / "ordinary.sb") == sha(evidence / "ordinary.sb"), "ordinary protection changed")
     return cfg
 
@@ -2409,11 +2564,32 @@ def public_product_issues(path):
                 omitted=redacted + sum(row["count"] for row in rows[ISSUE_LIMIT:]))
 
 
+DRIFT_KEYS = {"source", "go_root", "module", "vendor", "xcode", "profiles", "go_tags", "cwd"}
+DRIFT_AREAS = {"xcodeproj-userdata", "xcodeproj-workspace-userdata", "xcodeproj-workspace-shared",
+               "xcodeproj-workspace-data", "xcodeproj-package-resolved", "xcodeproj-other",
+               "macos-other", "repo-other"}
+DRIFT_CHANGES = {"added", "removed", "changed"}
+
+
+def public_input_drift(path):
+    data = load(path)
+    keys = [key for key in data.get("keys", ()) if isinstance(key, str) and key in DRIFT_KEYS]
+    rows = []
+    for row in data.get("source_changes", ()):
+        if (isinstance(row, dict) and row.get("area") in DRIFT_AREAS
+                and row.get("change") in DRIFT_CHANGES
+                and type(row.get("count")) is int and row["count"] > 0):
+            rows.append(dict(area=row["area"], change=row["change"], count=row["count"]))
+    return dict(keys=keys, source_changes=rows)
+
+
 def hosted_diagnostics(evidence):
     # Stage stderr stays private. Export only fixed categories and counts.
     result = {}
     if (evidence / "product-issues.json").is_file():
         result["product_issues"] = public_product_issues(evidence / "product-issues.json")
+    if (evidence / "input-drift.json").is_file():
+        result["input_drift"] = public_input_drift(evidence / "input-drift.json")
     for stage in ("prepare", "nested", "resident-stage", "ordinary-stage", "cleanup", "app-build"):
         path = evidence / (stage + ".log")
         if not path.is_file():
@@ -2423,6 +2599,8 @@ def hosted_diagnostics(evidence):
                    "Sparkle lock missing or unreadable", "unexpected shared schemes", "unexpected Sparkle entry type",
                    "Sparkle", "package dependencies", "Package.resolved", "error:", "CodeSign ",
                    "hosted build graph", "hosted Go build", "Go build metadata", "private input",
+                   "private input or toolchain changed", "private input link leaves its tree",
+                   "unsupported private build input", "readonly private input", "ordinary protection",
                    "lock descriptor", "unexpected build node", "unauthorized planned build node", "unverified policy skip",
                    "test configuration", "native test plan", "xctestrun", "test host", "XCTest bundle",
                    "target dependency", "product bundle set", "architecture", "handshake",
