@@ -48,7 +48,9 @@ func newestAntigravityWindow(ctx context.Context, conn quotaSQL, generation Gene
 	return newest, rows.Err()
 }
 
-func (s Scheduler) reserveAntigravityUsage(ctx context.Context, g *QuotaDeliveryGuard) (ticket antigravityRefreshInput, due bool, reason Reason, err error) {
+// antigravityUsageDue says whether a periodic query is due. With attempt set
+// it also records the attempt, which is what makes the next one wait.
+func (s Scheduler) antigravityUsageDue(ctx context.Context, g *QuotaDeliveryGuard, attempt bool) (ticket antigravityRefreshInput, due bool, reason Reason, err error) {
 	err = g.locked(ctx, func(lock heldDeliveryGuard) error {
 		outcome, err := s.Store.cycleWrite(ctx, g.cycle, func(ctx context.Context, conn *sql.Conn) (bool, error) {
 			var err error
@@ -72,10 +74,13 @@ func (s Scheduler) reserveAntigravityUsage(ctx context.Context, g *QuotaDelivery
 			if err != nil || !newest.Before(now.Add(-interval)) {
 				return false, err
 			}
+			if due = !attempt; due {
+				return false, nil
+			}
 			_, err = conn.ExecContext(ctx, `UPDATE quota_envelopes_v2 SET usage_attempted_at=? WHERE client='antigravity'`, timeValue(now))
 			return err == nil, err
 		})
-		due = outcome == WriteCommitted
+		due = due || outcome == WriteCommitted
 		return err
 	})
 	return

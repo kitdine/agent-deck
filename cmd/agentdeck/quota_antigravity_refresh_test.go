@@ -10,9 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/desktop"
@@ -601,32 +599,4 @@ func TestAntigravityDesktopAlertProofsCannotBeSubstituted(t *testing.T) {
 	if err != nil || count != 1 {
 		t.Fatalf("Claude's stale provider gate affected a valid Antigravity ack: %d, %v", count, err)
 	}
-}
-
-func TestAntigravityDesktopManualRefreshSingleFlight(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var calls atomic.Int32
-		release := make(chan struct{})
-		done := make(chan string, 2)
-		refresh := func() (desktopQuotaRefreshResult, []string, error) {
-			calls.Add(1)
-			<-release
-			return desktopQuotaRefreshResult{StateRootIDs: map[string]string{"antigravity": "synthetic-root"}}, nil, nil
-		}
-		request := func() {
-			result, _, err := runDesktopQuotaRefreshFlight(t.Context(), "synthetic-root", quota.TriggerManual, refresh)
-			if err != nil {
-				t.Error(err)
-			}
-			done <- result.StateRootIDs["antigravity"]
-		}
-		go request()
-		synctest.Wait()
-		go request()
-		synctest.Wait()
-		close(release)
-		if first, second := <-done, <-done; first != "synthetic-root" || second != first || calls.Load() != 1 {
-			t.Fatalf("joined outcomes %q and %q from %d refreshes", first, second, calls.Load())
-		}
-	})
 }

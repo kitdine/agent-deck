@@ -7,9 +7,11 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -584,16 +586,33 @@ func runDesktopQuotaSnapshot(ctx context.Context, opts *commandOptions, requestI
 	return writeEnvelope(opts.stdout, opts.format, "desktop.quota-snapshot", desktopQuotaSnapshotResult{WireVersion: desktop.WireVersion, Subscription: section}, len(warnings) > 0, warnings)
 }
 
-type desktopQuotaRefreshFlight struct {
-	done     chan struct{}
-	result   desktopQuotaRefreshResult
-	warnings []string
-	err      error
+// desktopQuotaDeadline is the end of the App's action, which has already spent
+// part of its budget on finding and pairing this helper. It is zero for a
+// command run by a person.
+func desktopQuotaDeadline() (time.Time, error) {
+	raw := os.Getenv("AGENTDECK_QUOTA_BUDGET_MS")
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ms <= 0 || ms > quota.RefreshTimeout.Milliseconds() {
+		return time.Time{}, &inputError{err: errors.New("invalid desktop quota refresh budget")}
+	}
+	return time.Now().Add(time.Duration(ms) * time.Millisecond), nil
 }
 
-var desktopManualQuotaRefreshes sync.Map // physical state root ID -> *desktopQuotaRefreshFlight
+// quotaQuerySignals ends a query with its command. The App stops a helper with
+// SIGTERM; one that died at once would leave the client it started running.
+// The App can send the signal twice, so a second one is ignored as well.
+func quotaQuerySignals(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+}
 
 func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger quota.Trigger) error {
+	deadline, err := desktopQuotaDeadline()
+	if err != nil {
+		return err
+	}
 	var idle desktopQuotaRefreshResult
 	if settled, err := opts.settleStored(ctx, func(core *store.Store) (done bool, err error) {
 		idle, done = idleDesktopQuotaRefresh(ctx, core, trigger)
@@ -603,12 +622,17 @@ func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger q
 	} else if settled {
 		return writeEnvelope(opts.stdout, opts.format, "desktop.quota-refresh", idle, false, []string{})
 	}
-	// An upgrade takes longer than a refresh may.
+	// An upgrade takes longer than a refresh may, and none is cut short for one.
 	stateRoot, err := opts.upgradedStateRoot(ctx)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, quota.RefreshTimeout)
+	if deadline.IsZero() {
+		deadline = time.Now().Add(quota.RefreshTimeout)
+	}
+	ctx, stop := quotaQuerySignals(ctx)
+	defer stop()
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	if quota.RefreshLockWait(ctx) <= 0 {
 		return store.ErrStateBusy
@@ -618,10 +642,7 @@ func runDesktopQuotaRefresh(ctx context.Context, opts *commandOptions, trigger q
 		return err
 	}
 	defer root.Close()
-	refresh := func() (desktopQuotaRefreshResult, []string, error) {
-		return collectDesktopQuotaRefresh(ctx, root, trigger)
-	}
-	result, warnings, err := runDesktopQuotaRefreshFlight(ctx, root.StateRootID(), trigger, refresh)
+	result, warnings, err := collectDesktopQuotaRefresh(ctx, root, trigger)
 	if err != nil {
 		return err
 	}
@@ -650,27 +671,6 @@ func idleDesktopQuotaRefresh(ctx context.Context, core *store.Store, trigger quo
 	return result, err == nil
 }
 
-func runDesktopQuotaRefreshFlight(ctx context.Context, rootID string, trigger quota.Trigger, refresh func() (desktopQuotaRefreshResult, []string, error)) (desktopQuotaRefreshResult, []string, error) {
-	if trigger != quota.TriggerManual {
-		return refresh()
-	}
-	next := &desktopQuotaRefreshFlight{done: make(chan struct{})}
-	value, busy := desktopManualQuotaRefreshes.LoadOrStore(rootID, next)
-	if busy {
-		active := value.(*desktopQuotaRefreshFlight)
-		select {
-		case <-active.done:
-			return active.result, active.warnings, active.err
-		case <-ctx.Done():
-			return desktopQuotaRefreshResult{}, nil, store.ErrStateBusy
-		}
-	}
-	defer desktopManualQuotaRefreshes.Delete(rootID)
-	defer close(next.done)
-	next.result, next.warnings, next.err = refresh()
-	return next.result, next.warnings, next.err
-}
-
 func collectDesktopQuotaRefresh(ctx context.Context, root *quota.RefreshCore, trigger quota.Trigger) (result desktopQuotaRefreshResult, warnings []string, err error) {
 	core := root.Core()
 	// AcquireQuotaRefreshLock intentionally returns plain ErrStateBusy without wrapping
@@ -680,20 +680,38 @@ func collectDesktopQuotaRefresh(ctx context.Context, root *quota.RefreshCore, tr
 	if !time.Now().Before(cutoff) {
 		return result, nil, store.ErrStateBusy
 	}
-	refreshLock, err := store.AcquireQuotaRefreshLockBefore(ctx, root.Root(), cutoff)
+	settings, err := quota.LoadSettings(ctx, core)
 	if err != nil {
 		return result, nil, err
+	}
+	home, err := userHomeDir()
+	if err != nil {
+		return result, nil, err
+	}
+	gates := desktop.QuotaRefreshGates(ctx, core, home, settings)
+	ctx, refreshLock, exclusions, err := root.AcquireDesktopRefresh(ctx, cutoff, trigger, settings, gates)
+	if err != nil {
+		return result, nil, err
+	}
+	if refreshLock == nil {
+		result.Alerts = []desktopQuotaAlert{}
+		result.GateReasons = make(map[string]*string, len(exclusions))
+		for _, client := range []quota.Client{quota.ClientCodex, quota.ClientClaude, quota.ClientAntigravity} {
+			reason := exclusions[client]
+			if reason == "" {
+				reason = quota.ReasonProbeDisabled
+			}
+			value := string(reason)
+			result.GateReasons[string(client)] = &value
+		}
+		return result, nil, nil
 	}
 	defer func() {
 		if releaseErr := refreshLock.Release(); err == nil && releaseErr != nil {
 			err = releaseErr
 		}
 	}()
-	home, err := userHomeDir()
-	if err != nil {
-		return result, nil, err
-	}
-	settings, err := quota.LoadSettings(ctx, core)
+	settings, err = quota.LoadSettings(ctx, core)
 	if err != nil {
 		return result, nil, err
 	}

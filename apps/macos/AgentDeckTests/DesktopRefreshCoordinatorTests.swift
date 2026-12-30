@@ -1169,7 +1169,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		XCTAssertEqual(coordinator.latestSnapshot, first)
 	}
 
-	func testQuotaRequestsQueuedAfterTheQuotaPhaseWaitThroughTheImmediateFollowUp() async throws {
+	func testQuotaRequestAfterTheQuotaPhaseSettlesIndependentlyOfFollowUpScan() async throws {
 		let first = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let host = ControlledSnapshotRefresher(responses: [first, first])
 		let quota = SequencedQuotaRefresher()
@@ -1183,25 +1183,20 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 			quotaReturned = true
 		}
 		coordinator.enqueueAutomaticRefresh(trigger: .wake, fromWatcher: true)
-		for _ in 0..<20 { await Task.yield() }
-		XCTAssertFalse(quotaReturned)
-		host.resumeCall(1)
 		await quota.waitForSecondOperation()
 		let priorities = await quota.manualValues
-		XCTAssertEqual(priorities, [false, true], "the automatic follow-up consumes the manual quota request")
-		for _ in 0..<50 { await Task.yield() }
-		XCTAssertFalse(quotaReturned, "the quota call must wait while the follow-up probe is held")
+		XCTAssertEqual(priorities, [false, true])
+		XCTAssertFalse(quotaReturned)
 		XCTAssertEqual(host.callCount, 1)
 		await quota.resumeSecondOperation()
-		for _ in 0..<200 where host.callCount < 2 { await Task.yield() }
-		XCTAssertEqual(host.callCount, 2)
-		XCTAssertFalse(quotaReturned, "the quota call must wait for the follow-up scan's terminal")
-		host.resumeCall(2)
-		await initial.value
 		await manualQuota.value
 		XCTAssertTrue(quotaReturned)
+		host.resumeCall(1)
+		await host.waitForCall(2)
+		host.resumeCall(2)
+		await initial.value
 		let finalPriorities = await quota.manualValues
-		XCTAssertEqual(finalPriorities, [false, true], "no extra quota probe follows the sequence")
+		XCTAssertEqual(finalPriorities, [false, true, false])
 	}
 
 	func testStopAppWorkDropsQueuedFollowUpSoQuitStartsNoNewUpdate() async throws {
@@ -1644,13 +1639,13 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 
 		let periodic = Task { await coordinator.requestQuotaRefresh(manual: false) }
 		await quota.waitUntilSuspended()
-		let manualJoiner = Task { await coordinator.requestQuotaRefresh(manual: true) }
+		let periodicJoiner = Task { await coordinator.requestQuotaRefresh(manual: false) }
 		await Task.yield()
 		let countWhileSuspended = await quota.refreshCount
 		XCTAssertEqual(countWhileSuspended, 1)
 		await quota.resume()
 		await periodic.value
-		await manualJoiner.value
+		await periodicJoiner.value
 
 		let finalRefreshCount = await quota.refreshCount
 		let finalFetchCount = await quota.fetchCount
@@ -1670,7 +1665,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 
 		let quotaRequest = Task { await coordinator.requestQuotaRefresh(manual: false) }
 		await quota.waitUntilSuspended()
-		let full = Task { await coordinator.requestFullRefresh(trigger: .manual) }
+		let full = Task { await coordinator.requestFullRefresh(trigger: .periodic) }
 		await Task.yield()
 		let countBeforeResume = await quota.refreshCount
 		XCTAssertEqual(countBeforeResume, 1)
@@ -1694,7 +1689,7 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 			snapshotStore: nil
 		)
 
-		let full = Task { await coordinator.requestFullRefresh(trigger: .manual) }
+		let full = Task { await coordinator.requestFullRefresh(trigger: .periodic) }
 		await quota.waitUntilSuspended()
 		let quotaJoiner = Task { await coordinator.requestQuotaRefresh(manual: false) }
 		await Task.yield()
@@ -1707,11 +1702,11 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		let finalCount = await quota.refreshCount
 		let manualValues = await quota.recordedManualValues()
 		XCTAssertEqual(finalCount, 1)
-		XCTAssertEqual(manualValues, [true])
+		XCTAssertEqual(manualValues, [false])
 		XCTAssertEqual(coordinator.latestSnapshot, snapshot)
 	}
 
-	func testQuotaTickStormAfterFullQuotaPhaseCollapsesAndManualUpgradesPending() async throws {
+	func testQuotaTickStormSharesPeriodicOperationWhileManualRunsSeparately() async throws {
 		let snapshot = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let host = ControlledSnapshotRefresher(responses: [snapshot])
 		let quota = SequencedQuotaRefresher()
@@ -1726,18 +1721,17 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		let periodicJoiners = (0 ..< 10).map { _ in
 			Task { await coordinator.requestQuotaRefresh(manual: false) }
 		}
-		let manualJoiner = Task { await coordinator.requestQuotaRefresh(manual: true) }
-		host.resumeCall(1)
 		await quota.waitForSecondOperation()
+		await coordinator.requestQuotaRefresh(manual: true)
 
 		let manualValuesWhilePending = await quota.manualValues
-		XCTAssertEqual(manualValuesWhilePending, [false, true])
+		XCTAssertEqual(manualValuesWhilePending, [false, false, true])
 		await quota.resumeSecondOperation()
+		host.resumeCall(1)
 		await full.value
 		for joiner in periodicJoiners { await joiner.value }
-		await manualJoiner.value
 		let finalManualValues = await quota.manualValues
-		XCTAssertEqual(finalManualValues, [false, true])
+		XCTAssertEqual(finalManualValues, [false, false, true])
 	}
 
 	/// architecture.md C10: the app acknowledges only what the notification

@@ -33,7 +33,7 @@ func OpenRefreshCore(ctx context.Context, path string) (*RefreshCore, error) {
 	if err != nil {
 		return nil, ErrQuotaDeliveryUnavailable
 	}
-	dir := os.NewFile(uintptr(fd), "quota root")
+	dir := os.NewFile(uintptr(fd), root)
 	check := QuotaDeliveryGuard{root: root}
 	id, err := check.checkDirectory(fd)
 	if err != nil {

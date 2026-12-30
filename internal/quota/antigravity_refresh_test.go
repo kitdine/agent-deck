@@ -288,9 +288,12 @@ func TestAntigravityRefreshPhysicalLockAndSingleFlight(t *testing.T) {
 			t.Errorf("physical refresh lock was not held during the child: %v", err)
 		}
 	}
-	quotaProbeInFlight.Store(ClientAntigravity, struct{}{})
+	finish, err := beginQuotaQuery(refreshContext(t), root.dir, ClientAntigravity)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, guards, _, err := scheduler.RunRefreshWithGuards(refreshContext(t), root, lock, TriggerManual, map[Client]Reason{ClientAntigravity: ""})
-	quotaProbeInFlight.Delete(ClientAntigravity)
+	finish.release()
 	if len(probe.calls) != 0 || guards[ClientAntigravity] != nil || !errors.Is(err, ErrQuotaDeliveryBusy) {
 		t.Fatalf("single-flight tried to launch again: %v, %v", probe.calls, err)
 	}

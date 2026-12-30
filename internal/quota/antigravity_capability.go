@@ -314,7 +314,8 @@ func (p *antigravityExecutor) resolveCapability(ctx context.Context, s Scheduler
 	versionCtx, cancel := context.WithDeadline(ctx, versionCutoff)
 	defer cancel()
 	raw, reason := p.query(versionCtx, "--version")
-	if !p.executableCurrent() {
+	// A refused start says nothing about the executable.
+	if p.refused || !p.executableCurrent() {
 		return
 	}
 	record := antigravityCapabilityRecord{

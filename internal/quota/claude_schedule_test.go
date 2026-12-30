@@ -604,12 +604,16 @@ func TestClaudeScheduleManualDoesNotBypassSingleFlight(t *testing.T) {
 			return claudeProseSample, nil
 		}}
 	gates := map[Client]Reason{ClientClaude: ""}
-	quotaProbeInFlight.Store(ClientClaude, struct{}{})
-	t.Cleanup(func() { quotaProbeInFlight.Delete(ClientClaude) })
-	if _, _, err := s.RunRefresh(refreshContext(t), root, lock, TriggerManual, gates); err != nil || calls != 0 {
-		t.Fatalf("concurrent manual probe: calls=%d err=%v", calls, err)
+	finish, err := beginQuotaQuery(refreshContext(t), root.dir, ClientClaude)
+	if err != nil {
+		t.Fatal(err)
 	}
-	quotaProbeInFlight.Delete(ClientClaude)
+	defer finish.release()
+	if _, _, err := s.RunRefresh(refreshContext(t), root, lock, TriggerManual, gates); err != nil || calls != 0 || gates[ClientClaude] != RefreshQueryBusy {
+		t.Fatalf("concurrent manual probe: calls=%d gate=%q err=%v", calls, gates[ClientClaude], err)
+	}
+	finish.release()
+	gates[ClientClaude] = ""
 	if _, _, err := s.RunRefresh(refreshContext(t), root, lock, TriggerManual, gates); err != nil || calls != 1 {
 		t.Fatalf("manual without contention: calls=%d err=%v", calls, err)
 	}

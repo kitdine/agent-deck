@@ -145,18 +145,21 @@ func (p *ClaudeProbe) run(ctx context.Context, timeout time.Duration, stdout, st
 	if err := ctx.Err(); err != nil {
 		return &ClaudeFailureError{Kind: ClaudeFailureDeadline, Err: err}
 	}
-	cmd := exec.CommandContext(ctx, p.path, args...)
+	cmd := exec.Command(p.path, args...)
 	cmd.Env, cmd.Dir = p.env, p.dir
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	cmd.WaitDelay = claudeProbeWaitDelay
-	if err := cmd.Start(); err != nil {
+	group, err := startQueryProcess(ctx, cmd, nil)
+	if err != nil {
 		if cause := ctx.Err(); cause != nil {
 			return &ClaudeFailureError{Kind: ClaudeFailureDeadline, Err: cause}
 		}
 		return claudeSpawnError(err)
 	}
-	err := cmd.Wait()
-	if cause := ctx.Err(); cause != nil {
+	err = group.wait()
+	cause := ctx.Err()
+	group.end()
+	if cause != nil {
 		return &ClaudeFailureError{Kind: ClaudeFailureDeadline, Err: cause}
 	}
 	if err != nil {

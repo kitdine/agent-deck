@@ -47,6 +47,19 @@ actor RefreshEntryProcess: EmbeddedHelperProcess {
 		}
 	}
 
+	/// The native harness supplies a separately built agentdeck_acceptance
+	/// peer. Never launch the app's product helper against an account home.
+	/// The hosted route of scripts/test-macos-app.sh makes a longer suffix.
+	static func nativeFixtureRoot() throws -> URL {
+		let root = try XCTUnwrap(ProcessInfo.processInfo.environment["AGENTDECK_NATIVE_FIXTURE_ROOT"],
+			"Supply the isolated acceptance helper built by scripts/test-macos-app.sh")
+		let base = URL(fileURLWithPath: root, isDirectory: true)
+		guard root.wholeMatch(of: #//private/tmp/agentdeck-macos-xctest\.[A-Za-z0-9]{6,8}/#) != nil,
+			try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
+		else { throw HelperExecutionError.launchFailed }
+		return base
+	}
+
 	func check(_ expected: [Request], file: StaticString = #filePath, line: UInt = #line) async throws {
 		let observed = commands
 		let refresh = ["--format", "json", "desktop", "quota-refresh"]
@@ -56,14 +69,7 @@ actor RefreshEntryProcess: EmbeddedHelperProcess {
 		defer { XCTAssertEqual(Self.namingFreshRequests(commands), expectedCommands, file: file, line: line) }
 		guard Self.namingFreshRequests(observed) == expectedCommands, !observed.isEmpty else { return }
 
-		// The native harness supplies a separately built agentdeck_acceptance
-		// peer. Never launch the app's product helper against an account home.
-		let root = try XCTUnwrap(ProcessInfo.processInfo.environment["AGENTDECK_NATIVE_FIXTURE_ROOT"],
-			"Supply the isolated acceptance helper built by scripts/test-macos-app.sh")
-		let base = URL(fileURLWithPath: root, isDirectory: true)
-		guard root.wholeMatch(of: #//private/tmp/agentdeck-macos-xctest\.[A-Za-z0-9]{6}/#) != nil,
-			try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
-		else { throw HelperExecutionError.launchFailed }
+		let base = try Self.nativeFixtureRoot()
 		let helper = base.appendingPathComponent("AgentDeck.app/Contents/Helpers/agentdeck")
 		let home = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
 		let fm = FileManager.default
@@ -615,7 +621,8 @@ final class MenuBarChromeTests: XCTestCase {
 		XCTAssertEqual(checks, [.seconds(30), .seconds(60)])
 		await driver.waitForQuotaIdle()
 		XCTAssertEqual(host.refreshCount, 2, "the 30-second quota check must not scan")
-		try await process.check([.periodic, .legacy, .periodic])
+		// The queued round asks once for each of its two sources.
+		try await process.check([.periodic, .legacy, .periodic, .periodic])
 	}
 
 	func testKeyboardAndNativeRefreshActionsKeepTheirQuotaAuthorityOnRetry() async throws {

@@ -145,7 +145,7 @@ func TestScheduledCodexWriteAndBudgetRetirement(t *testing.T) {
 	// A single side needs 10s including cleanup and reporting. A pair needs 12s.
 	short, cancel := context.WithTimeout(ctx, 11*time.Second)
 	defer cancel()
-	s.runScheduledCodex(short, c, TriggerManual)
+	s.runScheduledCodex(short, c, r, TriggerManual)
 	if calls != 0 {
 		t.Fatal("paired process launched without joint budget")
 	}
@@ -158,13 +158,13 @@ func TestScheduledCodexWriteAndBudgetRetirement(t *testing.T) {
 	}
 	checkEmpty()
 	stale = true
-	s.runScheduledCodex(ctx, c, TriggerManual)
+	s.runScheduledCodex(ctx, c, r, TriggerManual)
 	checkEmpty()
 	stale = false
 	if _, err := r.core.DB.Exec(`CREATE TRIGGER reject_usage BEFORE INSERT ON quota_envelopes_v2 BEGIN SELECT RAISE(ABORT,'fixture'); END`); err != nil {
 		t.Fatal(err)
 	}
-	s.runScheduledCodex(ctx, next(), TriggerManual)
+	s.runScheduledCodex(ctx, next(), r, TriggerManual)
 	checkEmpty()
 	if calls != 2 {
 		t.Fatal(calls)
@@ -183,10 +183,10 @@ func TestScheduledCodexWriteAndBudgetRetirement(t *testing.T) {
 			t.Fatal("unexpected extra probe or single-side mask")
 		}
 		// Re-entry for this client must not start a second process.
-		s.runScheduledCodex(ctx, c, TriggerBackground)
+		s.runScheduledCodex(ctx, c, r, TriggerBackground)
 		return CodexCycleResult{Identity: &IdentityObservation{State: IdentitySignedOut}}
 	}
-	s.runScheduledCodex(short, c, TriggerBackground)
+	s.runScheduledCodex(short, c, r, TriggerBackground)
 	if calls != 3 {
 		t.Fatal("single-sided budget or single-flight regression", calls)
 	}

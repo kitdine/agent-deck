@@ -187,15 +187,14 @@ func probeCodexCycle(parent context.Context, at time.Time, identity, usage bool,
 	}
 	ctx, cancel := context.WithTimeout(parent, total)
 	defer cancel()
-	cmd := newCodexCommand(ctx)
+	// startQueryProcess ends the command, not os/exec.
+	cmd := newCodexCommand(context.WithoutCancel(ctx))
 	cmd.WaitDelay = 500 * time.Millisecond
 	var killedAtDeadline atomic.Bool
-	cmd.Cancel = func() error {
-		err := cmd.Process.Kill()
-		if err == nil && ctx.Err() == context.DeadlineExceeded {
+	killed := func() {
+		if ctx.Err() == context.DeadlineExceeded {
 			killedAtDeadline.Store(true)
 		}
-		return err
 	}
 	// Own the read descriptor so Wait and the scanner can run independently;
 	// closing it after Wait also wakes a reader if a descendant inherited stdout.
@@ -211,7 +210,7 @@ func probeCodexCycle(parent context.Context, at time.Time, identity, usage bool,
 		}
 		defer r.Close()
 		cmd.Stdout = w
-		err = cmd.Start()
+		group, err := startQueryProcess(ctx, cmd, killed)
 		w.Close()
 		if err != nil {
 			return CodexFailureSpawn
@@ -235,7 +234,8 @@ func probeCodexCycle(parent context.Context, at time.Time, identity, usage bool,
 			}
 		}
 		in.Close()
-		err = cmd.Wait()
+		err = group.wait()
+		group.end()
 		r.Close()
 		<-done
 		if err != nil {

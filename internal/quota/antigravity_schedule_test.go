@@ -261,12 +261,15 @@ func TestAntigravityScheduledUsageHonorsStatusLineFreshnessAndDropsLateAccount(t
 
 func TestAntigravityScheduledUsageSingleFlightAndCancellation(t *testing.T) {
 	f, s := scheduledAntigravitySampleFixture(t)
-	quotaProbeInFlight.Store(ClientAntigravity, struct{}{})
-	t.Cleanup(func() { quotaProbeInFlight.Delete(ClientAntigravity) })
+	finish, err := beginQuotaQuery(refreshContext(t), f.root.dir, ClientAntigravity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish.release()
 	if reason := runScheduledAntigravitySample(t, f, s); reason != "" || len(f.probe.calls) != 0 {
 		t.Fatalf("busy usage started another query: %q, %v", reason, f.probe.calls)
 	}
-	quotaProbeInFlight.Delete(ClientAntigravity)
+	finish.release()
 	lock, err := store.AcquireQuotaRefreshLock(t.Context(), f.root.Root(), 0)
 	if err != nil {
 		t.Fatal(err)

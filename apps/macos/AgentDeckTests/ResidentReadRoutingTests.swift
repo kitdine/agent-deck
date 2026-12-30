@@ -778,6 +778,23 @@ final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {
         await fulfillment(of: [late], timeout: 5)
     }
 
+    // The wait primitive itself fails: the child must still be ended and
+    // collected, and nobody may be left waiting for it.
+    func testUnusableWaitKillsAndCollectsTheChild() async throws {
+        let pid = try suspendedShell()
+        let child = ResidentChild(pid, observe: { _, _ in
+            errno = EINVAL
+            return -1
+        })
+        let collected = XCTestExpectation(description: "waiter resumed")
+        Task {
+            await child.waitForExit()
+            collected.fulfill()
+        }
+        await assertChildCollected(pid, after: [collected])
+        XCTAssertTrue(child.isReaped)
+    }
+
     private func suspendedShell() throws -> pid_t {
         var attrs: posix_spawnattr_t?
         guard posix_spawnattr_init(&attrs) == 0 else { throw ResidentHelperFailure.transport }

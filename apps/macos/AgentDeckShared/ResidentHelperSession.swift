@@ -1130,12 +1130,15 @@ final class ResidentChild: @unchecked Sendable {
 
     var isReaped: Bool { lock.withLock { waiters == nil } }
 
-    init(_ pid: pid_t, didObserve: (@Sendable (Int32, Int32) -> Void)? = nil) {
+    init(_ pid: pid_t, didObserve: (@Sendable (Int32, Int32) -> Void)? = nil,
+         observe: @escaping @Sendable (pid_t, UnsafeMutablePointer<siginfo_t>) -> Int32 = {
+             waitid(P_PID, id_t($0), $1, WEXITED | WNOWAIT)
+         }) {
         self.pid = pid
         // Wait for the kernel's waitable state, not an exit notification
         // that can arrive before waitpid(WNOHANG) can collect the child.
         // Retain the owner until exit even if no reader ever waits.
-        Thread.detachNewThread { self.collect(pid, didObserve: didObserve) }
+        Thread.detachNewThread { self.collect(pid, didObserve: didObserve, observe: observe) }
     }
 
     func signal(_ value: Int32) {
@@ -1155,18 +1158,20 @@ final class ResidentChild: @unchecked Sendable {
         }
     }
 
-    private func collect(_ child: pid_t, didObserve: (@Sendable (Int32, Int32) -> Void)?) {
+    private func collect(_ child: pid_t, didObserve: (@Sendable (Int32, Int32) -> Void)?,
+                         observe: (pid_t, UnsafeMutablePointer<siginfo_t>) -> Int32) {
         while true {
             // Darwin can report CLD_STOPPED even with WEXITED alone.
             // Keep the PID reserved until we own the signal lock.
             var info = siginfo_t()
             var observed: Int32
             repeat {
-                observed = waitid(P_PID, id_t(child), &info, WEXITED | WNOWAIT)
+                observed = observe(child, &info)
             } while observed == -1 && errno == EINTR
             let alreadyGone = observed == -1 && errno == ECHILD
 
             let outcome: Outcome = lock.withLock {
+                var outcome = Outcome.finished
                 if observed == 0 {
                     // Test synchronization only. The observer must not block.
                     didObserve?(info.si_code, info.si_status)
@@ -1185,22 +1190,20 @@ final class ResidentChild: @unchecked Sendable {
                         default: return .waiting
                         }
                     } else if errno != ECHILD {
-                        return .waitFailed
+                        outcome = .waitFailed
                     }
                 } else if !alreadyGone {
-                    return .waitFailed
+                    outcome = .waitFailed
+                }
+                if outcome == .waitFailed {
+                    // Disarm signals before the fallback reap releases the PID.
+                    Darwin.kill(child, SIGKILL)
                 }
                 pid = nil
-                return .finished
+                return outcome
             }
             if outcome == .waiting { continue }
             if outcome == .waitFailed {
-                // Fail closed on an unusable wait primitive. Disarm signals
-                // before releasing the PID, but keep accepting waiters.
-                lock.withLock {
-                    Darwin.kill(child, SIGKILL)
-                    pid = nil
-                }
                 var status: Int32 = 0
                 var result: pid_t
                 repeat { result = waitpid(child, &status, 0) } while result == -1 && errno == EINTR

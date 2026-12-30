@@ -541,7 +541,8 @@ actor NativeOwnershipSession {
     private let restartDelay: Duration
     private nonisolated let descriptor = NativeOwnershipDescriptor()
     private var busy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UInt64, turn: CheckedContinuation<Void, any Error>)] = []
+    private var lastWaiter: UInt64 = 0
 
     init(accountHome: @escaping @Sendable () throws -> URL = NativeOwnershipSession.systemAccountHome,
          lockWait: Duration = .seconds(5), restartWait: Duration = .seconds(60), restartDelay: Duration = .milliseconds(500)) {
@@ -594,24 +595,27 @@ actor NativeOwnershipSession {
     /// needs the lock exclusively, so this session never waits for it while
     /// holding its own. When the state is busy, or its root changed until the
     /// lock was held, the lock is given up and everything starts over. No new
-    /// attempt starts after restartWait; one that is under way, and with it an
-    /// upgrade, is not cut short.
+    /// attempt starts after restartWait or callerDeadline; one that is under
+    /// way, and with it an upgrade, is not cut short. The deadline also ends
+    /// the wait for another caller's attempt and for the shared lock.
     func resolve(
+        endingAt callerDeadline: ContinuousClock.Instant? = nil,
         query: @Sendable () async throws -> NativeStateLocation,
         migrate: @Sendable () async throws -> Void = { throw HelperExecutionError.malformedOutput }
     ) async throws -> URL {
-        if busy { await withCheckedContinuation { waiters.append($0) } }
-        busy = true
+        try await takeTurn(before: callerDeadline)
         defer {
-            if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() }
+            if waiters.isEmpty { busy = false } else { waiters.removeFirst().turn.resume() }
         }
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: restartWait)
+        let retryDeadline = clock.now.advanced(by: restartWait)
+        let deadline = min(retryDeadline, callerDeadline ?? retryDeadline)
         var upgraded = false
         while true {
+            if let callerDeadline, clock.now >= callerDeadline { throw HelperExecutionError.timedOut }
             var expired = HelperExecutionError.timedOut
             do {
-                if let root = try await enter(query: query, migrate: migrate, upgradedUnderLock: &upgraded) { return root }
+                if let root = try await enter(before: callerDeadline, query: query, migrate: migrate, upgradedUnderLock: &upgraded) { return root }
             } catch is NativeStateBusy {
                 expired = .stateBusy
             } catch {
@@ -625,10 +629,47 @@ actor NativeOwnershipSession {
         }
     }
 
+    /// A caller that is cancelled, or runs out of time, leaves the queue. The
+    /// call it waited for goes on, and nobody else loses their turn.
+    private func takeTurn(before deadline: ContinuousClock.Instant?) async throws {
+        guard busy else {
+            busy = true
+            return
+        }
+        lastWaiter += 1
+        let id = lastWaiter
+        var expiry: Task<Void, any Error>?
+        if let deadline {
+            expiry = Task {
+                try await Task.sleep(until: deadline, clock: .continuous)
+                leaveQueue(id, throwing: HelperExecutionError.timedOut)
+            }
+        }
+        defer { expiry?.cancel() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (turn: CheckedContinuation<Void, any Error>) in
+                // A task cancelled by now has already run the handler below.
+                if Task.isCancelled {
+                    turn.resume(throwing: CancellationError())
+                } else {
+                    waiters.append((id, turn))
+                }
+            }
+        } onCancel: {
+            Task { await leaveQueue(id, throwing: CancellationError()) }
+        }
+    }
+
+    private func leaveQueue(_ id: UInt64, throwing error: any Error) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).turn.resume(throwing: error)
+    }
+
     /// One attempt. It returns nil when the root changed before the lock was
     /// held. A state that still needs an upgrade under the lock is upgraded
     /// without it, once per resolve.
     private func enter(
+        before callerDeadline: ContinuousClock.Instant?,
         query: @Sendable () async throws -> NativeStateLocation,
         migrate: @Sendable () async throws -> Void,
         upgradedUnderLock restarted: inout Bool
@@ -646,7 +687,14 @@ actor NativeOwnershipSession {
             guard value.installed else { return false }
             return try Self.physicalPath(URL(fileURLWithPath: value.stateRoot)) == realRoot
         }
+        let clock = ContinuousClock()
+        // An action that is over takes no lock and starts no further read. An
+        // upgrade above has its own budget and has ended by now.
+        func checkCaller() throws {
+            if let callerDeadline, clock.now >= callerDeadline { throw HelperExecutionError.timedOut }
+        }
         while try ownsRealState(location), !descriptor.isHeld {
+            try checkCaller()
             let directory = account.appendingPathComponent("Library/Application Support/AgentDeck")
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                    attributes: [.posixPermissions: 0o700])
@@ -658,7 +706,6 @@ actor NativeOwnershipSession {
             var info = stat()
             guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
                   fchmod(fd, 0o600) == 0 else { throw HelperExecutionError.launchFailed }
-            let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: lockWait)
             while flock(fd, LOCK_SH | LOCK_NB) != 0 {
                 guard errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR else {
@@ -667,8 +714,10 @@ actor NativeOwnershipSession {
                 try descriptor.checkOpen()
                 try Task.checkCancellation()
                 guard clock.now < deadline else { throw HelperExecutionError.stateBusy }
+                try checkCaller()
                 try await Task.sleep(for: .milliseconds(10))
             }
+            try checkCaller()
             // Publish even the provisional descriptor to the synchronous
             // close path before awaiting the lock-held recheck.
             transferred = true
@@ -870,8 +919,8 @@ public struct EmbeddedHelperRunner: Sendable {
         try await resolveStateRoot(allowStateMigration: true)
     }
 
-    private func resolveStateRoot(allowStateMigration: Bool) async throws -> URL {
-        try await ownershipSession.resolve(query: { try await stateLocation(timeout: timeout) },
+    private func resolveStateRoot(allowStateMigration: Bool, endingAt deadline: ContinuousClock.Instant? = nil) async throws -> URL {
+        try await ownershipSession.resolve(endingAt: deadline, query: { try await stateLocation(timeout: timeout) },
                                            migrate: {
                                                guard allowStateMigration else { throw HelperExecutionError.stateBusy }
                                                try await migrateState(timeout: Self.stateMigrationTimeout)
@@ -2491,6 +2540,7 @@ public protocol DesktopQuotaRefreshing: Sendable {
 	func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1]
 	func refreshLocalQuota() async -> [DesktopQuotaAlertV1]
 	func refreshExplicitQuota() async -> [DesktopQuotaAlertV1]
+	func refreshQuota(intent: DesktopQuotaRefreshIntent) async -> [DesktopQuotaAlertV1]
 	func acknowledgeQuotaAlerts(ids: [String]) async
 	/// Reads the current subscription section without probing anything --
 	/// the same read-only, no-network `agentdeck quota` (C12) a quota-only
@@ -2503,6 +2553,14 @@ public extension DesktopQuotaRefreshing {
 	// A transport without local-only support must never substitute a probe.
 	func refreshLocalQuota() async -> [DesktopQuotaAlertV1] { [] }
 	func refreshExplicitQuota() async -> [DesktopQuotaAlertV1] { await refreshQuota(manual: true) }
+	func refreshQuota(intent: DesktopQuotaRefreshIntent) async -> [DesktopQuotaAlertV1] {
+		switch intent.source {
+		case .periodic: await refreshQuota(manual: false)
+		case .legacyManual: await refreshQuota(manual: true)
+		case .explicitManual: await refreshExplicitQuota()
+		case .localOnly: await refreshLocalQuota()
+		}
+	}
 }
 
 /// Posts due quota alerts under the app's own identity and returns the ids the
@@ -2525,9 +2583,13 @@ extension EmbeddedHelperRunner: DesktopQuotaRefreshing {
 		await refreshQuota(flags: ["--manual"])
 	}
 
-	private func refreshQuota(flags: [String]) async -> [DesktopQuotaAlertV1] {
+	public func refreshQuota(intent: DesktopQuotaRefreshIntent) async -> [DesktopQuotaAlertV1] {
+		await refreshQuota(flags: intent.source.arguments, intent: intent)
+	}
+
+	private func refreshQuota(flags: [String], intent: DesktopQuotaRefreshIntent? = nil) async -> [DesktopQuotaAlertV1] {
 		let outcome: DesktopQuotaTransportOutcome<DesktopQuotaRefreshResultV1> = await runQuotaCommand(
-			["desktop", "quota-refresh"] + flags, requestTimeout: Self.quotaRefreshTimeout
+			["desktop", "quota-refresh"] + flags, requestTimeout: Self.quotaRefreshTimeout, intent: intent
 		)
 		guard case let .decoded(result) = outcome else { return [] }
 		// Bind candidates to this response only. The proof is never a path.
@@ -2694,22 +2756,37 @@ extension EmbeddedHelperRunner: QuotaSettingsTransport {
 	func runQuotaCommand<Value: Codable & Equatable & Sendable>(
 		_ subcommand: [String],
 		requestTimeout: Duration? = nil,
-		allowStateMigration: Bool = true
+		allowStateMigration: Bool = true,
+		intent: DesktopQuotaRefreshIntent? = nil
 	) async -> DesktopQuotaTransportOutcome<Value> {
 		let executableURL: URL
 		do {
 			executableURL = try embeddedHelperURL()
-            _ = try await resolveStateRoot(allowStateMigration: allowStateMigration)
+            _ = try await resolveStateRoot(allowStateMigration: allowStateMigration, endingAt: intent?.deadline)
 		} catch {
 			return .undecodable
+		}
+		var requestEnvironment = environment
+		var limit = requestTimeout ?? timeout
+		if let intent {
+			guard !Task.isCancelled else { return .undecodable }
+			let remaining = ContinuousClock.now.duration(to: intent.deadline)
+			let parts = remaining.components
+			let milliseconds = parts.seconds * 1_000 + parts.attoseconds / 1_000_000_000_000_000
+			guard milliseconds > 0 else { return .undecodable }
+			// The helper ends itself at the deadline. The rest of the
+			// transport limit lets it stop its query and report.
+			limit = remaining + (limit - DesktopQuotaRefreshIntent.budget)
+			requestEnvironment["AGENTDECK_QUOTA_BUDGET_MS"] = String(milliseconds)
+			requestEnvironment["AGENTDECK_QUOTA_ACTION_ID"] = String(intent.actionID.rawValue)
 		}
 		let output: HelperProcessOutput
 		do {
 			output = try await process.run(
 				executableURL: executableURL,
 				arguments: ["--format", "json"] + subcommand,
-				environment: environment,
-				timeout: requestTimeout ?? timeout
+				environment: requestEnvironment,
+				timeout: limit
 			)
 		} catch {
 			return .undecodable
@@ -3159,35 +3236,14 @@ public struct QuotaOperationID: Hashable, Sendable {
 	public let rawValue: UInt64
 }
 
-private enum QuotaRequestPriority: Int, Sendable {
-	case localOnly
-	case periodic
-	case legacyManual
-	case explicitManual
-
-	static func merged(_ current: Self?, _ incoming: Self) -> Self {
-		// A queued explicit priority can only have come from a discrete
-		// button activation. Merging ordinary requests cannot create one.
-		guard let current else { return incoming }
-		return current.rawValue >= incoming.rawValue ? current : incoming
-	}
-}
-
 private enum QuotaPublicationMode: Sendable {
 	case standalone
 	case deferToFull(generation: Int)
 }
 
 private struct QuotaOperationResult: Sendable {
-	let id: QuotaOperationID
+	let intent: DesktopQuotaRefreshIntent
 	let subscription: DesktopSubscriptionSnapshotV1?
-}
-
-private struct ActiveQuotaOperation {
-	let id: QuotaOperationID
-	var priority: QuotaRequestPriority
-	let task: Task<QuotaOperationResult, Never>
-	var precedingLocal: Task<QuotaOperationResult, Never>?
 }
 
 private struct DesktopFullRefreshRequest {
@@ -3195,14 +3251,27 @@ private struct DesktopFullRefreshRequest {
 	var recentLimit: Int
 	var includesSourceChange: Bool
 	var bypassesAutomaticLimits: Bool
-	var explicitQuota = false
+	// A round asks once for each ordinary source. The two have different
+	// rights, so neither stands in for the other.
+	var legacyQuota: DesktopQuotaRefreshIntent?
+	var periodicQuota: DesktopQuotaRefreshIntent?
+	/// Buttons reached the helper when they were pressed; the round only
+	/// waits for their results.
+	var buttonQuota: [Task<QuotaOperationResult, Never>] = []
 
 	mutating func merge(_ incoming: Self) {
 		if incoming.trigger.rawValue > trigger.rawValue { trigger = incoming.trigger }
 		recentLimit = max(recentLimit, incoming.recentLimit)
 		includesSourceChange = includesSourceChange || incoming.includesSourceChange
 		bypassesAutomaticLimits = bypassesAutomaticLimits || incoming.bypassesAutomaticLimits
-		explicitQuota = explicitQuota || incoming.explicitQuota
+		legacyQuota = Self.newest(legacyQuota, incoming.legacyQuota)
+		periodicQuota = Self.newest(periodicQuota, incoming.periodicQuota)
+		buttonQuota += incoming.buttonQuota
+	}
+
+	private static func newest(_ first: DesktopQuotaRefreshIntent?, _ second: DesktopQuotaRefreshIntent?) -> DesktopQuotaRefreshIntent? {
+		guard let first, let second else { return first ?? second }
+		return first.actionID.rawValue > second.actionID.rawValue ? first : second
 	}
 }
 
@@ -3271,7 +3340,11 @@ public final class DesktopRefreshCoordinator {
 	/// would lay the whole surface out again before anything is shown.
 	@ObservationIgnored private var publicationHolds = 0
 	@ObservationIgnored private var heldPublication: DesktopServingSnapshotV2?
-	@ObservationIgnored private var activeQuotaOperation: ActiveQuotaOperation?
+	@ObservationIgnored private var quotaOperations: [QuotaOperationID: Task<QuotaOperationResult, Never>] = [:]
+	@ObservationIgnored private var activePeriodicQuota: DesktopQuotaRefreshIntent?
+	/// Alerts already handed over while any quota operation runs. Another one
+	/// can be given the same due alert before it is acknowledged.
+	@ObservationIgnored private var offeredQuotaAlertIDs = Set<String>()
 	@ObservationIgnored var refreshClock = DesktopRefreshClock.continuous
 	@ObservationIgnored private var refreshTiming = DesktopRefreshTiming()
 	@ObservationIgnored private var pendingFullRefresh = PendingDesktopFullRefresh()
@@ -3280,9 +3353,6 @@ public final class DesktopRefreshCoordinator {
 	@ObservationIgnored private var deferredRefresh: (deadline: ContinuousClock.Instant, id: UInt64, cancel: DesktopRefreshClock.Cancel)?
 	@ObservationIgnored private var deferredRefreshID: UInt64 = 0
 	@ObservationIgnored private var appWorkStopped = false
-	@ObservationIgnored private var pendingQuotaPriority: QuotaRequestPriority?
-	@ObservationIgnored private var activeFullGeneration: Int?
-	@ObservationIgnored private var fullQuotaPhaseCompleted = false
 	@ObservationIgnored private var generation = 0
 	// A receipt can outlive intervening rounds. Keep only the opaque IDs
 	// of accepted v2 observations, O(distinct IDs) until stop or deinit.
@@ -3393,15 +3463,13 @@ public final class DesktopRefreshCoordinator {
 		observedBootstrapRoundIDs.removeAll()
 		activeRestore?.cancel()
 		activeRefresh?.cancel()
-		activeQuotaOperation?.precedingLocal?.cancel()
-		activeQuotaOperation?.task.cancel()
+		for operation in quotaOperations.values { operation.cancel() }
 		cancelDeferredRefresh()
 		pendingFullRefresh = PendingDesktopFullRefresh()
 		activeFullWaiterIDs.removeAll()
 		let waiters = fullRefreshWaiters
 		fullRefreshWaiters.removeAll()
 		waiters.values.forEach { $0.resume() }
-		pendingQuotaPriority = nil
 	}
 
 	/// The App has bound a publication; the first binding makes the model usable.
@@ -3517,35 +3585,33 @@ public final class DesktopRefreshCoordinator {
 	}
 
 	public func requestQuotaRefresh(manual: Bool) async {
-		await requestQuotaRefresh(priority: manual ? .legacyManual : .periodic)
+		await requestQuotaRefresh(source: manual ? .legacyManual : .periodic)
 	}
 
 	public func requestLocalQuotaRefresh() async {
-		await requestQuotaRefresh(priority: .localOnly)
+		await requestQuotaRefresh(source: .localOnly)
 	}
 
 	/// The top-bar pointer and accessibility actions are the sole callers.
 	@_spi(DesktopApp) public func requestExplicitManualRefresh() async {
-		await waitForFullRefresh(
-			DesktopFullRefreshRequest(trigger: .manual, recentLimit: EmbeddedHelperRunner.defaultRecentLimit,
-				includesSourceChange: false, bypassesAutomaticLimits: true, explicitQuota: true),
-			requiresFollowUp: true
-		)
+		let operation = startQuotaOperation(makeQuotaIntent(.explicitManual), mode: .standalone)
+		await withTaskCancellationHandler {
+			await waitForFullRefresh(
+				DesktopFullRefreshRequest(trigger: .manual, recentLimit: EmbeddedHelperRunner.defaultRecentLimit,
+					includesSourceChange: false, bypassesAutomaticLimits: true, buttonQuota: operation.map { [$0] } ?? []),
+				requiresFollowUp: true
+			)
+		} onCancel: { operation?.cancel() }
 	}
 
-	private func requestQuotaRefresh(priority: QuotaRequestPriority) async {
-		if activeQuotaOperation != nil {
-			_ = await runQuotaOperation(priority: priority, mode: .standalone)
-			return
+	private func requestQuotaRefresh(source: DesktopQuotaRefreshIntent.Source) async {
+		let intent = makeQuotaIntent(source)
+		let operation = startQuotaOperation(intent, mode: .standalone)
+		await withTaskCancellationHandler {
+			_ = await operation?.value
+		} onCancel: {
+			if source != .periodic { operation?.cancel() }
 		}
-		if let activeRefresh, fullQuotaPhaseCompleted {
-			pendingQuotaPriority = QuotaRequestPriority.merged(pendingQuotaPriority, priority)
-			await activeRefresh.value
-			await drainPendingQuotaIfPossible()
-			return
-		}
-		let mode = activeFullGeneration.map(QuotaPublicationMode.deferToFull) ?? .standalone
-		_ = await runQuotaOperation(priority: priority, mode: mode)
 	}
 
 	public func refresh(
@@ -3562,16 +3628,18 @@ public final class DesktopRefreshCoordinator {
 	) async {
 		await waitForFullRefresh(
 			DesktopFullRefreshRequest(trigger: trigger, recentLimit: recentLimit,
-				includesSourceChange: trigger == .sourceChange, bypassesAutomaticLimits: trigger.bypassesAutomaticLimits),
+				includesSourceChange: trigger == .sourceChange, bypassesAutomaticLimits: trigger.bypassesAutomaticLimits,
+				legacyQuota: trigger.quotaIsManual ? makeQuotaIntent(.legacyManual) : nil,
+				periodicQuota: trigger.quotaIsManual ? nil : makeQuotaIntent(.periodic)),
 			requiresFollowUp: trigger.requestsFollowUp
 		)
 	}
 
-	/// Explicit settings refreshes keep their existing follow-up policy and quota priority.
+	/// Explicit settings refreshes keep their existing follow-up policy.
 	@_spi(DesktopApp) public func requestSettingsRefresh(requiresFollowUp: Bool) async {
 		await waitForFullRefresh(
 			DesktopFullRefreshRequest(trigger: .periodic, recentLimit: EmbeddedHelperRunner.defaultRecentLimit,
-				includesSourceChange: false, bypassesAutomaticLimits: true),
+				includesSourceChange: false, bypassesAutomaticLimits: true, periodicQuota: makeQuotaIntent(.periodic)),
 			requiresFollowUp: requiresFollowUp
 		)
 	}
@@ -3612,7 +3680,8 @@ public final class DesktopRefreshCoordinator {
 		if trigger == .sourceChange { PerfTrace.mark(.jobEnqueue) }
 		pendingFullRefresh.mergeNotification(
 			DesktopFullRefreshRequest(trigger: trigger, recentLimit: EmbeddedHelperRunner.defaultRecentLimit,
-				includesSourceChange: trigger == .sourceChange, bypassesAutomaticLimits: false),
+				includesSourceChange: trigger == .sourceChange, bypassesAutomaticLimits: false,
+				periodicQuota: makeQuotaIntent(.periodic)),
 			fromWatcher: fromWatcher
 		)
 		startPendingFullRefreshWhenDue()
@@ -3669,15 +3738,12 @@ public final class DesktopRefreshCoordinator {
 	}
 
 	private func runFullRefresh(_ request: DesktopFullRefreshRequest) async {
-		// Keep quota callers waiting on activeRefresh through every ready round.
 		var next: DesktopFullRefreshRequest? = request
 		while !Task.isCancelled, let request = next {
 			refreshTiming.lastStart = refreshClock.now()
-			await performFullRefresh(trigger: request.trigger, recentLimit: request.recentLimit, explicitQuota: request.explicitQuota)
+			await performFullRefresh(request)
 			next = Task.isCancelled ? nil : takePendingFullRefreshWhenDue()
 		}
-		activeFullGeneration = nil
-		fullQuotaPhaseCompleted = false
 		activeRefresh = nil
 		let completedWaiterIDs = activeFullWaiterIDs
 		activeFullWaiterIDs.removeAll()
@@ -3686,7 +3752,6 @@ public final class DesktopRefreshCoordinator {
 		}
 		guard !appWorkStopped, !Task.isCancelled else { return }
 		fullAttemptTerminalHandler?()
-		await drainPendingQuotaIfPossible()
 	}
 
 	private func installUsageObservation(_ terminal: DesktopUsageRoundTerminal) {
@@ -3705,26 +3770,19 @@ public final class DesktopRefreshCoordinator {
 		return try await DesktopUsageRoundCall.$current.withValue(call, operation: operation)
 	}
 
-	private func performFullRefresh(trigger: DesktopFullRefreshTrigger, recentLimit: Int, explicitQuota: Bool) async {
-		if trigger == .sourceChange { PerfTrace.mark(.sourceProcessing) }
+	private func performFullRefresh(_ request: DesktopFullRefreshRequest) async {
+		if request.trigger == .sourceChange { PerfTrace.mark(.sourceProcessing) }
 		generation &+= 1
 		let currentGeneration = generation
 		let usageRound = DesktopUsageRoundCall()
 		update(\.observedUsageRound, nil)
-		activeFullGeneration = currentGeneration
-		fullQuotaPhaseCompleted = false
 		successResetToken &+= 1
 		update(\.fullAttempt, .running(generation: currentGeneration))
 		update(\.state, .refreshing(previous: latestSnapshot))
 		update(\.scanProgress, .waiting)
 
-		let defaultPriority: QuotaRequestPriority = explicitQuota ? .explicitManual : (trigger.quotaIsManual ? .legacyManual : .periodic)
-		let priority = QuotaRequestPriority.merged(pendingQuotaPriority, defaultPriority)
-		pendingQuotaPriority = nil
 		if let bootstrap = host as? any DesktopSnapshotBootstrapping {
-			let quotaTask = Task { [weak self] in
-				await self?.runQuotaOperation(priority: priority, mode: .standalone)
-			}
+			let quotaTask = Task { [weak self] in await self?.runRoundQuota(request, mode: .standalone) ?? [] }
 			do {
 				let prepared = try await observingUsageRound(usageRound, generation: currentGeneration) {
 					try await bootstrap.bootstrapServingSnapshot(
@@ -3735,7 +3793,7 @@ public final class DesktopRefreshCoordinator {
 						} }
 					)
 				}
-				guard currentGeneration == generation, !Task.isCancelled else { quotaTask.cancel(); return }
+				guard currentGeneration == generation, !Task.isCancelled else { return }
 				guard let prepared else { throw HelperExecutionError.malformedOutput }
 				installServingPublication(prepared)
 				// A narrower result may leave a compatible older full snapshot
@@ -3751,32 +3809,20 @@ public final class DesktopRefreshCoordinator {
 					publishFailure(.helper((error as? HelperExecutionError) ?? .malformedOutput), generation: currentGeneration)
 				}
 			}
-			fullQuotaPhaseCompleted = true
-			if let result = await quotaTask.value, let subscription = result.subscription,
-				currentGeneration == generation, !Task.isCancelled, let baseline = latestSnapshot {
-				let updated = installSubscription(subscription, into: baseline)
-				guard updated != baseline else { return }
-				update(\.latestSnapshot, updated)
-				switch state {
-				case .ready: update(\.state, .ready(updated))
-				case let .degraded(_, issue): update(\.state, .degraded(previous: updated, issue: issue))
-				case .refreshing: update(\.state, .refreshing(previous: updated))
-				case .uninitialized: break
-				}
-				// Only the subscription changed: the batch just published stays.
-				await publishWidgetSnapshot(updated, collectsSessionScope: false)
+			for result in await quotaTask.value {
+				guard currentGeneration == generation, !Task.isCancelled else { return }
+				await publishStandaloneQuota(result, retryEqual: false)
 			}
 			return
 		}
 		let quotaStarted = PerfTrace.begin()
-		let quotaResult = await runQuotaOperation(priority: priority, mode: .deferToFull(generation: currentGeneration))
+		let quotaResults = await runRoundQuota(request, mode: .deferToFull(generation: currentGeneration))
 		PerfTrace.end(.quota, since: quotaStarted)
-		fullQuotaPhaseCompleted = true
 		guard currentGeneration == generation, !Task.isCancelled else { return }
 
 		do {
 			let envelope = try await observingUsageRound(usageRound, generation: currentGeneration) {
-				try await host.refresh(recentLimit: recentLimit) { [weak self] progress in
+				try await host.refresh(recentLimit: request.recentLimit) { [weak self] progress in
 					Task { @MainActor in
 						self?.publishProgress(progress, generation: currentGeneration)
 					}
@@ -3784,8 +3830,10 @@ public final class DesktopRefreshCoordinator {
 			}
 			guard currentGeneration == generation, !Task.isCancelled else { return }
 			var installed = installSubscription(envelope.data.subscription, into: envelope)
-			if let candidate = quotaResult.subscription, candidate.projection.value != nil {
-				installed = installSubscription(candidate, into: installed, current: installed.data.subscription)
+			for result in quotaResults where quotaIntentIsCurrent(result.intent) {
+				if let candidate = result.subscription, candidate.projection.value != nil {
+					installed = installSubscription(candidate, into: installed, current: installed.data.subscription)
+				}
 			}
 			await publishSuccess(installed, generation: currentGeneration)
 		} catch is CancellationError {
@@ -3800,72 +3848,74 @@ public final class DesktopRefreshCoordinator {
 		}
 	}
 
-	private func runQuotaOperation(
-		priority: QuotaRequestPriority,
-		mode: QuotaPublicationMode
-	) async -> QuotaOperationResult {
-		var precedingLocal: Task<QuotaOperationResult, Never>?
-		if let active = activeQuotaOperation {
-			if priority == .explicitManual && active.priority != .explicitManual {
-				// Even a queued ordinary cycle cannot inherit active rights.
-				// The button waits and consumes its permission in its own cycle.
-				_ = await active.task.value
-				guard !Task.isCancelled, !appWorkStopped else {
-					return QuotaOperationResult(id: active.id, subscription: nil)
-				}
-				return await runQuotaOperation(priority: priority, mode: mode)
-			} else if active.priority == .localOnly && priority != .localOnly {
-				precedingLocal = active.task
-			} else {
-				if active.precedingLocal != nil && active.priority != .explicitManual && priority != .explicitManual {
-					activeQuotaOperation?.priority = QuotaRequestPriority.merged(active.priority, priority)
-				}
-				return await active.task.value
-			}
+	/// The ordinary sources of one round run one after the other: the second
+	/// sees what the first committed instead of meeting its query.
+	private func runRoundQuota(_ request: DesktopFullRefreshRequest, mode: QuotaPublicationMode) async -> [QuotaOperationResult] {
+		let started = refreshClock.now()
+		let ordinary = [request.legacyQuota, request.periodicQuota].compactMap { $0?.startingRound(at: started) }
+		var results: [QuotaOperationResult] = []
+		for intent in ordinary {
+			if let operation = startQuotaOperation(intent, mode: mode) { results.append(await operation.value) }
 		}
+		for operation in request.buttonQuota { results.append(await operation.value) }
+		return results
+	}
 
+	private func makeQuotaIntent(_ source: DesktopQuotaRefreshIntent.Source) -> DesktopQuotaRefreshIntent {
 		quotaOperationSequence &+= 1
-		let id = QuotaOperationID(rawValue: quotaOperationSequence)
-		let previous = precedingLocal
-		let task = Task { @MainActor [weak self] in
-			guard let self else { return QuotaOperationResult(id: id, subscription: nil) }
-			defer {
-				if self.activeQuotaOperation?.id == id { self.activeQuotaOperation = nil }
-			}
-			if let previous { _ = await previous.value }
-			guard !Task.isCancelled, !self.appWorkStopped else { return QuotaOperationResult(id: id, subscription: nil) }
-			var requested = priority
-			if self.activeQuotaOperation?.id == id {
-				requested = self.activeQuotaOperation?.priority ?? priority
-				self.activeQuotaOperation?.precedingLocal = nil
-			}
-			return await self.performQuotaOperation(id: id, priority: requested, mode: mode)
+		return DesktopQuotaRefreshIntent(actionID: QuotaOperationID(rawValue: quotaOperationSequence), source: source,
+			deadline: refreshClock.now().advanced(by: DesktopQuotaRefreshIntent.budget),
+			stateIdentity: servingHeader?.generation.stateIdentity,
+			coreEpoch: servingHeader?.generation.coreEpoch ?? latestSnapshot?.data.subscription.projection.value?.coreEpoch)
+	}
+
+	/// Whether results of this action still belong to what the App shows. The
+	/// deadline limits starting and waiting only: what the helper committed in
+	/// time is not dropped because reading it back took longer.
+	private func quotaIntentIsCurrent(_ intent: DesktopQuotaRefreshIntent) -> Bool {
+		guard !appWorkStopped, !Task.isCancelled else { return false }
+		if let identity = intent.stateIdentity, identity != servingHeader?.generation.stateIdentity { return false }
+		let epoch = servingHeader?.generation.coreEpoch ?? latestSnapshot?.data.subscription.projection.value?.coreEpoch
+		return intent.coreEpoch == nil || intent.coreEpoch == epoch
+	}
+
+	private func startQuotaOperation(
+		_ intent: DesktopQuotaRefreshIntent,
+		mode: QuotaPublicationMode
+	) -> Task<QuotaOperationResult, Never>? {
+		guard quotaRefresher != nil, quotaIntentIsCurrent(intent), refreshClock.now() < intent.deadline else { return nil }
+		if intent.source == .periodic, let active = activePeriodicQuota, quotaIntentIsCurrent(active),
+			active.stateIdentity == intent.stateIdentity, active.coreEpoch == intent.coreEpoch {
+			return quotaOperations[active.actionID]
 		}
-		activeQuotaOperation = ActiveQuotaOperation(id: id, priority: priority, task: task, precedingLocal: previous)
-		return await task.value
+		let id = intent.actionID
+		let task = Task { @MainActor [weak self] in
+			guard let self else { return QuotaOperationResult(intent: intent, subscription: nil) }
+			defer {
+				self.quotaOperations[id] = nil
+				if self.quotaOperations.isEmpty { self.offeredQuotaAlertIDs.removeAll() }
+				if self.activePeriodicQuota?.actionID == id { self.activePeriodicQuota = nil }
+			}
+			return await self.performQuotaOperation(intent, mode: mode)
+		}
+		quotaOperations[id] = task
+		if intent.source == .periodic { activePeriodicQuota = intent }
+		return task
 	}
 
 	private func performQuotaOperation(
-		id: QuotaOperationID,
-		priority: QuotaRequestPriority,
+		_ intent: DesktopQuotaRefreshIntent,
 		mode: QuotaPublicationMode
 	) async -> QuotaOperationResult {
-		guard let quotaRefresher else {
-			return QuotaOperationResult(id: id, subscription: nil)
-		}
-		let alerts: [DesktopQuotaAlertV1]
-		switch priority {
-		case .localOnly: alerts = await quotaRefresher.refreshLocalQuota()
-		case .periodic: alerts = await quotaRefresher.refreshQuota(manual: false)
-		case .legacyManual: alerts = await quotaRefresher.refreshQuota(manual: true)
-		case .explicitManual: alerts = await quotaRefresher.refreshExplicitQuota()
-		}
-		if !alerts.isEmpty, let alertDeliverer {
-			let delivered = await alertDeliverer.deliver(alerts)
-			await quotaRefresher.acknowledgeQuotaAlerts(ids: delivered)
-		}
+		let unavailable = QuotaOperationResult(intent: intent, subscription: nil)
+		guard let quotaRefresher, quotaIntentIsCurrent(intent) else { return unavailable }
+		let alerts = await quotaRefresher.refreshQuota(intent: intent)
+		guard quotaIntentIsCurrent(intent) else { return unavailable }
+		await deliverQuotaAlerts(alerts, acknowledgingTo: quotaRefresher)
+		guard quotaIntentIsCurrent(intent) else { return unavailable }
 		let subscription = await quotaRefresher.fetchSubscription()
-		let result = QuotaOperationResult(id: id, subscription: subscription)
+		guard quotaIntentIsCurrent(intent) else { return unavailable }
+		let result = QuotaOperationResult(intent: intent, subscription: subscription)
 		switch mode {
 		case .standalone: await publishStandaloneQuota(result)
 		case .deferToFull:
@@ -3880,6 +3930,18 @@ public final class DesktopRefreshCoordinator {
 			}
 		}
 		return result
+	}
+
+	private func deliverQuotaAlerts(_ alerts: [DesktopQuotaAlertV1], acknowledgingTo quotaRefresher: any DesktopQuotaRefreshing) async {
+		guard let alertDeliverer else { return }
+		let offered = alerts.filter { offeredQuotaAlertIDs.insert($0.id).inserted }
+		guard !offered.isEmpty else { return }
+		let delivered = await alertDeliverer.deliver(offered)
+		// A refused alert stays due and may be offered again.
+		offeredQuotaAlertIDs.subtract(Set(offered.map(\.id)).subtracting(delivered))
+		// A shown alert is acknowledged even when its action has ended by now;
+		// otherwise the next refresh shows it again.
+		await Task { await quotaRefresher.acknowledgeQuotaAlerts(ids: delivered) }.value
 	}
 
 	private func installSubscription(_ candidate: DesktopSubscriptionSnapshotV1, into envelope: DesktopWireEnvelopeV1,
@@ -3904,15 +3966,15 @@ public final class DesktopRefreshCoordinator {
 		return envelope.replacingSubscription(accept ? candidate : installed ?? .unavailable)
 	}
 
-	private func publishStandaloneQuota(_ result: QuotaOperationResult) async {
-		guard let subscription = result.subscription,
+	private func publishStandaloneQuota(_ result: QuotaOperationResult, retryEqual: Bool = true) async {
+		guard quotaIntentIsCurrent(result.intent), let subscription = result.subscription,
 			let baseline = latestSnapshot
 		else { return }
 		let updated = installSubscription(subscription, into: baseline)
 		guard updated != baseline else {
 			// A rejected older response isn't a retry. An equal response can
 			// finish a write that failed after the menu data was installed.
-			if subscription == baseline.data.subscription {
+			if retryEqual, subscription == baseline.data.subscription {
 				switch widgetPublication {
 				case .failedBeforeCommit, .indeterminateAfterCommit:
 					await publishWidgetSnapshot(baseline, collectsSessionScope: false)
@@ -3934,12 +3996,6 @@ public final class DesktopRefreshCoordinator {
 		}
 		// A quota-only update keeps the session-scope batch already published.
 		await publishWidgetSnapshot(updated, collectsSessionScope: false)
-	}
-
-	private func drainPendingQuotaIfPossible() async {
-		guard activeRefresh == nil, activeQuotaOperation == nil, let priority = pendingQuotaPriority else { return }
-		pendingQuotaPriority = nil
-		_ = await runQuotaOperation(priority: priority, mode: .standalone)
 	}
 
 	private func publishProgress(_ progress: DesktopScanProgress, generation: Int) {

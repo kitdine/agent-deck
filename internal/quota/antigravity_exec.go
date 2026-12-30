@@ -114,6 +114,8 @@ type antigravityExecutor struct {
 	capability antigravityCapability
 	shapes     antigravityShapes
 	cache      antigravityCapabilityCache
+	admit      func(context.Context) (context.Context, error)
+	refused    bool // the marker did not admit the last command
 }
 
 func newAntigravityExecutor(home string) (*antigravityExecutor, error) {
@@ -206,32 +208,33 @@ func (p *antigravityExecutor) query(ctx context.Context, args ...string) ([]byte
 	if ctx.Err() != nil || !p.executableCurrent() {
 		return nil, ReasonProbeFailed
 	}
+	if p.admit != nil {
+		var err error
+		if ctx, err = p.admit(ctx); err != nil {
+			p.refused = true
+			return nil, ReasonProbeFailed
+		}
+	}
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stdout, stderr := antigravityOutput{capture: true, cancel: cancel}, antigravityOutput{cancel: cancel}
-	cmd := exec.CommandContext(child, p.executable.Path, args...)
+	cmd := exec.Command(p.executable.Path, args...)
 	cmd.Env, cmd.Dir = p.env, p.home
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = refreshProcessExit
-	killGroup := func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
-	cmd.Cancel = killGroup
-	if err := cmd.Start(); err != nil {
+	group, err := startQueryProcess(child, cmd, nil)
+	if err != nil {
+		p.refused = queryStartError(err) != nil
 		return nil, ReasonProbeFailed
 	}
-	err := cmd.Wait()
-	// A descendant can outlive the leader even after closing both streams.
-	_ = killGroup()
+	err = group.wait()
+	canceled := ctx.Err() != nil
+	// A descendant can outlive the client even after closing both streams.
+	group.end()
 	if stdout.auth || stderr.auth {
 		return nil, ReasonSignedOut
 	}
-	if err != nil || ctx.Err() != nil || stdout.overflow || stderr.overflow {
+	if err != nil || canceled || stdout.overflow || stderr.overflow {
 		return nil, ReasonProbeFailed
 	}
 	return stdout.data.Bytes(), ""

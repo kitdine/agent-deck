@@ -45,6 +45,40 @@ struct DesktopRefreshTiming {
 	}
 }
 
+/// One quota action as it was asked for. Its rights come from its source and
+/// never change; which clients it may query is decided by the helper.
+public struct DesktopQuotaRefreshIntent: Sendable {
+	/// Everything the action waits for counts: this process, the helper's
+	/// locks and the queries. Only what is left crosses to the helper.
+	static let budget: Duration = .seconds(50)
+
+	public enum Source: Equatable, Sendable {
+		case periodic, legacyManual, explicitManual, localOnly
+
+		var arguments: [String] {
+			switch self {
+			case .periodic: []
+			case .legacyManual: ["--legacy-manual"]
+			case .explicitManual: ["--manual"]
+			case .localOnly: ["--local-only"]
+			}
+		}
+	}
+
+	public let actionID: QuotaOperationID
+	public let source: Source
+	public let deadline: ContinuousClock.Instant
+	let stateIdentity: String?
+	let coreEpoch: Int64?
+
+	/// A data round can be queued behind another for longer than the budget.
+	/// It has asked for nothing until then, so its budget starts with it.
+	func startingRound(at now: ContinuousClock.Instant) -> Self {
+		Self(actionID: actionID, source: source, deadline: now.advanced(by: Self.budget),
+			stateIdentity: stateIdentity, coreEpoch: coreEpoch)
+	}
+}
+
 /// A lifetime-bound event source. All scan scheduling, merging and cancellation
 /// remain owned by DesktopRefreshCoordinator. No timer or second scanner lives here.
 @MainActor
