@@ -36,7 +36,7 @@ class GoRacePackagesTest(unittest.TestCase):
         tests = {race.PACKAGE_PREFIX + pkg: [f"Test{i}" for i in range(64)] for pkg in names}
         added = race.PACKAGE_PREFIX + "internal/usage"
         tests[added].extend(["ExampleReport", "FuzzLedger"])
-        for count, linux_ci in ((5, False), (8, True)):
+        for count, linux_ci, store_batches in ((6, False, 3), (8, True, 4)):
             with self.subTest(count=count):
                 shards, weights = race.make_shards(tests, count, linux_ci=linux_ci)
                 self.assertEqual(len(shards), count)
@@ -56,7 +56,7 @@ class GoRacePackagesTest(unittest.TestCase):
                     self.assertGreater(len(slices), 1, suffix)
                     self.assertTrue(all(b["filtered"] for b in slices))
                 store = [b for shard in shards for b in shard if b["package"].endswith("/internal/store")]
-                self.assertEqual(len(store), 3)
+                self.assertEqual(len(store), store_batches)
                 self.assertTrue(all(b["filtered"] for b in store))
                 self.assertLess(max(weights) - min(weights), 800)
 
@@ -64,7 +64,7 @@ class GoRacePackagesTest(unittest.TestCase):
         quota = race.PACKAGE_PREFIX + "internal/quota"
         tests = {quota: [f"Test{i}" for i in range(60)],
                  **{f"other/package{i}": ["TestOnly"] for i in range(8)}}
-        for linux_ci, expected_count, expected_weight in ((True, 5, 2700), (False, 3, 2050)):
+        for linux_ci, expected_count, expected_weight in ((True, 6, 3400), (False, 4, 2750)):
             with self.subTest(linux_ci=linux_ci):
                 shards, _ = race.make_shards(tests, 8, linux_ci=linux_ci, workers=2)
                 batches = [b for shard in shards for b in shard if b["package"] == quota]
@@ -72,33 +72,45 @@ class GoRacePackagesTest(unittest.TestCase):
                 self.assertAlmostEqual(sum(b["estimated_seconds"] for b in batches), expected_weight)
                 self.assertCountEqual([name for b in batches for name in b["tests"]], tests[quota])
 
-    def test_macos_release_plan_respects_budget_and_isolates_long_cases(self):
+    def test_macos_release_plan_respects_budget_and_spreads_long_cases(self):
         scan = race.PACKAGE_PREFIX + "internal/scanruntime"
         known = {
+            "TestServingWithdrawsAReplacedContainer": 430,
             "TestUnlistedDirectoryBesideSourceOfItsName": 210,
             "TestServingProvesContainersBeforePublishing": 190,
             "TestSourcePathChangesAgreeAcrossScans": 180,
             "TestDatabaseEmptyCandidateNeedsItsContainer": 170,
             "TestDatabaseCallsAreCancelable": 165,
+            "TestDatabaseFailureIsVisibleToTheRequest": 165,
+            "TestSweepRequestWaitsForItsOwnSweep": 125,
+            "TestDatabaseSliceYieldsToWhatWaits": 110,
+            "TestRoundsBackfillRequestFactsOnce": 90,
+            "TestRoundsReportHiddenSourceOfReadableIndex": 90,
+            "TestServingBatchesAdmitOnlyBodies": 85,
         }
-        tests = {scan: [*known, *(f"TestScan{i}" for i in range(295))]}
-        shards, _ = race.make_shards(tests, 5, workers=2)
-        self.assertEqual(len(shards), 5)
+        tests = {scan: [*known, *(f"TestScan{i}" for i in range(288))]}
+        shards, _ = race.make_shards(tests, 6, workers=2)
+        self.assertEqual(len(shards), 6)
         self.assertTrue(all(len(shard) == 1 for shard in shards))
         batches = [shard[0] for shard in shards]
         self.assertCountEqual([name for b in batches for name in b["tests"]], tests[scan])
-        self.assertAlmostEqual(sum(b["estimated_seconds"] for b in batches), 5500)
+        self.assertAlmostEqual(sum(b["estimated_seconds"] for b in batches), 5800)
         for b in batches:
             self.assertLessEqual(b["estimated_seconds"], 1200)
             selected = set(b["tests"]).intersection(known)
-            self.assertEqual(len(selected), 1, f"expected one macOS long case in batch, got {selected}")
-            name, = selected
             self.assertAlmostEqual(
-                b["estimated_seconds"], known[name] + (len(b["tests"]) - 1) * (5500 - sum(known.values())) / 295,
+                b["estimated_seconds"], sum(known[name] for name in selected)
+                + (len(b["tests"]) - len(selected)) * (5800 - sum(known.values())) / 288,
             )
-        with mock.patch.object(race, "BATCH_BUDGET", 1000):
-            with self.assertRaisesRegex(ValueError, "cannot plan .* within 1000s per race batch"):
+        # More cases than shards: the longest stays alone and the rest even out.
+        placed = sorted(sorted(set(b["tests"]).intersection(known), key=known.get) for b in batches)
+        self.assertIn(["TestServingWithdrawsAReplacedContainer"], placed)
+        self.assertLessEqual(max(sum(known[name] for name in names) for names in placed), 430)
+        with mock.patch.dict(race.PACKAGE_WEIGHTS, {"internal/scanruntime": 6001}):
+            with self.assertRaisesRegex(ValueError, "cannot plan .* within 1200s per race batch"):
                 race.make_shards(tests, 5, workers=2)
+            expanded, _ = race.make_shards(tests, 6, workers=2)
+            self.assertCountEqual([name for shard in expanded for b in shard for name in b["tests"]], tests[scan])
 
     def test_linux_long_cases_are_separated_and_their_cost_is_counted_once(self):
         scan, quota = (race.PACKAGE_PREFIX + suffix for suffix in ("internal/scanruntime", "internal/quota"))
@@ -110,13 +122,14 @@ class GoRacePackagesTest(unittest.TestCase):
         ]
         quota_long = ["TestSampleClaudeAccountWriteGate", "TestSampleClaudeEndpointSourceSelection",
                       "TestClaudeScheduleExpiredRetainedWindowsStopFastRetries",
-                      "TestSampleClaudePrunedResetReachesFinish", "TestQuotaDeliveryRefusesRebind"]
+                      "TestSampleClaudePrunedResetReachesFinish", "TestQuotaDeliveryRefusesRebind",
+                      "TestAntigravitySuspendedBaseline", "TestQuotaRetentionProjection"]
         tests = {
             scan: scan_long + [f"TestScan{i}" for i in range(275)],
-            quota: quota_long + [f"TestQuota{i}" for i in range(409)],
+            quota: quota_long + [f"TestQuota{i}" for i in range(420)],
         }
         shards, _ = race.make_shards(tests, 8, linux_ci=True, workers=2)
-        for package, long_cases, total, count in ((scan, scan_long, 5600, 8), (quota, quota_long, 2700, 5)):
+        for package, long_cases, total, count in ((scan, scan_long, 5900, 8), (quota, quota_long, 3400, 7)):
             with self.subTest(package=package):
                 batches = [b for shard in shards for b in shard if b["package"] == package]
                 self.assertEqual(len(batches), count)
@@ -129,6 +142,15 @@ class GoRacePackagesTest(unittest.TestCase):
         gate, = [b for shard in shards for b in shard if quota_long[0] in b["tests"]]
         self.assertEqual(gate["estimated_seconds"], 1050)
         self.assertEqual(gate["tests"], quota_long[:1])
+
+    def test_linux_upgrade_case_uses_measured_slow_runner_weight(self):
+        package = race.PACKAGE_PREFIX + "cmd/agentdeck"
+        upgrade = "TestOnlyWritingCommandsUpgradeOldState"
+        tests = {package: [upgrade, *(f"TestCLI{i}" for i in range(500))]}
+        shards, _ = race.make_shards(tests, 8, linux_ci=True, workers=2)
+        selected, = [b for shard in shards for b in shard if upgrade in b["tests"]]
+        self.assertEqual(selected["tests"], [upgrade])
+        self.assertEqual(selected["estimated_seconds"], 910)
 
     def test_batch_budget_forces_extra_splits_or_rejects_an_impossible_plan(self):
         package = race.PACKAGE_PREFIX + "internal/scanruntime"
@@ -144,9 +166,11 @@ class GoRacePackagesTest(unittest.TestCase):
         known = race.PACKAGE_PREFIX + "internal/quota"
         with self.assertRaisesRegex(ValueError, r"exceeds the 1200s race batch budget"):
             race.make_shards({known: ["TestSampleClaudeAccountWriteGate"]}, 1, linux_ci=True)
-        with self.assertRaisesRegex(ValueError, "not enough race shards to separate long cases"):
-            race.make_shards({known: ["TestSampleClaudeAccountWriteGate",
-                                     "TestSampleClaudeEndpointSourceSelection"]}, 1, linux_ci=True)
+        pair = ["TestSampleClaudeAccountWriteGate", "TestSampleClaudeEndpointSourceSelection"]
+        ((shared,),), _ = race.make_shards({known: pair}, 1, linux_ci=True)
+        self.assertEqual((shared["tests"], shared["estimated_seconds"]), (pair, 1050 + 65))
+        with self.assertRaisesRegex(ValueError, r"cannot plan .* within 1200s per race batch across 1 shards"):
+            race.make_shards({known: [*pair, "TestAntigravitySuspendedBaseline"]}, 1, linux_ci=True)
 
     def test_partitions_reject_missing_duplicate_and_empty_inventory(self):
         inventory = {"example.test/one": ["TestRed", "TestBlue"]}
@@ -241,21 +265,18 @@ class GoRacePackagesTest(unittest.TestCase):
         self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
         self.assertEqual(kwargs["stderr"], subprocess.PIPE)
 
-    def test_platform_plan_warns_about_stale_long_case_weights_and_still_publishes(self):
+    def test_platform_plan_summarizes_unused_long_case_weights_once(self):
         package = race.PACKAGE_PREFIX + "internal/present"
         tests = {package: ["TestStillPresent", "TestRenamed"]}
         weights = {"internal/present": {"TestOldName": 50, "TestStillPresent": 30},
                    "internal/removed": {"TestFromRemovedPackage": 10}}
-        title = "::warning title=Stale Linux race test weights::"
-        stale = [f"{title}internal/present: TestOldName missing from the inventory. "
-                 "Update LINUX_LONG_CASE_WEIGHTS after a rename or removal.",
-                 f"{title}internal/removed: TestFromRemovedPackage missing from the inventory. "
-                 "Update LINUX_LONG_CASE_WEIGHTS after a rename or removal."]
+        present = "  internal/present: TestOldName"
+        removed = "  internal/removed: TestFromRemovedPackage"
 
-        for platform, flags, expected in (
-            ("linux", ["--linux-ci"], stale),
-            ("linux", ["--linux-ci", "./internal/present"], stale[:1]),
-            ("darwin", [], [line.replace("Linux", "macOS").replace("LINUX_", "MACOS_") for line in stale]),
+        for platform, label, flags, unused in (
+            ("linux", "Linux", ["--linux-ci"], [present, removed]),
+            ("linux", "Linux", ["--linux-ci", "./internal/present"], [present]),
+            ("darwin", "macOS", [], [present, removed]),
         ):
             with (self.subTest(platform=platform, flags=flags),
                   mock.patch.object(race.sys, "argv", ["go_race_packages.py", "plan", "--shards", "1", *flags]),
@@ -267,7 +288,10 @@ class GoRacePackagesTest(unittest.TestCase):
                   mock.patch("sys.stdout", new_callable=io.StringIO),
                   mock.patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 race.main()
-                self.assertEqual(stderr.getvalue().splitlines(), expected)
+                self.assertEqual(stderr.getvalue().splitlines(), [
+                    f"Unused {label} race test weights for this inventory:", *unused,
+                    f"Update {label.upper()}_LONG_CASE_WEIGHTS after a rename or removal.",
+                ])
                 self.assertEqual([call.args[0] for call in output.call_args_list], ["indices", "shard_0"])
                 manifest = json.loads(output.call_args.args[1])
                 self.assertEqual(manifest["batches"][0]["tests"], sorted(tests[package]))

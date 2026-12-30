@@ -257,9 +257,12 @@ qualifies. Renames, deletes, mixed changes, fixtures, generated inputs,
 executable specimens, unknown paths or an unavailable base/classifier run the
 original product checks. The required `verify` and `desktop` jobs still finish
 with explicit documentation-only success paths after L0 succeeds. Push CI runs
-on `main` and `release/**` while feature and fix branches run via
-`pull_request`; push and PR concurrency groups remain separate, and stale runs
-on the same event/ref may be cancelled.
+on `main` and `release/**`. CI also runs on `pull_request` and supports
+`workflow_dispatch` when the selected ref's copy of `ci.yml` declares that
+trigger. A manually dispatched run always selects the full checks and scopes
+the document diff from the unique merge base of `origin/main` and the
+checked-out commit. Each event and ref has its own concurrency group, where a
+newer run cancels an older one.
 
 A push to `main` can reuse successful PR product checks for a single merge
 commit. Its first parent must be the pre-push tip and an ancestor of the
@@ -298,11 +301,11 @@ The native selection includes the two LaunchServices tests listed in
 files. The two existing non-PTY cases in those files are explicit exceptions.
 
 The release preflight uses the same inventory and result checks to run the
-full arm64 macOS race suite in five shards, with at most three running
+full arm64 macOS race suite in six shards, with at most three running
 concurrently. Each shard checks out the exact target commit. The other L4
 checks run through `make release-verify-without-race` alongside the desktop
 preflight. The evidence job builds the candidate artifacts and uploads the
-manifest only after both preflight jobs and all five race shards pass. Local
+manifest only after both preflight jobs and all six race shards pass. Local
 `make verify`, `make release-verify`, and `make test-race` still run the
 full race suite.
 
@@ -445,10 +448,11 @@ new verdict. Completing the repair does not self-issue PASS. If a new product or
 contract decision is necessary, re-triage to Lane B under its authority rather
 than expanding the fix record into an unreviewed design.
 
-Retire the delivered fix to `docs/archive/fixes/<slug>.md` after its authorized
-commit and required evidence finalization. Set `status: historical` and `retired:`;
-retain its own provenance and add no archive-index entry under the existing
-fix-record convention. Do not rewrite older records to match a new format.
+After the authorized fix commit and required evidence finalization, retire the
+record to `docs/archive/fixes/<slug>.md` in the same PR as the fix. Set
+`status: historical` and `retired:`, retain its provenance, and omit an
+archive-index entry under the existing fix-record convention. Do not rewrite
+older records to match a new format.
 
 ### Status
 

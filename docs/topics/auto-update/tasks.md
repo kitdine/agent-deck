@@ -51,7 +51,7 @@ CLI 不提供更新命令，也没有新的终端输出（[需求](requirements.
 
 所有命令从仓库根目录运行。共享文件（`apps/macos/AgentDeck.xcodeproj/project.pbxproj`、`Localizable.xcstrings`、`DesktopCopy.swift`、`DesktopCopyTests.swift`）按 **2 → 3 → 4** 串行写入，避免并行冲突；任务 5 需在 M1a 就绪后提交生产公钥并交付隔离测试输入接口；任务 6 的本地工具与脚本测试（节点 A）可与任务 2–5 并行，工作流接入（节点 B）依赖任务 5；任务 7 独立可并行；任务 8 依赖 2–7，其装配集成与 A7 联合实测另受 GT4-contract / GT4-impl 约束。
 
-修复与复评只跑本任务的定向命令；全量 macOS 与发布检查在最终候选评审 PASS 后由 PR CI（`ci.yml` 的 `make test-macos-app`、`make check-macos-distribution`）和发布预检承担。不在本机运行会改变 Homebrew 状态的命令（含 `make check-macos-distribution`、`scripts/test-macos-distribution.sh`、`scripts/test-cask-real-brew.sh`），这些只在 CI 运行。任务 8 的真实替换验收同样只在 GitHub 托管的 macOS runner 上运行。测试不读写真实 `~/.agentdeck` 或真实 App Group；只停止本任务自己启动的进程，不按名称结束进程。系统辅助功能与 Tab 导航不列入验收。
+修复与复评只跑本任务的定向命令。最终候选评审 PASS 后，按需手动触发 `ci.yml`（`workflow_dispatch`），取得本机无法取得的全量 macOS 检查证据（`make test-macos-app`、`make check-macos-distribution`）。已打开的 PR 若已在同一提交上运行同一套件并通过，可复用该结果。发布检查由发布预检承担。不在本机运行会改变 Homebrew 状态的命令（含 `make check-macos-distribution`、`scripts/test-macos-distribution.sh`、`scripts/test-cask-real-brew.sh`），这些只在 CI 运行。任务 8 的真实替换验收同样只在 GitHub 托管的 macOS runner 上运行。测试不读写真实 `~/.agentdeck` 或真实 App Group；只停止本任务自己启动的进程，不按名称结束进程。系统辅助功能与 Tab 导航不列入验收。
 
 ### 1. `rules-and-contract-change`
 

@@ -242,7 +242,7 @@ H2 保留给 AgentDeck 自己的安装器；Sparkle 安装器不取 `ownership.l
 
 用单独的工作流 `.github/workflows/sparkle-update-acceptance.yml`，不并入发布预检。
 
-- 发布预检将 race 拆成 5 片，最多同时跑 3 片。加上技术预检和桌面预检，最多同时运行 5 个 macOS 作业。GitHub 的 Free、Pro、Team 方案同时最多运行 5 个 macOS 作业（[限额](https://docs.github.com/en/actions/reference/limits)）。再加一个就要排队，而本仓库的 macOS 作业排队满 15 分钟曾被取消。
+- 发布预检将 race 拆成 6 片，最多同时跑 3 片。加上技术预检和桌面预检，最多同时运行 5 个 macOS 作业。GitHub 的 Free、Pro、Team 方案同时最多运行 5 个 macOS 作业（[限额](https://docs.github.com/en/actions/reference/limits)）。再加一个就要排队，而本仓库的 macOS 作业排队满 15 分钟曾被取消。
 - 验收只需对装配候选执行一次，预检可能重跑多次。
 - 只有 `workflow_dispatch` 一种触发，用输入 `mode` 区分两种运行。不设 PR 标签触发：PR 的引用拿不到证书，标签没有用处。
 

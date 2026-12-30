@@ -562,7 +562,7 @@ performs no network access and no uploads.
 A manual GitHub Actions preflight (`.github/workflows/release-preflight.yml`)
 accepts an exact pushed commit SHA and an isolated-real-state evidence ID. It
 runs the checks from `make release-verify`, with the full race suite split into
-five arm64 macOS shards, at most three running concurrently, and the other
+six arm64 macOS shards, at most three running concurrently, and the other
 checks in `make release-verify-without-race`. Once those checks and the desktop
 preflight pass, it builds and verifies commit-bound candidate artifacts and
 uploads evidence without publishing a tag or release. A successful preflight
