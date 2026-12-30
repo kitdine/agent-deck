@@ -1509,6 +1509,32 @@ class DiffClassificationTest(GitFixture):
         self.assertEqual(values['doc_baseline_sha'], base_tip)
         self.assertEqual(values['doc_head'], head)
 
+    def test_ci_manual_dispatch_on_main_has_empty_document_diff(self):
+        DIFF.git('symbolic-ref', 'HEAD', 'refs/heads/main')
+        DIFF.git('update-ref', 'HEAD', self.base)
+        DIFF.git('update-ref', 'refs/remotes/origin/main', self.base)
+
+        values, _ = self.run_classify_step({'ref': 'refs/heads/main'}, 'workflow_dispatch', self.base)
+        self.assertEqual(values['docs_only'], 'false')
+        self.assertEqual(values['doc_scope_known'], 'true')
+        self.assertEqual(values['doc_base'], self.base)
+        self.assertEqual(values['doc_head'], self.base)
+        self.assertEqual(DOCS.changed_paths(values['doc_base'], values['doc_head']), [])
+
+    def test_ci_manual_dispatch_on_release_scopes_changes_since_integration_fork(self):
+        original = {'docs/specs/cli-design.md': '# Original\n', 'cmd/main.go': 'package main\n'}
+        head = self.state({**original, 'docs/release-notes.md': '# Release only\n'}, self.base)
+        main_tip = self.state({**original, 'docs/main-notes.md': '# Main only\n'}, self.base)
+        DIFF.git('update-ref', 'HEAD', head)
+        DIFF.git('update-ref', 'refs/remotes/origin/main', main_tip)
+        DIFF.git('update-ref', 'refs/remotes/origin/release/v0.6.x', head)
+
+        values, _ = self.run_classify_step({'ref': 'refs/heads/release/v0.6.x'}, 'workflow_dispatch', head)
+        self.assertEqual(values['doc_scope_known'], 'true')
+        self.assertEqual(values['doc_base'], self.base)
+        self.assertEqual(values['doc_head'], head)
+        self.assertEqual(DOCS.changed_paths(values['doc_base'], values['doc_head']), ['docs/release-notes.md'])
+
     def test_ci_manual_dispatch_without_origin_main_reports_unknown(self):
         DIFF.git('update-ref', 'HEAD', self.base)
         values, stdout = self.run_classify_step({}, 'workflow_dispatch', self.base)
@@ -1691,21 +1717,23 @@ class CIWorkflowPathTest(unittest.TestCase):
 
     def test_manual_dispatch_routes_to_all_ci_jobs_except_pr_reuse(self):
         workflow = parsed_workflow()
-        github = {'workflow': 'CI', 'event_name': 'workflow_dispatch', 'ref': 'refs/heads/feature/docs',
-                  'run_attempt': 1, 'event': {}}
-        contexts = {'github': github}
         needs = {'classify': {'result': 'success', 'outputs': {'docs_only': 'false'}},
                  'reuse_pr_checks': {'result': 'skipped', 'outputs': {}}}
-        for name, job in workflow['jobs'].items():
-            with self.subTest(job=name):
-                self.assertEqual(evaluate_workflow_if(job.get('if'), needs if job.get('needs') else {},
-                                                      contexts=contexts), name != 'reuse_pr_checks')
-        desktop = workflow['jobs']['desktop']
-        self.assertEqual(evaluate_github_expression(desktop['runs-on'], needs=needs,
-                                                    workflow_key='jobs.<job_id>.runs-on'), 'macos-26')
-        self.assertEqual(resolve_github_expression(workflow['concurrency']['group'], contexts,
-                                                  workflow_key='concurrency'),
-                         'ci-CI-workflow_dispatch-refs/heads/feature/docs')
+        for ref in ('refs/heads/feature/docs', 'refs/heads/main'):
+            github = {'workflow': 'CI', 'event_name': 'workflow_dispatch', 'ref': ref,
+                      'run_attempt': 1, 'event': {}}
+            contexts = {'github': github}
+            for name, job in workflow['jobs'].items():
+                with self.subTest(ref=ref, job=name):
+                    self.assertEqual(evaluate_workflow_if(job.get('if'), needs if job.get('needs') else {},
+                                                          contexts=contexts), name != 'reuse_pr_checks')
+            with self.subTest(ref=ref):
+                desktop = workflow['jobs']['desktop']
+                self.assertEqual(evaluate_github_expression(desktop['runs-on'], needs=needs,
+                                                            workflow_key='jobs.<job_id>.runs-on'), 'macos-26')
+                self.assertEqual(resolve_github_expression(workflow['concurrency']['group'], contexts,
+                                                          workflow_key='concurrency'),
+                                 f'ci-CI-workflow_dispatch-{ref}')
 
     def test_split_product_jobs_require_a_trusted_documentation_only_classification_to_skip(self):
         for job in ('portable', 'go_checks', 'race'):

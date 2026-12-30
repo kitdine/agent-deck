@@ -124,9 +124,9 @@ delivery action keeps its own authorization.
 - **Delivery.** Deliver each ready line promptly and independently under
   [Pull request delivery](.agent-instructions/branching.md#pull-request-delivery).
   Deliver each requirement in one PR, including its review records and archival.
-  A feature topic may merge into `main` after version-contract selection or
-  when the user explicitly names that topic's merge into `main`. A generic
-  merge grant does not bypass contract selection.
+  Before opening a feature topic's PR into `main` or merging the topic, require
+  version-contract selection or explicit user authorization to merge that
+  topic into `main`. A generic merge grant does not bypass contract selection.
 
 ## Project Workflow Authorities / 项目工作流权威
 

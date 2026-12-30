@@ -278,15 +278,20 @@ Open one PR into `main` per version-contract member, including its acceptance
 fixes, review records, documentation, and archival. Give each independent
 `main` defect its own PR and archive the fix record in that PR.
 
-1. Open a PR only after independent review passes and the head contains
-   current `origin/main`. A feature PR also requires version-contract selection
-   or explicit user authorization to merge that topic into `main`. Require a
-   `VERIFIED` evidence gate before opening. If a required criterion can only be
-   verified in PR CI, open the PR once the other required criteria have passing
-   evidence and keep the gate open until PR CI supplies the remaining evidence.
-   Do not open a PR, including a draft, solely to obtain CI results. After
-   independent review passes, you may dispatch `ci.yml` when a branch needs CI
-   evidence.
+1. Open a PR, including a draft, only after independent review passes and the
+   head contains current `origin/main`. A feature PR also requires
+   version-contract selection or explicit user authorization to merge that
+   topic into `main`. Require a `VERIFIED` evidence gate before opening.
+   Permit early opening only for a declared required criterion that specifically
+   depends on a GitHub `pull_request` event and cannot be verified locally or via
+   `workflow_dispatch`, or for a criterion the user explicitly authorizes
+   leaving outstanding when opening the PR. Require passing evidence for every
+   other required criterion and a branch otherwise ready for delivery. Keep
+   the gate open until all required evidence is in place.
+   Do not open a PR, including a draft, to obtain ordinary CI results. After
+   independent review passes, use `workflow_dispatch` on `ci.yml` if ordinary
+   hosted CI evidence is needed. Open the PR directly when local or manually
+   dispatched checks already make the gate `VERIFIED`.
    Fetch before opening, before waiting on CI, and before merging. At each
    step the head must contain current `origin/main`. Update a branch that
    this delivery created by rebasing onto `origin/main`, but only when the

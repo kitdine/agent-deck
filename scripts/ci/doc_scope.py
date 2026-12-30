@@ -54,7 +54,9 @@ def resolve(event: dict, name: str) -> dict[str, str]:
             else:
                 base = commit(event['before'])
         elif name == 'workflow_dispatch':
-            # Full checkout history contains both the event HEAD and origin/main.
+            # Dispatch has no PR target or pre-push SHA. Use the permanent
+            # integration line as documented and diff from the common ancestor,
+            # so release branches include release-only changes since the fork.
             head = commit(git('rev-parse', '--verify', 'HEAD^{commit}'))
             ref = 'refs/remotes/origin/main'
             baseline = commit(git('rev-parse', '--verify', ref + '^{commit}'))
