@@ -19,6 +19,7 @@ type SessionInvocation struct {
 	Sequence             int              `json:"sequence"`
 	EventAt              string           `json:"event_at"`
 	Model                string           `json:"model"`
+	ProviderID           string           `json:"provider_id,omitempty"`
 	Tokens               map[string]int64 `json:"tokens"`
 	CatalogBaseCost      *string          `json:"catalog_base_cost"`
 	ProviderCost         *string          `json:"provider_cost"`
@@ -85,6 +86,7 @@ func (s *Service) readSessionUsageOnce(ctx context.Context, client, sessionID st
 		return SessionSummary{}, nil, InvocationPagination{}, err
 	}
 	defer read.tx.Rollback()
+	includeQuota = includeQuota && client != openCodeUsageClient
 	var measurement quota.ValuationInput
 	if includeQuota {
 		measurement, err = s.readQuotaMeasurement(ctx, read.tx, quota.Client(client), sessionID, nil)
@@ -93,6 +95,12 @@ func (s *Service) readSessionUsageOnce(ctx context.Context, client, sessionID st
 		}
 	}
 	summary := SessionSummary{Client: client, SessionID: sessionID, Tokens: sessionUsageTokens(), Unpriced: []string{}, Warnings: []string{}}
+	if includeSummary && client == openCodeUsageClient {
+		summary.OpenCodeHistory, err = read.openCodeHistoryCoverage(ctx, client)
+		if err != nil {
+			return SessionSummary{}, nil, InvocationPagination{}, err
+		}
+	}
 	invocations := []SessionInvocation{}
 	pagination := InvocationPagination{Page: page, Limit: limit}
 	count := `SELECT COUNT(*) FROM usage_events e`
@@ -239,7 +247,8 @@ func sessionInvocation(sequence int, event storedEvent, attribution eventAttribu
 	}
 	return SessionInvocation{
 		Pricing: invocationReport(priced, attribution), Sequence: sequence, EventAt: event.EventAt, Model: event.Model,
-		Tokens: copySessionUsageTokens(event.Tokens), CatalogBaseCost: legacy.CatalogBaseCost, ProviderCost: providerCost,
+		ProviderID: event.ProviderID,
+		Tokens:     copySessionUsageTokens(event.Tokens), CatalogBaseCost: legacy.CatalogBaseCost, ProviderCost: providerCost,
 		KnownCatalogBaseCost: legacy.KnownCatalogBaseCost, KnownProviderCost: knownProviderCost,
 		Unpriced: append([]string{}, legacy.Unpriced...), Warnings: warnings,
 	}

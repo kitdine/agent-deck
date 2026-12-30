@@ -4,7 +4,6 @@ import (
 	"context"
 	"math/big"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
@@ -26,13 +25,14 @@ type PresentationReport struct {
 }
 
 type PresentationScope struct {
-	Client  string              `json:"client"`
-	Periods PresentationPeriods `json:"periods"`
-	Daily   PresentationDaily   `json:"daily"`
-	Hourly  PresentationHourly  `json:"hourly"`
-	Quality PresentationQuality `json:"quality"`
-	Pricing PresentationPricing `json:"pricing"`
-	Rhythm  PresentationRhythm  `json:"rhythm"`
+	Client          string                   `json:"client"`
+	OpenCodeHistory *OpenCodeHistoryCoverage `json:"opencode_history,omitempty"`
+	Periods         PresentationPeriods      `json:"periods"`
+	Daily           PresentationDaily        `json:"daily"`
+	Hourly          PresentationHourly       `json:"hourly"`
+	Quality         PresentationQuality      `json:"quality"`
+	Pricing         PresentationPricing      `json:"pricing"`
+	Rhythm          PresentationRhythm       `json:"rhythm"`
 }
 
 type PresentationPeriods struct {
@@ -47,6 +47,7 @@ type PresentationPeriod struct {
 	Peak          PresentationPeak    `json:"peak"`
 	CacheHitShare *string             `json:"cache_hit_share"`
 	Models        []PresentationModel `json:"models"`
+	UsageProjects *UsageProjects      `json:"usage_projects,omitempty"`
 }
 
 type PresentationTotals struct {
@@ -88,10 +89,11 @@ type PresentationDisplayValue struct {
 }
 
 type PresentationModel struct {
-	Client string                   `json:"client,omitempty"`
-	Model  string                   `json:"model"`
-	Value  PresentationDisplayValue `json:"value"`
-	Share  *string                  `json:"share"`
+	Client     string                   `json:"client,omitempty"`
+	Model      string                   `json:"model"`
+	ProviderID string                   `json:"provider_id,omitempty"`
+	Value      PresentationDisplayValue `json:"value"`
+	Share      *string                  `json:"share"`
 }
 
 type PresentationDaily struct {
@@ -200,6 +202,9 @@ func (a *presentationAccumulator) add(event storedEvent, result Result, costs ..
 		return err
 	}
 	a.logicalInput += event.Tokens["input_tokens"]
+	if event.Client == openCodeUsageClient {
+		a.logicalInput += event.Tokens["cache_read_tokens"] + event.Tokens["cache_write_tokens"]
+	}
 	if event.Client == ingest.Antigravity {
 		a.logicalInput += event.Tokens["cache_read_tokens"]
 	}
@@ -216,14 +221,15 @@ var presentationClients = [...]string{"all", "codex", "claude", ingest.Antigravi
 
 type presentationPeriodAccumulator struct {
 	total      *presentationAccumulator
-	models     map[string]*presentationAccumulator
+	models     map[reportModelKey]*presentationAccumulator
 	tiers      map[string]*statsAccumulator
-	providers  map[string]*statsAccumulator
+	providers  map[[2]string]*statsAccumulator
 	identities identityReportFold
+	projects   usageProjectFold
 }
 
 func newPresentationPeriodAccumulator() *presentationPeriodAccumulator {
-	return &presentationPeriodAccumulator{total: newPresentationAccumulator(), models: map[string]*presentationAccumulator{}, tiers: map[string]*statsAccumulator{}, providers: map[string]*statsAccumulator{}}
+	return &presentationPeriodAccumulator{total: newPresentationAccumulator(), models: map[reportModelKey]*presentationAccumulator{}, tiers: map[string]*statsAccumulator{}, providers: map[[2]string]*statsAccumulator{}}
 }
 
 type presentationScopeAccumulator struct {
@@ -303,13 +309,22 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 	if err != nil {
 		return PresentationReport{}, err
 	}
-	scopes := make(map[string]*presentationScopeAccumulator, len(presentationClients))
+	scopes := make(map[string]*presentationScopeAccumulator, len(presentationClients)+1)
+	clients := presentationClients[:]
 	for _, client := range presentationClients {
 		scopes[client] = newPresentationScopeAccumulator(periods)
+	}
+	if pricingWindow.openCodeHistory != nil {
+		clients = append(clients, openCodeUsageClient)
+		scopes[openCodeUsageClient] = newPresentationScopeAccumulator(periods)
 	}
 	summary := newUsageSummaryBuilder()
 
 	for _, event := range events {
+		if event.Client == openCodeUsageClient && scopes[openCodeUsageClient] == nil {
+			clients = append(clients, openCodeUsageClient)
+			scopes[openCodeUsageClient] = newPresentationScopeAccumulator(periods)
+		}
 		at, parseErr := time.Parse(time.RFC3339Nano, event.EventAt)
 		if parseErr != nil {
 			return PresentationReport{}, parseErr
@@ -379,7 +394,8 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 					return PresentationReport{}, err
 				}
 				periodValue := scope.periods[period.name]
-				periodValue.identities.addProjection(reportModelKey{event.Client, event.Model}, mapping, calculated.Unpriced, requestedPrice.Reasons)
+				modelKey := reportModelKey{event.Client, event.Model, event.ProviderID}
+				periodValue.identities.addProjection(modelKey, mapping, calculated.Unpriced, requestedPrice.Reasons)
 				periodValue.total.stats.pricing.add(requestedPrice)
 				tier := periodValue.tiers[requestedPrice.ExecutedTier]
 				if tier == nil {
@@ -388,17 +404,23 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 				}
 				tier.tokens += eventTokenTotal(event.Client, event.Tokens)
 				tier.pricing.add(requestedPrice)
-				provider := periodValue.providers[attribution.provider]
+				providerKey := [2]string{"", attribution.provider}
+				if event.Client == openCodeUsageClient {
+					providerKey = [2]string{event.Client, event.ProviderID}
+					if scopeName == openCodeUsageClient {
+						periodValue.projects.add(event.project)
+					}
+				}
+				provider := periodValue.providers[providerKey]
 				if provider == nil {
 					provider = &statsAccumulator{}
-					periodValue.providers[attribution.provider] = provider
+					periodValue.providers[providerKey] = provider
 				}
 				provider.tokens += eventTokenTotal(event.Client, event.Tokens)
 				provider.pricing.add(requestedPrice)
 				if err = periodValue.total.add(event, aggregated, baseCost, providerCost); err != nil {
 					return PresentationReport{}, err
 				}
-				modelKey := event.Client + "\x00" + event.Model
 				if periodValue.models[modelKey] == nil {
 					periodValue.models[modelKey] = newPresentationAccumulator()
 				}
@@ -410,15 +432,20 @@ func (s *Service) presentationProjected(ctx context.Context, now time.Time, loca
 		}
 	}
 
-	report := PresentationReport{Available: true, Scopes: make([]PresentationScope, 0, len(presentationClients)), ClientSubtotals: PresentationClientSubtotals{Available: true, Items: []PresentationClientSubtotal{}}, Summary: summary.finish()}
-	report.RequestPricing = buildPricingPresentation(scopes, periods, pricingWindow)
+	report := PresentationReport{Available: true, Scopes: make([]PresentationScope, 0, len(clients)), ClientSubtotals: PresentationClientSubtotals{Available: true, Items: []PresentationClientSubtotal{}}, Summary: summary.finish()}
+	report.RequestPricing = buildPricingPresentation(clients, scopes, periods, pricingWindow)
+	report.Summary.OpenCodeHistory = pricingWindow.openCodeHistory
 	report.Summary.Warnings = append(report.Summary.Warnings, pricingWindow.treeWarnings...)
 	sort.Strings(report.Summary.Warnings)
-	for _, scopeName := range presentationClients {
-		report.Scopes = append(report.Scopes, buildPresentationScope(scopeName, scopes[scopeName], periods, start90, today, currentHour))
+	for _, scopeName := range clients {
+		var history *OpenCodeHistoryCoverage
+		if scopeName == "all" || scopeName == openCodeUsageClient {
+			history = pricingWindow.openCodeHistory
+		}
+		report.Scopes = append(report.Scopes, buildPresentationScope(scopeName, scopes[scopeName], periods, start90, today, currentHour, history))
 	}
 	for _, period := range periods {
-		for _, client := range presentationClients[1:] {
+		for _, client := range clients[1:] {
 			report.ClientSubtotals.Items = append(report.ClientSubtotals.Items, PresentationClientSubtotal{
 				Period: period.name, Client: client, Value: presentationDisplayValue(scopes[client].periods[period.name].total.stats),
 			})
@@ -493,15 +520,17 @@ func unavailablePresentationScope(name string, currentHour int) PresentationScop
 	}
 }
 
-func buildPresentationScope(name string, value *presentationScopeAccumulator, periods []presentationPeriodDefinition, start90, today time.Time, currentHour int) PresentationScope {
+func buildPresentationScope(name string, value *presentationScopeAccumulator, periods []presentationPeriodDefinition, start90, today time.Time, currentHour int, history *OpenCodeHistoryCoverage) PresentationScope {
 	// `all` is an explicit scope rather than a missing client, so it keeps its
 	// families available and reports a measured zero. A concrete client with no
 	// data reports unavailable families instead.
-	if name != "all" && !presentationScopeHasData(value) {
-		return unavailablePresentationScope(name, currentHour)
+	if name != "all" && !presentationScopeHasData(value) && (history == nil || history.State != "complete") {
+		scope := unavailablePresentationScope(name, currentHour)
+		scope.OpenCodeHistory = history
+		return scope
 	}
 	scope := PresentationScope{
-		Client:  name,
+		Client: name, OpenCodeHistory: history,
 		Periods: PresentationPeriods{Available: true, Items: []PresentationPeriod{}},
 		Daily:   PresentationDaily{Available: true, Items: []PresentationDailyItem{}},
 		Hourly:  PresentationHourly{Available: true, ThroughHour: currentHour, Items: []PresentationHourlyItem{}},
@@ -514,13 +543,17 @@ func buildPresentationScope(name string, value *presentationScopeAccumulator, pe
 	}
 	for _, period := range periods {
 		periodValue := value.periods[period.name]
-		scope.Periods.Items = append(scope.Periods.Items, PresentationPeriod{
+		item := PresentationPeriod{
 			Period: period.name, Totals: presentationTotals(periodValue.total.stats),
 			AveragePerDay: presentationAverage(periodValue.total.stats, period.days),
 			Peak:          presentationPeak(value.daily, period.start, today),
 			CacheHitShare: percentPointer(periodValue.total.stats.cachedRead, periodValue.total.logicalInput),
 			Models:        presentationModels(name, periodValue),
-		})
+		}
+		if name == openCodeUsageClient {
+			item.UsageProjects = periodValue.projects.result(history)
+		}
+		scope.Periods.Items = append(scope.Periods.Items, item)
 	}
 	for date := start90; !date.After(today); date = date.AddDate(0, 0, 1) {
 		item := value.daily[date.Format("2006-01-02")]
@@ -602,13 +635,12 @@ func presentationPeak(daily map[string]*presentationAccumulator, start, today ti
 
 func presentationModels(scopeName string, value *presentationPeriodAccumulator) []PresentationModel {
 	type modelValue struct {
-		client, model string
-		value         *presentationAccumulator
+		reportModelKey
+		value *presentationAccumulator
 	}
 	items := make([]modelValue, 0, len(value.models))
 	for key, model := range value.models {
-		parts := strings.SplitN(key, "\x00", 2)
-		items = append(items, modelValue{client: parts[0], model: parts[1], value: model})
+		items = append(items, modelValue{reportModelKey: key, value: model})
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].value.stats.tokens != items[j].value.stats.tokens {
@@ -616,6 +648,9 @@ func presentationModels(scopeName string, value *presentationPeriodAccumulator) 
 		}
 		if items[i].client != items[j].client {
 			return items[i].client < items[j].client
+		}
+		if items[i].model == items[j].model {
+			return items[i].provider < items[j].provider
 		}
 		return items[i].model < items[j].model
 	})
@@ -625,10 +660,10 @@ func presentationModels(scopeName string, value *presentationPeriodAccumulator) 
 	out := make([]PresentationModel, 0, len(items))
 	for _, item := range items {
 		client := ""
-		if scopeName == "all" {
+		if scopeName == "all" || item.client == openCodeUsageClient {
 			client = item.client
 		}
-		out = append(out, PresentationModel{Client: client, Model: item.model, Value: presentationDisplayValue(item.value.stats), Share: percentPointer(item.value.stats.tokens, value.total.stats.tokens)})
+		out = append(out, PresentationModel{Client: client, Model: item.model, ProviderID: item.provider, Value: presentationDisplayValue(item.value.stats), Share: percentPointer(item.value.stats.tokens, value.total.stats.tokens)})
 	}
 	return out
 }
@@ -708,8 +743,11 @@ func presentationPricing(scope string, value *presentationScopeAccumulator, peri
 		unmappedReasons := make(map[string]string)
 		for key, identity := range presentationModelIdentities(&value.periods[period.name].identities) {
 			identifier := key.model
+			if key.client == openCodeUsageClient {
+				identifier = qualifiedOpenCodeModel(key.provider, key.model)
+			}
 			if scope == "all" {
-				identifier = key.client + "/" + key.model
+				identifier = key.client + "/" + identifier
 			}
 			if len(identity.unpriced.Components) > 0 {
 				item.UnpricedIdentifiers = append(item.UnpricedIdentifiers, identifier)
@@ -832,7 +870,7 @@ type usageSummaryBuilder struct {
 	unattributedComplete bool
 	warned               map[string]bool
 	unpriced             map[string]bool
-	coverage             map[string]*ModelCoverage
+	coverage             map[reportModelKey]*ModelCoverage
 }
 
 func newUsageSummaryBuilder() *usageSummaryBuilder {
@@ -844,7 +882,7 @@ func newUsageSummaryBuilder() *usageSummaryBuilder {
 		summary: Summary{Tokens: map[string]int64{}, Counts: map[string]int64{"events": 0, "exact": 0, "estimated": 0, "unattributed": 0, "priced": 0, "unpriced": 0}, AttributionReasons: reasons, Models: []ModelCoverage{}, Unpriced: []string{}, Warnings: []string{}},
 		base:    new(big.Rat), provider: new(big.Rat), unattributedBase: new(big.Rat),
 		complete: true, providerComplete: true, unattributedComplete: true,
-		warned: map[string]bool{}, unpriced: map[string]bool{}, coverage: map[string]*ModelCoverage{},
+		warned: map[string]bool{}, unpriced: map[string]bool{}, coverage: map[reportModelKey]*ModelCoverage{},
 	}
 }
 
@@ -865,10 +903,10 @@ func (b *usageSummaryBuilder) add(event storedEvent, attribution eventAttributio
 			b.warned[warning] = true
 		}
 	}
-	coverageKey := event.Client + "\x00" + event.Model
+	coverageKey := reportModelKey{event.Client, event.Model, event.ProviderID}
 	model := b.coverage[coverageKey]
 	if model == nil {
-		model = &ModelCoverage{Client: event.Client, Model: event.Model}
+		model = &ModelCoverage{Client: event.Client, Model: event.Model, ProviderID: event.ProviderID}
 		b.coverage[coverageKey] = model
 	}
 	model.Events++
@@ -925,6 +963,9 @@ func (b *usageSummaryBuilder) finish() Summary {
 	}
 	sort.Slice(b.summary.Models, func(i, j int) bool {
 		if b.summary.Models[i].Client == b.summary.Models[j].Client {
+			if b.summary.Models[i].Model == b.summary.Models[j].Model {
+				return b.summary.Models[i].ProviderID < b.summary.Models[j].ProviderID
+			}
 			return b.summary.Models[i].Model < b.summary.Models[j].Model
 		}
 		return b.summary.Models[i].Client < b.summary.Models[j].Client

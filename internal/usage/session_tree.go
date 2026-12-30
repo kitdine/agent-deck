@@ -532,9 +532,10 @@ func (s *Service) readSessionRows(ctx context.Context, options SessionRowsOption
 		return (options.Client == "" || key.Client == options.Client) && options.Filter.Allows(key.Client, key.ID)
 	}
 	type dimensions struct {
-		row    SessionSummary
-		sum    *usageSummaryBuilder
-		prices pricingReportFold
+		row     SessionSummary
+		sum     *usageSummaryBuilder
+		prices  pricingReportFold
+		firstAt time.Time
 	}
 	owned := map[session.TreeKey]*dimensions{}
 	err = read.visit(ctx, InvocationPricingFilter{Client: options.Client, From: options.From, To: options.To, occurrences: true}, func(event storedEvent, at time.Time) error {
@@ -565,7 +566,7 @@ func (s *Service) readSessionRows(ctx context.Context, options SessionRowsOption
 		}
 		row := owned[key]
 		if row == nil {
-			row = &dimensions{row: SessionSummary{Client: key.Client, SessionID: key.ID, FirstAt: event.EventAt}, sum: newUsageSummaryBuilder()}
+			row = &dimensions{row: SessionSummary{Client: key.Client, SessionID: key.ID, FirstAt: event.EventAt}, sum: newUsageSummaryBuilder(), firstAt: at}
 			owned[key] = row
 		}
 		row.row.LastAt = event.EventAt
@@ -605,8 +606,10 @@ func (s *Service) readSessionRows(ctx context.Context, options SessionRowsOption
 	}
 	sort.Slice(report.Sessions, func(i, j int) bool {
 		a, b := report.Sessions[i], report.Sessions[j]
-		if a.FirstAt != b.FirstAt {
-			return a.FirstAt > b.FirstAt
+		aStart := owned[session.TreeKey{Client: a.Client, ID: a.SessionID}].firstAt
+		bStart := owned[session.TreeKey{Client: b.Client, ID: b.SessionID}].firstAt
+		if order := aStart.Compare(bStart); order != 0 {
+			return order > 0
 		}
 		if a.Client != b.Client {
 			return a.Client < b.Client

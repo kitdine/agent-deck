@@ -142,6 +142,7 @@ func invocationReport(p InvocationPricing, attribution eventAttribution) *Pricin
 
 type MappedModel struct {
 	Client           string              `json:"client"`
+	ProviderID       string              `json:"provider_id,omitempty"`
 	Model            string              `json:"model"`
 	EvidenceClass    string              `json:"evidence_class"`
 	ResolvedModel    string              `json:"resolved_model"`
@@ -154,7 +155,7 @@ type MappedModel struct {
 	RateMissingCalls int64               `json:"rate_missing_calls"`
 }
 
-type reportModelKey struct{ client, model string }
+type reportModelKey struct{ client, model, provider string }
 type mappingGroupKey struct {
 	reportModelKey
 	ruleID, responseModel string
@@ -169,7 +170,7 @@ type identityReportFold struct {
 }
 
 func (f *identityReportFold) add(p InvocationPricing) {
-	f.addProjection(reportModelKey{p.Client, p.ObservedModel}, mappedInvocation(p), p.Legacy.Unpriced, p.Reasons)
+	f.addProjection(reportModelKey{p.Client, p.ObservedModel, p.ProviderID}, mappedInvocation(p), p.Legacy.Unpriced, p.Reasons)
 }
 
 // mappedInvocation retains only the group and count data needed to aggregate
@@ -179,7 +180,7 @@ func mappedInvocation(p InvocationPricing) *MappedModel {
 	if m == nil || (m.State != resolutionConfirmedAlias && m.State != resolutionResponseFact) {
 		return nil
 	}
-	group := &MappedModel{Client: p.Client, Model: p.ObservedModel, EvidenceClass: m.EvidenceClass, ResolvedModel: m.ResolvedModel,
+	group := &MappedModel{Client: p.Client, Model: p.ObservedModel, ProviderID: p.ProviderID, EvidenceClass: m.EvidenceClass, ResolvedModel: m.ResolvedModel,
 		RuleID: identityOptionalText(m.RuleID), EffectiveFrom: identityOptionalText(m.EffectiveFrom),
 		EffectiveUntil: identityOptionalText(m.EffectiveUntil), Scope: m.Scope, Calls: 1}
 	if p.APIEquivalent.Status == pricingComplete {
@@ -202,7 +203,7 @@ func (f *identityReportFold) addProjection(key reportModelKey, mapping *MappedMo
 	}
 	row, exists := f.unpriced[key]
 	if !exists {
-		row = StatsUnpricedModel{Client: key.client, Model: key.model, UnmappedReasons: []string{}}
+		row = StatsUnpricedModel{Client: key.client, Model: key.model, ProviderID: key.provider, UnmappedReasons: []string{}}
 	}
 	for _, component := range components {
 		if !slices.Contains(row.Components, component) {
@@ -262,7 +263,7 @@ func (f *identityReportFold) result() ([]MappedModel, []StatsUnpricedModel) {
 				return order
 			}
 		}
-		return cmp.Or(cmp.Compare(a.ResolvedModel, b.ResolvedModel), cmp.Compare(a.Client, b.Client))
+		return cmp.Or(cmp.Compare(a.ResolvedModel, b.ResolvedModel), cmp.Compare(a.Client, b.Client), cmp.Compare(a.ProviderID, b.ProviderID))
 	})
 	unpriced := make([]StatsUnpricedModel, 0, len(f.unpriced))
 	for _, row := range f.unpriced {
@@ -273,7 +274,7 @@ func (f *identityReportFold) result() ([]MappedModel, []StatsUnpricedModel) {
 		unpriced = append(unpriced, row)
 	}
 	slices.SortFunc(unpriced, func(a, b StatsUnpricedModel) int {
-		return cmp.Or(cmp.Compare(a.Client, b.Client), cmp.Compare(a.Model, b.Model))
+		return cmp.Or(cmp.Compare(a.Client, b.Client), cmp.Compare(a.Model, b.Model), cmp.Compare(a.ProviderID, b.ProviderID))
 	})
 	return mapped, unpriced
 }
@@ -313,7 +314,11 @@ func (p *PricingReport) DisplayAPI() (status, currency, amount string) {
 func (r *PricingReport) setCost(p InvocationPricing) {
 	r.Cost = &r.APIEquivalent
 	if p.APIEquivalent.Status != pricingComplete && p.ObservedModel != "" {
-		r.UnpricedModels = []string{p.ObservedModel}
+		model := p.ObservedModel
+		if p.Client == openCodeUsageClient {
+			model = qualifiedOpenCodeModel(p.ProviderID, model)
+		}
+		r.UnpricedModels = []string{model}
 	}
 }
 

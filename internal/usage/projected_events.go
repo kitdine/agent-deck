@@ -18,22 +18,22 @@ import (
 // A partition retains pricing contributions, not transcript material. Reducers
 // still own their distinct sets, medians, peaks and top rankings; cached daily
 // averages or medians are never added together.
-// Version 10 retains model mapping contributions so a cached partition can
-// rebuild desktop identity groups as well as the monetary projection.
-const projectedEventAlgorithmVersion = 10
+// Version 11 retains native model identity and proved project membership.
+const projectedEventAlgorithmVersion = 11
 
 type projectedEvent struct {
-	Pricing       *PricingReport `json:"request_pricing"`
-	Mapping       *MappedModel   `json:"model_mapping,omitempty"`
-	Event         Event          `json:"event"`
-	Quality       string         `json:"quality"`
-	Reason        string         `json:"reason"`
-	Provider      string         `json:"provider"`
-	SpendEligible bool           `json:"spend_eligible"`
-	Result        Result         `json:"result"`
-	PricingError  string         `json:"pricing_error,omitempty"`
-	TreeScope     string         `json:"tree_scope,omitempty"`
-	TreeWarning   string         `json:"tree_warning,omitempty"`
+	Pricing       *PricingReport   `json:"request_pricing"`
+	Mapping       *MappedModel     `json:"model_mapping,omitempty"`
+	Event         Event            `json:"event"`
+	Project       *openCodeProject `json:"opencode_project,omitempty"`
+	Quality       string           `json:"quality"`
+	Reason        string           `json:"reason"`
+	Provider      string           `json:"provider"`
+	SpendEligible bool             `json:"spend_eligible"`
+	Result        Result           `json:"result"`
+	PricingError  string           `json:"pricing_error,omitempty"`
+	TreeScope     string           `json:"tree_scope,omitempty"`
+	TreeWarning   string           `json:"tree_warning,omitempty"`
 	// Unmeasured marks a response occurrence without a confirmed
 	// measurement. It is not an event: it supplies only its tree warning.
 	Unmeasured bool `json:"unmeasured,omitempty"`
@@ -47,10 +47,11 @@ type projectedEventPartition struct {
 type projectedPricing func(storedEvent) (eventAttribution, Result, *PricingReport, *MappedModel, error)
 
 type presentationPricingWindow struct {
-	RuleSet      string
-	Start        time.Time
-	End          time.Time
-	treeWarnings []string
+	RuleSet         string
+	Start           time.Time
+	End             time.Time
+	treeWarnings    []string
+	openCodeHistory *OpenCodeHistoryCoverage
 }
 
 // presentationInputs follows a serving vector that moves under its tree
@@ -86,7 +87,7 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 		events := []storedEvent{}
 		// Occurrences include unmeasured responses, which add only their
 		// warning, as they do in usage stats.
-		err = read.visit(ctx, InvocationPricingFilter{From: from, To: to, occurrences: true}, func(event storedEvent, _ time.Time) error {
+		err = read.visit(ctx, InvocationPricingFilter{From: from, To: to, occurrences: true, projects: true}, func(event storedEvent, _ time.Time) error {
 			if _, measured, warning := codexEventScope(event); !measured {
 				if warning != "" {
 					treeWarnings[warning] = true
@@ -112,6 +113,10 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 			return a, p.Legacy, pricingContribution(p), mappedInvocation(p), legacyPricingError(p)
 		}
 		window.treeWarnings = treeReasons(treeWarnings)
+		window.openCodeHistory, err = read.openCodeHistoryCoverage(ctx, "")
+		if err != nil {
+			return nil, nil, window, err
+		}
 		return events, fullPricing, window, read.tx.Commit()
 	}
 	defer perftrace.Span(perftrace.UsageProjectedInputs)()
@@ -151,7 +156,7 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 			if scope == "" && value.TreeWarning != "" {
 				scope = codexExecution
 			}
-			events = append(events, storedEvent{Event: value.Event, treeScope: scope, treeWarning: value.TreeWarning})
+			events = append(events, storedEvent{Event: value.Event, project: value.Project, treeScope: scope, treeWarning: value.TreeWarning})
 		}
 		return nil
 	}
@@ -223,7 +228,7 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 		s.eventsRangeReads.Add(1)
 		values := []projectedEvent{}
 		hasCutoffEvent := false
-		filter := InvocationPricingFilter{From: start, To: start.AddDate(0, 0, 1), Client: p.Client, Model: p.Model, occurrences: true}
+		filter := InvocationPricingFilter{From: start, To: start.AddDate(0, 0, 1), Client: p.Client, Model: p.Model, occurrences: true, projects: p.Client == openCodeUsageClient}
 		err = read.visitPage(ctx, filter, 0, 0, true, func(event storedEvent, at time.Time) error {
 			hasCutoffEvent = hasCutoffEvent || at.Equal(now)
 			scope, measured, warning := codexEventScope(event)
@@ -249,7 +254,7 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 			values = append(values, projectedEvent{
 				Event: contribution, Quality: a.quality, Reason: a.reason, Provider: a.provider,
 				SpendEligible: a.spendEligible, Result: legacy, PricingError: priced.LegacyError, Pricing: pricingContribution(priced),
-				Mapping: mappedInvocation(priced), TreeScope: scope, TreeWarning: warning,
+				Mapping: mappedInvocation(priced), Project: event.project, TreeScope: scope, TreeWarning: warning,
 			})
 			return nil
 		})
@@ -314,6 +319,10 @@ func (s *Service) presentationInputsOnce(ctx context.Context, from, to, now time
 		return eventAttribution{quality: v.Quality, reason: v.Reason, provider: v.Provider, spendEligible: v.SpendEligible}, v.Result, v.Pricing, v.Mapping, nil
 	}
 	window.treeWarnings = treeReasons(treeWarnings)
+	window.openCodeHistory, err = read.openCodeHistoryCoverage(ctx, "")
+	if err != nil {
+		return nil, nil, window, err
+	}
 	return events, pricing, window, read.tx.Commit()
 }
 

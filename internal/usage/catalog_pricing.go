@@ -320,6 +320,9 @@ func billingTokens(event storedEvent) (int64, [5]billingToken, bool) {
 		input -= total
 	} else {
 		read, write, long = t["cache_read_tokens"], t["cache_creation_tokens"], t["cache_write_1h_tokens"]
+		if event.Client == openCodeUsageClient {
+			write = t["cache_write_tokens"]
+		}
 		split, ok := countSum(t["cache_write_5m_tokens"], long)
 		if !ok || write != 0 && split > write {
 			return 0, [5]billingToken{}, false
@@ -408,7 +411,13 @@ func (r invocationRules) evaluateCatalog(models billingCatalog, event storedEven
 		APIEquivalent: PricingAmount{Currency: pricingCurrency, Status: pricingUnavailable},
 	}
 	var evidence RequestPricingEvidence
-	if event.Client == "antigravity" {
+	if event.Client == openCodeUsageClient {
+		out.ProviderID = event.ProviderID
+		route = unattributedPricingRoute()
+		if event.Facts != nil && event.Facts.Pricing != nil {
+			evidence.ActualModel = event.Facts.Pricing.ActualModel
+		}
+	} else if event.Client == "antigravity" {
 		evidence = antigravityPricingEvidence(event)
 		route = antigravityOfficialRoute()
 	} else if event.Facts != nil {
@@ -847,7 +856,9 @@ func billingLegacy(base, provider PricingAmount, event storedEvent, reasons []st
 	if base.KnownAmount != nil {
 		result.KnownCatalogBaseCost = *base.KnownAmount
 	}
-	if provider.KnownAmount != nil {
+	if event.Client == openCodeUsageClient {
+		result.ProviderCost = nil
+	} else if provider.KnownAmount != nil {
 		result.KnownProviderCost = *provider.KnownAmount
 	}
 	if base.Status != pricingComplete {

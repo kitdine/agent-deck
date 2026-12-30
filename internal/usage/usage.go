@@ -99,6 +99,7 @@ const ParserVersionRereadReason = "re-reading after parser update"
 
 type Event struct {
 	Key, Client, SessionID, EventID, EventAt, Model, SourcePath string
+	ProviderID                                                  string `json:"provider_id,omitempty"`
 	SourceOffset                                                int64
 	TurnIndex                                                   int
 	Tokens                                                      map[string]int64
@@ -116,45 +117,48 @@ type Result struct {
 	Warnings             []string         `json:"warnings,omitempty"`
 }
 type Summary struct {
-	Pricing                     *PricingReport       `json:"pricing,omitempty"`
-	MappedModels                []MappedModel        `json:"mapped_models"`
-	UnpricedModels              []StatsUnpricedModel `json:"unpriced_models"`
-	Tokens                      map[string]int64     `json:"tokens"`
-	Counts                      map[string]int64     `json:"counts"`
-	AttributionReasons          map[string]int64     `json:"attribution_reasons"`
-	CatalogBaseCost             *string              `json:"catalog_base_cost"`
-	ProviderCost                *string              `json:"provider_cost"`
-	KnownCatalogBaseCost        *string              `json:"known_catalog_base_cost"`
-	KnownProviderCost           *string              `json:"known_provider_cost"`
-	UnattributedCatalogBaseCost *string              `json:"unattributed_catalog_base_cost"`
-	Models                      []ModelCoverage      `json:"model_coverage"`
-	Unpriced                    []string             `json:"unpriced_components"`
-	Warnings                    []string             `json:"warnings"`
+	OpenCodeHistory             *OpenCodeHistoryCoverage `json:"opencode_history,omitempty"`
+	Pricing                     *PricingReport           `json:"pricing,omitempty"`
+	MappedModels                []MappedModel            `json:"mapped_models"`
+	UnpricedModels              []StatsUnpricedModel     `json:"unpriced_models"`
+	Tokens                      map[string]int64         `json:"tokens"`
+	Counts                      map[string]int64         `json:"counts"`
+	AttributionReasons          map[string]int64         `json:"attribution_reasons"`
+	CatalogBaseCost             *string                  `json:"catalog_base_cost"`
+	ProviderCost                *string                  `json:"provider_cost"`
+	KnownCatalogBaseCost        *string                  `json:"known_catalog_base_cost"`
+	KnownProviderCost           *string                  `json:"known_provider_cost"`
+	UnattributedCatalogBaseCost *string                  `json:"unattributed_catalog_base_cost"`
+	Models                      []ModelCoverage          `json:"model_coverage"`
+	Unpriced                    []string                 `json:"unpriced_components"`
+	Warnings                    []string                 `json:"warnings"`
 }
 
 type ModelCoverage struct {
 	Client         string `json:"client"`
 	Model          string `json:"model"`
+	ProviderID     string `json:"provider_id,omitempty"`
 	Events         int64  `json:"events"`
 	PricedEvents   int64  `json:"priced_events"`
 	UnpricedEvents int64  `json:"unpriced_events"`
 }
 
 type SessionSummary struct {
-	SessionTree          *SessionTreeProjection `json:"-"`
-	QuotaValuation       *quota.ValuationResult `json:"quota_valuation,omitempty"`
-	Pricing              *PricingReport         `json:"pricing,omitempty"`
-	Client               string                 `json:"client"`
-	SessionID            string                 `json:"session_id"`
-	FirstAt              string                 `json:"first_at"`
-	LastAt               string                 `json:"last_at"`
-	Tokens               map[string]int64       `json:"tokens"`
-	CatalogBaseCost      *string                `json:"catalog_base_cost"`
-	ProviderCost         *string                `json:"provider_cost"`
-	KnownCatalogBaseCost *string                `json:"known_catalog_base_cost"`
-	KnownProviderCost    *string                `json:"known_provider_cost"`
-	Unpriced             []string               `json:"unpriced_components"`
-	Warnings             []string               `json:"warnings"`
+	SessionTree          *SessionTreeProjection   `json:"-"`
+	OpenCodeHistory      *OpenCodeHistoryCoverage `json:"opencode_history,omitempty"`
+	QuotaValuation       *quota.ValuationResult   `json:"quota_valuation,omitempty"`
+	Pricing              *PricingReport           `json:"pricing,omitempty"`
+	Client               string                   `json:"client"`
+	SessionID            string                   `json:"session_id"`
+	FirstAt              string                   `json:"first_at"`
+	LastAt               string                   `json:"last_at"`
+	Tokens               map[string]int64         `json:"tokens"`
+	CatalogBaseCost      *string                  `json:"catalog_base_cost"`
+	ProviderCost         *string                  `json:"provider_cost"`
+	KnownCatalogBaseCost *string                  `json:"known_catalog_base_cost"`
+	KnownProviderCost    *string                  `json:"known_provider_cost"`
+	Unpriced             []string                 `json:"unpriced_components"`
+	Warnings             []string                 `json:"warnings"`
 }
 
 type StatsOptions struct {
@@ -217,6 +221,7 @@ type StatsDimension struct {
 	Pricing            *PricingReport      `json:"pricing,omitempty"`
 	Name               string              `json:"name"`
 	Client             string              `json:"client,omitempty"`
+	ProviderID         string              `json:"provider_id,omitempty"`
 	Tokens             int64               `json:"tokens"`
 	InputTokens        int64               `json:"input_tokens"`
 	OutputTokens       int64               `json:"output_tokens"`
@@ -306,30 +311,32 @@ type StatsCoverage struct {
 }
 
 type StatsReport struct {
-	APIPeak           *StatsPeak           `json:"api_peak"`
-	Range             StatsRange           `json:"range"`
-	Timezone          string               `json:"timezone"`
-	GroupBy           string               `json:"group_by"`
-	Metric            string               `json:"metric"`
-	Warnings          []string             `json:"warnings"`
-	Totals            StatsTotals          `json:"totals"`
-	Buckets           []StatsBucket        `json:"buckets"`
-	Models            []StatsDimension     `json:"models"`
-	Clients           []StatsDimension     `json:"clients"`
-	Providers         []StatsDimension     `json:"providers"`
-	CacheSessions     []StatsCacheSession  `json:"cache_sessions"`
-	Activity          []StatsActivity      `json:"activity"`
-	Peak              StatsPeak            `json:"peak"`
-	Coverage          StatsCoverage        `json:"coverage"`
-	MappedModels      []MappedModel        `json:"mapped_models"`
-	UnpricedModels    []StatsUnpricedModel `json:"unpriced_models"`
-	Signals           *SignalReport        `json:"-"`
-	ShowModelActivity bool                 `json:"-"`
+	OpenCodeHistory   *OpenCodeHistoryCoverage `json:"opencode_history,omitempty"`
+	APIPeak           *StatsPeak               `json:"api_peak"`
+	Range             StatsRange               `json:"range"`
+	Timezone          string                   `json:"timezone"`
+	GroupBy           string                   `json:"group_by"`
+	Metric            string                   `json:"metric"`
+	Warnings          []string                 `json:"warnings"`
+	Totals            StatsTotals              `json:"totals"`
+	Buckets           []StatsBucket            `json:"buckets"`
+	Models            []StatsDimension         `json:"models"`
+	Clients           []StatsDimension         `json:"clients"`
+	Providers         []StatsDimension         `json:"providers"`
+	CacheSessions     []StatsCacheSession      `json:"cache_sessions"`
+	Activity          []StatsActivity          `json:"activity"`
+	Peak              StatsPeak                `json:"peak"`
+	Coverage          StatsCoverage            `json:"coverage"`
+	MappedModels      []MappedModel            `json:"mapped_models"`
+	UnpricedModels    []StatsUnpricedModel     `json:"unpriced_models"`
+	Signals           *SignalReport            `json:"-"`
+	ShowModelActivity bool                     `json:"-"`
 }
 
 type StatsUnpricedModel struct {
 	Client                string   `json:"client"`
 	Model                 string   `json:"model"`
+	ProviderID            string   `json:"provider_id,omitempty"`
 	Components            []string `json:"missing_components"`
 	UnmappedUnpricedCalls int64    `json:"unmapped_unpriced_calls"`
 	UnmappedReasons       []string `json:"unmapped_reasons"`
@@ -4040,6 +4047,7 @@ func processAlive(pid int) bool {
 
 type storedEvent struct {
 	Event
+	project       *openCodeProject
 	treeScope     string
 	treeWarning   string
 	treeRoot      string
@@ -4077,6 +4085,15 @@ func (s *Service) SummaryRangeWithPriceCatalog(ctx context.Context, from, to tim
 }
 
 func (s *Service) summaryRange(ctx context.Context, from, to time.Time, catalog *UsagePriceCatalog) (Summary, error) {
+	var result Summary
+	err := rereadTree(func(_ int) (err error) {
+		result, err = s.readSummaryRange(ctx, from, to, catalog)
+		return err
+	})
+	return result, err
+}
+
+func (s *Service) readSummaryRange(ctx context.Context, from, to time.Time, catalog *UsagePriceCatalog) (Summary, error) {
 	now := s.now()
 	read, err := s.openPricingRead(ctx, now)
 	if err != nil {
@@ -4103,6 +4120,10 @@ func (s *Service) summaryRange(ctx context.Context, from, to time.Time, catalog 
 		return Summary{}, err
 	}
 	out := summary.finish()
+	out.OpenCodeHistory, err = read.openCodeHistoryCoverage(ctx, "")
+	if err != nil {
+		return Summary{}, err
+	}
 	out.Pricing = prices.result(read.rules.digest)
 	out.MappedModels, out.UnpricedModels = identities.result()
 	return out, read.commitUsageReport(ctx, now, catalog)
@@ -4205,6 +4226,9 @@ func (a *statsAccumulator) addWithParsedCosts(event storedEvent, result Result, 
 	if event.Client == "codex" {
 		a.cachedRead += event.Tokens["cached_input_tokens"]
 		a.cacheWrite += event.Tokens["cache_write_tokens"]
+	} else if event.Client == openCodeUsageClient {
+		a.cachedRead += event.Tokens["cache_read_tokens"]
+		a.cacheWrite += event.Tokens["cache_write_tokens"]
 	} else {
 		a.cachedRead += event.Tokens["cache_read_tokens"]
 		cacheWrite := event.Tokens["cache_write_5m_tokens"] + event.Tokens["cache_write_1h_tokens"]
@@ -4253,6 +4277,9 @@ func (a *statsAccumulator) addWithParsedCosts(event storedEvent, result Result, 
 func eventTokenTotal(client string, tokens map[string]int64) int64 {
 	if client == "codex" {
 		return tokens["input_tokens"] + tokens["output_tokens"]
+	}
+	if client == openCodeUsageClient {
+		return tokens["input_tokens"] + tokens["output_tokens"] + tokens["cache_read_tokens"] + tokens["cache_write_tokens"]
 	}
 	cacheWrite := tokens["cache_write_5m_tokens"] + tokens["cache_write_1h_tokens"]
 	if cacheWrite == 0 {
@@ -4380,7 +4407,7 @@ func statsDimension(name, client, metric string, value *statsAccumulator, total 
 	var cacheHitRate *string
 	if clientName == "codex" {
 		cacheHitRate = percentPointer(value.cachedRead, value.input)
-	} else if clientName == "claude" || clientName == ingest.Antigravity {
+	} else if clientName == "claude" || clientName == ingest.Antigravity || clientName == openCodeUsageClient {
 		logicalInput += value.cachedRead + value.cacheWrite
 		cacheHitRate = percentPointer(value.cachedRead, logicalInput)
 	}
@@ -5017,6 +5044,9 @@ func exactRunRoute(event storedEvent) (provider, multiplier string, err error) {
 }
 
 func (r readPriceResolver) priceForEvent(event storedEvent) (eventAttribution, error) {
+	if event.Client == openCodeUsageClient {
+		return unattributedPricingRoute(), nil
+	}
 	if event.Facts != nil && event.Facts.codexResponse != nil && event.Facts.codexResponse.Scope != codexExecution {
 		// The identified requester anchors a subtotal. It does not identify
 		// the execution channel of a forwarded response.
@@ -5115,14 +5145,17 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 	var identities identityReportFold
 	warnings := map[string]bool{}
 	buckets := map[string]*statsAccumulator{}
-	models := map[string]*statsAccumulator{}
+	models := map[reportModelKey]*statsAccumulator{}
 	clients := map[string]*statsAccumulator{}
 	providers := map[string]*statsAccumulator{}
 	sessions := map[string]*statsSessionAccumulator{}
-	modelActivity := map[string]*statsModelActivityAccumulator{}
+	modelActivity := map[reportModelKey]*statsModelActivityAccumulator{}
 	activity := map[[2]int]*statsAccumulator{}
+	// An explicit OpenCode scope has no work signals. An All query with a
+	// caller-supplied session selection still reports only that selection.
+	filterSessions := options.Client != openCodeUsageClient
 	err = read.visit(ctx, InvocationPricingFilter{From: options.From, To: options.To, Client: options.Client, occurrences: true}, func(event storedEvent, at time.Time) error {
-		if !options.Sessions.Allows(event.Client, event.SessionID) {
+		if filterSessions && !options.Sessions.Allows(event.Client, event.SessionID) {
 			return nil
 		}
 		scope, measured, warning := codexEventScope(event)
@@ -5140,6 +5173,12 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 			return err
 		}
 		runtimeProvider := attribution.provider
+		if event.Client == openCodeUsageClient {
+			runtimeProvider = event.ProviderID
+			if options.Provider != "" && options.Client != openCodeUsageClient {
+				return nil
+			}
+		}
 		if options.Provider != "" && runtimeProvider != options.Provider {
 			return nil
 		}
@@ -5158,7 +5197,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 		if buckets[key] == nil {
 			buckets[key] = newStatsAccumulator()
 		}
-		modelKey := event.Client + "\x00" + event.Model
+		modelKey := reportModelKey{event.Client, event.Model, event.ProviderID}
 		if models[modelKey] == nil {
 			models[modelKey] = newStatsAccumulator()
 		}
@@ -5177,7 +5216,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 		if scope == codexExecution && sessions[sessionKey] == nil {
 			sessions[sessionKey] = &statsSessionAccumulator{statsAccumulator: newStatsAccumulator(), models: map[string]struct{}{}}
 		}
-		if modelActivity[modelKey] == nil {
+		if event.Client != openCodeUsageClient && modelActivity[modelKey] == nil {
 			modelActivity[modelKey] = newStatsModelActivityAccumulator()
 		}
 		local := at.In(location)
@@ -5201,15 +5240,21 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 				return err
 			}
 			own.pricing.add(projection)
-			own.models[event.Model] = struct{}{}
-			if own.firstAt == "" || event.EventAt < own.firstAt {
+			name := event.Model
+			if event.Client == openCodeUsageClient {
+				name = qualifiedOpenCodeModel(event.ProviderID, name)
+			}
+			own.models[name] = struct{}{}
+			// The pricing visit is chronological, including fractional
+			// seconds. RFC3339Nano's variable width is not lexical order.
+			if own.firstAt == "" {
 				own.firstAt = event.EventAt
 			}
-			if event.EventAt > own.lastAt {
-				own.lastAt = event.EventAt
-			}
-			if err = modelActivity[modelKey].observe(event.Client, event.SessionID, event.EventAt, location); err != nil {
-				return err
+			own.lastAt = event.EventAt
+			if detail := modelActivity[modelKey]; detail != nil {
+				if err = detail.observe(event.Client, event.SessionID, event.EventAt, location); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -5217,7 +5262,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 	if err != nil {
 		return StatsReport{}, err
 	}
-	toolQuery := `SELECT t.client,t.session_id,t.model,t.tool_name,t.started_at,t.status,t.duration_ms,us.first_at FROM usage_tool_calls t LEFT JOIN usage_sessions us ON us.client=t.client AND us.session_id=t.session_id WHERE t.started_at>=? AND t.started_at<?`
+	toolQuery := `SELECT t.client,t.session_id,t.model,t.tool_name,t.started_at,t.status,t.duration_ms,us.first_at FROM usage_tool_calls t LEFT JOIN usage_sessions us ON us.client=t.client AND us.session_id=t.session_id WHERE t.started_at>=? AND t.started_at<? AND t.client<>'opencode'`
 	toolArgs := []any{options.From.UTC().Format(time.RFC3339Nano), options.To.UTC().Format(time.RFC3339Nano)}
 	if options.Client != "" {
 		toolQuery += ` AND t.client=?`
@@ -5254,7 +5299,7 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 				continue
 			}
 		}
-		modelKey := client + "\x00" + model
+		modelKey := reportModelKey{client: client, model: model}
 		if models[modelKey] == nil {
 			models[modelKey] = newStatsAccumulator()
 		}
@@ -5295,6 +5340,10 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 		Timezone: timezone, GroupBy: options.GroupBy, Metric: options.Metric,
 		Warnings: []string{}, Buckets: []StatsBucket{}, Models: []StatsDimension{}, Clients: []StatsDimension{}, Providers: []StatsDimension{}, CacheSessions: []StatsCacheSession{}, Activity: []StatsActivity{}, ShowModelActivity: options.Activity,
 		Coverage: StatsCoverage{PricedEvents: total.priced, UnpricedEvents: total.unpriced, TotalEvents: total.events, Percent: statsCoverage(total.priced, total.unpriced)},
+	}
+	report.OpenCodeHistory, err = read.openCodeHistoryCoverage(ctx, options.Client)
+	if err != nil {
+		return StatsReport{}, err
 	}
 	report.MappedModels, report.UnpricedModels = identities.result()
 	completeProvider, _ := statsCost(total)
@@ -5355,8 +5404,8 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 		return dimension
 	}
 	for key, value := range models {
-		parts := strings.SplitN(key, "\x00", 2)
-		dimension := dimensionFor(parts[1], parts[0], value)
+		dimension := dimensionFor(key.model, key.client, value)
+		dimension.ProviderID = key.provider
 		if modelActivity[key] != nil {
 			summary := modelActivity[key].summary()
 			dimension.Activity = &summary
@@ -5381,10 +5430,14 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 		}
 		sort.Strings(models)
 		logicalInput := value.input
-		if parts[0] == "claude" || parts[0] == ingest.Antigravity {
+		if parts[0] == "claude" || parts[0] == ingest.Antigravity || parts[0] == openCodeUsageClient {
 			logicalInput += value.cachedRead + value.cacheWrite
 		}
-		report.CacheSessions = append(report.CacheSessions, StatsCacheSession{Pricing: value.pricing.result(ruleSet), Client: parts[0], SessionID: parts[1], Models: models, InputTokens: value.input, OutputTokens: value.output, CachedReadTokens: value.cachedRead, CacheWriteTokens: value.cacheWrite, LogicalInputTokens: logicalInput, CacheHitRate: percentPointer(value.cachedRead, logicalInput), Events: value.events, FirstAt: value.firstAt, LastAt: value.lastAt, DetailCommand: fmt.Sprintf("agentdeck session show %s --client %s --activity", parts[1], parts[0])})
+		detail := ""
+		if parts[0] != openCodeUsageClient {
+			detail = fmt.Sprintf("agentdeck session show %s --client %s --activity", parts[1], parts[0])
+		}
+		report.CacheSessions = append(report.CacheSessions, StatsCacheSession{Pricing: value.pricing.result(ruleSet), Client: parts[0], SessionID: parts[1], Models: models, InputTokens: value.input, OutputTokens: value.output, CachedReadTokens: value.cachedRead, CacheWriteTokens: value.cacheWrite, LogicalInputTokens: logicalInput, CacheHitRate: percentPointer(value.cachedRead, logicalInput), Events: value.events, FirstAt: value.firstAt, LastAt: value.lastAt, DetailCommand: detail})
 	}
 	sort.Slice(report.Models, func(i, j int) bool {
 		left, right := statsReportOrder(report.Models[i], report.Models[j], options.Metric, report.Totals.Pricing)
@@ -5392,6 +5445,9 @@ func (s *Service) readStats(ctx context.Context, options StatsOptions, attempt i
 			return comparison > 0
 		}
 		if report.Models[i].Client == report.Models[j].Client {
+			if report.Models[i].Name == report.Models[j].Name {
+				return report.Models[i].ProviderID < report.Models[j].ProviderID
+			}
 			return report.Models[i].Name < report.Models[j].Name
 		}
 		return report.Models[i].Client < report.Models[j].Client
@@ -5443,13 +5499,23 @@ func (s *Service) Sessions(ctx context.Context) ([]SessionSummary, error) {
 
 // All evidence comes from the same SQLite read snapshot as its event.
 // The base selection also works against legacy read-only cores.
-func requestEventSelect(supported bool) string {
+func requestEventSelect(supported, projects bool) string {
 	facts, factsJoins := "NULL", ""
 	if supported {
 		facts, factsJoins = requestFactsSelection, requestFactsJoins
 	}
-	return `SELECT e.event_key,e.client,e.session_id,e.event_id,e.event_at,e.model,COALESCE(e.turn_index,0),e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_read_tokens,e.cache_creation_tokens,e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens,e.source_path,e.source_offset,COALESCE(b.run_id,e.run_id),r.exact,r.multiplier,r.provider,r.started_at,us.first_at,us.started_at,us.last_at,` + facts +
-		` FROM usage_events e LEFT JOIN usage_run_bindings b ON b.event_key=e.event_key LEFT JOIN usage_runs r ON r.id=COALESCE(b.run_id,e.run_id) LEFT JOIN usage_sessions us ON us.client=e.client AND us.session_id=e.session_id` + factsJoins
+	projectFacts, projectJoin := "NULL,NULL", ""
+	if projects {
+		projectFacts = "p.history_project_id,p.history_project_label"
+		// A corrected record keeps its original source locator even if its
+		// confirmed owning session changes within that lineage.
+		projectJoin = ` LEFT JOIN usage_source_files owner ON e.client='opencode' AND owner.path=e.source_path
+		  LEFT JOIN opencode_session_state p ON p.source_key=CASE WHEN owner.session_id=e.session_id THEN e.source_path
+		  WHEN owner.identity IS NOT NULL THEN (SELECT min(f.path) FROM usage_source_files f WHERE f.client='opencode' AND f.source_kind='db-session'
+		    AND f.identity=owner.identity AND f.session_id=e.session_id HAVING count(*)=1) END`
+	}
+	return `SELECT e.event_key,e.client,e.session_id,e.event_id,e.event_at,e.model,COALESCE(e.turn_index,0),e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_read_tokens,e.cache_creation_tokens,e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens,e.source_path,e.source_offset,COALESCE(b.run_id,e.run_id),r.exact,r.multiplier,r.provider,r.started_at,us.first_at,us.started_at,us.last_at,` + facts + "," + projectFacts +
+		` FROM usage_events e LEFT JOIN usage_run_bindings b ON b.event_key=e.event_key LEFT JOIN usage_runs r ON r.id=COALESCE(b.run_id,e.run_id) LEFT JOIN usage_sessions us ON us.client=e.client AND us.session_id=e.session_id` + factsJoins + projectJoin
 }
 
 func (s *Service) events(ctx context.Context, client, session string) ([]storedEvent, error) {
@@ -5457,7 +5523,7 @@ func (s *Service) events(ctx context.Context, client, session string) ([]storedE
 	if err != nil {
 		return nil, err
 	}
-	q := requestEventSelect(supported)
+	q := requestEventSelect(supported, false)
 	args := []any{}
 	where := invocationReadClauses(supported, session != "")
 	if client != "" {
@@ -5491,7 +5557,7 @@ func (s *Service) eventsRangeFiltered(ctx context.Context, from, to time.Time, c
 	if err != nil {
 		return nil, err
 	}
-	query := requestEventSelect(supported)
+	query := requestEventSelect(supported, false)
 	where := append([]string{"e.event_at>=?", "e.event_at<?"}, invocationReadClauses(supported, false)...)
 	query += " WHERE " + strings.Join(where, " AND ")
 	args := []any{from.UTC().Format(time.RFC3339Nano), to.UTC().Format(time.RFC3339Nano)}
@@ -5525,13 +5591,20 @@ func visitRequestEvents(rows *sql.Rows, visit func(storedEvent) error) error {
 	for rows.Next() {
 		var e storedEvent
 		var facts RequestFacts
+		var projectID, projectLabel sql.NullString
 		var input, cached, output, read, creation, write5, write1, write int64
-		if err := rows.Scan(&e.Key, &e.Client, &e.SessionID, &e.EventID, &e.EventAt, &e.Model, &e.TurnIndex, &input, &cached, &output, &read, &creation, &write5, &write1, &write, &e.SourcePath, &e.SourceOffset, &e.runID, &e.runExact, &e.runMultiplier, &e.runProvider, &e.runStart, &e.sessionStart, &e.processStart, &e.sessionEnd, &facts); err != nil {
+		if err := rows.Scan(&e.Key, &e.Client, &e.SessionID, &e.EventID, &e.EventAt, &e.Model, &e.TurnIndex, &input, &cached, &output, &read, &creation, &write5, &write1, &write, &e.SourcePath, &e.SourceOffset, &e.runID, &e.runExact, &e.runMultiplier, &e.runProvider, &e.runStart, &e.sessionStart, &e.processStart, &e.sessionEnd, &facts, &projectID, &projectLabel); err != nil {
 			return err
 		}
 		e.Tokens = map[string]int64{"input_tokens": input, "cached_input_tokens": cached, "output_tokens": output, "cache_read_tokens": read, "cache_creation_tokens": creation, "cache_write_5m_tokens": write5, "cache_write_1h_tokens": write1, "cache_write_tokens": write}
-		if facts.Source != "" {
+		if facts.Source != "" || e.Client == openCodeUsageClient && facts.openCode != nil {
 			e.Facts = &facts
+		}
+		if e.Client == openCodeUsageClient {
+			if facts.openCode != nil {
+				e.ProviderID = facts.openCode.Provider
+			}
+			e.project = reportOpenCodeProject(e.SourcePath, projectID.String, projectLabel.String)
 		}
 		if err := visit(e); err != nil {
 			return err

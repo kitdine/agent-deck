@@ -1,6 +1,7 @@
 package usage
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -44,6 +45,7 @@ type PricingRow struct {
 	Key                   string              `json:"key"`
 	Client                string              `json:"client,omitempty"`
 	Provider              string              `json:"provider,omitempty"`
+	ProviderID            string              `json:"provider_id,omitempty"`
 	Tokens                int64               `json:"tokens"`
 	Share                 *string             `json:"share"`
 	Pricing               *PricingReport      `json:"pricing"`
@@ -95,13 +97,13 @@ func presentationModelIdentities(fold *identityReportFold) map[reportModelKey]pr
 	mapped, unpriced := fold.result()
 	rows := make(map[reportModelKey]presentationModelIdentity)
 	for _, group := range mapped {
-		key := reportModelKey{group.Client, group.Model}
+		key := reportModelKey{group.Client, group.Model, group.ProviderID}
 		row := rows[key]
 		row.groups = append(row.groups, group)
 		rows[key] = row
 	}
 	for _, unpricedRow := range unpriced {
-		key := reportModelKey{unpricedRow.Client, unpricedRow.Model}
+		key := reportModelKey{unpricedRow.Client, unpricedRow.Model, unpricedRow.ProviderID}
 		row := rows[key]
 		row.unpriced = unpricedRow
 		rows[key] = row
@@ -114,9 +116,9 @@ type PricingTimeBucket struct {
 	Pricing *PricingReport `json:"pricing"`
 }
 
-func buildPricingPresentation(scopes map[string]*presentationScopeAccumulator, periods []presentationPeriodDefinition, window presentationPricingWindow) *PricingPresentation {
+func buildPricingPresentation(clients []string, scopes map[string]*presentationScopeAccumulator, periods []presentationPeriodDefinition, window presentationPricingWindow) *PricingPresentation {
 	out := &PricingPresentation{Version: RequestPricingVersion, ValidUntil: window.End.Format(time.RFC3339Nano), Scopes: []PricingScope{}}
-	for _, client := range presentationClients {
+	for _, client := range clients {
 		value := scopes[client]
 		scope := PricingScope{Client: client, Periods: []PricingPeriod{}, Daily: []PricingTimeBucket{}, Hourly: []PricingTimeBucket{}}
 		for date, day := range value.daily {
@@ -153,10 +155,9 @@ func buildPricingPeriod(value *presentationScopeAccumulator, scope PricingScope,
 	out := PricingPeriod{Period: period.name, Pricing: total.result(ruleSet), Models: []PricingRow{}, Tiers: []PricingRow{}, Providers: []PricingRow{}, Quality: []PricingRow{}}
 	identities := presentationModelIdentities(&p.identities)
 	for key, model := range p.models {
-		client, name, _ := strings.Cut(key, "\x00")
-		row := pricingRow(name, client, "", model.stats, total, ruleSet)
-		row.Model = name
-		identity := identities[reportModelKey{client, name}]
+		row := pricingRow(key.model, key.client, "", model.stats, total, ruleSet)
+		row.Model, row.ProviderID = key.model, key.provider
+		identity := identities[key]
 		row.UnmappedUnpricedCalls, row.UnmappedReasons = identity.unpriced.UnmappedUnpricedCalls, identity.unpriced.UnmappedReasons
 		for _, group := range identity.groups {
 			row.Mappings = append(row.Mappings, PricingRowMapping{PresentationMappingGroup: mappingProjection(group),
@@ -168,7 +169,12 @@ func buildPricingPeriod(value *presentationScopeAccumulator, scope PricingScope,
 		out.Tiers = append(out.Tiers, pricingRow(key, "", "", tier, total, ruleSet))
 	}
 	for key, provider := range p.providers {
-		out.Providers = append(out.Providers, pricingRow(key, scope.Client, key, provider, total, ruleSet))
+		client, name := cmp.Or(key[0], scope.Client), key[1]
+		row := pricingRow(name, client, name, provider, total, ruleSet)
+		if key[0] == openCodeUsageClient {
+			row.ProviderID = name
+		}
+		out.Providers = append(out.Providers, row)
 	}
 	byProvider := value.quality[period.name]
 	providers := make([]string, 0, len(byProvider)+1)
@@ -203,7 +209,7 @@ func buildPricingPeriod(value *presentationScopeAccumulator, scope PricingScope,
 		if a.Tokens < b.Tokens {
 			return 1
 		}
-		return strings.Compare(a.Client+"\x00"+a.Key, b.Client+"\x00"+b.Key)
+		return cmp.Or(cmp.Compare(a.Client, b.Client), cmp.Compare(a.Key, b.Key), cmp.Compare(a.ProviderID, b.ProviderID))
 	}
 	slices.SortFunc(out.Models, order)
 	slices.SortFunc(out.Tiers, order)

@@ -160,6 +160,7 @@ type ModelResolutionRoute struct {
 // and evidence needed by quota consumers. Reporting owns its wire projection.
 type InvocationPricing struct {
 	Client          string
+	ProviderID      string
 	EventKey        string
 	SessionID       string
 	EventAt         string
@@ -188,6 +189,7 @@ type InvocationPricingFilter struct {
 	// Tree accounting reads the occurrence before selecting its subtotal.
 	treeIDs     []string
 	occurrences bool
+	projects    bool
 }
 
 type InvocationPricingRead struct {
@@ -224,11 +226,12 @@ func (s *Service) PriceInvocations(ctx context.Context, filter InvocationPricing
 }
 
 type pricingRead struct {
-	tx        *sql.Tx
-	resolver  readPriceResolver
-	rules     invocationRules
-	supported bool
-	revision  int64
+	tx              *sql.Tx
+	resolver        readPriceResolver
+	rules           invocationRules
+	supported       bool
+	openCodeHistory bool
+	revision        int64
 }
 
 // Provider history, request facts, and the catalog come from one read snapshot.
@@ -249,10 +252,17 @@ func (s *Service) openPricingRead(ctx context.Context, cutoff time.Time) (*prici
 	}
 	// Schema 32 added the revision used by the derived publication cache.
 	var revision int64
-	if schema >= 32 {
-		if err := tx.QueryRowContext(ctx, "SELECT revision FROM usage_derived_metadata WHERE singleton=1").Scan(&revision); err != nil {
-			return nil, err
-		}
+	var openCodeHistory bool
+	switch {
+	case schema >= store.LogicalRecordPagesSchemaVersion:
+		err = tx.QueryRowContext(ctx, `SELECT revision,EXISTS(
+		  SELECT 1 FROM logical_container_registrations WHERE client=?)
+		  FROM usage_derived_metadata WHERE singleton=1`, openCodeUsageClient).Scan(&revision, &openCodeHistory)
+	case schema >= 32:
+		err = tx.QueryRowContext(ctx, "SELECT revision FROM usage_derived_metadata WHERE singleton=1").Scan(&revision)
+	}
+	if err != nil {
+		return nil, err
 	}
 	timeline, err := store.ReadProviderTimeline(ctx, tx)
 	if err != nil {
@@ -268,7 +278,8 @@ func (s *Service) openPricingRead(ctx context.Context, cutoff time.Time) (*prici
 		return nil, err
 	}
 	success = true
-	return &pricingRead{tx: tx, resolver: resolver, rules: rules, supported: supported, revision: revision}, nil
+	return &pricingRead{tx: tx, resolver: resolver, rules: rules, supported: supported,
+		openCodeHistory: openCodeHistory, revision: revision}, nil
 }
 
 func (r *pricingRead) price(event storedEvent, at time.Time) (eventAttribution, InvocationPricing, error) {
@@ -296,7 +307,7 @@ func (r *pricingRead) visit(ctx context.Context, filter InvocationPricingFilter,
 }
 
 func (r *pricingRead) visitPage(ctx context.Context, filter InvocationPricingFilter, limit, offset int, exactPartition bool, visit func(storedEvent, time.Time) error) error {
-	query := requestEventSelect(r.supported)
+	query := requestEventSelect(r.supported, r.openCodeHistory && filter.projects)
 	var clauses []string
 	if !filter.occurrences {
 		clauses = invocationReadClauses(r.supported, filter.SessionID != "")

@@ -67,6 +67,24 @@ func codexTreeService(t *testing.T) *Service {
 	return s
 }
 
+func TestSessionRowsOrderFirstEventByAbsoluteTime(t *testing.T) {
+	s := codexTreeService(t)
+	for _, fixture := range []struct{ session, at string }{
+		{"whole-second", "2026-11-21T12:00:00Z"},
+		{"fractional-second", "2026-11-21T12:00:00.5Z"},
+	} {
+		seedReportEvent(t, s.Store, fixture.session, storedEvent{Event: Event{
+			Client: "claude", EventAt: fixture.at, Model: "claude-sonnet-4-6",
+			Tokens: map[string]int64{"input_tokens": 1},
+		}})
+	}
+	rows, err := s.ReadSessionRows(t.Context(), SessionRowsOptions{Client: "claude"})
+	if err != nil || len(rows.Sessions) != 2 || rows.Sessions[0].SessionID != "fractional-second" ||
+		rows.Sessions[1].SessionID != "whole-second" {
+		t.Fatalf("expected latest first across the same second: %+v, %v", rows.Sessions, err)
+	}
+}
+
 // These report fixtures seed events directly. Supply the same root witness
 // that a current Codex scan would have committed beside each named session.
 func seedVerifiedCodexRoots(t *testing.T, db *store.Store, ids ...string) {
