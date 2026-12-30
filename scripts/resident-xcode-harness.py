@@ -1685,6 +1685,11 @@ def results(repo, selected, path):
 
 def cleanup(root, identity):
     require(root_identity(root) == identity, "private root identity changed; refusing cleanup")
+    shutil.rmtree(root)
+
+
+def hosted_cleanup_root(root, identity):
+    require(root_identity(root) == identity, "private root identity changed; refusing cleanup")
     make_writable(root)
     shutil.rmtree(root)
 
@@ -2707,10 +2712,17 @@ def hosted_action(action, *args):
         except Exception as error:
             # The shell captures preflight output too. Keep the guard safe
             # even when invoked directly, before the normal summary exists.
-            category = str(error) if str(error) in {
+            message = str(error)
+            if message in {"readonly private input violated", "unsafe readonly file", "unsafe readonly root"}:
+                category = "readonly private input violated"
+            elif message in {
                 "workspace definition already exists", "workspace definition unavailable",
                 "Sparkle lock missing or unreadable", "unexpected shared schemes",
-                "unexpected Sparkle Package.resolved pin"} else "hosted project preparation failed"
+                "unexpected Sparkle Package.resolved pin",
+            }:
+                category = message
+            else:
+                category = "hosted project preparation failed"
             try:
                 with (args[2] / "prepare-error.log").open("x") as stream:
                     print(error, error.__cause__ or "", file=stream)
@@ -2730,7 +2742,9 @@ def hosted_action(action, *args):
 
 def main(args):
     action, *raw = args
-    if action.startswith("hosted-"):
+    if action == "hosted-cleanup":
+        hosted_cleanup_root(Path(raw[0]), raw[1])
+    elif action.startswith("hosted-"):
         hosted_action(action, *map(Path, raw))
     elif action == "selector":
         selector(Path(raw[0]), raw[1], raw[2])

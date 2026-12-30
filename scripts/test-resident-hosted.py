@@ -2166,7 +2166,44 @@ class HostedTests(unittest.TestCase):
         self.assertNotIn("private input or toolchain changed", diag["resident-stage"])
         self.assertNotIn("input_drift", diag)
 
-    def test_cleanup_removes_readonly_root_without_chmodding_external_symlink_target(self):
+    def test_hosted_prepare_wrapper_preserves_fixed_readonly_category(self):
+        for index, (raw, expected) in enumerate((
+            ("readonly private input violated", "readonly private input violated"),
+            ("unsafe readonly file", "readonly private input violated"),
+            ("unsafe readonly root", "readonly private input violated"),
+            ("secret /private/path failure", "hosted project preparation failed"),
+        )):
+            ev = self.base / f"prep-ev-{index}"
+            ev.mkdir()
+            with self.subTest(raw=raw):
+                with patch.object(g, "hosted_prepare", side_effect=ValueError(raw)), \
+                     self.assertRaises(ValueError) as caught:
+                    g.hosted_action("hosted-prepare", self.r / "source", self.r, ev, self.dev, self.f)
+                self.assertEqual(str(caught.exception), expected)
+                self.assertIn(raw, (ev / "prepare-error.log").read_text())
+                (ev / "prepare.log").write_text(f"resident XCTest guard: {caught.exception}\n")
+                (ev / "invocation.exit").write_text("1")
+                public = io.StringIO()
+                with contextlib.redirect_stdout(public):
+                    g.hosted_summary(ev)
+                self.assertNotIn("/private/path", public.getvalue())
+                prep_diag = json.loads(public.getvalue())["diagnostics"]["prepare"]
+                if expected == "readonly private input violated":
+                    self.assertIn("readonly private input", prep_diag)
+                    self.assertNotIn("hosted project preparation failed", prep_diag)
+                else:
+                    self.assertIn("hosted project preparation failed", prep_diag)
+                    self.assertNotIn("readonly private input", prep_diag)
+
+    def test_standalone_cleanup_does_not_thaw_while_hosted_cleanup_thaws_safely(self):
+        standalone_root = self.base / "agentdeck-macos-xctest.cleanup-standalone"
+        (standalone_root / "nested").mkdir(parents=True)
+        (standalone_root / "nested/file").write_text("writable")
+        with patch.object(g, "root_identity", return_value="standalone-id"), \
+             patch.object(g, "make_writable", side_effect=AssertionError("standalone cleanup must not thaw")):
+            g.main(["cleanup", str(standalone_root), "standalone-id"])
+        self.assertFalse(standalone_root.exists())
+
         victim_root = self.base / "agentdeck-macos-xctest.cleanup-ro"
         external = self.base / "external-readonly"
         external.mkdir(mode=0o700)
@@ -2179,12 +2216,16 @@ class HostedTests(unittest.TestCase):
         g.freeze_tree(victim_root / "source")
         with patch.object(g, "root_identity", return_value="wrong-id"):
             with self.assertRaisesRegex(ValueError, "refusing cleanup"):
-                g.cleanup(victim_root, "expected-id")
+                g.main(["hosted-cleanup", str(victim_root), "expected-id"])
         self.assertEqual((victim_root / "source").stat().st_mode & 0o222, 0)
         with patch.object(g, "root_identity", return_value="expected-id"):
-            g.cleanup(victim_root, "expected-id")
+            g.main(["hosted-cleanup", str(victim_root), "expected-id"])
         self.assertFalse(victim_root.exists())
         self.assertEqual(external.stat().st_mode & 0o777, 0o500)
+        self.assertIn('hosted_guard hosted-cleanup "$root" "$root_id"',
+                      Path(__file__).with_name("test-macos-app.sh").read_text())
+        self.assertIn('"$guard" cleanup "$root" "$root_id"',
+                      Path(__file__).with_name("test-resident-xcode.sh").read_text())
 
     def test_inheritance_missing_or_mismatch(self):
         g.inheritance_check(self.r, self.e)

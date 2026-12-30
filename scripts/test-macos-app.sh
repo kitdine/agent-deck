@@ -42,7 +42,7 @@ hosted_cleanup() {
     hosted_guard cleanup "$test_root" "$fixture_id" || remember_cleanup_failure "$?"
   fi
   if [[ -n $root_id ]]; then
-    hosted_guard cleanup "$root" "$root_id" || remember_cleanup_failure "$?"
+    hosted_guard hosted-cleanup "$root" "$root_id" || remember_cleanup_failure "$?"
   fi
   printf '%s\n' "$cleanup_status" > "$evidence/cleanup.exit"
   [[ $code != 0 ]] || code=$cleanup_status
