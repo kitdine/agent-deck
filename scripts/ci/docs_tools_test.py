@@ -2441,7 +2441,7 @@ class CIWorkflowPathTest(unittest.TestCase):
             for step, expected in commands.items():
                 with self.subTest(command_step=step):
                     self.assertEqual(named_step(job, step)['run'].rstrip('\n'), expected)
-        self.assertEqual(runner_labels(ci['go_checks']), ['macos-15'])
+        self.assertEqual(runner_labels(ci['go_checks']), ['macos-26'])
         go_check_steps = ci['go_checks']['steps']
         self.assertLess(
             go_check_steps.index(named_step(ci['go_checks'], 'Set up Go')),

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -413,10 +414,44 @@ func removeSchemaProbe(dir string, async bool) {
 	_ = os.RemoveAll(dir)
 }
 
+// schemaProbeCP is the system copy tool that clones probe files in a child
+// process. Tests replace it.
+var schemaProbeCP = "/bin/cp"
+
+func runSchemaProbeCommand(ctx context.Context, command *exec.Cmd) error {
+	var killedByCancel atomic.Bool
+	if cancel := command.Cancel; cancel != nil {
+		command.Cancel = func() error {
+			err := cancel()
+			if err == nil {
+				killedByCancel.Store(true)
+			}
+			return err
+		}
+	}
+	err := command.Run()
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil && killedByCancel.Load() && exitedBySIGKILL(err) {
+		return ctxErr
+	}
+	return err
+}
+
+func exitedBySIGKILL(err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ProcessState == nil {
+		return false
+	}
+	status, ok := exitErr.ProcessState.Sys().(syscall.WaitStatus)
+	return ok && status.Signaled() && status.Signal() == syscall.SIGKILL
+}
+
 func cloneSchemaProbeFile(ctx context.Context, source, target string) error {
 	// macOS cp -c uses clonefile with a copyfile fallback. Keeping both
 	// operations in a child process preserves SQLite locks owned by this one.
-	if err := exec.CommandContext(ctx, "/bin/cp", "-c", source, target).Run(); err != nil {
+	if err := runSchemaProbeCommand(ctx, exec.CommandContext(ctx, schemaProbeCP, "-c", source, target)); err != nil {
 		return fmt.Errorf("copy schema probe file: %w", err)
 	}
 	return os.Chmod(target, 0600)
@@ -427,5 +462,5 @@ func streamSchemaProbeFile(ctx context.Context, path string, dest io.Writer) err
 	// locks on it. Keep source descriptors in the child during copy and hash.
 	command := exec.CommandContext(ctx, "/bin/cat", path)
 	command.Stdout = dest
-	return command.Run()
+	return runSchemaProbeCommand(ctx, command)
 }

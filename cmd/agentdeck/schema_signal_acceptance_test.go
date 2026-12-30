@@ -53,7 +53,7 @@ func TestSchemaSignalBuiltBinaryAcceptance(t *testing.T) {
 			format = "text"
 		}
 		cmd := exec.CommandContext(ctx, binary, append([]string{"--state-dir", root, "--format", format}, args...)...)
-		cmd.Env = append(os.Environ(), "HOME="+home)
+		cmd.Env = append(append(os.Environ(), "HOME="+home), hookHostEnvironment(args[len(args)-1])...)
 		cmd.Stdin = strings.NewReader(input)
 		var out, stderr bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &stderr
