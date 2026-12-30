@@ -36,7 +36,7 @@ updated: 2026-12-29
 | 9. `serving-publication` | [x] | [x] |
 | 10. `round-recovery` | [x] | [x] |
 | 11. `settlement-integration` | [x] | [x] |
-| 12. `upgrade-parity` | [ ] | [ ] |
+| 12. `upgrade-parity` | [x] | [x] |
 | 13. `scan-acceptance` | [ ] | [ ] |
 
 ## 执行约束
