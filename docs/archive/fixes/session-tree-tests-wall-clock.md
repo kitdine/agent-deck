@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-30
+retired: 2026-12-30
 ---
 
 # 缺陷：目录价快照满 30 天后，五项 Codex 会话树测试因额外警告失败
@@ -39,7 +40,7 @@ session_tree_command_test.go:192: complete tree reported coverage gaps: map[comm
 加上 30 × 24 小时为 `2026-12-30T14:26:17Z`，严格超过该时刻才过期。
 
 测试固定了 11 月 12 日的事件和 UTC 显示时区，却让 `usage sessions`
-按实际命令时间判断目录时效。[CLI 契约](../specs/cli-design.md)
+按实际命令时间判断目录时效。[CLI 契约](../../specs/cli-design.md)
 要求过期时在顶层追加警告。五项测试精确比较顶层警告，因此即使树覆盖状态
 保持不变，也会随执行日期改变结果。
 
@@ -77,7 +78,7 @@ scripts/run-go-test.sh -p 1 -timeout 60m -count=1 -run "^($cases)$" ./cmd/agentd
 
 Verdict: PASS
 
-Completion gate: NOT_VERIFIED
+Completion gate: VERIFIED
 
 ### 根因与修复边界
 
@@ -107,3 +108,9 @@ P1、P2、P3 均无发现，无需处置。
 ### 未验证事项
 
 评审限于本地定向验证和静态检查。评审者未运行整包、`-race`、Swift/Python 测试套件、原生 App 或托管 CI，未执行门禁、Beads 或交付操作。记录本轮时，评审通过后的整包与 `-race` 验证尚未完成，CEv1 尚未写入。
+
+### 证据收口
+
+评审通过后，候选原样提交为 `a75583f644d1ba9d79688b270efd8cd190fffce3`，测试文件与评审及验证时逐字节一致，该提交相对候选只多出本节之前的评审记录。由另一 harness（Grok `grok-4.7`）在候选上串行执行：`./cmd/agentdeck -run SessionTree` 通过 34 项、跳过 1 项；同一命令加 `-race` 通过 34 项、跳过 1 项，无数据竞争；`./cmd/agentdeck` 整包通过 668 项、跳过 5 项；`go vet ./cmd/agentdeck` 无输出。四条命令均无失败与超时。`cmd/agentdeck` 整包 `-race` 未在本机执行，由本修复 PR 的 Linux race 分片覆盖。
+
+完成证据记在 CEv1 工作单元 `fix:session-tree-tests-wall-clock` 下，内容状态为提交 `a75583f6` 上测试文件与本记录的树哈希，评审与 L2 两项判据各有一条通过证据，门禁查询结果为 VERIFIED。本记录随修复在同一 PR 中归档。
