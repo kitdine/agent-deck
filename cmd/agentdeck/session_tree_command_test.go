@@ -176,7 +176,12 @@ func TestCodexSessionTreeStatsCountsTheRootOfDescendantOnlyUsage(t *testing.T) {
 	}
 }
 
+// Keep the November rollouts in the 30-day window and the bundled price
+// catalog current for tests that assert the exact report warnings.
+const treeReportClock = "2026-12-02T13:00:00Z"
+
 func TestCodexSessionTreeUsageSessionsJSONKeepsFlatRowsAndAddsTheTree(t *testing.T) {
+	useCommandClock(t, treeReportClock)
 	lab := newTreeLab(t)
 	for _, node := range treeBasic() {
 		lab.write(t, node)
@@ -190,6 +195,9 @@ func TestCodexSessionTreeUsageSessionsJSONKeepsFlatRowsAndAddsTheTree(t *testing
 	}
 	if envelope["partial"] != false || len(envelope["warnings"].([]any)) != 0 {
 		t.Fatalf("complete tree reported coverage gaps: %v", envelope)
+	}
+	if envelope["generated_at"] != treeReportClock || jsonAt(t, envelope, "price_catalog", "state") != "current" {
+		t.Fatalf("report time = %v, price catalog = %v", envelope["generated_at"], envelope["price_catalog"])
 	}
 	// The unchanged row fields describe the node's own events.
 	for id, want := range map[string]float64{treeP: 100, treeC: 50, treeG: 30} {
@@ -502,6 +510,7 @@ func TestCodexSessionTreeGuardianSubtotalLeavesTheRequesterWhenTheChildProvesIt(
 }
 
 func TestCodexSessionTreeUnlinkedChildStaysQueryableAndOutOfTheRoots(t *testing.T) {
+	useCommandClock(t, treeReportClock)
 	lab := newTreeLab(t)
 	const missing = "8199b283-4635-4e6a-acb0-be35e3affff0"
 	lab.write(t, treeNode{id: treeF, role: "root", started: "2026-11-12T03:05:00Z",
@@ -546,6 +555,7 @@ func TestCodexSessionTreeUnlinkedChildStaysQueryableAndOutOfTheRoots(t *testing.
 }
 
 func TestCodexSessionTreeRestoredUsageWithoutSourcesStaysUnresolved(t *testing.T) {
+	useCommandClock(t, treeReportClock)
 	lab := newTreeLab(t)
 	lab.write(t, treeNode{id: treeR, started: "2026-11-12T03:05:00Z",
 		private: map[string]any{"source": "vscode", "thread_source": "subagent"},
@@ -603,6 +613,7 @@ func TestCodexSessionTreeRestoredUsageWithoutSourcesStaysUnresolved(t *testing.T
 }
 
 func TestCodexSessionTreeReadButUnknownDoesNotAskForRescan(t *testing.T) {
+	useCommandClock(t, treeReportClock)
 	lab := newTreeLab(t)
 	for id, meta := range map[string]map[string]any{
 		treeC: {"source": "vscode", "thread_source": "subagent"},
@@ -738,6 +749,7 @@ func TestCodexSessionTreePartialPriceKeepsTokensAndKnownAmounts(t *testing.T) {
 }
 
 func TestCodexSessionTreeConflictingResponseIsACoverageGapNotAnAmount(t *testing.T) {
+	useCommandClock(t, treeReportClock)
 	lab := newTreeLab(t)
 	node := treeNode{id: treeP, role: "root", started: "2026-11-12T03:00:00Z"}
 	lines := node.lines(t)
