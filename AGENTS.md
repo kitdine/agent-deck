@@ -81,10 +81,11 @@ work. In a traditional single-agent session none of this applies: every
 delivery action keeps its own authorization.
 
 - **Standing grants.** A real-user statement naming delivery actions for a
-  scope, such as "授权所有任务的提交推送 PR codex review merge", authorizes each
+  scope, such as "授权所有任务的提交推送 PR merge", authorizes each
   named action for every task in that scope until it is revoked or the scope
   ends. "全部操作直至合并" for a scope names branch and worktree creation,
-  commit, push, PR creation, base update, Codex review requests and merge.
+  commit, push, PR creation, base update, GitHub review requests when needed,
+  and merge.
   Never ask again for a covered action. A grant excludes destructive deletion of
   user or third-party data, irreversible changes outside its scope, new spend,
   and tag, release or publication unless the user's words name them. Only the
@@ -120,12 +121,12 @@ delivery action keeps its own authorization.
   or a recorded roster leaves one harness, a fresh cold `delegate_task`, never a
   follow-up in the author's thread, counts as independent; prefer a different
   model and record the basis.
-- **Delivery.** Deliver each independent fix, documentation or governance line
-  as soon as it passes review and its gate is `VERIFIED`; do not batch lines.
-  A feature topic merges into `main` only when the version-contract topic has
-  selected it or the user's words name that topic's merge into `main`; a
-  generic grant covering merge does not bypass contract selection. Follow
+- **Delivery.** Deliver each ready line promptly and independently under
   [Pull request delivery](.agent-instructions/branching.md#pull-request-delivery).
+  Deliver each requirement in one PR, including its review records and archival.
+  Before opening a feature topic's PR into `main` or merging the topic, require
+  version-contract selection or explicit user authorization to merge that
+  topic into `main`. A generic merge grant does not bypass contract selection.
 
 ## Project Workflow Authorities / 项目工作流权威
 
@@ -261,9 +262,11 @@ do not infer usable tools from backend health or repeat unchanged probes.
 actor-qualified Beads wrapper from its authority. Select verification through
 Project Rules' L0–L4 matrix and affected-subsystem scope, not the phase name or
 an unconditional full-suite checklist. Repair and review rounds, including
-delegated ones, run targeted checks only; a full suite runs once after the review
-PASS, and CI on the exact commit counts as that run. An orchestration handler
-never runs test suites itself.
+delegated ones, run targeted checks only. Run the required broader checks once
+after review PASS, with task-level full-package and `-race` checks run locally.
+Follow [Project Rules](.agent-instructions/project-rules.md) for evidence that
+cannot be obtained locally and for reusing a passing run from an already-open PR.
+An orchestration handler never runs test suites itself.
 
 `CLAUDE.md` is a symlink to this file. Editing either edits both.
 
