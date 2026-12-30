@@ -236,7 +236,7 @@ func TestUsageHookEventFromOtherHostsLeavesOldState(t *testing.T) {
 			digests, names := databaseDigests(t, state), files()
 			tc.event.send(t, state)
 			if !tc.keeps {
-				if got := stateVersions(t, state); got != [3]int{44, 2, 2} {
+				if got := stateVersions(t, state); got != [3]int{store.CurrentSchemaVersion, 2, 2} {
 					t.Fatalf("the event of the client left state versions %v", got)
 				}
 				return
