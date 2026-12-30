@@ -258,10 +258,11 @@ executable specimens, unknown paths or an unavailable base/classifier run the
 original product checks. The required `verify` and `desktop` jobs still finish
 with explicit documentation-only success paths after L0 succeeds. Push CI runs
 on `main` and `release/**`. CI also runs on `pull_request` and supports
-`workflow_dispatch` on any branch. A manually dispatched run always selects
-the full checks and scopes the document diff from the unique merge base of
-`origin/main` and the checked-out commit. Each event and ref has its own
-concurrency group, where a newer run cancels an older one.
+`workflow_dispatch` when the selected ref's copy of `ci.yml` declares that
+trigger. A manually dispatched run always selects the full checks and scopes
+the document diff from the unique merge base of `origin/main` and the
+checked-out commit. Each event and ref has its own concurrency group, where a
+newer run cancels an older one.
 
 A push to `main` can reuse successful PR product checks for a single merge
 commit. Its first parent must be the pre-push tip and an ancestor of the

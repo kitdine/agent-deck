@@ -87,9 +87,14 @@ Do not rerun merely to recover output that is already in that log.
   one in an author's or reviewer's done-when. A FAIL changes the candidate and
   voids the result.
 - Run the selected broader set once, after the final relevant change and the
-  review PASS. CI on the exact commit counts when it runs the same suite.
-  See [Pull request delivery](branching.md#pull-request-delivery) for branch
-  CI and GitHub review. The L4 aggregate belongs to the release preflight.
+  review PASS. Run task-level full-package and `-race` checks locally. In
+  orchestration, assign these runs to a Worker. Use hosted CI only for
+  evidence that cannot be obtained locally, such as Linux results and native
+  App and extension tests. Local App builds and registration are prohibited.
+  A passing CI run already produced by an open PR can count as the one broader
+  run if it ran the same suite on the exact commit. See
+  [Pull request delivery](branching.md#pull-request-delivery) for branch CI and
+  GitHub review. The L4 aggregate belongs to the release preflight.
   Do not run aggregate gates and all their components again without a new
   failure or unresolved question.
 - Reuse evidence when its command/result and exact content identity are available

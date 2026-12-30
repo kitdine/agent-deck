@@ -289,9 +289,11 @@ fixes, review records, documentation, and archival. Give each independent
    other required criterion and a branch otherwise ready for delivery. Keep
    the gate open until all required evidence is in place.
    Do not open a PR, including a draft, to obtain ordinary CI results. After
-   independent review passes, use `workflow_dispatch` on `ci.yml` if ordinary
-   hosted CI evidence is needed. Open the PR directly when local or manually
-   dispatched checks already make the gate `VERIFIED`.
+   independent review passes, run task-level full-package and `-race` checks
+   locally. Use `workflow_dispatch` on `ci.yml` as needed for required evidence
+   that cannot be obtained locally, such as Linux results and native App and
+   extension tests. Open the PR directly when the applicable evidence makes
+   the gate `VERIFIED`.
    Fetch before opening, before waiting on CI, and before merging. At each
    step the head must contain current `origin/main`. Update a branch that
    this delivery created by rebasing onto `origin/main`, but only when the
@@ -303,6 +305,8 @@ fixes, review records, documentation, and archival. Give each independent
    A base update creates a new content state: classify it under Merge
    classification, send any conflict resolution to review, and re-query the
    evidence gate before merge.
+   See [Project Rules](project-rules.md) for reusing a passing CI run from an
+   already-open PR on the exact commit with the same suite.
 2. When the required checks are green, wait for a GitHub review conclusion
    on the current head. ChatGPT Dot normally runs automatically and posts
    under the repository owner's account (for example, "Dot review" or
