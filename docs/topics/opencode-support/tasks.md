@@ -262,12 +262,16 @@ OpenCode，也不重写 Antigravity 归档清单或图片；本专题单独验�
 ### 6. `cli-reconcile`
 
 本轮验收增加：核对 JSON 两个来源状态及各自时间，文本的预读中、长期无法定稿、缓存与缺库各能区分；当前未知输出 null 或 n/a。
+按[当前定稿与当前缺席第 4 条](architecture.md#当前定稿与当前缺席)补齐共享扫描请求与调度接线：显式刷新携带稳定的重放代，同一请求最多立即重试一次；调度器给出正向的独占证明；普通查询和 `--no-scan` 不绕开退避。上述两项接线完成后，由本任务打开 OpenCode 默认采集入口（在默认格式注册表登记 `FormatOpenCodeSQLite` 并启用 `clientDatabases` 返回 OpenCode 容器槽，同步更新原默认关闭守卫用例）；未完成这两项接线前不得打开默认采集入口。
 
 - 文件：`cmd/agentdeck/main.go` 的 `newUsageCommand` 注册点、
   `cmd/agentdeck/usage_reconcile.go`、`usage_stats_layout.go`、`usage_stats_text.go`、
   `usage_stats_viewer.go`、`pricing_text.go` 的 mappingSummaryFields 和
   `usage_family_text.go` 摘要接缝，及 `usage_reconcile_test.go`、`usage_stats_open_code_test.go`、
-  定向 Darwin PTY 用例（复用现有终端测试接缝）。
+  定向 Darwin PTY 用例（复用现有终端测试接缝）；
+  `internal/scanruntime/scanruntime.go`、`internal/scanruntime/serving.go`、`internal/scanruntime/opencode_scan.go`（扫描请求重放代、调度器独占证明及默认容器入口）及测试
+  `internal/scanruntime/scanruntime_test.go`、`internal/scanruntime/sweep_requests_test.go`、`internal/scanruntime/opencode_scan_test.go`、`internal/scanruntime/opencode_scan_worker_test.go`；
+  以及 `internal/ingest/format.go` 与 `internal/ingest/opencode_snapshot_test.go`（默认格式注册）。
   普通、JSON 和交互共用用量准入，OpenCode 单端绕过工作信号查询；
   保持 `usage signals` 和 `internal/usage/signals_report.go` 的客户端准入。
 - 公共文档交接（由任务 10 统一落笔）：[cli-manual.md 命令表](../../specs/cli-manual.md#L521-L528)和
@@ -286,6 +290,9 @@ OpenCode，也不重写 Antigravity 归档清单或图片；本专题单独验�
   OpenCode 列作 JSONL、会话正文、工作信号、Hook、Provider 切换或订阅来源。
 - 依赖：任务 4–5 与最终 CLI UX 评审通过。
 - L2 定向：`scripts/run-go-test.sh ./cmd/agentdeck -run '^TestUsage(ReconcileOpenCode|StatsOpenCode|SummaryOpenCode)'`。
+  扫描与注册接线按 L3：`scripts/run-go-test.sh ./internal/ingest -run '^Test(OpenCode|FormatRegistry)'` 与
+  `scripts/run-go-test.sh ./internal/scanruntime -run '^TestOpenCodeScan'`，两包各以 `-race` 重跑；
+  请求重放代与独占证明的新用例须落在该选择器内。
   对照 stdout、stderr、text/JSON、旧快照、筛选/分页/窄宽、当前差额与留存分开；
   对 `usage stats --client opencode` 分别断言普通文本统计和不可用文案、JSON 有统计
   且省略信号、返回稳定告警，PTY 交互有统计且只在 `COVERAGE → WARNINGS` 详情提示；不能有查询错误、假零或
@@ -489,6 +496,7 @@ XCTest 命令分别执行以下新增选择器，真实文件事件仅用临时 
 ### 10. `isolated-acceptance`
 
 本轮验收增加：真实组合夹具复用两条轴和时片合同，从旧备份恢复，跨进程接续，核对历史与当前观测时间、份额和原因。
+另用实际 CLI 和跨进程 worker 联验任务 6 的显式刷新重放代（同一请求最多立即重试一次、普通查询与 `--no-scan` 不绕开退避）及调度器正向独占证明，并有共享负载下不得判为超限的负对照；核对任务 6 打开的默认采集入口在真实 CLI 与跨进程 worker 上生效。
 
 - 文件：`cmd/agentdeck/opencode_acceptance_test.go`、`cmd/agentdeck/testdata/opencode/`，以及本专题对
   `docs/specs/cli-design.md`、`docs/specs/cli-manual.md` 的公共说明。任务 6–9 各交对应条款，

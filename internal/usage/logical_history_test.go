@@ -1651,3 +1651,134 @@ func TestLogicalRecordPagesUnknownRevision(t *testing.T) {
 	}
 	check(7, historyTime(adaptertest.Clock().Add(3*time.Second)))
 }
+
+func TestOpenCodeHistoryCarryBindsCurrentTokens(t *testing.T) {
+	f := newPagesFixture(t)
+	f.sessions["a"] = []LogicalHistoryRecord{historyRecord("a", 3, 1, "a")}
+	f.sessions["b"] = []LogicalHistoryRecord{historyRecord("b", 5, 1, "b")}
+	original := f.round("one", "")
+	f.sweepMember(original, "a", 1)
+	f.sweepMember(original, "b", 1)
+	f.finish(original)
+
+	// A has appended beyond the frozen range. This inventory has a new
+	// capture token while the durable history receipt still covers the old bound.
+	f.sessions["a"] = append(f.sessions["a"], historyRecord("later", 7, 2, "later"))
+	resumed := f.round("one", "")
+	stale := resumed.marks["a"]
+	stale.CapturedToken = original.marks["a"].CapturedToken
+	if err := f.usage.CarryHistoryMembers(t.Context(), resumed.LogicalHistoryRound, []ingest.LogicalMark{stale, resumed.marks["b"]}); !errors.Is(err, store.ErrHistoryConflict) {
+		t.Fatalf("carry with an old token: %v", err)
+	}
+	if f.committed(resumed, "a") || f.committed(resumed, "b") {
+		t.Fatal("the refused batch committed coverage")
+	}
+	if err := f.usage.CarryHistoryMembers(t.Context(), resumed.LogicalHistoryRound, []ingest.LogicalMark{resumed.marks["a"], resumed.marks["b"]}); err != nil {
+		t.Fatal(err)
+	}
+	if !f.committed(resumed, "a") || !f.committed(resumed, "b") {
+		t.Fatal("the resumed inventory did not receive both tokens")
+	}
+	f.finish(resumed)
+	f.total(8)
+}
+
+func TestOpenCodeHistoryDoesNotAcceptForgedPredecessor(t *testing.T) {
+	f := newPagesFixture(t)
+	f.sessions["a"] = []LogicalHistoryRecord{historyRecord("a", 3, 1, "a")}
+	f.sessions["b"] = []LogicalHistoryRecord{historyRecord("b", 5, 1, "b")}
+	first := f.round("one", "")
+	f.sweepMember(first, "a", 1)
+	f.sweepMember(first, "b", 1)
+	f.finish(first)
+	second := f.round("two", "one")
+	if err := f.usage.ConfirmHistoryMember(t.Context(), second.LogicalHistoryRound, f.confirmation(second, "a", true)); err != nil {
+		t.Fatal(err)
+	}
+
+	third := f.round("three", "two")
+	if err := f.usage.ConfirmHistoryMember(t.Context(), third.LogicalHistoryRound, f.confirmation(third, "a", true)); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	progress, err := f.usage.HistoryProgress(t.Context(), f.container)
+	if err != nil || progress.Sweep != "three" || progress.Prior != "two" {
+		t.Fatalf("unexpected predecessor after reopening: %+v %v", progress, err)
+	}
+	forged := third.LogicalHistoryRound
+	forged.Sweep.Prior = "one"
+	if err := f.usage.ConfirmHistoryMember(t.Context(), forged, f.confirmation(third, "b", true)); !errors.Is(err, store.ErrHistoryConflict) {
+		t.Fatalf("forged predecessor: %v", err)
+	}
+	if f.committed(third, "b") {
+		t.Fatal("the older receipt covered B")
+	}
+	f.sweepMember(third, "b", 1)
+	f.finish(third)
+	f.total(8)
+}
+
+func TestOpenCodeHistoryCarryKeepsUnprovenRange(t *testing.T) {
+	t.Run("unstable_head", func(t *testing.T) {
+		f := newPagesFixture(t)
+		f.sessions["a"] = []LogicalHistoryRecord{historyRecord("a1", 3, 1, "a1")}
+		f.sessions["b"] = []LogicalHistoryRecord{historyRecord("b1", 5, 1, "b1"), historyRecord("b2", 7, 2, "b2")}
+		r1 := f.round("sweep-1", "")
+		pageA := f.page(r1, "a", 0, 1)
+		pageA.LastHead = "changed-head"
+		if result := f.commit(r1, pageA); result.Reusable {
+			t.Fatalf("unstable head became reusable: %+v", result)
+		}
+		f.commit(r1, f.page(r1, "b", 0, 1))
+		if err := f.core.FinishInventory(t.Context(), r1.InventoryID, "partial"); err != nil {
+			t.Fatal(err)
+		}
+
+		r2 := f.round("sweep-1", "")
+		if err := f.usage.CarryHistoryMembers(t.Context(), r2.LogicalHistoryRound, []ingest.LogicalMark{r2.marks["a"]}); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.text(`SELECT state FROM source_domain_checkpoints WHERE inventory_id=? AND source_path=?`, r2.InventoryID, r2.marks["a"].Key.Stored); got != "failed" {
+			t.Fatalf("carried unstable range checkpoint state=%q, want failed", got)
+		}
+		f.commit(r2, f.page(r2, "b", 1, 2))
+		if held, err := f.usage.FinishHistorySweep(t.Context(), r2.LogicalRound); err != nil || !held {
+			t.Fatalf("FinishHistorySweep held=%t err=%v, want held=true err=nil", held, err)
+		}
+	})
+
+	t.Run("pending_correction_evidence", func(t *testing.T) {
+		f := newPagesFixture(t)
+		rec := historyRecord("a1", 3, 0, "a1")
+		rec.Source.UpdatedAt = time.Time{}
+		f.sessions["a"] = []LogicalHistoryRecord{rec}
+		f.sessions["b"] = []LogicalHistoryRecord{historyRecord("b1", 5, 1, "b1"), historyRecord("b2", 7, 2, "b2")}
+		r0 := f.round("sweep-0", "")
+		f.sweepMember(r0, "a", 1)
+		f.sweepMember(r0, "b", 2)
+		f.finish(r0)
+
+		// Different value against an undated comparison time creates pending evidence.
+		f.sessions["a"] = []LogicalHistoryRecord{historyRecord("a1", 9, 2, "a1-v2")}
+		r1 := f.round("sweep-1", "sweep-0")
+		if result := f.commit(r1, f.page(r1, "a", 0, 1)); result.Reusable || result.Pending == 0 {
+			t.Fatalf("pending evidence range: %+v", result)
+		}
+		f.commit(r1, f.page(r1, "b", 0, 1))
+		if err := f.core.FinishInventory(t.Context(), r1.InventoryID, "partial"); err != nil {
+			t.Fatal(err)
+		}
+
+		r2 := f.round("sweep-1", "sweep-0")
+		if err := f.usage.CarryHistoryMembers(t.Context(), r2.LogicalHistoryRound, []ingest.LogicalMark{r2.marks["a"]}); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.text(`SELECT state FROM source_domain_checkpoints WHERE inventory_id=? AND source_path=?`, r2.InventoryID, r2.marks["a"].Key.Stored); got != "failed" {
+			t.Fatalf("carried pending-evidence range checkpoint state=%q, want failed", got)
+		}
+		f.commit(r2, f.page(r2, "b", 1, 2))
+		if held, err := f.usage.FinishHistorySweep(t.Context(), r2.LogicalRound); err != nil || !held {
+			t.Fatalf("FinishHistorySweep held=%t err=%v, want held=true err=nil", held, err)
+		}
+	})
+}

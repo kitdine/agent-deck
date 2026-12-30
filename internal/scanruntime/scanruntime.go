@@ -625,7 +625,7 @@ type server struct {
 
 // clientDatabases opens the container slots of the clients under a home. No
 // client has one yet.
-var clientDatabases = func(home string) []*databaseSource { return nil }
+var clientDatabases = func(stateRoot, home string) []*databaseSource { return nil }
 
 // Recovery registers candidates before it can launch them. An error in a
 // later receipt leaves those candidates without a goroutine to close done.
@@ -796,6 +796,20 @@ func (r *round) releaseHandedOver(id string) {
 type roundRequests struct {
 	server *server
 	round  *round
+}
+
+func (q roundRequests) awaitsSweep(sweep string) bool {
+	s := q.server
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.journal != nil {
+		for _, receipt := range s.journal.entries {
+			if receipt.RoundID == q.round.id && receipt.Sweep == sweep && receipt.awaitsSweep() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (q roundRequests) waiting() bool {
@@ -1162,7 +1176,7 @@ func (s *server) launchRoundLocked(round *round) {
 	round.diagnostics = s.diagnostics
 	round.registry = s.registry
 	round.requests = roundRequests{server: s, round: round}
-	round.databases = keptDatabases(&s.databases, round.home)
+	round.databases = keptDatabases(&s.databases, s.stateRoot, round.home)
 	round.onTerminal = func(result Result) error { return s.completeRound(round, result) }
 	round.waiting = func() bool {
 		s.mu.Lock()
@@ -1199,15 +1213,21 @@ func (s *server) launchRoundLocked(round *round) {
 	}()
 }
 
-// keptDatabases returns the container slots of a home, opened once. Rounds
-// that share them never run at the same time.
-func keptDatabases(kept *map[string][]*databaseSource, key string) []*databaseSource {
+// The worker or local map already scopes kept to the admitted physical root.
+// Resolve home separately so retargeting an alias cannot reuse the old roster.
+func keptDatabases(kept *map[string][]*databaseSource, stateRoot, home string) []*databaseSource {
+	key, err := filepath.EvalSymlinks(home)
+	if err != nil || !filepath.IsAbs(key) {
+		// Preserve the adapter's missing/error handling without caching an
+		// unresolved home or borrowing a previously resolved slot.
+		return clientDatabases(stateRoot, home)
+	}
 	databases, ok := (*kept)[key]
 	if !ok {
 		if *kept == nil {
 			*kept = map[string][]*databaseSource{}
 		}
-		databases = clientDatabases(key)
+		databases = clientDatabases(stateRoot, key)
 		(*kept)[key] = databases
 	}
 	return databases
@@ -2703,6 +2723,7 @@ var localRounds = struct {
 	pending map[string]*round
 	// databases are kept per state root and home, as a worker keeps them.
 	databases map[string]map[string][]*databaseSource
+	registry  *ingest.Registry
 }{
 	byState: map[string]*round{},
 	pending: map[string]*round{},
@@ -2776,7 +2797,8 @@ func launchLocalRoundLocked(stateRoot string, r *round) {
 		localRounds.databases = map[string]map[string][]*databaseSource{}
 	}
 	kept := localRounds.databases[stateRoot]
-	r.requests, r.databases = localRequests{}, keptDatabases(&kept, r.home)
+	r.registry = localRounds.registry
+	r.requests, r.databases = localRequests{}, keptDatabases(&kept, stateRoot, r.home)
 	localRounds.databases[stateRoot] = kept
 	r.onTerminal = func(Result) error { return completeLocalRound(stateRoot, r) }
 	r.waiting = func() bool {

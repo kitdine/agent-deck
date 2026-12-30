@@ -132,6 +132,7 @@ type LogicalHistoryResult struct {
 // member only in rounds of the same sweep.
 type historyHead struct {
 	Sweep  string `json:"sweep"`
+	Prior  string `json:"prior,omitempty"`
 	State  string `json:"state"`
 	Head   string `json:"head,omitempty"`
 	Upper  string `json:"upper"`
@@ -155,6 +156,8 @@ type LogicalHistoryProgress struct {
 	// continues only while Object is not nil and still the same database.
 	Sweep  string
 	Object []byte
+	// Prior is the predecessor recorded by this sweep's committed receipts.
+	Prior string
 	// Members are the slot's sessions by stored key.
 	Members map[string]LogicalHistoryMember
 }
@@ -183,17 +186,26 @@ func (l *LogicalUsage) HistoryProgress(ctx context.Context, container ingest.Con
 		return LogicalHistoryProgress{}, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT source_key,history_sweep_id,history_resume_digest,history_after,history_upper,history_done,
-	  coalesce(json_extract(head_evidence,'$.history.head'),''),coalesce(json_extract(head_evidence,'$.history.object'),''),coalesce(json_extract(head_evidence,'$.history.state')='reusable',0)
+	  coalesce(json_extract(head_evidence,'$.history.head'),''),coalesce(json_extract(head_evidence,'$.history.object'),''),coalesce(json_extract(head_evidence,'$.history.state')='reusable',0),
+	  coalesce(json_extract(head_evidence,'$.history.sweep'),''),coalesce(json_extract(head_evidence,'$.history.prior'),'')
 	  FROM opencode_session_state WHERE container_slot=? AND history_sweep_id<>''`, container.Slot)
 	if err != nil {
 		return LogicalHistoryProgress{}, err
 	}
 	defer rows.Close()
+	object := hex.EncodeToString(progress.Object)
 	for rows.Next() {
 		var key string
 		var member LogicalHistoryMember
-		if err := rows.Scan(&key, &member.Sweep, &member.ResumeDigest, &member.After, &member.Upper, &member.Done, &member.Head, &member.Object, &member.Reusable); err != nil {
+		var receiptSweep, prior string
+		if err := rows.Scan(&key, &member.Sweep, &member.ResumeDigest, &member.After, &member.Upper, &member.Done, &member.Head, &member.Object, &member.Reusable, &receiptSweep, &prior); err != nil {
 			return LogicalHistoryProgress{}, err
+		}
+		if prior != "" && member.Sweep == progress.Sweep && receiptSweep == progress.Sweep && len(progress.Object) != 0 && member.Object == object {
+			if progress.Prior != "" && progress.Prior != prior {
+				return LogicalHistoryProgress{}, store.ErrHistoryConflict
+			}
+			progress.Prior = prior
 		}
 		progress.Members[key] = member
 	}
@@ -334,7 +346,7 @@ func (l *LogicalUsage) CommitHistoryPage(ctx context.Context, round LogicalHisto
 		if prior.found && prior.sweep == round.Sweep.ID {
 			return LogicalHistoryResult{}, store.ErrHistoryConflict
 		}
-		next.head = historyHead{Sweep: round.Sweep.ID, State: "pending", Head: page.FirstHead, Upper: page.Upper, Object: object, Resume: page.ResumeDigest}
+		next.head = historyHead{Sweep: round.Sweep.ID, Prior: round.Sweep.Prior, State: "pending", Head: page.FirstHead, Upper: page.Upper, Object: object, Resume: page.ResumeDigest}
 	case !prior.found || prior.sweep != round.Sweep.ID || prior.done || prior.after != page.After || prior.upper != page.Upper ||
 		prior.resume != page.ResumeDigest || prior.head.Sweep != round.Sweep.ID || prior.head.Object != object:
 		return LogicalHistoryResult{}, store.ErrHistoryConflict
@@ -431,11 +443,29 @@ func (l *LogicalUsage) ConfirmHistoryMember(ctx context.Context, round LogicalHi
 		}
 		next := prior
 		next.sweep, next.head.Sweep = round.Sweep.ID, round.Sweep.ID
+		next.head.Prior = round.Sweep.Prior
 		if err := saveHistoryMember(ctx, tx, mark.Key.Stored, slot, prior, next); err != nil {
 			return historyConflict(err)
 		}
 	}
 	if err := l.core.CommitHistoryCoverage(ctx, tx, round.InventoryID, slot, mark, confirm.VerifiedToken, prior.head.State == "reusable"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CarryHistoryMembers binds completed ranges of the same sweep to this
+// inventory's tokens in one transaction. Only the history axis is written.
+func (l *LogicalUsage) CarryHistoryMembers(ctx context.Context, round LogicalHistoryRound, marks []ingest.LogicalMark) error {
+	if !validHistoryRound(round) || len(marks) == 0 {
+		return ErrLogicalWrite
+	}
+	tx, release, err := beginSourcePublication(ctx, l.core.DB)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := l.core.CarryHistoryCoverage(ctx, tx, round.InventoryID, round.Container, round.Snapshot, round.Sweep, marks); err != nil {
 		return err
 	}
 	return tx.Commit()

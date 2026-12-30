@@ -87,7 +87,7 @@ func TestRecoveryWorkerProcess(t *testing.T) {
 			}
 			return ctx.Err()
 		}
-		clientDatabases = func(string) []*databaseSource { return []*databaseSource{source} }
+		clientDatabases = func(string, string) []*databaseSource { return []*databaseSource{source} }
 		if err := serve(t.Context(), root, batchRegistry()); err != nil {
 			t.Fatal(err)
 		}
@@ -116,7 +116,7 @@ func TestRecoveryWorkerProcess(t *testing.T) {
 			return ctx.Err()
 		}
 		source.grown = func(context.Context, ingest.ContainerCapture) (bool, error) { return true, nil }
-		clientDatabases = func(string) []*databaseSource { return []*databaseSource{source} }
+		clientDatabases = func(string, string) []*databaseSource { return []*databaseSource{source} }
 		if err := serve(t.Context(), root, batchRegistry()); err != nil {
 			t.Fatal(err)
 		}

@@ -47,7 +47,7 @@ type journalSave struct {
 	history  store.OpenCodeHistoryState
 }
 
-func newSweepWorker(t *testing.T) *sweepWorker { return openSweepWorker(t, t.TempDir()) }
+func newSweepWorker(t *testing.T) *sweepWorker { return openSweepWorker(t, physicalTempDir(t)) }
 
 func openSweepWorker(t *testing.T, home string) *sweepWorker {
 	t.Helper()
@@ -1190,7 +1190,7 @@ func TestSweepHandOverSurvivesACrash(t *testing.T) {
 	for _, point := range []string{"before bind", "after bind", "page", "before move", "after move", "durable move", "move only", "before end", "after end"} {
 		t.Run(point, func(t *testing.T) {
 			t.Parallel()
-			home := t.TempDir()
+			home := physicalTempDir(t)
 			seedSweepRound(t, home, point)
 			command := exec.Command(os.Args[0], "-test.run=^TestSweepWorkerHelper$")
 			command.Env = append(os.Environ(), sweepHelperEnv+"="+home+"|"+point)
@@ -1390,7 +1390,7 @@ func TestRoundsKeepTheirDatabases(t *testing.T) {
 			var d *batchDatabase
 			var request func(id string) Result
 			if local {
-				f, d, _, _ = slicedRounds(t)
+				f, d, _, _ = slicedRoundsAt(t, physicalTempDir(t))
 				request = func(string) Result {
 					result, err := localRequest(t.Context(), f.root, f.home, ScopeBoth, nil, nil)
 					if err != nil {
@@ -1404,9 +1404,9 @@ func TestRoundsKeepTheirDatabases(t *testing.T) {
 				request = func(id string) Result { defer w.idle(); return w.send(id, ScopeBoth).result() }
 			}
 			opened, captured := 0, 0
-			clientDatabases = func(home string) []*databaseSource {
-				if opened++; home != f.home {
-					t.Errorf("opened for %s", home)
+			clientDatabases = func(root, home string) []*databaseSource {
+				if opened++; root != f.root || home != f.home {
+					t.Errorf("opened for %s, %s", root, home)
 				}
 				return f.databases
 			}

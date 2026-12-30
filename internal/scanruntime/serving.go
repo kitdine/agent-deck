@@ -21,6 +21,7 @@ import (
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/telemetry"
 	"github.com/kitdine/agent-deck/internal/usage"
@@ -1249,8 +1250,10 @@ type databaseSource struct {
 	// session list was read: that may be several rounds ago, and no later
 	// capture shows what the list lacks. They never widen the round.
 	grown func(context.Context, ingest.ContainerCapture) (bool, error)
-	// measure hands the round's counters to the adapter.
-	measure func(*ingest.Metrics)
+	// bind lends the adapter this round's handles and counters. A nil core
+	// ends the loan before the round closes its stores.
+	bind           func(*store.Store, *ingest.Registry, *ingest.Metrics, func(string) bool)
+	recoveredSweep func() string
 }
 
 // historyPages reads the history axis. Every call is one bounded read
@@ -1478,6 +1481,12 @@ type capturedDatabase struct {
 	goesOn bool
 	// rostered is set once the round's list was offered to the current axis.
 	rostered bool
+	// Time spent on the owed turn after the first file publication.
+	// Only the rest of this inventory shares that slice.
+	owedTime time.Duration
+	// A turn can also end after unsuccessful attempts. Only a committed
+	// unit satisfies the progress guarantee for the rest of this inventory.
+	owedCommitted bool
 	// failed ends the candidate; kind is set when the slot was not observed.
 	failed bool
 	kind   store.ContainerFailureKind
@@ -1485,6 +1494,8 @@ type capturedDatabase struct {
 	held bool
 	// swept is set once the history sweep of this round ended.
 	swept bool
+	// History receipts already bound to this inventory in either scan pass.
+	historyConfirmed map[string]bool
 	// completed are the domains in which the round committed the container as
 	// complete. confirmed is set once it was then proven again, and withdrawn
 	// if that was taken back.
@@ -1498,7 +1509,8 @@ type capturedDatabase struct {
 	// relist is set once this round turned to another session list. Its own
 	// candidate cannot complete any more, and nothing about that is a failure
 	// of the container.
-	relist *databaseOutcome
+	relist         *databaseOutcome
+	recoveredSweep string
 }
 
 func (d *capturedDatabase) serves(domain ingest.Domain) bool {
@@ -1529,9 +1541,17 @@ func (r *round) captureDatabases(ctx context.Context, core, sessions *store.Stor
 		}
 	}()
 	r.duty = sweepDuty{}
+	registry := r.formats()
+	var awaitsSweep func(string) bool
+	if requests, ok := r.requests.(roundRequests); ok {
+		awaitsSweep = requests.awaitsSweep
+	}
 	for _, source := range r.databases {
-		if source.measure != nil {
-			source.measure(r.metrics)
+		// Register cleanup before even the first registration read can fail.
+		d := &capturedDatabase{source: source, domains: map[ingest.Domain]logicalChanges{}}
+		databases.items = append(databases.items, d)
+		if source.bind != nil {
+			source.bind(core, registry, r.metrics, awaitsSweep)
 		}
 		if source.pages != nil && source.schedule.renews(r.requests != nil && r.requests.waiting()) {
 			source.pages.Renew()
@@ -1541,9 +1561,8 @@ func (r *round) captureDatabases(ctx context.Context, core, sessions *store.Stor
 		if err != nil {
 			return nil, err
 		}
-		d := &capturedDatabase{source: source, before: registration, domains: map[ingest.Domain]logicalChanges{}}
-		databases.items = append(databases.items, d)
-		if err := d.observe(ctx, r.formats(), registration.CommittedRegistration); errors.Is(err, errDatabaseListPending) {
+		d.before = registration
+		if err := d.observe(ctx, registry, registration.CommittedRegistration); errors.Is(err, errDatabaseListPending) {
 			d.failed, d.listPending = true, true
 		} else if err != nil {
 			if canceled := ctx.Err(); canceled != nil {
@@ -1557,7 +1576,7 @@ func (r *round) captureDatabases(ctx context.Context, core, sessions *store.Stor
 			}
 			d.reject(r, err)
 		} else if source.pages != nil {
-			progress, err := usage.NewLogicalUsage(core, r.formats()).HistoryProgress(ctx, source.container)
+			progress, err := usage.NewLogicalUsage(core, registry).HistoryProgress(ctx, source.container)
 			if err != nil {
 				return nil, err
 			}
@@ -1674,7 +1693,11 @@ func (d *capturedDatabase) duty(outcome databaseOutcome) sweepDuty {
 	again := outcome.More && outcome.RetryAt.IsZero()
 	switch {
 	case d.relist != nil:
-		return sweepDuty{next: again, again: again}
+		duty := sweepDuty{next: again, again: again}
+		if again {
+			duty.sweep = d.recoveredSweep
+		}
+		return duty
 	case d.stale, d.failed && d.sweep == "":
 		return sweepDuty{}
 	}
@@ -1735,6 +1758,9 @@ func (d *capturedDatabase) close() {
 	if d.snapshot != nil {
 		_ = d.snapshot.Close()
 		d.snapshot = nil
+	}
+	if d.source.bind != nil {
+		d.source.bind(nil, nil, nil, nil)
 	}
 }
 
@@ -2161,6 +2187,7 @@ type pagedScan struct {
 	// admitted is set once the container's registration is committed.
 	admitted             bool
 	committed, fruitless int
+	sliceStart           time.Time
 }
 
 const historyUnit, currentUnit = "history:", "current:"
@@ -2183,6 +2210,8 @@ func (r *round) scanPages(ctx context.Context, d *capturedDatabase, core *store.
 	}
 	if s.progress.Sweep != s.sweep.Sweep.ID {
 		s.sweep.Sweep.Prior = s.progress.Sweep
+	} else {
+		s.sweep.Sweep.Prior = s.progress.Prior
 	}
 	schedule.begin(s.sweep.Sweep.ID)
 	for _, mark := range d.domains[ingest.DomainUsage].live {
@@ -2191,6 +2220,9 @@ func (r *round) scanPages(ctx context.Context, d *capturedDatabase, core *store.
 	s.history = rotateBehind(slices.Collect(maps.Keys(s.marks)), schedule.lastHistory)
 	if err := s.confirmRoster(ctx); err != nil {
 		return databaseOutcome{}, err
+	}
+	if err := s.carryHistory(ctx); err != nil {
+		return s.conflict(err)
 	}
 	if source.current != nil {
 		if s.current, err = source.current.Pending(ctx, s.sweep.LogicalRound); err != nil {
@@ -2201,6 +2233,50 @@ func (r *round) scanPages(ctx context.Context, d *capturedDatabase, core *store.
 	return s.run(ctx, single)
 }
 
+// Carry the ranges settled in earlier inventories as one write, before
+// scheduling the units still due. The checkpoint rows are round-local; the
+// ranges they certify survive both a slice and a worker restart.
+func (s *pagedScan) carryHistory(ctx context.Context) error {
+	if s.database.capture.Client != sourceid.OpenCode || s.progress.Sweep != s.sweep.Sweep.ID {
+		return nil
+	}
+	d := s.database
+	pending := s.history[:0]
+	var carry []ingest.LogicalMark
+	for _, key := range s.history {
+		if d.historyConfirmed[key] {
+			continue
+		}
+		if member := s.progress.Members[key]; member.Sweep == s.sweep.Sweep.ID && member.Done {
+			carry = append(carry, s.marks[key])
+		} else {
+			pending = append(pending, key)
+		}
+	}
+	if len(carry) != 0 {
+		if err := s.batchBoundary(ctx); err != nil {
+			return err
+		}
+		if err := s.counted.CarryHistoryMembers(ctx, s.sweep, carry); err != nil {
+			return err
+		}
+		s.admitted = true
+		for _, mark := range carry {
+			s.confirmedHistory(mark.Key.Stored, false)
+		}
+	}
+	s.history = pending
+	return nil
+}
+
+func (s *pagedScan) confirmedHistory(key string, written bool) {
+	if s.database.historyConfirmed == nil {
+		s.database.historyConfirmed = make(map[string]bool)
+	}
+	s.database.historyConfirmed[key] = true
+	s.database.settle(s.round, ingest.DomainUsage, key, written)
+}
+
 // confirmRoster offers the round's complete list to the current axis, once and
 // before any history write of the round: usage counted after the list was read
 // must not be taken for usage of a session that the list no longer has. A slot
@@ -2208,10 +2284,38 @@ func (r *round) scanPages(ctx context.Context, d *capturedDatabase, core *store.
 // the lineage. A refused roster leaves only the absences unconfirmed.
 func (s *pagedScan) confirmRoster(ctx context.Context) error {
 	d := s.database
-	if d.source.current == nil || d.rostered || d.capture.State != ingest.KnownLineage {
+	if d.source.current == nil || d.rostered {
+		return nil
+	}
+	checker, ok := d.source.current.(interface {
+		CurrentRoster(context.Context, usage.LogicalRound) (bool, error)
+	})
+	if ok {
+		// The first admission shares the slice across file batches too,
+		// even though only an existing lineage can confirm absences.
+		s.sliceStart = s.schedule.clock()
+	}
+	if d.capture.State != ingest.KnownLineage {
 		return nil
 	}
 	d.rostered = true
+	// A frozen history list can outlive its evidence of absence. Check
+	// here, after the files and before acquiring the core writer. Declining
+	// just the roster leaves Pending and both member queues intact.
+	if ok {
+		if err := s.batchBoundary(ctx); err != nil {
+			return err
+		}
+		bounded, cancel := s.schedule.bounded(ctx)
+		ready, err := checker.CurrentRoster(bounded, s.sweep.LogicalRound)
+		cancel()
+		if err := s.batchBoundary(ctx); err != nil {
+			return err
+		}
+		if err != nil || !ready {
+			return err
+		}
+	}
 	_, err := s.counted.ConfirmCurrentRoster(ctx, usage.LogicalCurrentRound{LogicalRound: s.sweep.LogicalRound, Object: d.capture.ObjectProof})
 	if errors.Is(err, store.ErrCurrentConflict) {
 		s.recordFailure("usage", withStage("confirm_roster", err))
@@ -2241,6 +2345,9 @@ func (r *round) stageList(ctx context.Context, d *capturedDatabase) (databaseOut
 		if err == nil {
 			delete(schedule.retries, databaseListUnit)
 			schedule.relisted, schedule.restart = schedule.restart, false
+			if d.source.recoveredSweep != nil {
+				d.recoveredSweep = d.source.recoveredSweep()
+			}
 		} else {
 			r.recordFailure("usage", withStage("scan_database_list", err))
 			schedule.postpone(databaseListUnit, err)
@@ -2269,7 +2376,23 @@ func containerFailure(err error) bool {
 // yields to a waiting request or a changed file source, but not before one
 // unit committed or several failed.
 func (s *pagedScan) run(ctx context.Context, single bool) (databaseOutcome, error) {
-	started := s.schedule.clock()
+	started := s.sliceStart
+	if started.IsZero() {
+		started = s.schedule.clock()
+	}
+	// Charge the owed turn once, excluding intervening file work.
+	spent := s.database.owedTime
+	if s.database.owedCommitted && spent >= databaseSlice && s.nextAxis() != "" {
+		if err := s.batchBoundary(ctx); err != nil {
+			return databaseOutcome{}, err
+		}
+		if reason := s.yieldReason(ctx); reason != "" {
+			if err := s.batchBoundary(ctx); err != nil {
+				return databaseOutcome{}, err
+			}
+			return s.left(reason), nil
+		}
+	}
 	yielded := ""
 	for {
 		if err := s.batchBoundary(ctx); err != nil {
@@ -2294,12 +2417,19 @@ func (s *pagedScan) run(ctx context.Context, single bool) (databaseOutcome, erro
 			}
 			return s.conflict(err)
 		}
-		enough := s.committed > 0 || s.fruitless >= fruitlessUnits
+		enough := s.database.owedCommitted || s.committed > 0 || s.fruitless >= fruitlessUnits
 		if single && enough {
+			if !s.sliceStart.IsZero() {
+				s.database.owedTime = s.schedule.clock().Sub(started)
+				s.database.owedCommitted = s.committed > 0
+			}
 			return databaseOutcome{}, nil
 		}
-		if enough && s.schedule.clock().Sub(started) >= databaseSlice && s.nextAxis() != "" {
+		if enough && spent+s.schedule.clock().Sub(started) >= databaseSlice && s.nextAxis() != "" {
 			if yielded = s.yieldReason(ctx); yielded != "" {
+				if err := s.batchBoundary(ctx); err != nil {
+					return databaseOutcome{}, err
+				}
 				break
 			}
 		}
@@ -2340,7 +2470,8 @@ func (s *pagedScan) left(yielded string) databaseOutcome {
 	if !s.database.swept {
 		// Members that only wait for their retry do not keep a sweep open: it
 		// ends with what it could read, and later rounds may still finish it.
-		s.database.goesOn = yielded != "" && bringReady(s.history, historyUnit, s.schedule)
+		// After its last page a sweep can still be waiting for publication.
+		s.database.goesOn = yielded != "" && (len(s.history) == 0 || bringReady(s.history, historyUnit, s.schedule))
 		if !s.database.goesOn {
 			s.schedule.end()
 			for _, unit := range prefixed(historyUnit, s.history) {
@@ -2418,7 +2549,7 @@ func (s *pagedScan) unit(ctx context.Context, axis string) error {
 	case unitDone, unitConfirmed:
 		*queue, *last = (*queue)[1:], member
 		if axis == historyUnit {
-			s.database.settle(s.round, ingest.DomainUsage, member, step == unitDone)
+			s.confirmedHistory(member, step == unitDone)
 		}
 	case unitMoved:
 		*queue, *last = append((*queue)[1:], member), member

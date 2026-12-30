@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -1247,10 +1248,68 @@ func (s *Store) AdmitHistoryRound(ctx context.Context, tx *sql.Tx, inventoryID s
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE logical_container_registrations SET history_sweep_id=?1,history_source_object=?2
 	  WHERE client=?3 AND container_slot=?4 AND version=?5 AND inventory_id=?6 AND lineage=?7
-	    AND ((coalesce(history_sweep_id,'')=?1 AND history_source_object IS NOT NULL AND history_source_object=?2)
+	    AND ((coalesce(history_sweep_id,'')=?1 AND history_source_object IS NOT NULL AND history_source_object=?2
+	      AND (?8='' OR EXISTS(SELECT 1 FROM opencode_session_state s WHERE s.container_slot=?4 AND s.history_sweep_id=?1
+	        AND json_extract(s.head_evidence,'$.history.sweep')=?1 AND json_extract(s.head_evidence,'$.history.object')=lower(hex(?2))
+	        AND json_extract(s.head_evidence,'$.history.prior')=?8)))
 	      OR (?9 AND ?1<>?8 AND coalesce(history_sweep_id,'')=?8))`,
 		sweep.ID, sweep.Object, capture.Client, capture.ContainerKey, int64(capture.RegistrationVersion)+1, inventoryID, capture.Lineage, sweep.Prior, state == "pending")
 	if err := requireOneRow(result, err); err != nil {
+		return ErrHistoryConflict
+	}
+	return nil
+}
+
+// CarryHistoryCoverage is the set form of a same-sweep member confirmation.
+// The current inventory supplies the tokens. A prior history receipt is never
+// itself a token, and a receipt of another range or object cannot be carried.
+func (s *Store) CarryHistoryCoverage(ctx context.Context, tx *sql.Tx, inventoryID string, item InventoryContainer, snapshot ContainerRevalidator, sweep HistorySweep, marks []ingest.LogicalMark) error {
+	if err := s.AdmitHistoryRound(ctx, tx, inventoryID, item, snapshot, sweep); err != nil {
+		return err
+	}
+	capture := item.Capture
+	members := make([][2]string, 0, len(marks))
+	for _, mark := range marks {
+		if mark.Key.Client != capture.Client || mark.Lineage != capture.Lineage || mark.Domain != item.Manifest.Domain ||
+			mark.Generation != capture.Generation || mark.CapturedToken == "" {
+			return ErrHistoryConflict
+		}
+		members = append(members, [2]string{mark.Key.Stored, mark.CapturedToken})
+	}
+	encoded, err := json.Marshal(members)
+	if err != nil {
+		return err
+	}
+	// Drive the joins from the accepted marks. Otherwise SQLite can start
+	// with the receipt index and walk the entire JSON array for each receipt.
+	changed, err := tx.ExecContext(ctx, `WITH verified AS MATERIALIZED (
+	  SELECT c.rowid AS checkpoint,
+	    CASE WHEN json_extract(s.head_evidence,'$.history.state') IS NOT 'reusable'
+	      OR c.source_path IN (SELECT p.source_path FROM usage_correction_evidence p WHERE p.client=?3 AND p.kind='pending')
+	      THEN 'failed' ELSE 'complete' END AS state
+	  FROM json_each(?1) m
+	  CROSS JOIN source_domain_checkpoints c ON c.inventory_id=?2 AND c.source_path=json_extract(m.value,'$[0]')
+	  CROSS JOIN opencode_session_state s ON s.source_key=c.source_path
+	  WHERE c.container_client=?3 AND c.container_slot=?4 AND c.identity=?5
+	    AND c.bound_kind='logical' AND c.state='pending' AND c.committed_token IS NULL
+	    AND c.captured_token=json_extract(m.value,'$[1]')
+	    AND s.container_slot=?4 AND s.history_sweep_id=?6 AND s.history_done=1 AND s.history_after=s.history_upper
+	    AND s.history_upper<>'' AND s.history_resume_digest<>''
+	    AND json_extract(s.head_evidence,'$.history.sweep')=?6 AND json_extract(s.head_evidence,'$.history.object')=lower(hex(?7))
+	    AND json_extract(s.head_evidence,'$.history.upper')=s.history_upper
+	    AND json_extract(s.head_evidence,'$.history.resume')=s.history_resume_digest AND `+s.currentRound("c")+`
+	  )
+	  UPDATE source_domain_checkpoints AS c SET committed_token=c.captured_token,state=verified.state
+	  FROM verified WHERE c.rowid=verified.checkpoint`,
+		string(encoded), inventoryID, capture.Client, capture.ContainerKey, capture.Lineage, sweep.ID, sweep.Object)
+	if err != nil {
+		return err
+	}
+	count, err := changed.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != int64(len(marks)) {
 		return ErrHistoryConflict
 	}
 	return nil

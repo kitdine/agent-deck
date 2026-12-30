@@ -2055,3 +2055,34 @@ func TestOpenCodeSegmentsForkEvidence(t *testing.T) {
 		t.Fatalf("member disappearance: %v", err)
 	}
 }
+
+// Marker values use the other SQLite storage class. In particular a native
+// model named "null" must not be mistaken for absent evidence.
+func TestOpenCodeSegmentsScalarClasses(t *testing.T) {
+	db := openCodeTestDB(t, openCodeTestPath(openCodeTestHome(t)), openCodeFixtureSchema, false)
+	query := "SELECT " + openCodeJSON("data", "$.model.id", "text") + "," + openCodeJSON("data", "$.tokens.input", "integer") + " FROM (SELECT ? AS data)"
+	for _, test := range []struct {
+		raw         any
+		name, count openCodeField
+	}{
+		{nil, openCodeField{kind: "missing"}, openCodeField{kind: "missing"}},
+		{`{}`, openCodeField{kind: "missing"}, openCodeField{kind: "missing"}},
+		{`{"model":{"id":"null"},"tokens":{"input":0}}`, openCodeField{"text", "null"}, openCodeField{"integer", "0"}},
+		{`{"model":{"id":"invalid"},"tokens":{"input":"null"}}`, openCodeField{"text", "invalid"}, openCodeField{kind: "invalid"}},
+		{`{"model":{"id":null},"tokens":{"input":null}}`, openCodeField{kind: "null"}, openCodeField{kind: "null"}},
+		{`{"model":{"id":-1},"tokens":{"input":true}}`, openCodeField{kind: "invalid"}, openCodeField{kind: "invalid"}},
+		{`{"model":{"id":{"private":"x"}},"tokens":{"input":9223372036854775808}}`, openCodeField{kind: "invalid"}, openCodeField{kind: "invalid"}},
+		{`{"model":false,"tokens":[]}`, openCodeField{kind: "invalid"}, openCodeField{kind: "invalid"}},
+		{`{"model":{"id":"` + strings.Repeat("字", 171) + `"},"tokens":{"input":-1}}`, openCodeField{kind: "invalid"}, openCodeField{kind: "invalid"}},
+		{`not-json`, openCodeField{kind: "invalid"}, openCodeField{kind: "invalid"}},
+	} {
+		var nk, ck string
+		var nv, cv any
+		if err := db.QueryRow(query, test.raw).Scan(&nk, &nv, &ck, &cv); err != nil {
+			t.Fatal(err)
+		}
+		if name, count := openCodeScalar(nk, nv), openCodeScalar(ck, cv); name != test.name || count != test.count {
+			t.Fatalf("name=%+v count=%+v want %+v %+v", name, count, test.name, test.count)
+		}
+	}
+}

@@ -900,18 +900,23 @@ func openCodeJSON(column, path, kind string) string {
 	typ := "json_type(" + column + ", '" + path + "')"
 	value := "json_extract(" + column + ", '" + path + "')"
 	valid := "length(CAST(" + column + " AS BLOB)) <= 1048576 AND json_valid(" + column + ")"
-	parents := "WHEN json_type(" + column + ") != 'object' THEN 'invalid' "
+	// Return one scalar per path. SQL NULL means missing. The markers
+	// for invalid and explicit null have the opposite storage class to the
+	// requested scalar, so they cannot collide with an admitted value.
+	null, invalid := "'null'", "'invalid'"
+	if kind == "text" {
+		null, invalid = "-1", "-2"
+		value = "CASE WHEN octet_length(" + value + ")<=512 THEN " + value + " ELSE -2 END"
+	}
+	parents := "WHEN json_type(" + column + ") != 'object' THEN " + invalid + " "
 	for i := 1; i < len(path); i++ {
 		if path[i] == '.' && i > 1 {
-			parents += "WHEN json_type(" + column + ", '" + path[:i] + "') NOT IN ('object','null') THEN 'invalid' "
+			parents += "WHEN json_type(" + column + ", '" + path[:i] + "') NOT IN ('object','null') THEN " + invalid + " "
 		}
 	}
-	return "CASE WHEN " + valid + " THEN " +
-		"CASE " + parents + "WHEN " + typ + " IS NULL THEN 'missing' WHEN " + typ + " = 'null' THEN 'null' " +
-		"WHEN " + typ + " = '" + kind + "' THEN '" + kind + "' ELSE 'invalid' END " +
-		"WHEN " + column + " IS NULL THEN 'missing' ELSE 'invalid' END, " +
-		"CASE WHEN " + valid + " THEN " +
-		"CASE WHEN " + typ + " = '" + kind + "' AND length(CAST(" + value + " AS BLOB)) <= 512 THEN " + value + " END END"
+	return "'json-" + kind + "', CASE WHEN " + valid + " THEN CASE coalesce(" + typ + ",'missing') " +
+		"WHEN '" + kind + "' THEN " + value + " WHEN 'null' THEN " + null + " WHEN 'missing' THEN CASE " + parents + " ELSE NULL END " +
+		"ELSE " + invalid + " END WHEN " + column + " IS NULL THEN NULL ELSE " + invalid + " END"
 }
 
 func openCodeColumnSQL(name string) string {
@@ -1027,6 +1032,15 @@ func streamOpenCodeRows(ctx context.Context, tx *sql.Tx, table string, columns [
 }
 
 func openCodeScalar(kind string, value any) openCodeField {
+	if kind == "json-integer" || kind == "json-text" {
+		if value == nil {
+			return openCodeField{kind: "missing"}
+		}
+		if kind == "json-integer" && value == "null" || kind == "json-text" && value == int64(-1) {
+			return openCodeField{kind: "null"}
+		}
+		kind = strings.TrimPrefix(kind, "json-")
+	}
 	switch v := value.(type) {
 	case string:
 		if kind == "text" && utf8.ValidString(v) {
@@ -1417,6 +1431,17 @@ func privateOpenCodeFile(root *os.Root) (*os.File, error) {
 	return f, nil
 }
 
+// CheckSegments checks availability and format without enumerating any
+// session. T2 schedules the roster itself after serving the files.
+func (a *OpenCodeAdapter) CheckSegments(ctx context.Context) error {
+	v, err := a.open(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	return v.validate(ctx)
+}
+
 func (a *OpenCodeAdapter) Segments(ctx context.Context, reg CommittedRegistration, stateRoot string) (*OpenCodeSegments, ContainerCapture, error) {
 	if reg.Lineage != "" && (reg.Version == 0 || !openCodeHex(reg.Lineage, 16)) {
 		return nil, ContainerCapture{}, ErrOpenCodeRegistration
@@ -1496,6 +1521,93 @@ func (a *OpenCodeAdapter) Segments(ctx context.Context, reg CommittedRegistratio
 	s.manifest = NewDomainManifest(DomainUsage, s.marks)
 	keep = true
 	return s, cloneOpenCodeCapture(c), nil
+}
+
+// MatchesRoster proves the staged membership again in a fresh, bounded
+// view. No message data or core lock is involved. A normal WAL commit
+// need not change the roster, and file metadata cannot prove it unchanged.
+func (s *OpenCodeSegments) MatchesRoster(ctx context.Context) (bool, error) {
+	v, err := s.adapter.open(ctx, true)
+	if err != nil {
+		return false, err
+	}
+	defer v.Close()
+	if v.object != s.identity.object || v.resolved != s.identity.resolved {
+		return false, ErrSourceChanged
+	}
+	h := sha256.New()
+	err = streamOpenCodeRows(v.ctx, v.tx, "session_v2 ORDER BY id COLLATE BINARY", []string{openCodeColumnSQL("id")}, func(row openCodeRow) error {
+		writeOpenCodeFields(h, row.get(0))
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if err = v.validate(ctx); err != nil {
+		return false, err
+	}
+	return hex.EncodeToString(h.Sum(nil)) == s.capture.ProjectionDigest, v.Close()
+}
+
+// Rebind keeps the frozen membership, but gives every inventory its own
+// tokens and directory handle. The previous snapshot need not still be open.
+func (s *OpenCodeSegments) Rebind(ctx context.Context, reg CommittedRegistration, stateRoot string) (*OpenCodeSegments, ContainerCapture, error) {
+	if err := s.identity.checkObject(); err != nil {
+		return nil, ContainerCapture{}, err
+	}
+	c := cloneOpenCodeCapture(s.capture)
+	if reg.Lineage != "" && reg.Lineage != c.Lineage || reg.Lineage == "" && c.State == KnownLineage {
+		return nil, ContainerCapture{}, ErrOpenCodeRegistration
+	}
+	c.RegistrationVersion = reg.Version
+	if reg.Lineage != "" {
+		c.State = KnownLineage
+	}
+	c.Generation = openCodeDigest(openCodeNonce())
+	work, err := openCodeWorkRoot(stateRoot)
+	if err != nil {
+		return nil, ContainerCapture{}, err
+	}
+	next := &OpenCodeSegments{work: work, adapter: s.adapter, identity: s.identity, capture: c, ids: make(map[LogicalMark]string, len(s.marks))}
+	for _, old := range s.marks {
+		if err := ctx.Err(); err != nil {
+			next.Close()
+			return nil, ContainerCapture{}, err
+		}
+		id := s.ids[old]
+		m := old
+		m.Generation = c.Generation
+		m.Revision = openCodeDigest(id, c.Generation)
+		m.CapturedToken = "v1:" + openCodeDigest(c.Generation, m.Key.Stored, c.ProjectionDigest)
+		next.ids[m] = id
+		next.marks = append(next.marks, m)
+	}
+	next.manifest = NewDomainManifest(DomainUsage, next.marks)
+	return next, cloneOpenCodeCapture(c), nil
+}
+
+// Grown compares the published WAL index as well as the main file. Merely
+// checking a WAL's length misses commits which reuse already allocated frames.
+func (s *OpenCodeSegments) Grown(ctx context.Context) (bool, error) {
+	v, err := s.adapter.open(ctx, true)
+	if err != nil {
+		return false, err
+	}
+	defer v.Close()
+	old := s.identity
+	if old.object != v.object || old.resolved != v.resolved || old.quiet != v.quiet || old.index != v.index || !openCodeSameGeneration(old.info, v.info) {
+		return true, nil
+	}
+	return v.pending(ctx)
+}
+
+// AccountOpenCode records logical input returned by SQLite, not physical I/O.
+func (m *Metrics) AccountOpenCode(rows, bytes int64) {
+	if m == nil {
+		return
+	}
+	m.records.Add(rows)
+	m.readBytes[ReadSnapshot].Add(bytes)
 }
 
 func (s *OpenCodeSegments) Enumerate(ctx context.Context, d Domain, yield func(LogicalMark) error) (DomainManifest, error) {
@@ -1695,19 +1807,36 @@ func (s *OpenCodeSegments) RangeProof(ctx context.Context, m LogicalMark, replay
 // Page freezes the upper bound with the first body read. A deleted tail
 // completes the original range even if no rows remain.
 func (s *OpenCodeSegments) Page(ctx context.Context, m LogicalMark, replay string, after, upper int64, limit int) (OpenCodePage, error) {
+	return s.page(ctx, m, replay, after, upper, limit, after < 0, after >= 0)
+}
+
+// HistoryPage is the scheduler's body-only read. Head already ran as its
+// own bounded unit. Even when that timed out, an indexed maximum and the
+// first body page share a single view and can still advance history.
+func (s *OpenCodeSegments) HistoryPage(ctx context.Context, m LogicalMark, replay string, after int64, upper *int64, limit int) (OpenCodePage, error) {
+	if upper == nil {
+		if after >= 0 {
+			return OpenCodePage{}, ErrPlanMismatch
+		}
+		return s.page(ctx, m, replay, after, -1, limit, false, false)
+	}
+	return s.page(ctx, m, replay, after, *upper, limit, false, true)
+}
+
+func (s *OpenCodeSegments) page(ctx context.Context, m LogicalMark, replay string, after, upper int64, limit int, full, bounded bool) (OpenCodePage, error) {
 	if limit < 1 || limit > 1000 || after < -1 || after >= 0 && upper <= after {
 		return OpenCodePage{}, ErrPlanMismatch
 	}
 	var page OpenCodePage
 	read := func(v *openCodeView, h OpenCodeHead) error {
-		if after < 0 && h.Digest == "" {
+		if !bounded && h.Digest == "" {
 			// A slow head cannot prevent a bounded range from making progress.
 			// Without it this range can never grant a reusable receipt.
 			if err := v.tx.QueryRowContext(v.ctx, "SELECT coalesce(max(seq),-1) FROM session_message WHERE session_id=?", h.Session.SessionID).Scan(&h.Upper); err != nil {
 				return err
 			}
 		}
-		if after >= 0 {
+		if bounded {
 			h.Upper = upper
 		}
 		page.OpenCodeHead = h
@@ -1734,8 +1863,8 @@ func (s *OpenCodeSegments) Page(ctx context.Context, m LogicalMark, replay strin
 		}
 		return nil
 	}
-	err := s.read(ctx, m, replay, after < 0, read)
-	if after < 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+	err := s.read(ctx, m, replay, full, read)
+	if full && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 		page = OpenCodePage{}
 		err = s.read(ctx, m, replay, false, read)
 	}
@@ -1747,6 +1876,7 @@ func (s *OpenCodeSegments) Page(ctx context.Context, m LogicalMark, replay strin
 
 // OpenCodeProjection owns an anonymous file containing only classified rows.
 type OpenCodeProjection struct {
+	RawBytes, SpoolBytes int64
 	OpenCodeHead
 	file      *os.File
 	decoder   *gob.Decoder
@@ -1787,7 +1917,7 @@ func (s *OpenCodeSegments) Current(ctx context.Context, m LogicalMark, replay st
 	enc := gob.NewEncoder(out)
 	err = s.read(ctx, m, replay, true, func(v *openCodeView, h OpenCodeHead) error {
 		p.OpenCodeHead = h
-		err := streamOpenCodeEntries(v, h, -1, h.Upper, -1, func(e OpenCodeEntry) error { p.remaining++; return enc.Encode(e) })
+		err := streamOpenCodeEntries(v, h, -1, h.Upper, -1, func(e OpenCodeEntry) error { p.RawBytes += e.Bytes; p.remaining++; return enc.Encode(e) })
 		if err != nil {
 			return err
 		}
@@ -1802,6 +1932,11 @@ func (s *OpenCodeSegments) Current(ctx context.Context, m LogicalMark, replay st
 	if _, err = file.Seek(0, 0); err != nil {
 		return nil, err
 	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	p.SpoolBytes = info.Size()
 	p.decoder = gob.NewDecoder(bufio.NewReaderSize(file, 128<<10))
 	keep = true
 	return p, nil
