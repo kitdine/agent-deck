@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-29
+retired: 2026-12-29
 ---
 
 # 缺陷：schema probe 子进程在上下文取消时返回 signal: killed 而非取消错误
@@ -150,3 +151,5 @@ Completion gate: VERIFIED
 ### 范围限制
 
 没有在 Linux 上运行，没有用真实计时器触发超时，没有验证 16 MiB 以上克隆的异步清理完成时点。没有运行全仓、整包 `-race` 之外的原生验收；全量由 PR 的 CI 覆盖。
+
+交付：候选先提交为 `a7d6395b` 与 `d34789d1`，合并前变基到当时的 `main` `863cb1b8` 成为 `f56049ec` 与 `48be08a4`；变基无冲突，评审过的文件中仅 `cmd/agentdeck/main_test.go` 多出 `main` 自带的 4 行。PR #171 在 `48be08a4` 上的 18 项检查全部通过，其中包含全量 Go 套件、Linux race 八个分片与原生 App 测试；Codex review 对该提交未提出问题，随后以合并提交 `ea75dce2` 合入。此前在 `d34789d1` 上 Linux race Shard 0 出现过一次 `internal/telemetry` `TestServeRetriesFailedNormalizationWithoutAnotherDelivery` 失败，重跑通过，本修复未触及该包，按偶发处理。
