@@ -18,7 +18,7 @@ updated: 2026-12-19
 | `usage sessions` | 现有会话用量表含 OpenCode 会话统计（以已记账明细推出）；不新增全文、会话操作或信号。 |
 
 不在上述视图加累计、差额或新的全屏状态。沿用已定价/未定价、范围级失败和已有
-`partial`/`warnings`。按[现行显示成本](../../../specs/cli-manual.md#L602-L611)
+`partial`/`warnings`。按[现行显示成本](../../../specs/cli-manual.md#L608-L620)
 读取 `pricing.cost`，完整显示金额，部分显示 ≈ 加已算小计，无已计价调用沿用原不可用
 文案。已知实付仍只取有支付依据的部分，缺实付不抹去可计价调用。
 summary、stats 的 `MAPPED` 和 `UNPRICED` 以 `provider/model` 表示该端模型，按
@@ -75,7 +75,7 @@ agentdeck usage reconcile --client opencode
 趋势、排行、缓存、覆盖和详情等未截入，正式输出保持原顺序与宽度规则。对账独立展示。
 230 个已记账 Token 包括留存的 39；两次有价调用共 115 Token，按合成响应映射及
 每百万 2,000 USD 计 ≈$0.23，另一次缺价。全部客户端显示 ≈$0.83，已知实付仍 $0.60。
-[时间](../../../specs/cli-design.md#L4548-L4563)按机器本地显示至秒并标时区；下列
+[时间](../../../specs/cli-design.md#L4877-L4908)按机器本地显示至秒并标时区；下列
 当前例的 `reconciliation.as_of` 为 `2026-08-18T14:01:00Z`，代表最近核对；完整定稿可能早于这一时间。
 缓存例的 `last_snapshot.as_of` 为 `2026-12-19T14:00:00Z`。自动化输出保持 UTC。
 

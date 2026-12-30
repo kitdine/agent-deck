@@ -9,7 +9,7 @@ updated: 2026-12-19
 ## 复用同一窗口
 
 按 [共享 Product Prototype](../../../../prototype/README.md#antigravity-框架标本)
-的用量状态和现行 [`MenuBarClientFilters`](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L748-L831)
+的用量状态和现行 [`MenuBarClientFilters`](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L728-L811)
 在同一个客户端筛选条追加 `OpenCode`。排列为 全部/All、Codex、Claude、
 Antigravity、OpenCode；保留默认「全部」和当前期间。420 pt 标本使用五项等宽横排；
 高字号等内容空间不足时复用 `ViewThatFits` 两行回退，保持顺序、选中态和可访问名称。顶部 Provider 切换和状态/刷新语义沿旧规；
@@ -34,7 +34,7 @@ Antigravity、OpenCode；保留默认「全部」和当前期间。420 pt 标本
 
 以下状态均复用 [`DesktopCopy`](../../../../apps/macos/AgentDeckApp/DesktopCopy.swift#L49-L55)
 和 [App 本地化字典](../../../../apps/macos/AgentDeckApp/Localizable.xcstrings)；使用
-[`UsagePanelView` 的现有不可用分支](../../../../apps/macos/AgentDeckApp/MenuBarPanelViews.swift#L182-L197)。
+[`UsagePanelView` 的现有不可用分支](../../../../apps/macos/AgentDeckApp/MenuBarPanelViews.swift#L184-L198)。
 
 | 出现条件 | 键 | 简中 / English |
 | --- | --- | --- |
@@ -87,15 +87,15 @@ Antigravity、OpenCode；保留默认「全部」和当前期间。420 pt 标本
 ## 历史覆盖与当前对账
 
 复用现有 Health 详情的说明区 `HealthDetailModel.notes`。说明区位于
-[检查列表之后、数据来源说明之前](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L1143-L1159)，
-由 [Health 详情模型](../../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L1804-L1835)传入。
+[检查列表之后、数据来源说明之前](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L1124-L1138)，
+由 [Health 详情模型](../../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L1710-L1741)传入。
 OpenCode 和 All 各显示一条带 OpenCode 前缀的说明，其他客户端筛选不显示这条。只用同次发布的已知
 `unavailable_count` 和 `pending_count`，零项省略，两项均为零或计数均未知时整条省略。不添检查行、
 动作或按钮，保持金额、历史覆盖和其它检查的现有口径。
 
-**底栏提示。** [现有判定](../../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L812-L825)对检查错误
+**底栏提示。** [现有判定](../../../../apps/macos/AgentDeckApp/MenuBarViewModel.swift#L790-L803)对检查错误
 返回 error；否则检查告警或既有 `healthNotes` 中的公开告警可返回 warning。
-[按钮](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L1506-L1527)只在该判定非空时显示提示点，
+[按钮](../../../../apps/macos/AgentDeckApp/MenuBarSurfaceView.swift#L1464-L1487)只在该判定非空时显示提示点，
 并在可访问名称加待查看提示。任务 9 把对账说明只追加到详情展示的 `HealthDetailModel.notes`，保留由公开
 告警派生的 `healthNotes` 作为提示点输入，不把说明加入 `snapshot.warnings`。仅有对账说明时底栏
 Health 不亮橙点、可访问名称不附加待查看提示，详情仍可进入。已有告警备注和检查告警保持橙点，有失败检查时
