@@ -108,3 +108,55 @@ Completion gate: VERIFIED
 复评通过后，候选原样提交为 `8ba8e2cc83d2aaf7034472a8e0737b7c4314b850`，四个代码文件与复评时逐字节一致，该提交相对候选只多出两轮评审记录。本修复不改 Go 代码与用例，判据为评审与 L2 两项；L2 取评审者在第 2 轮候选上执行的检查：`make -n test` 的展开结果、`make check-go-test-runner`、`scripts/ci` 的 153 项 Python 测试、脚本语法与空白检查，以及五项变异。产品全量 Go 测试未在本机执行，新超时在托管 macOS 上的效果由本修复 PR 的 `go_checks` 证实。
 
 完成证据记在 CEv1 工作单元 `fix:make-test-timeout` 下，内容状态为提交 `8ba8e2cc` 上四个代码文件与本记录的树哈希，评审与 L2 两项判据各有一条通过证据，门禁查询结果为 VERIFIED。本记录随修复在同一 PR 中归档。
+
+## Review — Round 3
+
+2026-12-30。同一评审线程的独立只读复评，评审者与作者同首轮。
+
+第 2 轮通过的候选提交为 `8ba8e2cc83d2aaf7034472a8e0737b7c4314b850`，本记录在 `91c6f22718a233e2905102d418d9fa13495974fb` 归档，随后开出修复 PR。PR 的 `documentation` 作业在 Linux 上经 `make check-ci-docs-tools` 运行 `scripts/ci` 的 Python 测试时失败：`test_make_test_sets_overridable_package_timeout` 的两个子用例取到的末三词是 `Leaving directory <路径>`。该用例由外层 make 启动，内层 `make -n test` 多打印了目录提示行；作者与评审者此前都是直接用 Python 运行，没有经过外层 make。
+
+评审对象为 HEAD `91c6f227` 上的未提交候选，差异指纹 `be6afd94a0369219016efc977a8f93e0f95cf653`，只改 `scripts/ci/docs_tools_test.py`：从输出中筛出含包装器名的行再做断言。
+
+📊 综合评分：95/100
+
+Verdict: FAIL
+
+Completion gate: NOT_VERIFIED
+
+### 发现与处置
+
+- `MTT-R5-02-F1`（P3）：若 `test` 配方只打印预期命令、实际另执行一条不带显式超时的 `go test`，新断言仍通过。处置为让断言钉住配方的全部命令行。
+
+### 评审者的验证
+
+外层 make 的目录输出误报已修复。`scripts/ci` 的 153 项与 Hook 的 93 项 Python 测试通过。删除超时参数和修改默认值的变异在直接运行与外层 make 两条路径下均被断言拦截。实现文件与归档记录相对 `91c6f227` 未变。
+
+### 未验证事项
+
+未在 Linux 上独立复跑，未执行托管 CI、产品全量 Go 测试或全量 race。
+
+## Review — Round 4
+
+2026-12-30。同一评审线程的独立只读复评，评审者与作者同首轮。
+
+评审对象为 HEAD `91c6f227` 上的未提交候选，差异指纹 `271e82fab18f8df7fae4a8ebda5c8ef29fae4208`，仍只改 `scripts/ci/docs_tools_test.py`：去掉 make 自己的目录提示行后，断言 `make -n test` 恰好输出一条命令，并精确校验整条配方及其参数。
+
+📊 综合评分：100/100
+
+Verdict: PASS
+
+Completion gate: NOT_VERIFIED
+
+### 发现关闭判定
+
+- `MTT-R5-02-F1` closed：“打印预期命令后执行无超时 Go 测试”的变异在直接运行与外层 make 两条路径下均触发断言。删除超时、修改默认值和丢失覆盖值的变异也被拦截。
+
+无新增发现。
+
+### 评审者的验证
+
+`scripts/ci` 的 153 项与 Hook 的 93 项 Python 测试通过。实现文件与归档记录相对 `91c6f227` 未变，候选起止指纹一致。
+
+### 未验证事项
+
+未在 Linux 上独立复跑，未执行托管 CI、产品全量 Go 测试或全量 race。Linux 上的结果由修复 PR 的 `documentation` 作业证实。
