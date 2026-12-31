@@ -380,6 +380,7 @@ var migrations = []migration{
 		) WITHOUT ROWID`,
 		`CREATE TABLE usage_claude_request_sources (path TEXT NOT NULL PRIMARY KEY CHECK(path<>'')) WITHOUT ROWID`,
 	}},
+	{version: CodexRecountSchemaVersion, apply: initializeCodexRecount},
 }
 
 const createQuotaAlertNotices = `CREATE TABLE quota_alert_notices (

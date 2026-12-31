@@ -86,15 +86,25 @@ func TestServeReconcilesNewBackgroundUsageAndRetainsItAfterConflictingDelivery(t
 		}
 	}
 	post("10")
-	// Inventory completion requests a publication before the grace period.
-	// Advance the business clock only after observing that acknowledgement,
-	// so it cannot race the settlement ticker and leave a queued notification.
-	waitPublication()
-	assertOwnership(t, database, "finite-background", ownership{states: map[string]int{"pending": 1}})
+	received := time.Now().Add(5 * time.Second)
+	for ownershipOf(t, database, "finite-background").states["pending"] != 1 {
+		if time.Now().After(received) {
+			t.Fatal("the delivery was not processed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Until the grace period has passed nothing can be settled, so a session
+	// in progress does not ask for a scan with every request.
+	if needed, err := database.TelemetryNeedsInventory(ctx, receivedAt.Add(SettleAfter-time.Millisecond), SettleAfter); err != nil || needed || inventories.Load() != 0 {
+		t.Fatalf("early reconciliation needed=%v calls=%d err=%v", needed, inventories.Load(), err)
+	}
+	if needed, err := database.TelemetryNeedsInventory(ctx, receivedAt.Add(SettleAfter), SettleAfter); err != nil || !needed {
+		t.Fatalf("due reconciliation needed=%v err=%v", needed, err)
+	}
 	clock.Store(receivedAt.Add(SettleAfter + time.Second).UnixNano())
 	waitPublication()
 	assertOwnership(t, database, "finite-background", ownership{otelEvents: 1, otelTokens: 1010, usageSessions: 1, markers: 1, states: map[string]int{"otel_owned": 1}})
-	if needed, err := database.TelemetryNeedsInventory(ctx); err != nil || needed || inventories.Load() != 1 {
+	if needed, err := database.TelemetryNeedsInventory(ctx, receivedAt.Add(SettleAfter+time.Second), SettleAfter); err != nil || needed || inventories.Load() != 1 {
 		t.Fatalf("finite reconciliation needed=%v calls=%d err=%v", needed, inventories.Load(), err)
 	}
 	index, err := store.OpenSessions(ctx, root)

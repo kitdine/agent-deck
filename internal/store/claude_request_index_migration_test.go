@@ -43,7 +43,7 @@ func TestClaudeRequestIndexMigrationStartsEmptyAndKeepsUsage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if version, err := core.SchemaVersion(t.Context()); err != nil || version != 44 || CurrentSchemaVersion != 44 {
+		if version, err := core.SchemaVersion(t.Context()); err != nil || version != 45 || CurrentSchemaVersion != 45 {
 			t.Fatalf("upgraded schema %d: %v", version, err)
 		}
 		for query, want := range map[string]int{
@@ -99,7 +99,7 @@ func TestClaudeRequestIndexMigrationRollsBackAndRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer core.Close()
-	if ownershipCount(t, core.DB, claudeRequestTables) != 2 || ownershipCount(t, core.DB, `SELECT version FROM schema_metadata`) != 44 {
+	if ownershipCount(t, core.DB, claudeRequestTables) != 2 || ownershipCount(t, core.DB, `SELECT version FROM schema_metadata`) != 45 {
 		t.Fatal("the retry did not finish the upgrade")
 	}
 }
@@ -112,7 +112,7 @@ func TestClaudeRequestIndexSchemaRefusesDamagedAndNewerState(t *testing.T) {
 		"no requests":     {`DROP TABLE usage_claude_requests`, ErrUnknownSchema},
 		"no corrections":  {`ALTER TABLE usage_claude_requests DROP COLUMN corrections_json`, ErrUnknownSchema},
 		"no sources":      {`DROP TABLE usage_claude_request_sources`, ErrUnknownSchema},
-		"newer than this": {`UPDATE schema_metadata SET version=45`, ErrSchemaAhead},
+		"newer than this": {`UPDATE schema_metadata SET version=46`, ErrSchemaAhead},
 	} {
 		t.Run(name, func(t *testing.T) {
 			root, core, _ := servingTestStores(t)
@@ -135,7 +135,7 @@ func TestClaudeRequestIndexSchemaRefusesDamagedAndNewerState(t *testing.T) {
 	// A build that only knows schema 43 refuses this one the same way.
 	root, _, _ := servingTestStores(t)
 	var ahead *SchemaAhead
-	if err := probeCoreSchema(t.Context(), root, 43, false); !errors.As(err, &ahead) || ahead.Stored != 44 || ahead.Supported != 43 {
+	if err := probeCoreSchema(t.Context(), root, 43, false); !errors.As(err, &ahead) || ahead.Stored != 45 || ahead.Supported != 43 {
 		t.Fatalf("older build: %v", err)
 	}
 }

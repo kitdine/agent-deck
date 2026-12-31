@@ -11,14 +11,27 @@ DROP TABLE inventory_containers;
 UPDATE serving_generation SET schema_version=1;
 `
 
-// CoreSchema43 undoes core migration 44.
-const CoreSchema43 = `
+// CoreSchema44 undoes the Codex recount migration.
+const CoreSchema44 = `
+DROP TABLE codex_recount_seats;
+DROP TABLE codex_recount_threads;
+DROP TABLE codex_recount_shortfalls;
+DROP TABLE codex_recount_suspects;
+DROP TABLE codex_recount_stops;
+DROP TABLE codex_recount_state;
+DROP INDEX telemetry_observations_execution;
+DROP INDEX telemetry_observations_counts;
+UPDATE schema_metadata SET version=44;
+`
+
+// CoreSchema43 undoes core migration 44 as well.
+const CoreSchema43 = CoreSchema44 + `
 DROP TABLE usage_claude_requests;
 DROP TABLE usage_claude_request_sources;
 UPDATE schema_metadata SET version=43;
 `
 
-// CoreSchema42 undoes core migrations 44 and 43.
+// CoreSchema42 also undoes core migration 43.
 const CoreSchema42 = CoreSchema43 + coverageStorageV1 + `
 DROP TABLE logical_container_registrations;
 DROP TABLE logical_container_lineages;

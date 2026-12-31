@@ -42,6 +42,7 @@ var vocabularyExpressions = map[string]string{
 	"string(reason)":                         "store lock reasons",
 	"string(store.LockReasonOwnerUnknown)":   "store lock reasons",
 	"telemetry.WarningMemoriesNotCounted":    "constant",
+	"telemetry.WarningRecountStopped":        "constant",
 	"extensionReport.Reason":                 "extension.go reasons",
 	"ActionKind(extensionReport.ActionKind)": "extension.go action kinds",
 	"manualPrereq":                           "extension.go prerequisites",
@@ -133,6 +134,7 @@ func TestHealthVocabularyMatchesTheDesktopFixture(t *testing.T) {
 		sets["Reason"][string(reason)] = true
 	}
 	sets["Reason"][telemetry.WarningMemoriesNotCounted] = true
+	sets["Reason"][telemetry.WarningRecountStopped] = true
 	claude, codex, antigravity := string(usagehook.ClientClaude), string(usagehook.ClientCodex), string(usagehook.ClientAntigravity)
 	for _, clients := range [][]string{
 		{claude}, {codex}, {claude, codex}, {antigravity},

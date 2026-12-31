@@ -432,6 +432,9 @@ func validatePortableUsageEvidence(ctx context.Context, database *sql.DB) error 
 	  evidence_version=evidence_version+1 WHERE kind='pending' AND read_generation<>''`); err != nil {
 		return err
 	}
+	if err := store.ValidateCodexRecount(ctx, tx); err != nil {
+		return fmt.Errorf("%w: usage recount: %w", ErrInvalidArchive, err)
+	}
 	return tx.Commit()
 }
 
@@ -658,6 +661,21 @@ func resetRestoredOriginState(ctx context.Context, database *store.Store) (err e
 	return tx.Commit()
 }
 
+// restartRestoredRecount has the target review all telemetry again. The archive
+// was compacted, so a position in the older observations no longer names the
+// same row. The stops and suspects of the archive stay.
+func restartRestoredRecount(ctx context.Context, database *sql.DB) error {
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := store.RestartCodexRecount(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s Service) credentials(ctx context.Context, core *store.Store) ([]byte, error) {
 	providers, err := core.ListProviders(ctx)
 	if err != nil {
@@ -874,6 +892,10 @@ func Restore(ctx context.Context, archivePath, targetRoot, passphrase string, ma
 		return Manifest{}, err
 	}
 	if err = resetRestoredOriginState(ctx, database); err != nil {
+		_ = database.Close()
+		return Manifest{}, err
+	}
+	if err = restartRestoredRecount(ctx, database.DB); err != nil {
 		_ = database.Close()
 		return Manifest{}, err
 	}

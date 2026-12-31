@@ -6,8 +6,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -302,6 +305,16 @@ func TestSourceMarkerQueryIsTheClassificationInterface(t *testing.T) {
 	}
 	if len(kinds) != 1 || kinds["mk-1"] != store.TelemetrySessionSourceKind {
 		t.Fatalf("markers = %v", kinds)
+	}
+}
+
+// Settlement reads threads by one spelling. An ID of another shape has none.
+func TestObservationNormalizesTheThread(t *testing.T) {
+	const thread = "01A2B3C4-0000-7000-8000-00000000ABCD"
+	for given, want := range map[string]string{thread: strings.ToLower(thread), "Conversation-A": "Conversation-A", "": ""} {
+		if got := Observation(Record{ThreadID: given}, "receiver", time.Now()).ThreadID; got != want {
+			t.Errorf("%q is kept as %q, want %q", given, got, want)
+		}
 	}
 }
 
@@ -729,8 +742,9 @@ func i3aCheckLedger(t *testing.T, db *store.Store, want i3aLedgerWant) {
 	  json_extract(candidate_json,'$.Output'),json_extract(candidate_json,'$.Read'),json_extract(candidate_json,'$.Creation'),json_extract(candidate_json,'$.Write'),
 	  json_extract(candidate_json,'$.Write5m'),json_extract(candidate_json,'$.Write1h'))
 	  FROM usage_correction_evidence WHERE client='codex' AND kind='pending' AND thread_id=?`, i3aThread), want.pending)
+	// Only a thread without a counted transcript response has a marker.
 	markers := 0
-	if len(want.links) > 0 {
+	if len(want.links) > 0 && !slices.ContainsFunc(slices.Collect(maps.Keys(want.events)), func(key string) bool { return strings.HasPrefix(key, "codex:response:") }) {
 		markers = 1
 	}
 	if n := ownershipCount(t, db, `SELECT count(*) FROM telemetry_sessions WHERE client='codex' AND session_id=? AND source_kind='codex-otel-background'`, i3aThread); n != markers {
@@ -841,8 +855,9 @@ func TestI3AssemblyLedger(t *testing.T) {
 			links: map[string]string{"obs-B": "otel:obs-B"}, aliases: map[string]string{"otel:obs-A": alias(a)},
 			states: map[string]string{"obs-A": i3aReplaced, "obs-B": i3aOwned}, total: ten}
 		i3aCheckLedger(t, db, half)
-		// B still holds an OTel contribution, so the session stays projected.
-		if n := i3aProjected(t, db); n != 1 {
+		// B still holds an OTel contribution, but with A the session has a
+		// transcript and is listed for that.
+		if n := i3aProjected(t, db); n != 0 {
 			t.Fatalf("partially replaced session projected %d times", n)
 		}
 		i3aSettle(t, db, store.TelemetrySettleResult{})
@@ -868,7 +883,7 @@ func TestI3AssemblyLedger(t *testing.T) {
 		i3aSettle(t, db, store.TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true})
 		i3aCheckLedger(t, db, i3aLedgerWant{events: map[string][8]int{a.nativeKey(): a.tokens, "otel:obs-B": b.tokens},
 			links: map[string]string{"obs-B": "otel:obs-B"}, states: map[string]string{"obs-A": i3aReplaced, "obs-B": i3aOwned}, total: ten})
-		if n := i3aProjected(t, db); n != 1 {
+		if n := i3aProjected(t, db); n != 0 {
 			t.Fatalf("session with B counted by OTel projected %d times", n)
 		}
 		i3aPublish(t, db, "", "", a, b)

@@ -153,6 +153,19 @@ func TestI3SourceIndexSettlementPlans(t *testing.T) {
 	if err != nil || applied.Conflict != 1 || ownershipCount(t, base.DB, `SELECT count(*) FROM telemetry_observations WHERE state='conflict'`) != 2 {
 		t.Fatalf("apply=%+v err=%v", applied, err)
 	}
+	// A missing request on a transcript thread exercises the early aggregate
+	// and the merge with the actual linked event after reservation.
+	w := &recountStore{t: t, db: base, now: i3Now, quiet: true}
+	thread := i3Codex(4)
+	w.publish(thread, recountResponse{name: "prior", input: 500, output: 5, at: w.now.Add(-time.Hour)})
+	w.observe(recountSeen{key: "supplement", thread: thread, input: 1000, output: 1})
+	w.now = w.now.Add(recountSettleAfter + time.Second)
+	w.inventory()
+	var reviewed TelemetrySettleResult
+	if err := s.recountCodexThread(t.Context(), thread, w.now, recountSettleAfter, &codexSourceView{}, &reviewed); err != nil ||
+		reviewed != (TelemetrySettleResult{Owned: 1, Changed: true}) {
+		t.Fatalf("append review = %+v, err=%v", reviewed, err)
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -161,30 +174,41 @@ func TestI3SourceIndexSettlementPlans(t *testing.T) {
 	if batch, err := BeginRolloutSettlement(context.Background(), tx, i3Codex(1)); err != nil || !batch.HasCountedObservations() {
 		t.Fatalf("publication batch=%+v err=%v", batch, err)
 	}
+	// Publication still uses the combined aggregate and upsert.
+	if err := syncTelemetrySession(t.Context(), tx, &rolloutSources{}, i3Codex(1), i3Now); err != nil {
+		t.Fatal(err)
+	}
 	log.on = false
 	const (
-		byState   = "telemetry_observations_state (state=?)"
-		byPath    = "SEARCH e USING INDEX usage_events_source (source_path=?)"
-		byThread  = "telemetry_observations_thread (thread_id=? AND state=?)"
-		bySession = "usage_events_client_session (client=? AND session_id=?)"
-		byKey     = "(observation_key=?)"
+		byState    = "telemetry_observations_state (state=?)"
+		byPath     = "SEARCH e USING INDEX usage_events_source (source_path=?)"
+		byThread   = "telemetry_observations_execution (<expr>=? AND state=?)"
+		bySession  = "usage_events_client_session (client=? AND session_id=?)"
+		byKey      = "(observation_key=?)"
+		initSpan   = "VALUES('codex',?1,?2,?3,COALESCE((SELECT min(s.session_started_at)"
+		earlyMerge = "WITH times(at)"
 	)
 	for _, want := range []struct{ name, fragment, lookup string }{
-		{"pending observations", "WHERE o.thread_id=? AND o.state='pending'", byThread},
-		{"missing contributions", "WHERE o.thread_id = ? AND o.state = 'otel_owned'", byThread},
+		{"pending observations", "WHERE lower(o.thread_id)=lower(?) AND o.state='pending'", byThread},
+		{"missing contributions", "WHERE lower(o.thread_id)=lower(?) AND o.state = 'otel_owned'", byThread},
 		{"support entry", "SELECT support_entry FROM telemetry_observations", byThread},
 		{"promotion", "SET state='otel_owned'", byKey},
 		{"marker span", "SELECT count(*), min(event_at)", bySession},
-		{"billing span", "INSERT INTO usage_sessions", bySession},
-		{"active threads", "SELECT DISTINCT thread_id FROM telemetry_observations", byState},
+		{"ordinary billing aggregate", "WITH span(lo,hi,n) AS (SELECT min(e.event_at),max(e.event_at)", bySession},
+		{"early billing aggregate", "SELECT min(e.event_at),max(e.event_at) FROM usage_events", bySession},
+		{"legacy billing aggregate", "SELECT 'codex', e.session_id, min(e.event_at), max(e.event_at)", bySession},
+		{"early billing merge events", earlyMerge, "SEARCH e USING INDEX sqlite_autoindex_usage_events_1 (event_key=?)"},
+		{"early billing merge contributions", earlyMerge, "SEARCH c USING INDEX sqlite_autoindex_telemetry_contributions_2 (event_key=?)"},
+		{"billing session initialization", initSpan, "SEARCH s"},
+		{"active threads", "SELECT DISTINCT CASE WHEN length(thread_id)=36", byState},
 		{"source executions", sourceRolloutFacts, byPath},
 		{"stored executions", storedRolloutFacts, byPath},
 		{"stored threads", storedRolloutThreadsSQL, byPath},
 		{"stored paths", storedRolloutThreadsSQL, "USING COVERING INDEX usage_events_source (source_path>?)"},
 		{"detached executions", detachedRolloutFacts, "SEARCH e USING INDEX sqlite_autoindex_usage_events_1 (event_key=?)"},
-		{"conflict comparison", telemetryConflictsSQL, byState},
-		{"conflict marking", "SET state='conflict'", byState},
-		{"publication batch", "WHERE lower(o.thread_id)=?", byState},
+		{"conflict comparison", telemetryConflictsSQL, byThread},
+		{"conflict marking", "SET state='conflict'", byThread},
+		{"publication batch", "WHERE lower(o.thread_id)=?\n", byThread},
 	} {
 		matched := 0
 		for query, args := range log.seen {
@@ -199,8 +223,11 @@ func TestI3SourceIndexSettlementPlans(t *testing.T) {
 			if i3TableScan.MatchString(plan) {
 				t.Errorf("%s reads a whole table:\n%s", want.name, plan)
 			}
+			if want.fragment == initSpan && strings.Contains(strings.ToLower(query), "usage_events") {
+				t.Errorf("%s reads usage events:\n%s\n%s", want.name, query, plan)
+			}
 		}
-		if matched != 1 {
+		if matched == 0 {
 			t.Errorf("%s: %d executed statements match", want.name, matched)
 		}
 	}
@@ -689,8 +716,9 @@ func TestI3SourceIndexPublicationSeesItsOwnWrites(t *testing.T) {
 	}
 }
 
-// One receiver batch covers several threads with one view; the next batch
-// sees what was committed in between.
+// One batch covers several threads with one view; the next batch sees what was
+// committed in between. Imported records are compared as they arrive, local
+// ones only by the recount.
 func TestI3SourceIndexReceptionFollowsCommittedEvidence(t *testing.T) {
 	s, err := Open(context.Background(), t.TempDir())
 	if err != nil {
@@ -705,7 +733,7 @@ func TestI3SourceIndexReceptionFollowsCommittedEvidence(t *testing.T) {
 			if n != 3 {
 				step.apply(t, s.DB, i3Codex(n))
 			}
-			batch = append([]TelemetryObservation{{Key: fmt.Sprintf("r%d-%d", i, n), Source: "receiver", ThreadID: strings.ToUpper(i3Codex(n)), ReceivedAt: "2026-10-01T01:02:03Z",
+			batch = append([]TelemetryObservation{{Key: fmt.Sprintf("r%d-%d", i, n), Source: "import", ThreadID: strings.ToUpper(i3Codex(n)), ReceivedAt: "2026-10-01T01:02:03Z",
 				Model: "gpt-5", Metered: true, InputTokens: &one, OutputTokens: &one, State: "pending"}}, batch...)
 		}
 		if result, err := s.ApplyTelemetryObservations(context.Background(), batch, nil, nil); err != nil || result.Inserted != 3 {

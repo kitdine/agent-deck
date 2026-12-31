@@ -36,9 +36,11 @@ const (
 	SourceRowIdentitySchemaVersion   = AntigravityProofSchemaVersion + 1
 	IncrementalIngestSchemaVersion   = SourceRowIdentitySchemaVersion + 1
 	ClaudeRequestIndexSchemaVersion  = IncrementalIngestSchemaVersion + 1
-	CurrentSchemaVersion             = ClaudeRequestIndexSchemaVersion
-	CodeProviderNotFound             = "provider_not_found"
-	CodeCredentialNotFound           = "credential_not_found"
+	// Release assembly numbers this step after the ones it is merged behind.
+	CodexRecountSchemaVersion = ClaudeRequestIndexSchemaVersion + 1
+	CurrentSchemaVersion      = CodexRecountSchemaVersion
+	CodeProviderNotFound      = "provider_not_found"
+	CodeCredentialNotFound    = "credential_not_found"
 )
 
 // writablePragmas also keeps SQLite statement journals in memory. A file-backed
@@ -231,6 +233,15 @@ func coreProofSchema(ctx context.Context, db sqliteRowQueryer) (int, error) {
 		var ready bool
 		if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('usage_claude_requests','usage_claude_request_sources'))
 		  AND EXISTS (SELECT 1 FROM pragma_table_xinfo('usage_claude_requests') WHERE name='corrections_json')`).Scan(&ready); err != nil {
+			return 0, err
+		}
+		if !ready {
+			return 0, ErrUnknownSchema
+		}
+	}
+	if version >= CodexRecountSchemaVersion {
+		var ready bool
+		if err := db.QueryRowContext(ctx, codexRecountReadySQL).Scan(&ready); err != nil {
 			return 0, err
 		}
 		if !ready {

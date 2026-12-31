@@ -232,7 +232,7 @@ func (s *Service) hasPricingFactsStorage(ctx context.Context) (bool, error) {
 const requestFactsSelection = `COALESCE(f.facts_json, CASE WHEN o.state='otel_owned' AND o.metered=1
 AND o.event_kind='response.completed' AND o.input_tokens IS NOT NULL AND o.output_tokens IS NOT NULL
 AND e.event_key='otel:'||o.observation_key AND e.source_path=e.event_key
-AND e.client='codex' AND e.session_id=o.thread_id AND e.model=o.model
+AND e.client='codex' AND lower(e.session_id)=lower(o.thread_id) AND e.model=o.model
 AND e.event_at=COALESCE(NULLIF(o.record_at,''),o.received_at)
 AND o.input_tokens=e.input_tokens AND COALESCE(o.cached_tokens,0)=e.cached_input_tokens
 AND o.output_tokens=e.output_tokens AND COALESCE(o.cache_write_tokens,0)=e.cache_write_tokens

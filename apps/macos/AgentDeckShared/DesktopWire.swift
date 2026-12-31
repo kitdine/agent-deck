@@ -1812,7 +1812,7 @@ public struct DesktopHealthCheckV1: Codable, Equatable, Sendable {
 
     public static let validReasons: Set<String> = [
         "antigravity", "claude", "claude,antigravity", "claude,codex", "claude,codex,antigravity",
-        "codex", "codex,antigravity", "codex_memories_usage_not_counted", "executable_unresolved",
+        "codex", "codex,antigravity", "codex_memories_usage_not_counted", "codex_recount_stopped", "executable_unresolved",
         "extension_discovery_failed", "extension_duplicate_id", "extension_fingerprint_update_failed",
         "extension_inventory_unreadable", "extension_managed_drift", "extension_management_anomaly",
         "extension_native_unavailable", "extension_stale_inventory", "extension_state_missing",
@@ -1978,7 +1978,7 @@ public struct DesktopSourceCoverageV2: Codable, Equatable, Sendable {
 }
 
 public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
-	public static let maximumSupportedCoreSchema = 44
+	public static let maximumSupportedCoreSchema = 45
 	/// Both state databases must use this coverage storage. Snapshots of an
 	/// older pair are rebuilt after the upgrade, never reused.
 	public static let supportedSessionSchema = 2
@@ -1996,6 +1996,7 @@ public struct DesktopServingGenerationV2: Codable, Equatable, Sendable {
 	// Schema 42 changes usage ownership and needs a same-version publication.
 	// Schema 43 moves both databases to coverage storage 2; nothing older is retained.
 	// Schema 44 adds the Claude request index and needs a same-version publication.
+	// Schema 45 recounts Codex telemetry and needs a same-version publication.
 	// Keep these exceptions aligned with Go.
 	public static func compatibleCoreSchema(stored: Int, current: Int) -> Bool {
 		guard stored > 0, current <= maximumSupportedCoreSchema else { return false }

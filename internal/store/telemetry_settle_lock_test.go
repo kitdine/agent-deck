@@ -167,6 +167,11 @@ func (a *settlementAudit) observe(c *settleConn, q string, args []driver.NamedVa
 	if !access {
 		return
 	}
+	// The recount looks for work before it takes the writer. The transaction
+	// that does the work reads everything again.
+	if !write && !c.inTx && (q == codexRecountNextSQL || strings.HasSuffix(q, " FROM codex_recount_state WHERE singleton=1")) {
+		return
+	}
 	if write && c.inTx {
 		a.writer.CompareAndSwap(nil, c)
 	} else if !write {

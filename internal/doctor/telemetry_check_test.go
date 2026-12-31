@@ -55,3 +55,35 @@ func TestTelemetryGapIsReportedOnlyWhenMemoriesNeedsCollection(t *testing.T) {
 		t.Fatalf("gap reported while collection is enabled: %+v", got)
 	}
 }
+
+func TestDoctorRecountStopped(t *testing.T) {
+	ctx := t.Context()
+	state := filepath.Join(t.TempDir(), "state")
+	database, err := store.Open(ctx, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	service := Service{RegistrationProbe: deterministicRegistration, StateRoot: state, Home: t.TempDir(), Vault: doctorVault(state)}
+	check := func(statement string) *Check {
+		t.Helper()
+		if _, err := database.DB.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+		report, err := service.Check(ctx, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return telemetryCheck(report)
+	}
+	if got := check(`UPDATE codex_recount_state SET added=3`); got != nil {
+		t.Fatalf("a running recount is reported: %+v", got)
+	}
+	got := check(`INSERT INTO codex_recount_stops(scope,reason,rule,stopped_at,evidence) VALUES('0.169.0','repeated_mismatch',1,'2026-12-01T00:00:00Z','[]')`)
+	if got == nil || got.Status != "warning" || got.Code != telemetry.WarningRecountStopped || got.Recovery != "" {
+		t.Fatalf("stopped recount = %+v", got)
+	}
+	if got := check(`DROP TABLE codex_recount_state`); got != nil {
+		t.Fatalf("a database from before the recount = %+v", got)
+	}
+}

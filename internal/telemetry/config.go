@@ -172,6 +172,10 @@ func tokenMatches(want, got string) bool {
 }
 
 func ensureDir(stateRoot string) error {
+	return ensureDirWithSync(stateRoot, syncDir)
+}
+
+func ensureDirWithSync(stateRoot string, syncDirectory func(string) error) error {
 	stateRoot, err := platform.GuardStateRoot(stateRoot)
 	if err != nil {
 		return err
@@ -184,6 +188,11 @@ func ensureDir(stateRoot string) error {
 			return err
 		}
 		if err := os.Chmod(dir, platform.DirectoryMode); err != nil {
+			return err
+		}
+		// MkdirAll also succeeds after a previous attempt left a visible
+		// but unsynced name. Confirm both parent entries on every setup.
+		if err := syncDirectory(filepath.Dir(dir)); err != nil {
 			return err
 		}
 	}

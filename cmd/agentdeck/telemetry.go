@@ -171,7 +171,34 @@ func renderTelemetryStatus(w io.Writer, status telemetry.Status) error {
 			b.WriteString("No pending tokens were added to totals.\n")
 		}
 	}
+	if recount := status.Recount; recount != nil {
+		if recount.AddedRequests > 0 {
+			fmt.Fprintf(&b, "Recounted from telemetry: %s\n", requestCountText(recount.AddedRequests))
+		}
+		if recount.AmbiguousShortfall > 0 {
+			fmt.Fprintf(&b, "Pending ambiguous shortfall: %s\n", requestCountText(recount.AmbiguousShortfall))
+		}
+		if recount.State != "stopped" && recount.State != "complete" {
+			fmt.Fprintf(&b, "Recount: %s\n", recount.State)
+		}
+		for _, stop := range recount.Stops {
+			scope, reason := "Codex "+stop.Scope, "transcripts and telemetry repeatedly disagree"
+			if stop.Scope == "all" {
+				scope = "all Codex versions"
+			}
+			if stop.Reason == "response_mismatch" {
+				reason = "transcripts and telemetry disagree about the same request"
+			}
+			fmt.Fprintf(&b, "Recount: stopped for %s (%s)\n", scope, reason)
+		}
+		if recount.State == "stopped" && len(recount.Stops) == 0 {
+			b.WriteString("Recount: stopped (a newer AgentDeck reviewed this data)\n")
+		}
+	}
 	for _, warning := range status.Warnings {
+		if warning == telemetry.WarningRecountStopped {
+			b.WriteString("Warning: Requests that only telemetry recorded are not added to these sessions. The numbers can differ, or both sides can have lost records.\n")
+		}
 		if warning == telemetry.WarningMemoriesNotCounted {
 			b.WriteString("Warning: Codex Memories background usage is not counted.\n")
 			b.WriteString("Run agentdeck telemetry enable --write-codex-config to count it.\n")
@@ -179,6 +206,13 @@ func renderTelemetryStatus(w io.Writer, status telemetry.Status) error {
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+func requestCountText(n int64) string {
+	if n == 1 {
+		return "1 request"
+	}
+	return fmt.Sprintf("%d requests", n)
 }
 
 func renderDisplayTimeWithZoneString(value string) string {

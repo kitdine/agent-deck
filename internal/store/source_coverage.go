@@ -376,6 +376,11 @@ func (s *Store) FinishInventory(ctx context.Context, id, state string) error {
 	if err != nil || n != 1 {
 		return errors.New("inventory is not pending")
 	}
+	if state == "complete" || state == "partial" {
+		if err = wakeCodexInventoryWaits(ctx, tx, 0); err != nil {
+			return err
+		}
+	}
 	// Advance the revision for terminal coverage, including a zero-source run.
 	if _, err = tx.ExecContext(ctx, `UPDATE serving_generation SET revision=revision+1 WHERE singleton=1`); err != nil {
 		return err

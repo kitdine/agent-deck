@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +25,8 @@ func TestPreparedRetractionProjectsAndRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 	prepares, calls := 0, 0
+	pending := fmt.Errorf("prepare identities: %w", store.ErrTelemetrySourceIdentityPending)
+	projectionErr := errors.New("projection unavailable")
 	r := &Reconciler{Store: db, Now: func() time.Time { return receivedAt.Add(time.Hour) }, PrepareSources: func(ctx context.Context) (bool, error) {
 		prepares++
 		if prepares != 1 {
@@ -38,16 +41,21 @@ func TestPreparedRetractionProjectsAndRetries(t *testing.T) {
 		if err != nil {
 			return false, err
 		}
-		return n > 0, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
+		return n > 0, pending
 	}, SessionsChanged: func(ctx context.Context) error {
 		calls++
 		if calls == 1 {
-			return errors.New("projection unavailable")
+			return projectionErr
 		}
 		return ProjectSessionIndex(ctx, db, index)
 	}}
-	if _, err = r.Settle(ctx); err == nil {
-		t.Fatal("lost projection failure")
+	if result, err := r.Settle(ctx); !errors.Is(err, projectionErr) || !errors.Is(err, pending) ||
+		!result.Changed || !r.projectionPending || calls != 1 {
+		t.Fatalf("refresh failure: result=%+v pending=%t callbacks=%d error=%v",
+			result, r.projectionPending, calls, err)
 	}
 	if result, err := r.Settle(ctx); err != nil || !result.Changed || calls != 2 {
 		t.Fatalf("retry %+v %v calls=%d", result, err, calls)
@@ -206,7 +214,8 @@ func TestReceiverRetriesSourceIdentityAndClearsDiagnostic(t *testing.T) {
 }
 
 func TestReceiverPublishesCommittedRetractionAfterPreparationError(t *testing.T) {
-	for _, name := range []string{"preparation error", "preparation and projection errors"} {
+	const withProjectionRejection = "preparation error with projection rejection armed"
+	for _, name := range []string{"preparation error", withProjectionRejection} {
 		t.Run(name, func(t *testing.T) {
 			db, root := openStore(t)
 			thread := "019a1234-abcd-7000-8000-000000000003"
@@ -219,7 +228,7 @@ func TestReceiverPublishesCommittedRetractionAfterPreparationError(t *testing.T)
 			if err := ProjectSessionIndex(context.Background(), db, index); err != nil {
 				t.Fatal(err)
 			}
-			if name == "preparation and projection errors" {
+			if name == withProjectionRejection {
 				if _, err := index.DB.Exec(`CREATE TRIGGER fail_projection BEFORE DELETE ON session_sources
  WHEN substr(OLD.source_path,1,5)='otel:' BEGIN SELECT RAISE(ABORT,'projection unavailable'); END`); err != nil {
 					t.Fatal(err)
@@ -248,7 +257,7 @@ func TestReceiverPublishesCommittedRetractionAfterPreparationError(t *testing.T)
 				done <- Serve(ctx, ServeOptions{
 					StateRoot: root, Home: home, Store: db, SettleEvery: 10 * time.Millisecond,
 					PrepareSources: func(ctx context.Context) (bool, error) {
-						switch prepares.Add(1) {
+						switch pass := prepares.Add(1); pass {
 						case 1:
 							tx, err := db.DB.BeginTx(ctx, nil)
 							if err != nil {
@@ -263,7 +272,16 @@ func TestReceiverPublishesCommittedRetractionAfterPreparationError(t *testing.T)
 								return false, err
 							}
 							return n > 0, errors.New("later source query failed")
-						case 2:
+						case 2, 3:
+							// Neither hard-error pass may project, including the
+							// second pass after the deletion trigger is removed.
+							var remaining int
+							if err := index.DB.QueryRowContext(ctx, `SELECT count(*) FROM session_sources WHERE source_path LIKE 'otel:%'`).Scan(&remaining); err != nil || remaining != 1 {
+								t.Errorf("preparation error must leave the projection for retry: remaining=%d error=%v", remaining, err)
+							}
+							if pass == 3 {
+								return false, nil
+							}
 							if _, err := index.DB.ExecContext(ctx, `DROP TRIGGER IF EXISTS fail_projection`); err != nil {
 								return false, err
 							}

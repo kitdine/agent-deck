@@ -131,8 +131,8 @@ func quotaCall(priced InvocationPricing, at time.Time, route eventAttribution) q
 func quotaReportUsagePending(ctx context.Context, tx *sql.Tx, client quota.Client, sessionID string, from, to, lastCallAt time.Time) (bool, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT started_at, 0 FROM usage_work_signals
 		WHERE client=?1 AND session_id=?2 AND state=?3
-		UNION ALL SELECT record_at, 1 FROM telemetry_observations
-		WHERE ?1='codex' AND thread_id=?2 AND state='pending' AND metered=1`,
+		UNION ALL SELECT record_at, 1 FROM telemetry_observations o
+		WHERE ?1='codex' AND o.thread_id=?2 AND `+unsettledTelemetrySQL,
 		client, sessionID, signalStatePending)
 	if err != nil {
 		return false, err

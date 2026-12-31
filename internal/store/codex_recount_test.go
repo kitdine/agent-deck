@@ -1924,7 +1924,7 @@ func TestCodexRecountLegacyThread(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback()
-		facts, err := rolloutExecutions(ctx, tx, thread)
+		facts, err := rolloutExecutions(ctx, tx, &rolloutSources{}, thread)
 		if err != nil {
 			t.Fatal(err)
 		}

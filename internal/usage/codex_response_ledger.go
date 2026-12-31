@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/sourceid"
@@ -49,15 +50,48 @@ type codexResponseCandidate struct {
 }
 
 type codexResponseEvidence struct {
-	Scope           string                   `json:"scope"`
-	Measured        bool                     `json:"measured"`
-	Warning         string                   `json:"warning,omitempty"`
+	Scope    string `json:"scope"`
+	Measured bool   `json:"measured"`
+	Warning  string `json:"warning,omitempty"`
+	// CountedBy names the telemetry observation that stands for the response
+	// in the totals, and Held keeps the response as pending. In both states it
+	// has no tokens of its own. The store package reads and edits this
+	// encoding, so its fields and their order are fixed.
+	CountedBy       string                   `json:"counted_by,omitempty"`
+	Held            bool                     `json:"held,omitempty"`
 	Representations []codexResponseCandidate `json:"representations"`
 	// When the charged row survives a conflict, its original evidence stays
 	// intact. Votes from the latest verified capture are kept separately.
 	Active *[]codexResponseCandidate `json:"active_representations,omitempty"`
 }
 
+// unpaid reports a measured response whose row holds no tokens.
+func (e codexResponseEvidence) unpaid() bool { return e.CountedBy != "" || e.Held }
+
+// proven reports a response with established usage, whoever holds its tokens.
+// It decides whose history a row is. Only Measured says that the row counts.
+func (e codexResponseEvidence) proven() bool { return e.Measured || e.unpaid() }
+
+// hasProjection reports a parent projection among the representations.
+func (e codexResponseEvidence) hasProjection() bool {
+	return slices.ContainsFunc(e.Representations, func(r codexResponseCandidate) bool { return r.Kind == codexGuardian })
+}
+
+// withholdCodexTokens returns the event as the row of a response that holds no
+// tokens. Everything needed to count it later stays in its evidence.
+func withholdCodexTokens(e Event, countedBy string, held bool) Event {
+	facts, evidence := *e.Facts, *e.Facts.codexResponse
+	evidence.Measured, evidence.CountedBy, evidence.Held, evidence.Warning = false, countedBy, held, ""
+	if held {
+		evidence.Warning = store.CodexRecountAmbiguous
+	}
+	facts.codexResponse = &evidence
+	e.Facts, e.Model, e.Tokens = &facts, "", (&codexTokenVector{}).tokens()
+	return e
+}
+
+// codexLedgerRow is a stored response. The model and vector are its proven
+// usage, also when the row itself holds no tokens.
 type codexLedgerRow struct {
 	key, session, turn, path, at string
 	offset                       int64
@@ -290,11 +324,13 @@ func codexLedgerGroups(ctx context.Context, tx *sql.Tx, digests []string) (map[s
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT e.event_key,e.session_id,e.event_id,e.source_path,e.event_at,e.source_offset,p.facts_json,b.run_id,
-e.model,e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_read_tokens,e.cache_creation_tokens,e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens
+e.model,e.input_tokens,e.cached_input_tokens,e.output_tokens,e.cache_read_tokens,e.cache_creation_tokens,e.cache_write_5m_tokens,e.cache_write_1h_tokens,e.cache_write_tokens,
+COALESCE(c.input_tokens,0),COALESCE(c.output_tokens,0)
 FROM json_each(?) d
 CROSS JOIN usage_events e ON e.event_key >= 'codex:response:'||d.value||':' AND e.event_key < 'codex:response:'||d.value||':~'
 JOIN usage_request_facts p ON p.event_key=e.event_key
 LEFT JOIN usage_run_bindings b ON b.event_key=e.event_key
+LEFT JOIN codex_recount_seats c ON c.digest=d.value
 ORDER BY e.event_key`, string(encoded))
 	if err != nil {
 		return nil, err
@@ -304,8 +340,9 @@ ORDER BY e.event_key`, string(encoded))
 	for rows.Next() {
 		var r codexLedgerRow
 		var raw string
+		var input, output int64
 		if err = rows.Scan(&r.key, &r.session, &r.turn, &r.path, &r.at, &r.offset, &raw, &r.run, &r.model, &r.vector.Input, &r.vector.CachedInput, &r.vector.Output,
-			&r.vector.Read, &r.vector.Creation, &r.vector.Write5m, &r.vector.Write1h, &r.vector.Write); err != nil {
+			&r.vector.Read, &r.vector.Creation, &r.vector.Write5m, &r.vector.Write1h, &r.vector.Write, &input, &output); err != nil {
 			return nil, err
 		}
 		var facts RequestFacts
@@ -316,6 +353,12 @@ ORDER BY e.event_key`, string(encoded))
 			continue
 		}
 		r.evidence, r.facts = *facts.codexResponse, facts
+		if r.evidence.unpaid() {
+			if r.vector, err = store.CodexStoredCharge(raw, r.path, r.offset, input, output); err != nil {
+				return nil, err
+			}
+			r.model, r.vector.Model = r.vector.Model, ""
+		}
 		digest := codexResponseDigest(r.key)
 		existing[digest] = append(existing[digest], r)
 	}
@@ -435,6 +478,14 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 	}
 	peers := make(codexPeerSources)
 	for _, digest := range digests {
+		if p.recount.Rewritten(digest) {
+			// An earlier response of this source made it certain.
+			current, err := codexLedgerGroups(ctx, tx, []string{digest})
+			if err != nil {
+				return err
+			}
+			groups[digest] = current[digest]
+		}
 		existing, pending := groups[digest], responses[digest]
 		tailPair := p.codexTailPair
 		tailApplied := false
@@ -481,7 +532,8 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 		if p.sourceMutated {
 			rebindPending = uniqueRolloutCandidateKeys(settled)
 		}
-		admitted := settled[:0]
+		admitted := make([]Event, 0, len(settled))
+		direct, contested := true, plan.contested()
 		var dualWrites []codexLedgerAlias
 		for _, event := range settled {
 			alias, hold, err := p.matchCommittedDualWrite(ctx, tx, event, legacyClaims, booked)
@@ -490,6 +542,11 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 			}
 			if hold {
 				plan.held[replayPosition(event, "codex_response")] = true
+				if prior, unpaid := plan.unpaid[event.Key]; unpaid {
+					admitted = append(admitted, withholdCodexTokens(event, prior.CountedBy, prior.Held))
+					direct = false
+					continue
+				}
 				if !plan.booked[event.Key] {
 					continue
 				}
@@ -500,7 +557,8 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 					plan.booked[event.Key] = true
 				}
 			}
-			if event.Facts.codexResponse.Measured && !plan.booked[event.Key] {
+			_, unpaid := plan.unpaid[event.Key]
+			if event.Facts.codexResponse.Measured && !plan.booked[event.Key] && !unpaid {
 				prior := p.legacyReplayOldKeys[[2]string{event.SessionID, event.EventID}]
 				if len(prior) == 0 {
 					prior = p.unprovedLegacyKeys(event)
@@ -518,19 +576,28 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 						break
 					}
 				}
-				executionDigest := digest
-				if event.Facts.codexResponse.Scope != codexExecution {
-					// A Guardian or an unplaced measurement can overlap a
-					// counted observation without proving execution identity.
-					executionDigest, start = "", 0
-				}
-				admit, err := reconcilePreparedRollout(ctx, tx, p, event, executionDigest, "codex_response", start, rebindPending[event.Key], affected)
+				fact := p.rolloutExecution(event, digest, "codex_response", start)
+				// A Guardian or an unplaced measurement can overlap a counted
+				// observation without proving execution identity.
+				fact.Projected = event.Facts.codexResponse.Scope != codexExecution
+				fact.Contested, fact.RebindPending = contested, rebindPending[event.Key]
+				admit, err := reconcilePreparedRollout(ctx, tx, p, event, fact, affected)
 				if err != nil {
 					return err
 				}
 				if !admit {
 					plan.held[replayPosition(event, "codex_response")] = true
 					continue
+				}
+			}
+			if event.Facts.codexResponse.Measured && (unpaid || !contested) {
+				paid := plan.booked[event.Key]
+				if !paid || unpaid || event.Facts.codexResponse.hasProjection() {
+					var state store.CodexLogState
+					if event, state, err = p.settleCodexLog(ctx, tx, digest, event, paid, affected); err != nil {
+						return err
+					}
+					direct = direct && state.Direct
 				}
 			}
 			admitted = append(admitted, event)
@@ -549,7 +616,9 @@ func publishCodexResponses(ctx context.Context, tx *sql.Tx, p *preparedSource, a
 		// key, is only inserted. Its rows and aliases go in one batch below,
 		// unless the source has run ranges, which bind each execution as it is
 		// stored. A new source without double writes is always a batch.
-		batch := len(groups[digest]) == 0 &&
+		// One that telemetry can stand for is written at once, because the next
+		// response with the same counts is decided against it.
+		batch := direct && len(groups[digest]) == 0 &&
 			!slices.ContainsFunc(dualWrites, func(alias codexLedgerAlias) bool { return alias.recorded })
 		if batch && (p.found || len(dualWrites) != 0) {
 			if !boundKnown {
@@ -648,7 +717,7 @@ func bookedLegacyKeys(ctx context.Context, tx *sql.Tx, claims map[string]int) (m
 // Once discovery confirms a missing source, use a surviving representation
 // if it can independently carry the same response. Keep already collected
 // history when no alternative exists, as for other rollout records.
-func retireMissingCodexRepresentations(ctx context.Context, tx *sql.Tx, inventoryID string) error {
+func retireMissingCodexRepresentations(ctx context.Context, tx *sql.Tx, inventoryID string, now time.Time) error {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT substr(p.event_key,?,64)
 FROM usage_source_files s CROSS JOIN usage_request_facts p
 WHERE s.changed_at=-1 AND p.event_key GLOB 'codex:response:*'
@@ -686,7 +755,15 @@ AND EXISTS (SELECT 1 FROM json_each(COALESCE(
 		return err
 	}
 	peers := make(codexPeerSources)
+	recount := store.NewCodexRecount(now)
 	for _, digest := range digests {
+		if recount.Rewritten(digest) {
+			current, err := codexLedgerGroups(ctx, tx, []string{digest})
+			if err != nil {
+				return err
+			}
+			groups[digest] = current[digest]
+		}
 		existing := groups[digest]
 		var active []codexResponseCandidate
 		for _, row := range existing {
@@ -708,6 +785,24 @@ AND EXISTS (SELECT 1 FROM json_each(COALESCE(
 		if err != nil {
 			return err
 		}
+		contested := plan.contested()
+		for i, event := range plan.events {
+			if !event.Facts.codexResponse.Measured {
+				continue
+			}
+			if prior, unpaid := plan.unpaid[event.Key]; unpaid {
+				plan.events[i] = withholdCodexTokens(event, prior.CountedBy, prior.Held)
+			} else if !plan.booked[event.Key] && !contested {
+				// Another source now carries a response this ledger did not hold.
+				state, err := recount.SettleLog(ctx, tx, codexRecountLog(digest, event, event.SessionID))
+				if err != nil {
+					return err
+				}
+				if !state.Paid() {
+					plan.events[i] = withholdCodexTokens(event, state.CountedBy, state.Held)
+				}
+			}
+		}
 		if err := plan.clearResolved(ctx, tx, digest, "", inventoryID, plan.events); err != nil {
 			return err
 		}
@@ -724,7 +819,50 @@ AND EXISTS (SELECT 1 FROM json_each(COALESCE(
 	if err := peers.validate(); err != nil {
 		return err
 	}
+	if err := recount.Finish(ctx, tx, ""); err != nil {
+		return err
+	}
+	for _, session := range recount.Sessions() {
+		affected["codex\x00"+session] = [2]string{"codex", session}
+	}
 	return rebuildSessions(ctx, tx, affected)
+}
+
+// codexRecountLog describes a measured response to the recount. thread is the
+// one that executed it; a parent projection has none.
+func codexRecountLog(digest string, event Event, thread string) store.CodexLog {
+	evidence := event.Facts.codexResponse
+	log := store.CodexLog{Digest: digest, Thread: thread, Usage: replayUsageVector(event), Linked: evidence.hasProjection(), Foreign: true}
+	if evidence.Scope != codexExecution {
+		log.Thread, log.Projected = "", true
+	}
+	return log
+}
+
+// settleCodexLog decides whether the response holds its tokens or telemetry
+// already does, and returns the event to store.
+func (p *preparedSource) settleCodexLog(ctx context.Context, tx *sql.Tx, digest string, event Event, paid bool,
+	affected map[string][2]string) (Event, store.CodexLogState, error) {
+	thread, own := event.SessionID, event.SourcePath == p.entry.Path
+	if own {
+		thread = p.thread.String
+	}
+	log := codexRecountLog(digest, event, thread)
+	log.Foreign, log.Booked = !own, paid
+	state, err := p.recount.SettleLog(ctx, tx, log)
+	if err != nil {
+		return event, state, err
+	}
+	if state.TakeOver != "" {
+		fact := p.rolloutExecution(event, digest, "codex_response", 0)
+		if err := p.takeOverTelemetry(ctx, tx, state.TakeOver, fact, affected); err != nil {
+			return event, state, err
+		}
+	}
+	if !state.Paid() {
+		event = withholdCodexTokens(event, state.CountedBy, state.Held)
+	}
+	return event, state, nil
 }
 
 func queryRemovedResponseSources(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {

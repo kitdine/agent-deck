@@ -315,7 +315,7 @@ func checkI3Contribution(t *testing.T, db *sql.DB, key, thread string) {
 		t.Fatalf("event %q is missing or has other tokens", event)
 	}
 	if ownershipCount(t, db, `SELECT count(*) FROM telemetry_contributions c JOIN telemetry_observations o USING(observation_key)
- JOIN usage_events e USING(event_key) WHERE c.observation_key=? AND c.event_key=? AND o.state='otel_owned' AND o.reason='no_jsonl_evidence' AND o.thread_id=? AND e.session_id=o.thread_id AND e.client='codex' AND e.source_path=e.event_key AND e.event_id=o.observation_key AND e.event_at=o.record_at AND e.model=o.model`, key, event, thread) != 1 {
+ JOIN usage_events e USING(event_key) WHERE c.observation_key=? AND c.event_key=? AND o.state='otel_owned' AND o.reason='no_jsonl_evidence' AND lower(o.thread_id)=lower(?) AND e.session_id=lower(o.thread_id) AND e.client='codex' AND e.source_path=e.event_key AND e.event_id=o.observation_key AND e.event_at=o.record_at AND e.model=o.model`, key, event, thread) != 1 {
 		t.Fatalf("missing ownership or link %q -> %q", key, event)
 	}
 }
@@ -715,7 +715,8 @@ func TestI3OwnershipLateEvidenceWhilePending(t *testing.T) {
 	if err != nil || got != (TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true}) {
 		t.Fatalf("first: %+v err=%v", got, err)
 	}
-	checkI3EventsFor(t, db, upper, "", "1")
+	// The usage is stored under the canonical spelling of the thread.
+	checkI3EventsFor(t, db, i3Thread, "", "1")
 	i3PendingFor(t, db, "2", i3Other)
 	path := filepath.Join(root, "unassessed.jsonl")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
@@ -730,10 +731,10 @@ func TestI3OwnershipLateEvidenceWhilePending(t *testing.T) {
 	got, err = s.SettleTelemetry(context.Background(), i3Now, time.Minute)
 	if !errors.Is(err, ErrTelemetrySourceIdentityPending) || got != (TelemetrySettleResult{}) ||
 		ownershipCount(t, db, "SELECT count(*) FROM telemetry_observations WHERE observation_key='2' AND state='pending'") != 1 ||
-		ownershipCount(t, db, "SELECT count(*) FROM telemetry_sessions t JOIN usage_sessions u USING(client,session_id) WHERE t.session_id=?", upper) != 1 {
+		ownershipCount(t, db, "SELECT count(*) FROM telemetry_sessions t JOIN usage_sessions u USING(client,session_id) WHERE t.session_id=?", i3Thread) != 1 {
 		t.Fatalf("pending transition: %+v err=%v", got, err)
 	}
-	checkI3EventsFor(t, db, upper, "orphan", "1")
+	checkI3EventsFor(t, db, i3Thread, "orphan", "1")
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -741,7 +742,7 @@ func TestI3OwnershipLateEvidenceWhilePending(t *testing.T) {
 	if err != nil || got != (TelemetrySettleResult{Owned: 1, Restored: 1, Changed: true}) {
 		t.Fatalf("retry: %+v err=%v", got, err)
 	}
-	checkI3Ledger(t, db, []string{"orphan"}, map[string]string{"1": upper, "2": i3Other})
+	checkI3Ledger(t, db, []string{"orphan"}, map[string]string{"1": i3Thread, "2": i3Other})
 }
 
 // Neither an unrelated client nor the other Codex thread may acquire or
@@ -1032,6 +1033,11 @@ func TestI3AssemblyEvidence(t *testing.T) {
 				links, markers := 0, 0
 				if c.state == "otel_owned" {
 					links, markers = 1, 1
+				}
+				if c.name == "otherResponse" {
+					// The transcript of the thread has a request of its own, so
+					// this is not a session only telemetry knows.
+					markers = 0
 				}
 				if n := ownershipCount(t, db, `SELECT count(*) FROM telemetry_contributions WHERE observation_key=? AND event_key=?`, key, "otel:"+key); n != links {
 					t.Fatalf("%s: links=%d want %d", c.name, n, links)

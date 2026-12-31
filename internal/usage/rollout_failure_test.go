@@ -384,7 +384,7 @@ func TestUnfinishedInventoryWithFailuresSettlesNothing(t *testing.T) {
 		settled bool
 	}{{"pending", false}, {"complete", true}} {
 		failedInventory(t, s, map[string]string{"/fixture/failed.jsonl": "failed", "/fixture/peer.jsonl": row.peer})
-		needed, err := s.Store.TelemetryNeedsInventory(ctx)
+		needed, err := s.Store.TelemetryNeedsInventory(ctx, time.Date(2026, 10, 3, 0, 0, 0, 0, time.UTC), 10*time.Minute)
 		if err != nil || needed == row.settled {
 			t.Fatalf("peer=%s needs inventory=%t err=%v", row.peer, needed, err)
 		}

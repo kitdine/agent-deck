@@ -1291,6 +1291,7 @@ type preparedSource struct {
 	pendingReplay             ingest.UsageReplayCapture
 	localExecutionSource      bool
 	telemetrySettlement       *store.RolloutSettlement
+	recount                   *store.CodexRecount
 	publicationAt             time.Time
 	coverageInventoryID       string
 	legacyExecutionStarts     map[string]int64
@@ -2206,7 +2207,7 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	r, path, client, entry, state := p.r, p.entry.Path, p.entry.Client, p.entry, p.state
 	p.publicationAt = s.now()
 	p.coverageInventoryID = s.CoverageInventoryID
-	p.telemetrySettlement = nil
+	p.telemetrySettlement, p.recount = nil, store.NewCodexRecount(p.publicationAt)
 	p.localExecutionSource = s.localCodexExecutionSource(p)
 	reset, sourceMutated, found, cursor := p.reset, p.sourceMutated, p.found, p.cursor
 	coverage := ingest.CoverageOffset(entry.Identity, entry.Size, cursor)
@@ -2343,7 +2344,9 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 				}
 				continue
 			}
-			admit, err := reconcilePreparedRollout(ctx, tx, p, event, "", "codex_legacy", p.legacyExecutionStarts[event.Key], rebindLegacyPending[event.Key], affected)
+			fact := p.rolloutExecution(event, "", "codex_legacy", p.legacyExecutionStarts[event.Key])
+			fact.RebindPending = rebindLegacyPending[event.Key]
+			admit, err := reconcilePreparedRollout(ctx, tx, p, event, fact, affected)
 			if err != nil {
 				return err
 			}
@@ -2466,6 +2469,14 @@ func (s *Service) publishPrepared(ctx context.Context, tx *sql.Tx, p *preparedSo
 	if p.telemetrySettlement != nil {
 		if err := p.telemetrySettlement.Finalize(ctx, tx, p.publicationAt); err != nil {
 			return err
+		}
+	}
+	if client == "codex" {
+		if err := p.recount.Finish(ctx, tx, p.thread.String); err != nil {
+			return err
+		}
+		for _, session := range p.recount.Sessions() {
+			affected["codex\x00"+session] = [2]string{"codex", session}
 		}
 	}
 	answered := true
@@ -3425,7 +3436,7 @@ func (s *Service) finishMissingSources(ctx context.Context, inventory Inventory)
 			return err
 		}
 	}
-	if err := retireMissingCodexRepresentations(ctx, tx, s.CoverageInventoryID); err != nil {
+	if err := retireMissingCodexRepresentations(ctx, tx, s.CoverageInventoryID, s.now()); err != nil {
 		return err
 	}
 	query := `SELECT client,path FROM usage_source_files WHERE changed_at=-1 AND client<>''`

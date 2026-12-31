@@ -103,6 +103,9 @@ func Observation(record Record, source string, received time.Time) store.Telemet
 		TotalTokens:      record.TotalTokens,
 		Metered:          record.Metered(),
 	}
+	if thread, valid := store.NormalizeThreadID(record.ThreadID); valid {
+		observation.ThreadID = thread
+	}
 	entry, ok := supported(record)
 	switch {
 	case record.Invalid != "":
@@ -144,6 +147,9 @@ type Reconciler struct {
 	// transaction, so a missing or failed preparation defers promotion.
 	PrepareSources    func(context.Context) (bool, error)
 	projectionPending bool
+	unconfirmed       *store.TelemetryCommitError
+	unconfirmedErr    error
+	confirmedRefresh  bool
 }
 
 // Drain normalizes every complete journal record after the cursor.
@@ -182,46 +188,93 @@ func (r *Reconciler) Drain(ctx context.Context) (store.TelemetryApplyResult, err
 		total.Invalid += result.Invalid
 		total.Unmetered += result.Unmetered
 		total.Changed = total.Changed || result.Changed
-		r.projectionPending = r.projectionPending || result.Changed
+		r.queueRefresh(result.Changed)
 	}
 }
 
-// Settle re-evaluates conversation ownership and, when anything changed,
-// refreshes the session-index projection. A pass that could not promote
-// because source identities are incomplete still commits and projects its
-// retractions, and returns store.ErrTelemetrySourceIdentityPending: it is not
-// a successful settlement.
+// A delivery between the failed pass and its retry can add its own obligation.
+func (r *Reconciler) queueRefresh(changed bool) {
+	if changed {
+		r.projectionPending = true
+		if r.unconfirmed != nil {
+			r.confirmedRefresh = true
+		}
+	}
+}
+
+// Settle re-evaluates conversation ownership and refreshes the session index
+// after success or when the only outstanding error is incomplete source
+// identity. A hard error leaves any outstanding refresh for a later pass.
 func (r *Reconciler) Settle(ctx context.Context) (store.TelemetrySettleResult, error) {
+	if r.unconfirmed != nil {
+		refresh, err := r.Store.ConfirmTelemetryCommit(ctx, r.unconfirmed)
+		if err != nil {
+			failure := errors.Join(r.unconfirmedErr, err)
+			if errors.Is(err, store.ErrTelemetryReceiptSuperseded) {
+				// A new database generation or a later receiver has replaced
+				// the evidence. Fail this pass without attributing the batch.
+				// Start the next pass like a new listener, reading current
+				// ownership before projecting. Transient read failures instead
+				// retain the original receipt for another confirmation.
+				r.RefreshSessions = true
+				r.unconfirmed, r.unconfirmedErr, r.confirmedRefresh = nil, nil, false
+			}
+			return store.TelemetrySettleResult{}, failure
+		}
+		r.projectionPending = r.confirmedRefresh || refresh
+		r.unconfirmed, r.unconfirmedErr, r.confirmedRefresh = nil, nil, false
+	}
 	var prepareErr error
 	var preparedChanged bool
 	if r.PrepareSources != nil {
 		preparedChanged, prepareErr = r.PrepareSources(ctx)
 	}
-	result, err := r.Store.SettleTelemetry(ctx, r.Now(), SettleAfter)
-	// Preparation may have committed a retraction before settlement fails.
-	// Keep that work pending until its projection succeeds on a later call.
+	result, settleErr := r.Store.SettleReceiverTelemetry(ctx, r.Now(), SettleAfter, r.Journal != nil)
+	err := errors.Join(prepareErr, settleErr)
+	// Preparation and settlement can commit changes before a later error.
 	r.projectionPending = r.projectionPending || r.RefreshSessions || preparedChanged || result.Changed
 	result.Changed = r.projectionPending
-	pending := errors.Is(err, store.ErrTelemetrySourceIdentityPending)
-	if err != nil && !pending {
+	if errors.As(settleErr, &r.unconfirmed) {
+		// Keep tentative debt distinct from confirmed changes in the returned result.
+		r.unconfirmedErr = err
+		r.confirmedRefresh = r.projectionPending
+		r.projectionPending = true
+		return result, err
+	}
+	if err != nil && !isSourceIdentityPendingOnly(err) {
 		return result, err
 	}
 	if result.Changed && r.SessionsChanged != nil {
-		if err := r.SessionsChanged(ctx); err != nil {
-			r.projectionPending = true
-			return result, err
+		if refreshErr := r.SessionsChanged(ctx); refreshErr != nil {
+			return result, errors.Join(err, refreshErr)
 		}
 	}
 	r.RefreshSessions = false
-	if pending {
-		r.projectionPending = false
-		return result, err
+	r.projectionPending = false
+	return result, err
+}
+
+// Identity pending permits a refresh only if no other cause accompanies it.
+func isSourceIdentityPendingOnly(err error) bool {
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		pending := false
+		for _, cause := range wrapped.Unwrap() {
+			if cause == nil {
+				continue
+			}
+			if !isSourceIdentityPendingOnly(cause) {
+				return false
+			}
+			pending = true
+		}
+		return pending
+	case interface{ Unwrap() error }:
+		if cause := wrapped.Unwrap(); cause != nil {
+			return isSourceIdentityPendingOnly(cause)
+		}
 	}
-	// Callers publish completed and identity-pending passes. An ordinary
-	// preparation error suppresses that notification, so a later successful
-	// pass must still report the committed changes even after projection.
-	r.projectionPending = result.Changed && prepareErr != nil && !errors.Is(prepareErr, store.ErrTelemetrySourceIdentityPending)
-	return result, prepareErr
+	return errors.Is(err, store.ErrTelemetrySourceIdentityPending)
 }
 
 // Import normalizes records from an explicitly named OTLP JSON file through
@@ -238,6 +291,6 @@ func Import(ctx context.Context, database *store.Store, records []Record, now ti
 // made while normalizing a conflict to the next Settle's projection.
 func (r *Reconciler) Import(ctx context.Context, records []Record, now time.Time) (store.TelemetryApplyResult, error) {
 	result, err := Import(ctx, r.Store, records, now)
-	r.projectionPending = r.projectionPending || result.Changed
+	r.queueRefresh(result.Changed)
 	return result, err
 }

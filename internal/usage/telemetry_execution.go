@@ -34,11 +34,9 @@ func (s *Service) localCodexExecutionSource(p *preparedSource) bool {
 		!strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
-func reconcilePreparedRollout(ctx context.Context, tx *sql.Tx, p *preparedSource, event Event, digest, family string, startedAt int64, rebindPending bool,
-	affected map[string][2]string) (bool, error) {
-	if event.Client != "codex" || !p.thread.Valid || event.SourcePath != p.entry.Path {
-		return true, nil
-	}
+// rolloutExecution describes an event of this source to the settlement.
+// startedAt is when its execution is known to have started locally, or zero.
+func (p *preparedSource) rolloutExecution(event Event, digest, family string, startedAt int64) store.RolloutExecution {
 	var start time.Time
 	if p.localExecutionSource && startedAt > 0 {
 		at, err := time.Parse(time.RFC3339Nano, event.EventAt)
@@ -47,18 +45,47 @@ func reconcilePreparedRollout(ctx context.Context, tx *sql.Tx, p *preparedSource
 			start = bound
 		}
 	}
+	return store.RolloutExecution{
+		Thread: p.thread.String, ResponseDigest: digest, Source: event.SourcePath,
+		EventKey: event.Key, Offset: event.SourceOffset, Family: family, LocalStart: start, ReadGeneration: p.anchorHash,
+		UsageEvidenceVector: replayUsageVector(event),
+	}
+}
+
+func (p *preparedSource) settlement(ctx context.Context, tx *sql.Tx) (*store.RolloutSettlement, error) {
 	if p.telemetrySettlement == nil {
 		batch, err := store.BeginRolloutSettlement(ctx, tx, p.thread.String)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		p.telemetrySettlement = &batch
 	}
-	admit, previousSession, err := p.telemetrySettlement.Admit(ctx, tx, store.RolloutExecution{
-		Thread: p.thread.String, ResponseDigest: digest, Source: event.SourcePath,
-		EventKey: event.Key, Offset: event.SourceOffset, Family: family, LocalStart: start, ReadGeneration: p.anchorHash,
-		RebindPending: rebindPending, UsageEvidenceVector: replayUsageVector(event),
-	})
+	return p.telemetrySettlement, nil
+}
+
+func (p *preparedSource) takeOverTelemetry(ctx context.Context, tx *sql.Tx, observation string, fact store.RolloutExecution, affected map[string][2]string) error {
+	settlement, err := p.settlement(ctx, tx)
+	if err != nil {
+		return err
+	}
+	session, err := settlement.TakeOver(observation, fact)
+	if err != nil {
+		return err
+	}
+	affected["codex\x00"+session] = [2]string{"codex", session}
+	return nil
+}
+
+func reconcilePreparedRollout(ctx context.Context, tx *sql.Tx, p *preparedSource, event Event, fact store.RolloutExecution,
+	affected map[string][2]string) (bool, error) {
+	if event.Client != "codex" || !p.thread.Valid || event.SourcePath != p.entry.Path {
+		return true, nil
+	}
+	settlement, err := p.settlement(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	admit, previousSession, err := settlement.Admit(ctx, tx, fact)
 	if previousSession != "" {
 		affected["codex\x00"+previousSession] = [2]string{"codex", previousSession}
 	}

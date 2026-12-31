@@ -123,6 +123,22 @@ type telemetrySourceThreads struct {
 	// name. The client comes from the facts themselves, so a Claude transcript
 	// or a source without usage yet cannot double count and never blocks.
 	ready bool
+	// A checkpoint-less path's readiness can change on disk without a serving revision.
+	orphans []telemetryOrphanPath
+}
+
+type telemetryOrphanPath struct {
+	path string
+	gone bool
+}
+
+func (s telemetrySourceThreads) orphanPresenceChanged() bool {
+	for _, orphan := range s.orphans {
+		if ingest.SourceGone("codex", orphan.path, nil, os.Stat) != orphan.gone {
+			return true
+		}
+	}
+	return false
 }
 
 func readTelemetrySourceThreads(ctx context.Context, q telemetryQueryer) (telemetrySourceThreads, error) {
@@ -165,7 +181,9 @@ func readTelemetrySourceThreads(ctx context.Context, q telemetryQueryer) (teleme
 			state.retainedLegacy[id] = true
 			continue
 		}
-		if !ingest.SourceGone("codex", path, nil, os.Stat) {
+		gone := ingest.SourceGone("codex", path, nil, os.Stat)
+		state.orphans = append(state.orphans, telemetryOrphanPath{path: path, gone: gone})
+		if !gone {
 			state.ready = false
 		}
 	}
@@ -228,7 +246,12 @@ func readmitTelemetry(ctx context.Context, tx *sql.Tx, limit int) (int, error) {
 		return 0, err
 	}
 	n, err := result.RowsAffected()
-	return int(n), err
+	if err != nil || n == 0 {
+		return int(n), err
+	}
+	// The readmitted observations need their orders. Every other pending one
+	// has an order already, which this only brings forward.
+	return int(n), enqueuePendingCodexThreads(ctx, tx)
 }
 
 // UnassessedSource is one usage source whose thread identity was never
@@ -303,6 +326,16 @@ func (s *Store) SaveSourceThreadIdentities(ctx context.Context, items []SourceTh
 			return 0, err
 		}
 		saved += int(n)
+		if thread := codexThreadKey(item.ThreadID); n != 0 && thread != "" && codexRecountHints {
+			if err := wakeKnownCodexThread(ctx, tx, thread, now.UnixMilli()); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if saved != 0 {
+		if err := wakeCodexInventoryWaits(ctx, tx, now.UnixMilli()); err != nil {
+			return 0, err
+		}
 	}
 	if err := restoreCoverage(); err != nil {
 		return 0, err

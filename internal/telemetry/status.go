@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -14,6 +15,10 @@ import (
 // WarningMemoriesNotCounted is the status warning when Codex Memories is on
 // but collection is not enabled.
 const WarningMemoriesNotCounted = "codex_memories_usage_not_counted"
+
+// WarningRecountStopped is the status warning while telemetry is no longer
+// added to threads that have a transcript.
+const WarningRecountStopped = "codex_recount_stopped"
 
 // Status is telemetry.status. Field names follow the reviewed CLI specimen.
 // Preference, runtime fact, connection observation, metering capability and
@@ -45,6 +50,8 @@ type Status struct {
 	CodexExporter        string             `json:"codex_exporter"`
 	Coverage             []CoverageInterval `json:"coverage"`
 	Gaps                 []CoverageInterval `json:"gaps"`
+	// Recount is null while the database has no recount state.
+	Recount *store.CodexRecountStatus `json:"recount"`
 	// Warnings go to the envelope, not the data object.
 	Warnings []string `json:"-"`
 }
@@ -114,6 +121,12 @@ func ReadStatus(ctx context.Context, stateRoot, home string, open func() (*store
 		defer database.Close()
 		if summary, err = database.TelemetrySummary(ctx); err != nil {
 			return Status{}, err
+		}
+		if status.Recount, err = database.CodexRecountStatus(ctx, time.Now()); err != nil {
+			return Status{}, err
+		}
+		if status.Recount != nil && status.Recount.State == "stopped" {
+			status.Warnings = append(status.Warnings, WarningRecountStopped)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Status{}, err

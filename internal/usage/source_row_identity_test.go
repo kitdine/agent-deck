@@ -119,11 +119,17 @@ func TestSourceRowTelemetryIndependentLocalContinuationKeepsUnprovenPriorUsage(t
 		{"without_start", false, false, false, false, false, false, "", 10, 13},
 		{"imported_observation", true, false, true, false, false, false, "", 10, 10},
 		{"unproved_cumulative_span", true, false, false, true, false, false, "", 10, 13},
+		{"timebase_conflict", true, false, false, false, false, true, "", 10, 10},
+		{"copy_without_local_identity", true, false, false, false, false, false, "copied", 10, 10},
+		{"copy_thread_mismatch", true, false, false, false, false, false, "rollout-2026-10-01T00-00-00-" + otherThread, 10, 10},
+		// A response is compared by its counts, so the start of its execution
+		// does not matter. The telemetry stands for A or gives way to it.
 		{"native_local", true, false, false, false, true, false, "", 14, 17},
-		{"native_same_second", true, true, false, false, true, false, "", 10, 13},
-		{"native_timebase_conflict", true, false, false, false, true, true, "", 10, 10},
-		{"native_copy_without_local_identity", true, false, false, false, true, false, "copied", 10, 10},
-		{"native_copy_thread_mismatch", true, false, false, false, true, false, "rollout-2026-10-01T00-00-00-" + otherThread, 10, 10},
+		{"native_same_second", true, true, false, false, true, false, "", 14, 17},
+		{"native_timebase_conflict", true, false, false, false, true, true, "", 14, 17},
+		{"native_copy_without_local_identity", true, false, false, false, true, false, "copied", 14, 17},
+		{"native_copy_thread_mismatch", true, false, false, false, true, false, "rollout-2026-10-01T00-00-00-" + otherThread, 14, 17},
+		{"native_imported_observation", true, false, true, false, true, false, "", 10, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := identityService(t)
@@ -188,7 +194,12 @@ func TestSourceRowTelemetryIndependentLocalContinuationKeepsUnprovenPriorUsage(t
 				if got := identityCount(t, s, `SELECT sum(input_tokens) FROM usage_events`); got != want {
 					t.Fatalf("counted input = %d, want %d", got, want)
 				}
-				if per := identityCount(t, s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`); per == 0 {
+				per := identityCount(t, s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`)
+				if tc.native && !tc.imported {
+					if per != 0 {
+						t.Fatalf("%d responses wait although their counts decide them", per)
+					}
+				} else if per == 0 {
 					t.Fatal("uncertain A was not retained separately")
 				}
 			}
@@ -627,7 +638,8 @@ func TestSourceRowTelemetryResetKeepsCountedLegacyAndRebindsPendingRange(t *test
 			}
 		})
 	}
-	t.Run("native_rewrites", testSourceRowNativePendingSurvivesRewrites)
+	t.Run("native_rewrites", func(t *testing.T) { testSourceRowNativeRewrites(t, false) })
+	t.Run("native_rewrites_conflict", func(t *testing.T) { testSourceRowNativeRewrites(t, true) })
 }
 
 func TestSourceRowTelemetryRejectsUnprovenRolloutContinuation(t *testing.T) {
@@ -711,11 +723,20 @@ func TestSourceRowLegacyChronologyRequiresAnExecutionOwner(t *testing.T) {
 	}
 }
 
-func testSourceRowNativePendingSurvivesRewrites(t *testing.T) {
+// testSourceRowNativeRewrites rewrites the source of a response that counted
+// telemetry already covers, except that it names another model. Without a
+// response ID the telemetry keeps standing for it. With one the response stays
+// pending, and that evidence follows every rewrite.
+func testSourceRowNativeRewrites(t *testing.T, conflict bool) {
 	root := t.TempDir()
 	s := openIdentityService(t, root)
 	ctx := t.Context()
 	seedCountedRolloutOverlap(t, s)
+	identityExec(t, s, `UPDATE telemetry_observations SET model='gpt-6'`)
+	identityExec(t, s, `UPDATE usage_events SET model='gpt-6'`)
+	if conflict {
+		identityExec(t, s, `UPDATE telemetry_observations SET response_id='pending-a'`)
+	}
 	path := treePath(s, "rollout-2026-10-01T00-00-00-"+childThread)
 	meta := func(cwd string) string {
 		return treeJSON(t, "2026-10-01T00:00:00Z", "session_meta", map[string]any{
@@ -739,8 +760,8 @@ func testSourceRowNativePendingSurvivesRewrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := tableRows(t, s, `SELECT event_key FROM usage_events ORDER BY event_key`)
-	if len(keys) != 3 {
-		t.Fatalf("expected one counted observation and two native events: %v", keys)
+	if want := map[bool]int{true: 3, false: 4}[conflict]; len(keys) != want {
+		t.Fatalf("one counted observation and the native rows are %v, want %d", keys, want)
 	}
 	candidate := codexLedgerKey(codexDigest("pending-a"), codexExecution, childThread)
 	check := func() string {
@@ -751,8 +772,15 @@ func testSourceRowNativePendingSurvivesRewrites(t *testing.T) {
 		if got := tableRows(t, s, `SELECT event_key FROM usage_events ORDER BY event_key`); !slices.Equal(got, keys) {
 			t.Fatalf("replacement changed accounted keys: %v -> %v", keys, got)
 		}
-		if n := identityCount(t, s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`); n != 1 {
-			t.Fatalf("pending candidates = %d, want one", n)
+		pending := identityCount(t, s, `SELECT count(*) FROM usage_correction_evidence WHERE kind='pending'`)
+		if !conflict {
+			if n := identityCount(t, s, `SELECT count(*) FROM codex_recount_seats WHERE counted_by='a' AND digest=?`, codexDigest("pending-a")); n != 1 || pending != 0 {
+				t.Fatalf("telemetry stands for %d responses with %d pending, want one and none", n, pending)
+			}
+			return ""
+		}
+		if pending != 1 {
+			t.Fatalf("pending candidates = %d, want one", pending)
 		}
 		var key, gotCandidate string
 		var start, end int
@@ -776,7 +804,7 @@ func testSourceRowNativePendingSurvivesRewrites(t *testing.T) {
 			t.Fatalf("expected a source reset: %v, %v", result, err)
 		}
 		replacement := check()
-		if replacement == prior {
+		if conflict && replacement == prior {
 			t.Fatal("rewritten source kept its superseded evidence key")
 		}
 		if err := s.Store.Close(); err != nil {

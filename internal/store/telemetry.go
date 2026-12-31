@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -150,11 +151,15 @@ var ErrTelemetryCursorMoved = errors.New("telemetry journal cursor moved")
 // marks both as conflict; neither value is preferred or counted.
 func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []TelemetryObservation, from, to *TelemetryCursor) (TelemetryApplyResult, error) {
 	var result TelemetryApplyResult
-	tx, err := s.DB.BeginTx(ctx, nil)
+	tx, release, err := beginTelemetryWrite(ctx, s.DB)
 	if err != nil {
+		var coded interface{ Code() int }
+		if errors.As(err, &coded) && coded.Code() == 5 {
+			return result, fmt.Errorf("%w: telemetry writer: %w", ErrStateBusy, err)
+		}
 		return result, err
 	}
-	defer tx.Rollback()
+	defer release()
 	restoreCoverage, err := PreserveSourceCoverage(ctx, tx)
 	if err != nil {
 		return result, err
@@ -202,6 +207,12 @@ func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []Telemetr
 				if err := markUncountedTelemetryConflicts(ctx, tx, observation); err != nil {
 					return result, err
 				}
+				// The disputed records leave the count of their thread.
+				if thread := codexThreadKey(observation.ThreadID); thread != "" && observation.ResponseID == "" && codexRecountHints {
+					if err := wakeCodexRecount(ctx, tx, thread, telemetryReceivedAt(observation).UnixMilli()); err != nil {
+						return result, err
+					}
+				}
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO telemetry_observations(
@@ -218,9 +229,15 @@ func (s *Store) ApplyTelemetryObservations(ctx context.Context, batch []Telemetr
 			return result, err
 		}
 		result.Inserted++
+		if err := stopOnIncomingMismatch(ctx, tx, observation); err != nil {
+			return result, err
+		}
 		switch observation.State {
 		case "pending":
 			if err := suppressCoveredTelemetry(ctx, tx, &evidence, observation.Key); err != nil {
+				return result, err
+			}
+			if err := orderCodexRecount(ctx, tx, observation); err != nil {
 				return result, err
 			}
 			result.Pending++
@@ -262,8 +279,46 @@ func telemetryReceptionRecent(ctx context.Context, tx *sql.Tx, receivedAt string
 	return storedErr == nil && receivedErr == nil && elapsed >= 0 && elapsed < telemetryReceptionInterval, nil
 }
 
-// TelemetryNeedsInventory reports pending observations that no completed finite
-// inventory has checked yet. It does not grant ownership or bypass settlement.
+// orderCodexRecount guarantees that the thread of a new local observation
+// without a response ID is reviewed once it is due.
+func orderCodexRecount(ctx context.Context, tx *sql.Tx, observation TelemetryObservation) error {
+	thread := codexThreadKey(observation.ThreadID)
+	if thread == "" || observation.Source != "receiver" || observation.ResponseID != "" || *observation.InputTokens+*observation.OutputTokens == 0 {
+		return nil
+	}
+	due := codexDueMS(telemetryReceivedAt(observation).Add(codexRecountMaxDelay))
+	if err := ensureCodexRecountThread(ctx, tx, thread, due); err != nil {
+		return err
+	}
+	if codexRecountHints {
+		if err := wakeCodexRecount(ctx, tx, thread, due); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE codex_recount_threads SET hold=json_set(hold,'$.waiting',COALESCE(json_extract(hold,'$.waiting'),0)+1) WHERE thread=?`, thread)
+	return err
+}
+
+func telemetryReceivedAt(observation TelemetryObservation) time.Time {
+	at, err := time.Parse(time.RFC3339Nano, observation.ReceivedAt)
+	if err != nil {
+		return time.UnixMilli(0)
+	}
+	return at
+}
+
+// stopOnIncomingMismatch compares a new observation with the measured response
+// of the same ID. It does not depend on the record time, which can be missing.
+func stopOnIncomingMismatch(ctx context.Context, tx *sql.Tx, observation TelemetryObservation) error {
+	if !observation.Metered || observation.ResponseID == "" {
+		return nil
+	}
+	return stopOnMeasuredMismatch(ctx, tx, telemetryExecution{key: observation.Key, source: observation.Source, response: observation.ResponseID,
+		vector: UsageEvidenceVector{Input: *observation.InputTokens, Output: *observation.OutputTokens}}, telemetryReceivedAt(observation))
+}
+
+// telemetryInventoryBoundary selects the inventories that prove what the
+// transcripts held when they were captured.
 // A finite inventory with individually failed sources still settles unrelated
 // threads. Pending plain tails and interrupted/reclaimed inventories do not
 // establish this boundary, and an unpublished source's name blocks its own thread.
@@ -271,18 +326,28 @@ const telemetryInventoryBoundary = `(i.state IN ('complete','update_pending') OR
 (i.state='partial' AND EXISTS(SELECT 1 FROM source_domain_checkpoints c WHERE c.inventory_id=i.inventory_id AND c.state='failed') AND
  (SELECT count(*) FROM source_domain_checkpoints c WHERE c.inventory_id=i.inventory_id AND c.state IN ('complete','failed'))=i.source_count))`
 
-func (s *Store) TelemetryNeedsInventory(ctx context.Context) (bool, error) {
+// TelemetryNeedsInventory reports observations that have waited long enough,
+// but that no completed finite inventory has checked yet: pending ones, and
+// ones an earlier version settled that wait for their recount. It does not
+// grant ownership or bypass settlement.
+func (s *Store) TelemetryNeedsInventory(ctx context.Context, now time.Time, settleAfter time.Duration) (bool, error) {
 	var needed bool
-	err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetry_observations o WHERE o.state='pending' AND NOT EXISTS(SELECT 1 FROM inventory_runs i WHERE `+telemetryInventoryBoundary+` AND i.captured_at > o.received_at))`).Scan(&needed)
+	err := s.DB.QueryRowContext(ctx, `WITH boundary(at) AS (SELECT COALESCE(max(rtrim(i.captured_at,'Z')),'') FROM inventory_runs i WHERE `+telemetryInventoryBoundary+`)
+	 SELECT EXISTS(SELECT 1 FROM telemetry_observations o,boundary WHERE o.state='pending' AND rtrim(o.received_at,'Z')<=?1 AND rtrim(o.received_at,'Z')>=boundary.at)
+	 OR EXISTS(SELECT 1 FROM codex_recount_threads t CROSS JOIN boundary CROSS JOIN telemetry_observations o ON lower(o.thread_id)=t.thread AND o.state='jsonl_owned'
+	   WHERE t.due_ms IS NOT NULL AND o.source='receiver' AND o.metered=1 AND +o.response_id='' AND o.observed_at<>''
+	     AND o.reason IN (?2,?3,?4) AND rtrim(o.received_at,'Z')<=?1 AND rtrim(o.received_at,'Z')>=boundary.at)`,
+		strings.TrimSuffix(formatTelemetryTime(now.Add(-settleAfter)), "Z"), codexReviewedReasons[0], codexReviewedReasons[1], codexReviewedReasons[2]).Scan(&needed)
 	return needed, err
 }
 
 // telemetryConflictsSQL names the compared states instead of excluding
 // invalid, unmetered and jsonl_owned. Together they are every state the table
 // admits, and only equality on state can use an index: the thread comparison
-// ignores case, and unmetered rows are almost the whole table.
+// ignores case, and unmetered rows are almost the whole table. The sign keeps
+// it off the response ID, which nearly every metered row leaves empty.
 const telemetryConflictsSQL = `SELECT input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens, total_tokens
- FROM telemetry_observations WHERE lower(thread_id) = lower(?) AND record_at = ? AND response_id=? AND request_id=? AND attempt_id=?
+ FROM telemetry_observations WHERE lower(thread_id) = lower(?) AND record_at = ? AND +response_id=? AND request_id=? AND attempt_id=?
    AND metered = 1 AND state IN ('capture_only','pending','otel_owned','conflict')`
 
 func telemetryConflicts(ctx context.Context, tx *sql.Tx, observation TelemetryObservation) (bool, error) {
@@ -317,7 +382,7 @@ func telemetryConflicts(ctx context.Context, tx *sql.Tx, observation TelemetryOb
 // was wrong. Keep its contribution until an independently proved correction.
 func markUncountedTelemetryConflicts(ctx context.Context, tx *sql.Tx, observation TelemetryObservation) error {
 	_, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state='conflict',reason='token_counts_disagree'
-	  WHERE lower(thread_id)=lower(?) AND record_at=? AND response_id=? AND request_id=? AND attempt_id=? AND metered=1
+	  WHERE lower(thread_id)=lower(?) AND record_at=? AND +response_id=? AND request_id=? AND attempt_id=? AND metered=1
 	  AND state IN ('pending','capture_only','conflict')
 	  AND NOT EXISTS(SELECT 1 FROM telemetry_contributions c WHERE c.observation_key=telemetry_observations.observation_key)`,
 		observation.ThreadID, observation.RecordAt, observation.ResponseID, observation.RequestID, observation.AttemptID)
@@ -340,9 +405,9 @@ type TelemetrySettleResult struct {
 	Changed   bool
 }
 
-// beginTelemetrySettlement reserves the core writer before the settlement pass
-// reads.
-func beginTelemetrySettlement(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
+// beginTelemetryWrite reserves the core writer before ingestion or settlement
+// reads its snapshot, including source coverage and the journal cursor.
+func beginTelemetryWrite(ctx context.Context, db *sql.DB) (*sql.Tx, func(), error) {
 	return beginReservedWrite(ctx, db, "UPDATE telemetry_observations SET state=state WHERE 0")
 }
 
@@ -418,12 +483,20 @@ func beginReservedWrite(ctx context.Context, db *sql.DB, reserve string) (*sql.T
 }
 
 // SettleTelemetry reconciles pending observations against reduced rollout
-// executions. Promotion still requires the waiting period and complete
-// inventory. Existing counted contributions are restored after rebuild only
-// while the observation still owns them.
+// executions, and then reviews the threads whose recount is due. Promotion
+// still requires the waiting period and complete inventory. Existing counted
+// contributions are restored after rebuild only while the observation still
+// owns them.
 func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter time.Duration) (TelemetrySettleResult, error) {
-	var result TelemetrySettleResult
-	tx, release, err := beginTelemetrySettlement(ctx, s.DB)
+	return s.settleTelemetry(ctx, now, settleAfter, settleDirect)
+}
+
+func (s *Store) settleTelemetry(ctx context.Context, now time.Time, settleAfter time.Duration, mode telemetrySettlementMode) (result TelemetrySettleResult, err error) {
+	// A later review may fail. Keep the ordinary transaction's provisional
+	// counters separate until its commit has been acknowledged.
+	var ordinary TelemetrySettleResult
+	var spans settlementSpans
+	tx, release, err := beginTelemetryWrite(ctx, s.DB)
 	if err != nil {
 		return result, err
 	}
@@ -455,7 +528,8 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 			return result, err
 		}
 	}
-	threads, err := queryStrings(ctx, tx, `SELECT DISTINCT thread_id FROM telemetry_observations WHERE thread_id <> '' AND state IN ('pending','otel_owned')`)
+	threads, err := queryStrings(ctx, tx, `SELECT DISTINCT CASE WHEN length(thread_id)=36 THEN lower(thread_id) ELSE thread_id END
+	  FROM telemetry_observations WHERE thread_id <> '' AND state IN ('pending','otel_owned')`)
 	if err != nil {
 		return result, err
 	}
@@ -465,21 +539,34 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 		if !ready {
 			continue
 		}
-		pending, err := telemetryExecutions(ctx, tx, ` WHERE o.thread_id=? AND o.state='pending' ORDER BY o.observation_key`, thread)
+		pending, err := telemetryExecutions(ctx, tx, ` WHERE lower(o.thread_id)=lower(?) AND o.state='pending' AND o.metered=1 ORDER BY o.observation_key`, thread)
 		if err != nil {
 			return result, err
 		}
-		var facts []RolloutExecution
+		var executes bool
 		if len(pending) > 0 {
-			facts, err = rolloutExecutions(ctx, tx, &evidence, thread)
-			if err != nil {
+			if executes, err = codexThreadExecutes(ctx, tx, &evidence, thread); err != nil {
+				return result, err
+			}
+		}
+		var facts []RolloutExecution
+		if executes && slices.ContainsFunc(pending, func(o telemetryExecution) bool { return !o.recounted() }) {
+			if facts, err = rolloutExecutions(ctx, tx, &evidence, thread); err != nil {
 				return result, err
 			}
 		}
 		for _, observation := range pending {
-			_, blocked, err := reconcilePendingTelemetry(ctx, tx, observation, facts)
-			if err != nil {
-				return result, err
+			blocked := executes
+			if !observation.recounted() {
+				if _, blocked, err = reconcilePendingTelemetry(ctx, tx, observation, facts); err != nil {
+					return result, err
+				}
+			} else if !blocked {
+				// Without an execution of its own the request can still be one
+				// that a parent transcript shows.
+				if blocked, err = codexCountsProjected(ctx, tx, observation.vector); err != nil {
+					return result, err
+				}
 			}
 			if blocked {
 				continue
@@ -488,7 +575,7 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 				// The old path reserves admission without supplying execution
 				// proof to comparison or touching an owned contribution.
 				if observation.response == "" {
-					if err := suppressPendingTelemetry(ctx, tx, observation, "jsonl_retained_legacy_suppressed"); err != nil {
+					if err := suppressPendingTelemetry(ctx, tx, observation, telemetryRetainedReason); err != nil {
 						return result, err
 					}
 				}
@@ -497,32 +584,46 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 			if !inventoryAt.Valid || sources.unpublished[strings.ToLower(thread)] {
 				continue
 			}
-			settled, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state='otel_owned',reason='no_jsonl_evidence'
-			  WHERE observation_key=? AND state='pending' AND received_at<=? AND received_at<?`, observation.key, cutoff, inventoryAt.String)
+			settled, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state='otel_owned',reason=?
+			  WHERE observation_key=? AND state='pending' AND received_at<=? AND received_at<?`, telemetryBackgroundReason, observation.key, cutoff, inventoryAt.String)
 			if err != nil {
 				return result, err
 			}
-			if n, _ := settled.RowsAffected(); n > 0 {
-				result.Owned += int(n)
-				result.Changed = true
+			if n, err := settled.RowsAffected(); err != nil {
+				return result, err
+			} else if n > 0 {
+				ordinary.Owned += int(n)
+				ordinary.Changed = true
 			}
 		}
-		restored, err := ensureContributions(ctx, tx, thread)
+		restored, err := ensureContributions(ctx, tx, `lower(o.thread_id)=lower(?)`, thread)
 		if err != nil {
 			return result, err
 		}
 		if restored > 0 {
-			result.Restored += restored
-			result.Changed = true
+			ordinary.Restored += restored
+			ordinary.Changed = true
 		}
-		if err := syncTelemetrySession(ctx, tx, thread, now); err != nil {
+		if err := syncTelemetrySessionWithSpans(ctx, tx, &evidence, thread, now, &spans); err != nil {
 			return result, err
 		}
 	}
 	if err := restoreCoverage(); err != nil {
 		return result, err
 	}
-	if err := tx.Commit(); err != nil {
+	receipt, err := prepareTelemetryReceipt(ctx, tx, mode == settleReceiver, ordinary.Changed)
+	if err != nil {
+		return result, err
+	}
+	if err := receipt.outcome(tx.Commit()); err != nil {
+		return result, err
+	}
+	result = ordinary
+	release()
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if err := s.recountCodexTelemetry(ctx, now, settleAfter, &result, mode == settleReceiver); err != nil {
 		return result, err
 	}
 	if !ready {
@@ -542,22 +643,22 @@ func quarantineUncountedIncompleteTelemetry(ctx context.Context, tx *sql.Tx) err
 }
 
 // ensureContributions writes the usage_events row of every otel_owned
-// observation of a conversation that does not have one.
-func ensureContributions(ctx context.Context, tx *sql.Tx, thread string) (int, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT o.observation_key, o.record_at, o.received_at, o.model, o.input_tokens, o.cached_tokens, o.output_tokens, o.cache_write_tokens
- FROM telemetry_observations o WHERE o.thread_id = ? AND o.state = 'otel_owned' AND o.input_tokens IS NOT NULL AND o.output_tokens IS NOT NULL
- AND NOT EXISTS (SELECT 1 FROM telemetry_contributions c JOIN usage_events e ON e.event_key = c.event_key WHERE c.observation_key = o.observation_key)`, thread)
+// observation the clause selects that does not have one.
+func ensureContributions(ctx context.Context, tx *sql.Tx, clause string, value any) (int, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT o.observation_key, o.thread_id, o.record_at, o.received_at, o.model, o.input_tokens, o.cached_tokens, o.output_tokens, o.cache_write_tokens
+ FROM telemetry_observations o WHERE `+clause+` AND o.state = 'otel_owned' AND o.metered=1 AND o.input_tokens IS NOT NULL AND o.output_tokens IS NOT NULL
+ AND NOT EXISTS (SELECT 1 FROM telemetry_contributions c JOIN usage_events e ON e.event_key = c.event_key WHERE c.observation_key = o.observation_key)`, value)
 	if err != nil {
 		return 0, err
 	}
 	type missingContribution struct {
-		key, recordAt, receivedAt, model  string
-		input, cached, output, cacheWrite sql.NullInt64
+		key, thread, recordAt, receivedAt, model string
+		input, cached, output, cacheWrite        sql.NullInt64
 	}
 	var missing []missingContribution
 	for rows.Next() {
 		var item missingContribution
-		if err := rows.Scan(&item.key, &item.recordAt, &item.receivedAt, &item.model, &item.input, &item.cached, &item.output, &item.cacheWrite); err != nil {
+		if err := rows.Scan(&item.key, &item.thread, &item.recordAt, &item.receivedAt, &item.model, &item.input, &item.cached, &item.output, &item.cacheWrite); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -567,7 +668,10 @@ func ensureContributions(ctx context.Context, tx *sql.Tx, thread string) (int, e
 		return 0, err
 	}
 	for _, item := range missing {
-		eventKey := TelemetrySourcePrefix + item.key
+		eventKey, thread := TelemetrySourcePrefix+item.key, item.thread
+		if canonical, valid := NormalizeThreadID(thread); valid {
+			thread = canonical
+		}
 		at := item.recordAt
 		if at == "" {
 			at = item.receivedAt
@@ -585,39 +689,73 @@ func ensureContributions(ctx context.Context, tx *sql.Tx, thread string) (int, e
 }
 
 // syncTelemetrySession updates the OTel marker and the billing session span
-// after an individual contribution changes.
-func syncTelemetrySession(ctx context.Context, tx *sql.Tx, thread string, now time.Time) error {
-	var count int
-	var first, last, model sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT count(*), min(event_at), max(event_at),
- (SELECT model FROM usage_events WHERE client = 'codex' AND session_id = ? AND substr(source_path, 1, 5) = 'otel:' ORDER BY event_at DESC, event_key DESC LIMIT 1)
- FROM usage_events WHERE client = 'codex' AND session_id = ? AND substr(source_path, 1, 5) = 'otel:'`, thread, thread).Scan(&count, &first, &last, &model); err != nil {
+// after an individual contribution changes. A thread with any transcript
+// execution is an ordinary session, whatever part of it telemetry counts.
+func syncTelemetrySession(ctx context.Context, tx *sql.Tx, sources *rolloutSources, thread string, now time.Time) error {
+	return syncTelemetrySessionWithSpans(ctx, tx, sources, thread, now, nil)
+}
+
+func syncTelemetrySessionWithSpans(ctx context.Context, tx *sql.Tx, sources *rolloutSources, thread string, now time.Time, spans *settlementSpans) error {
+	executes, err := codexThreadExecutes(ctx, tx, sources, thread)
+	if err != nil {
 		return err
 	}
+	// Older contributions keep the spelling their observation came with.
+	sessions, err := queryStrings(ctx, tx, `SELECT ?1 UNION SELECT e.session_id FROM telemetry_observations o
+	  JOIN telemetry_contributions c USING(observation_key) JOIN usage_events e ON e.event_key=c.event_key
+	  WHERE lower(o.thread_id)=lower(?1) AND o.state='otel_owned' AND o.metered=1`, thread)
+	if err != nil {
+		return err
+	}
+	for _, session := range sessions {
+		if err := syncTelemetryMarker(ctx, tx, session, executes, now); err != nil {
+			return err
+		}
+		if err := spans.sync(ctx, tx, session); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncTelemetryMarker(ctx context.Context, tx *sql.Tx, thread string, executes bool, now time.Time) error {
+	var count int
+	var first, last, model sql.NullString
+	if !executes {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*), min(event_at), max(event_at),
+ (SELECT model FROM usage_events WHERE client = 'codex' AND session_id = ? AND substr(source_path, 1, 5) = 'otel:' ORDER BY event_at DESC, event_key DESC LIMIT 1)
+ FROM usage_events WHERE client = 'codex' AND session_id = ? AND substr(source_path, 1, 5) = 'otel:'`, thread, thread).Scan(&count, &first, &last, &model); err != nil {
+			return err
+		}
+	}
 	if count == 0 {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM telemetry_sessions WHERE client='codex' AND session_id=?`, thread); err != nil {
-			return err
-		}
-	} else {
-		var support string
-		if err := tx.QueryRowContext(ctx, `SELECT support_entry FROM telemetry_observations WHERE thread_id = ? AND state = 'otel_owned' ORDER BY record_at DESC LIMIT 1`, thread).Scan(&support); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO telemetry_sessions(client, session_id, source_kind, model, first_at, last_at, support_entry, settled_at)
+		_, err := tx.ExecContext(ctx, `DELETE FROM telemetry_sessions WHERE client='codex' AND session_id=?`, thread)
+		return err
+	}
+	var support string
+	if err := tx.QueryRowContext(ctx, `SELECT support_entry FROM telemetry_observations WHERE lower(thread_id) = lower(?) AND state = 'otel_owned' AND metered = 1 ORDER BY record_at DESC LIMIT 1`, thread).Scan(&support); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO telemetry_sessions(client, session_id, source_kind, model, first_at, last_at, support_entry, settled_at)
  VALUES('codex', ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(client, session_id) DO UPDATE SET model=excluded.model,first_at=excluded.first_at,last_at=excluded.last_at,support_entry=excluded.support_entry
  WHERE (telemetry_sessions.model,telemetry_sessions.first_at,telemetry_sessions.last_at,telemetry_sessions.support_entry)
  IS NOT (excluded.model,excluded.first_at,excluded.last_at,excluded.support_entry)`,
-			thread, TelemetrySessionSourceKind, model.String, first.String, last.String, support, formatTelemetryTime(now)); err != nil {
-			return err
-		}
-	}
-	const countedScope = ` FROM usage_events e LEFT JOIN usage_request_facts f USING(event_key)
+		thread, TelemetrySessionSourceKind, model.String, first.String, last.String, support, formatTelemetryTime(now))
+	return err
+}
+
+const codexCountedScope = ` FROM usage_events e LEFT JOIN usage_request_facts f USING(event_key)
 	  WHERE e.client='codex' AND e.session_id=? AND (e.event_key NOT GLOB 'codex:response:*' OR (` + measuredNativeExecution + `))`
-	result, err := tx.ExecContext(ctx, `INSERT INTO usage_sessions(client,session_id,first_at,last_at)
-	  SELECT 'codex', e.session_id, min(e.event_at), max(e.event_at)`+countedScope+` GROUP BY e.session_id
+
+// syncCodexSessionSpan derives the span of a billing session from its counted
+// events.
+func syncCodexSessionSpan(ctx context.Context, tx *sql.Tx, session string) error {
+	result, err := tx.ExecContext(ctx, `INSERT INTO usage_sessions(client,session_id,first_at,last_at,started_at)
+	  SELECT 'codex', e.session_id, min(e.event_at), max(e.event_at),
+	    COALESCE((SELECT min(s.session_started_at) FROM usage_source_files s WHERE s.client='codex' AND s.session_id=e.session_id AND s.session_started_at<>''),'')`+codexCountedScope+` GROUP BY e.session_id
 	  ON CONFLICT(client,session_id) DO UPDATE SET first_at=excluded.first_at,last_at=excluded.last_at
-	  WHERE (usage_sessions.first_at,usage_sessions.last_at) IS NOT (excluded.first_at,excluded.last_at)`, thread)
+	  WHERE (usage_sessions.first_at,usage_sessions.last_at) IS NOT (excluded.first_at,excluded.last_at)`, session)
 	if err != nil {
 		return err
 	}
@@ -626,7 +764,7 @@ func syncTelemetrySession(ctx context.Context, tx *sql.Tx, thread string, now ti
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM usage_sessions WHERE client='codex' AND session_id=?
-	  AND NOT EXISTS(SELECT 1`+countedScope+`)`, thread, thread)
+	  AND NOT EXISTS(SELECT 1`+codexCountedScope+`)`, session, session)
 	return err
 }
 
@@ -812,8 +950,9 @@ type TelemetrySummary struct {
 // the last row older: exactly among rows with usage, and among the newest
 // 4096 rows of the state that grows with every record.
 const (
-	telemetryCountsSQL      = `SELECT state, count(*) FROM telemetry_observations WHERE state IN ('pending','jsonl_owned','otel_owned','conflict','invalid') GROUP BY state`
-	telemetryCaptureOnlySQL = `SELECT count(*) FROM telemetry_observations WHERE state = 'capture_only' AND metered = 1`
+	telemetryCountsSQL = `SELECT state, count(*) FROM telemetry_observations WHERE state IN ('pending','jsonl_owned','otel_owned','conflict','invalid') GROUP BY state`
+	// The sign keeps this on the state index: these rows are few among the metered ones.
+	telemetryCaptureOnlySQL = `SELECT count(*) FROM telemetry_observations WHERE state = 'capture_only' AND +metered = 1`
 	// Bound the state-index walk before filtering source. A history with no
 	// receiver row in the window needs an exact fallback.
 	telemetryReceiverWindowSQL = `WITH recent AS MATERIALIZED (
@@ -882,19 +1021,8 @@ func (s *Store) TelemetrySummary(ctx context.Context) (TelemetrySummary, error) 
 		return summary, err
 	}
 	summary.LastReceivedAt, summary.LastSupportEntry = max(unmetered.String, received.String), support.String
-	intervals, err := s.DB.QueryContext(ctx, `SELECT id, kind, started_at, ended_at, reason FROM telemetry_coverage ORDER BY id`)
-	if err != nil {
-		return summary, err
-	}
-	defer intervals.Close()
-	for intervals.Next() {
-		var interval TelemetryCoverageInterval
-		if err := intervals.Scan(&interval.ID, &interval.Kind, &interval.StartedAt, &interval.EndedAt, &interval.Reason); err != nil {
-			return summary, err
-		}
-		summary.Coverage = append(summary.Coverage, interval)
-	}
-	return summary, intervals.Err()
+	summary.Coverage, err = readTelemetryCoverage(ctx, s.DB)
+	return summary, err
 }
 
 func queryStrings(ctx context.Context, tx telemetryQueryer, query string, args ...any) ([]string, error) {

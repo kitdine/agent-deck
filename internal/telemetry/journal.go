@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,10 @@ type Journal struct {
 	SegmentBytes int64
 	Cap          int64
 	Retention    time.Duration
+	// Segment names confirmed by a successful directory sync, under mu and
+	// the file lock. A new handle has no proof about a previous writer.
+	synced []segment
+
 	// Processed reports the first unprocessed position; cleanup never
 	// removes a segment at or after it.
 	Processed func() (store.TelemetryCursor, error)
@@ -81,10 +86,29 @@ func (j *Journal) segments() ([]segment, error) {
 	return result, nil
 }
 
+// Appending bytes doesn't change a directory entry. Compare the complete
+// sorted name set so a rotation or cleanup by another writer is visible.
+func (j *Journal) directorySynced(segments []segment) bool {
+	return j.synced != nil && slices.EqualFunc(j.synced, segments, func(a, b segment) bool { return a.path == b.path })
+}
+
 // Append durably writes records as one batch: it returns only after the data
 // and, for a new segment, its directory entry are fsync'd. A batch is never
 // split across segments.
 func (j *Journal) Append(records []Record) error {
+	return j.appendWithSync(records, syncDir)
+}
+
+func (j *Journal) appendWithSync(records []Record, syncDirectory func(string) error) error {
+	return j.appendWithFiles(records, syncDirectory, journalFileOps{write: (*os.File).Write, sync: (*os.File).Sync})
+}
+
+type journalFileOps struct {
+	write func(*os.File, []byte) (int, error)
+	sync  func(*os.File) error
+}
+
+func (j *Journal) appendWithFiles(records []Record, syncDirectory func(string) error, files journalFileOps) error {
 	if len(records) == 0 {
 		return nil
 	}
@@ -121,7 +145,7 @@ func (j *Journal) Append(records []Record) error {
 	}
 	size := int64(batch.Len())
 	if total(segments)+size > j.Cap {
-		if segments, err = j.cleanupLocked(segments, true); err != nil {
+		if segments, err = j.cleanupLocked(segments, true, syncDirectory); err != nil {
 			return err
 		}
 		if total(segments)+size > j.Cap {
@@ -129,26 +153,38 @@ func (j *Journal) Append(records []Record) error {
 		}
 	}
 	index := int64(1)
-	created := true
 	if n := len(segments); n > 0 {
 		last := segments[n-1]
 		index = last.index
-		created = false
 		if last.size > 0 && last.size+size > j.SegmentBytes {
 			index++
-			created = true
 		}
 	}
 	path := filepath.Join(j.Dir, segmentName(index))
+	if len(segments) == 0 || segments[len(segments)-1].index != index {
+		j.synced = nil
+		segments = append(segments, segment{index: index, path: path})
+	}
+	// A failed sync can leave a visible, nonempty file. Confirm its entry
+	// before acknowledging this batch, even on a retry or after a restart.
+	if err := j.writeBatch(path, &batch, !j.directorySynced(segments), syncDirectory, files); err != nil {
+		return err
+	}
+	j.synced = segments
+	return nil
+}
+
+// created includes a segment created by an earlier, unconfirmed attempt.
+func (j *Journal) writeBatch(path string, batch *bytes.Buffer, created bool, syncDirectory func(string) error, files journalFileOps) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, platform.FileMode)
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(batch.Bytes()); err != nil {
+	if _, err := files.write(file, batch.Bytes()); err != nil {
 		file.Close()
 		return err
 	}
-	if err := file.Sync(); err != nil {
+	if err := files.sync(file); err != nil {
 		file.Close()
 		return err
 	}
@@ -156,13 +192,17 @@ func (j *Journal) Append(records []Record) error {
 		return err
 	}
 	if created {
-		return syncDir(j.Dir)
+		return syncDirectory(j.Dir)
 	}
 	return nil
 }
 
 // Cleanup removes processed segments older than the retention period.
 func (j *Journal) Cleanup() error {
+	return j.cleanupWithSync(syncDir)
+}
+
+func (j *Journal) cleanupWithSync(syncDirectory func(string) error) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	unlock, err := j.lock()
@@ -174,36 +214,37 @@ func (j *Journal) Cleanup() error {
 	if err != nil {
 		return err
 	}
-	_, err = j.cleanupLocked(segments, false)
+	_, err = j.cleanupLocked(segments, false, syncDirectory)
 	return err
 }
 
 // cleanupLocked removes fully processed segments: those past retention, and
 // with overCap also the oldest processed segments regardless of age.
 // Unprocessed data is never removed.
-func (j *Journal) cleanupLocked(segments []segment, overCap bool) ([]segment, error) {
+func (j *Journal) cleanupLocked(segments []segment, overCap bool, syncDirectory func(string) error) ([]segment, error) {
 	cursor, err := j.Processed()
 	if err != nil {
 		return segments, err
 	}
 	now := j.Now()
-	var kept []segment
-	removed := false
+	kept := make([]segment, 0, len(segments))
 	for _, s := range segments {
 		processed := s.index < cursor.Segment
 		if processed && (overCap || now.Sub(s.mod) >= j.Retention) {
+			j.synced = nil // An earlier removal can succeed even if a later one fails.
 			if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return segments, err
 			}
-			removed = true
 			continue
 		}
 		kept = append(kept, s)
 	}
-	if removed {
-		if err := syncDir(j.Dir); err != nil {
+	// An already absent file cannot tell us whether its deletion was synced.
+	if !j.directorySynced(kept) {
+		if err := syncDirectory(j.Dir); err != nil {
 			return kept, err
 		}
+		j.synced = kept
 	}
 	return kept, nil
 }

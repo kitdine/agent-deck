@@ -26,7 +26,7 @@ type Receiver struct {
 	StateRoot     string
 	OwnershipLost func(error)
 	Token         string
-	Journal       *Journal
+	Journal       interface{ Append([]Record) error }
 	// Persisted is signalled, without blocking, after each durable append.
 	Persisted chan<- struct{}
 	// Refused records a request that could not be persisted.
@@ -314,26 +314,29 @@ func Serve(ctx context.Context, options ServeOptions) error {
 			}
 			return nil
 		}}
-	settle := func() bool {
+	inventoryPublishPending := false
+	settle := func() {
 		result, err := reconciler.Settle(ctx)
+		pending := isSourceIdentityPendingOnly(err)
+		// A refresh callback that failed also leaves projection pending,
+		// regardless of which error it returned.
+		if (err != nil && !pending) || reconciler.projectionPending {
+			return
+		}
 		// An unsettled pass is recorded in the listener's diagnostic slot and
 		// cleared by the first pass that settles. A bind failure keeps the slot.
 		switch {
-		case errors.Is(err, store.ErrTelemetrySourceIdentityPending) && state.Error == "":
+		case pending && state.Error == "":
 			state.Error = ListenerErrorSourceIdentityPending
 			_ = writeListenerState(options.StateRoot, state)
 		case err == nil && state.Error == ListenerErrorSourceIdentityPending:
 			state.Error = ""
 			_ = writeListenerState(options.StateRoot, state)
 		}
-		// Retractions of an unsettled pass changed counted usage too.
-		if (err == nil || errors.Is(err, store.ErrTelemetrySourceIdentityPending)) && result.Changed {
-			if options.Published != nil {
-				options.Published()
-			}
-			return true
+		if (result.Changed || inventoryPublishPending) && options.Published != nil {
+			options.Published()
 		}
-		return false
+		inventoryPublishPending = false
 	}
 	inventoryDone := make(chan error, 1)
 	inventoryRunning := false
@@ -341,7 +344,7 @@ func Serve(ctx context.Context, options ServeOptions) error {
 		if options.Inventory == nil || inventoryRunning || ctx.Err() != nil {
 			return
 		}
-		needed, err := options.Store.TelemetryNeedsInventory(ctx)
+		needed, err := options.Store.TelemetryNeedsInventory(ctx, now(), SettleAfter)
 		if err != nil || !needed {
 			return
 		}
@@ -437,11 +440,10 @@ loop:
 			if !validateOwnership() {
 				break loop
 			}
-			if changed := settle(); err == nil && !changed && options.Published != nil {
-				// The scan can settle an old pending observation itself. Its
-				// publication still needs to reach an owner with no source event.
-				options.Published()
-			}
+			// A successful scan can already have updated the index. Keep its
+			// owner notification pending if this settlement cannot publish.
+			inventoryPublishPending = inventoryPublishPending || err == nil
+			settle()
 		case <-ticker.C:
 			if !validateOwnership() {
 				break loop

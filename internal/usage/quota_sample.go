@@ -22,14 +22,20 @@ func ObservedNonOfficialSinceTx(ctx context.Context, tx *sql.Tx, client string, 
 	return changed, err
 }
 
+// unsettledTelemetrySQL selects telemetry that can still add usage to its
+// session at any moment. Telemetry of a session with a transcript only waits
+// to be compared with it, and nearly always finds its request there.
+const unsettledTelemetrySQL = `o.state='pending' AND o.metered=1 AND NOT (o.source='receiver' AND o.response_id=''
+	AND EXISTS(SELECT 1 FROM usage_events e WHERE e.client='codex' AND e.session_id=o.thread_id AND substr(e.source_path,1,5)<>'otel:'))`
+
 // QuotaSampleUsagePending reads positive evidence for the selected session
 // only. A pending turn older than an already admitted call can be an abandoned
 // message and does not show that the current usage is still settling.
 func QuotaSampleUsagePending(ctx context.Context, tx quota.SampleUsageReader, client, sessionID string, lastCallAt time.Time) (bool, error) {
 	if client == "codex" {
 		var pending bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetry_observations
-			WHERE thread_id=? AND state='pending' AND metered=1)`, sessionID).Scan(&pending); err != nil || pending {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM telemetry_observations o
+			WHERE o.thread_id=? AND `+unsettledTelemetrySQL+`)`, sessionID).Scan(&pending); err != nil || pending {
 			return pending, err
 		}
 	}

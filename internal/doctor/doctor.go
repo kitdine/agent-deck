@@ -194,6 +194,9 @@ func (s Service) Check(ctx context.Context, full bool) (Report, error) {
 	if config, err := telemetry.LoadConfig(s.StateRoot); err == nil && !config.Enabled && telemetry.ReadCodexFacts(s.Home, config.Port).NeedsCollection() {
 		report.add(Check{Name: "telemetry", Status: "warning", Code: telemetry.WarningMemoriesNotCounted, Reason: telemetry.WarningMemoriesNotCounted, Recovery: "agentdeck telemetry enable --write-codex-config"})
 	}
+	if recount, err := database.CodexRecountStatus(ctx, time.Now()); err == nil && recount != nil && recount.State == "stopped" {
+		report.add(Check{Name: "telemetry", Status: "warning", Code: telemetry.WarningRecountStopped, Reason: telemetry.WarningRecountStopped})
+	}
 	sessionHealth, err := session.CheckHealth(ctx, s.StateRoot, full)
 	if err != nil {
 		return Report{}, err

@@ -18,6 +18,12 @@ type RolloutExecution struct {
 	Offset                                                           int64
 	LocalStart                                                       time.Time
 	RebindPending                                                    bool
+	// Projected marks a parent projection. It can meet the telemetry of its
+	// response, but does not prove who executed it.
+	Projected bool
+	// Contested marks a response that several threads claim as their own. It is
+	// then compared with telemetry without an ID like a legacy record.
+	Contested bool
 	UsageEvidenceVector
 }
 
@@ -47,15 +53,26 @@ func telemetryExecutions(ctx context.Context, tx *sql.Tx, clause string, args ..
 	var out []telemetryExecution
 	for rows.Next() {
 		var o telemetryExecution
-		v := &o.vector
-		if err := rows.Scan(&o.key, &o.thread, &o.state, &o.source, &o.recorded, &o.received, &o.response,
-			&o.contribution, &v.Session, &v.Model, &v.EventAt, &v.Input, &v.CachedInput, &v.Output,
-			&v.Read, &v.Creation, &v.Write5m, &v.Write1h, &v.Write); err != nil {
+		if err := rows.Scan(o.fields()...); err != nil {
 			return nil, err
 		}
 		out = append(out, o)
 	}
 	return out, rows.Err()
+}
+
+// fields are the scan targets of telemetryExecutionColumns.
+func (o *telemetryExecution) fields() []any {
+	v := &o.vector
+	return []any{&o.key, &o.thread, &o.state, &o.source, &o.recorded, &o.received, &o.response,
+		&o.contribution, &v.Session, &v.Model, &v.EventAt, &v.Input, &v.CachedInput, &v.Output,
+		&v.Read, &v.Creation, &v.Write5m, &v.Write1h, &v.Write}
+}
+
+// recounted reports an observation whose request the recount identifies by
+// number: a local one with usage, but without a response ID.
+func (o telemetryExecution) recounted() bool {
+	return o.source == "receiver" && o.response == "" && o.vector.Input+o.vector.Output > 0 && codexThreadKey(o.thread) != ""
 }
 
 func telemetryResponseDigest(raw string) string {
@@ -119,7 +136,7 @@ func BeginRolloutSettlement(ctx context.Context, tx *sql.Tx, thread string) (Rol
 	}
 	var err error
 	batch.observations, err = telemetryExecutions(ctx, tx, ` WHERE lower(o.thread_id)=?
-	  AND (o.state='otel_owned' AND e.event_key IS NOT NULL OR o.state='pending') ORDER BY o.observation_key`, canonical)
+	  AND o.metered=1 AND o.state IN ('otel_owned','pending') AND (o.state='pending' OR e.event_key IS NOT NULL) ORDER BY o.observation_key`, canonical)
 	return batch, err
 }
 
@@ -143,7 +160,9 @@ func (batch *RolloutSettlement) Admit(ctx context.Context, tx *sql.Tx, fact Roll
 	}
 	var overlaps []telemetryExecution
 	for _, o := range batch.observations {
-		if o.state != "otel_owned" {
+		// A response is compared with local telemetry that has no ID by number;
+		// see CodexRecount.SettleLog.
+		if o.state != "otel_owned" || fact.ResponseDigest != "" && !fact.Contested && o.recounted() {
 			continue
 		}
 		digest := telemetryResponseDigest(o.response)
@@ -158,11 +177,10 @@ func (batch *RolloutSettlement) Admit(ctx context.Context, tx *sql.Tx, fact Roll
 	if len(overlaps) == 0 {
 		return true, "", nil
 	}
-	if o := overlaps[0]; len(overlaps) == 1 && fact.ResponseDigest != "" &&
+	if o := overlaps[0]; len(overlaps) == 1 && fact.ResponseDigest != "" && !fact.Projected &&
 		telemetryResponseDigest(o.response) == fact.ResponseDigest && equalTelemetryUsage(o.vector, fact.UsageEvidenceVector) {
-		batch.takeovers = append(batch.takeovers, rolloutTakeover{old: o, next: fact})
-		batch.observations = slices.DeleteFunc(batch.observations, func(other telemetryExecution) bool { return other.key == o.key })
-		return true, o.vector.Session, nil
+		session, err := batch.TakeOver(o.key, fact)
+		return err == nil, session, err
 	}
 	old := make([]string, 0, len(overlaps))
 	for _, o := range overlaps {
@@ -203,10 +221,28 @@ func (batch *RolloutSettlement) Admit(ctx context.Context, tx *sql.Tx, fact Roll
 	return false, "", PutPendingUsageEvidence(ctx, tx, pending)
 }
 
+// TakeOver lets the published fact replace a counted observation when the
+// settlement is finalized. It returns the session the observation was billed to.
+func (batch *RolloutSettlement) TakeOver(observation string, fact RolloutExecution) (string, error) {
+	i := slices.IndexFunc(batch.observations, func(o telemetryExecution) bool {
+		return o.key == observation && o.state == "otel_owned" && o.contribution != ""
+	})
+	if i < 0 {
+		return "", ErrUsageEvidenceChanged
+	}
+	old := batch.observations[i]
+	batch.takeovers = append(batch.takeovers, rolloutTakeover{old: old, next: fact})
+	batch.observations = slices.Delete(batch.observations, i, i+1)
+	return old.vector.Session, nil
+}
+
 // Finalize verifies the actual published owner before removing a contribution
 // or suppressing pending telemetry. A losing upsert cannot withdraw usage.
+//
+// The recount decides the pending observations it can identify by number.
 func (batch *RolloutSettlement) Finalize(ctx context.Context, tx *sql.Tx, now time.Time) error {
-	if len(batch.takeovers) == 0 && !slices.ContainsFunc(batch.observations, func(o telemetryExecution) bool { return o.state == "pending" }) {
+	pending := func(o telemetryExecution) bool { return o.state == "pending" && !o.recounted() }
+	if len(batch.takeovers) == 0 && !slices.ContainsFunc(batch.observations, pending) {
 		return nil
 	}
 	// The source publication has just written this thread's rows, so its
@@ -229,7 +265,7 @@ func (batch *RolloutSettlement) Finalize(ctx context.Context, tx *sql.Tx, now ti
 		}
 	}
 	for _, o := range batch.observations {
-		if o.state == "pending" {
+		if pending(o) {
 			if _, _, err := reconcilePendingTelemetry(ctx, tx, o, facts); err != nil {
 				return err
 			}
@@ -275,7 +311,7 @@ func replaceTelemetryContribution(ctx context.Context, tx *sql.Tx, o telemetryEx
 			}
 		}
 	}
-	return syncTelemetrySession(ctx, tx, o.thread, now)
+	return syncTelemetrySession(ctx, tx, &rolloutSources{}, o.thread, now)
 }
 
 const measuredNativeExecution = `e.event_key GLOB 'codex:response:*'
@@ -327,13 +363,19 @@ const storedRolloutThreadsSQL = `WITH RECURSIVE source(path) AS (
 	gone(path) AS MATERIALIZED (SELECT path FROM source WHERE path IS NOT NULL
 	  AND NOT EXISTS(SELECT 1 FROM usage_source_files s WHERE s.path=source.path))
 	SELECT DISTINCT lower(json_extract(r.value,'$.Thread')),e.source_path FROM gone
-	CROSS JOIN usage_events e ON e.source_path=gone.path
+	CROSS JOIN usage_events e ON e.source_path=gone.path` + storedRolloutThreads
+
+const storedRolloutThreads = `
 	CROSS JOIN usage_request_facts f ON f.event_key=e.event_key
 	CROSS JOIN json_each(f.facts_json,'$.codex_rollout.representations') r
 	WHERE e.client='codex' AND ` + measuredNativeExecution + `
 	  AND json_extract(r.value,'$.Source')=e.source_path
 	  AND json_extract(r.value,'$.Offset')=e.source_offset
 	  AND json_extract(r.value,'$.Kind')='execution'`
+
+// storedRolloutThreadsOfSQL finds the same threads for one path without a source row.
+const storedRolloutThreadsOfSQL = `SELECT DISTINCT lower(json_extract(r.value,'$.Thread')) FROM usage_events e` + storedRolloutThreads + `
+	  AND e.source_path=?`
 
 const detachedRolloutThreadsSQL = `SELECT DISTINCT thread_id,'' FROM usage_correction_evidence
 	WHERE client='codex' AND kind='detached'`
@@ -370,6 +412,28 @@ func (r *rolloutSources) load(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+// measured keeps the view valid after an event at path got its tokens back:
+// where the source row is gone, it can be the first one that names its thread.
+func (r *rolloutSources) measured(ctx context.Context, tx *sql.Tx, path string) error {
+	if !r.loaded {
+		return nil
+	}
+	var present bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_source_files WHERE path=?)`, path).Scan(&present); err != nil || present {
+		return err
+	}
+	threads, err := queryStrings(ctx, tx, storedRolloutThreadsOfSQL, path)
+	if err != nil {
+		return err
+	}
+	for _, thread := range threads {
+		if !slices.Contains(r.stored[thread], path) {
+			r.stored[thread] = append(r.stored[thread], path)
+		}
+	}
+	return nil
+}
+
 func readRolloutThreads(ctx context.Context, tx *sql.Tx, query string) (map[string][]string, error) {
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
@@ -390,6 +454,12 @@ func readRolloutThreads(ctx context.Context, tx *sql.Tx, query string) (map[stri
 
 // rolloutExecutions returns the counted executions of one thread, each once.
 func rolloutExecutions(ctx context.Context, tx *sql.Tx, sources *rolloutSources, thread string) ([]RolloutExecution, error) {
+	return selectRolloutExecutions(ctx, tx, sources, thread, "")
+}
+
+// selectRolloutExecutions limits rolloutExecutions by a further condition on
+// the event e.
+func selectRolloutExecutions(ctx context.Context, tx *sql.Tx, sources *rolloutSources, thread, filter string, values ...any) ([]RolloutExecution, error) {
 	normalized, valid := NormalizeThreadID(thread)
 	if !valid {
 		return nil, nil
@@ -400,12 +470,12 @@ func rolloutExecutions(ctx context.Context, tx *sql.Tx, sources *rolloutSources,
 	var facts []RolloutExecution
 	var err error
 	for _, path := range sources.files[normalized] {
-		if facts, err = appendRolloutFacts(ctx, tx, facts, normalized, sourceRolloutFacts, path); err != nil {
+		if facts, err = appendRolloutFacts(ctx, tx, facts, normalized, sourceRolloutFacts+filter, append([]any{path}, values...)...); err != nil {
 			return nil, err
 		}
 	}
 	for _, path := range sources.stored[normalized] {
-		if facts, err = appendRolloutFacts(ctx, tx, facts, normalized, storedRolloutFacts, path, normalized); err != nil {
+		if facts, err = appendRolloutFacts(ctx, tx, facts, normalized, storedRolloutFacts+filter, append([]any{path, normalized}, values...)...); err != nil {
 			return nil, err
 		}
 	}
@@ -414,7 +484,7 @@ func rolloutExecutions(ctx context.Context, tx *sql.Tx, sources *rolloutSources,
 		for _, fact := range facts {
 			known[fact.EventKey] = true
 		}
-		detached, err := appendRolloutFacts(ctx, tx, nil, normalized, detachedRolloutFacts, normalized)
+		detached, err := appendRolloutFacts(ctx, tx, nil, normalized, detachedRolloutFacts+filter, append([]any{normalized}, values...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -487,28 +557,41 @@ func reconcilePendingTelemetry(ctx context.Context, tx *sql.Tx, o telemetryExecu
 }
 
 func suppressPendingTelemetry(ctx context.Context, tx *sql.Tx, o telemetryExecution, reason string) error {
-	thread, valid := NormalizeThreadID(o.thread)
-	if valid {
-		path := TelemetrySourcePrefix + o.key
-		key := pendingUsageKey(PendingUsageEvidence{
-			UsageEvidenceScope: UsageEvidenceScope{Client: "codex", Thread: thread, RangeEnd: 1},
-			SourcePath:         path, CandidateKey: path, RecordFamily: "codex_otel",
-		})
-		var version int64
-		err := tx.QueryRowContext(ctx, `SELECT evidence_version FROM usage_correction_evidence
-		  WHERE client='codex' AND kind='pending' AND evidence_key=?`, key).Scan(&version)
-		if err == nil {
-			if err := ClearPendingUsageEvidence(ctx, tx, "codex", key, version); err != nil {
-				return err
-			}
-		} else if err != sql.ErrNoRows {
-			return err
-		}
+	if err := clearTelemetryEvidence(ctx, tx, o.thread, o.key); err != nil {
+		return err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE telemetry_observations SET state='jsonl_owned',reason=?
 	  WHERE observation_key=? AND state='pending' AND NOT EXISTS(
 	    SELECT 1 FROM telemetry_contributions WHERE observation_key=?)`, reason, o.key, o.key)
 	return err
+}
+
+// clearTelemetryEvidence removes the pending evidence of an observation that is
+// decided now.
+func telemetryPendingEvidenceKey(thread, observation string) string {
+	path := TelemetrySourcePrefix + observation
+	return pendingUsageKey(PendingUsageEvidence{
+		UsageEvidenceScope: UsageEvidenceScope{Client: "codex", Thread: thread, RangeEnd: 1},
+		SourcePath:         path, CandidateKey: path, RecordFamily: "codex_otel",
+	})
+}
+
+func clearTelemetryEvidence(ctx context.Context, tx *sql.Tx, thread, observation string) error {
+	thread, valid := NormalizeThreadID(thread)
+	if !valid {
+		return nil
+	}
+	key := telemetryPendingEvidenceKey(thread, observation)
+	var version int64
+	err := tx.QueryRowContext(ctx, `SELECT evidence_version FROM usage_correction_evidence
+	  WHERE client='codex' AND kind='pending' AND evidence_key=?`, key).Scan(&version)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return ClearPendingUsageEvidence(ctx, tx, "codex", key, version)
 }
 
 func suppressCoveredTelemetry(ctx context.Context, tx *sql.Tx, sources *rolloutSources, key string) error {
@@ -517,10 +600,34 @@ func suppressCoveredTelemetry(ctx context.Context, tx *sql.Tx, sources *rolloutS
 		return err
 	}
 	o := observations[0]
+	if o.recounted() {
+		return nil
+	}
 	facts, err := rolloutExecutions(ctx, tx, sources, o.thread)
 	if err != nil {
 		return err
 	}
 	_, _, err = reconcilePendingTelemetry(ctx, tx, o, facts)
 	return err
+}
+
+// codexThreadExecutes reports whether a transcript holds a positive execution
+// of the thread. One without tokens of its own, for which telemetry stands or
+// which is held, counts as well.
+func codexThreadExecutes(ctx context.Context, tx *sql.Tx, sources *rolloutSources, thread string) (bool, error) {
+	normalized, valid := NormalizeThreadID(thread)
+	if !valid {
+		return false, nil
+	}
+	var registered bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM codex_recount_seats WHERE thread=?)`, normalized).Scan(&registered); err != nil || registered {
+		return registered, err
+	}
+	facts, err := selectRolloutExecutions(ctx, tx, sources, normalized, " LIMIT 1")
+	return len(facts) != 0, err
+}
+
+func codexCountsProjected(ctx context.Context, tx *sql.Tx, v UsageEvidenceVector) (projected bool, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM codex_recount_seats WHERE input_tokens=? AND output_tokens=? AND projected=1)`, v.Input, v.Output).Scan(&projected)
+	return projected, err
 }

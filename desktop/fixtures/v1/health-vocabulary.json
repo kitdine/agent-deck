@@ -43,6 +43,7 @@
     "codex",
     "codex,antigravity",
     "codex_memories_usage_not_counted",
+    "codex_recount_stopped",
     "executable_unresolved",
     "extension_discovery_failed",
     "extension_duplicate_id",

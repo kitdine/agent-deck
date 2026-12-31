@@ -20,9 +20,12 @@ type codexLedgerAlias struct {
 }
 
 type codexReplayMerge struct {
-	existing                 []codexLedgerRow
-	events                   []Event
-	booked                   map[string]bool
+	existing []codexLedgerRow
+	events   []Event
+	booked   map[string]bool
+	// unpaid holds the stored state of the events whose row has no tokens. The
+	// publication decides them again; they never count merely as history.
+	unpaid                   map[string]codexResponseEvidence
 	aliases                  []codexLedgerAlias
 	retained                 []codexLedgerRow
 	active                   []codexResponseCandidate
@@ -38,7 +41,7 @@ func mergeCodexHistory(ctx context.Context, tx *sql.Tx, digest string, previous 
 	shouldDetach func(codexLedgerRow) bool, readPath, readGeneration string) (codexReplayMerge, error) {
 	active = compactCodexCandidates(active)
 	events := settleCodexResponse(digest, active)
-	out := codexReplayMerge{booked: make(map[string]bool), active: active, held: make(map[pendingReplayPosition]bool), resolved: make(map[pendingReplayPosition]bool),
+	out := codexReplayMerge{booked: make(map[string]bool), unpaid: make(map[string]codexResponseEvidence), active: active, held: make(map[pendingReplayPosition]bool), resolved: make(map[pendingReplayPosition]bool),
 		readPath: readPath, readGeneration: readGeneration}
 	claimed := make(map[string]string)
 	matched := make(map[string]codexLedgerRow)
@@ -48,7 +51,7 @@ func mergeCodexHistory(ctx context.Context, tx *sql.Tx, digest string, previous 
 		}
 		var prior codexLedgerRow
 		for _, row := range previous {
-			if !row.evidence.Measured || !codexSameCharge(row, event) {
+			if !row.evidence.proven() || !codexSameCharge(row, event) {
 				continue
 			}
 			if prior.key != "" {
@@ -67,7 +70,7 @@ func mergeCodexHistory(ctx context.Context, tx *sql.Tx, digest string, previous 
 		claimed[prior.key], matched[event.Key] = event.Key, prior
 	}
 	for _, row := range previous {
-		if !row.evidence.Measured || claimed[row.key] != "" {
+		if !row.evidence.proven() || claimed[row.key] != "" {
 			out.existing = append(out.existing, row)
 			continue
 		}
@@ -105,7 +108,11 @@ func mergeCodexHistory(ctx context.Context, tx *sql.Tx, digest string, previous 
 					event.Facts = &preserved
 				}
 			}
-			out.booked[event.Key] = true
+			if prior.evidence.unpaid() {
+				out.unpaid[event.Key] = prior.evidence
+			} else {
+				out.booked[event.Key] = true
+			}
 			out.resolveCompetingVotes(event, prior)
 			out.events = append(out.events, event)
 			continue
@@ -116,7 +123,7 @@ func mergeCodexHistory(ctx context.Context, tx *sql.Tx, digest string, previous 
 			!slices.ContainsFunc(out.retained, func(r codexLedgerRow) bool { return r.key == event.Key })
 		var overlapping []string
 		for _, row := range previous {
-			if !row.evidence.Measured || codexSeparateExecutions(row, event) {
+			if !row.evidence.proven() || codexSeparateExecutions(row, event) {
 				continue
 			}
 			// An unmeasured projection cannot replace a measured occurrence.
@@ -146,7 +153,7 @@ func mergeCodexHistory(ctx context.Context, tx *sql.Tx, digest string, previous 
 			candidate.Facts.codexResponse.Representations = active
 			if codexDuplicateGuardian(previous, candidate) ||
 				slices.ContainsFunc(previous, func(row codexLedgerRow) bool {
-					return row.evidence.Measured && codexSameCharge(row, candidate)
+					return row.evidence.proven() && codexSameCharge(row, candidate)
 				}) {
 				continue
 			}
@@ -186,6 +193,18 @@ func mergeCodexHistory(ctx context.Context, tx *sql.Tx, digest string, previous 
 	return out, nil
 }
 
+// contested reports a response that more than one execution claims. Telemetry
+// has one request for each thread, so none of them can stand for the others.
+func (p codexReplayMerge) contested() bool {
+	n := 0
+	for _, event := range p.events {
+		if event.Facts.codexResponse.Measured {
+			n++
+		}
+	}
+	return n > 1
+}
+
 // Persist the active side of a conflict, including proof-only and Guardian
 // records that never produce a measured event of their own.
 func (p codexReplayMerge) keepHistory(ctx context.Context, tx *sql.Tx, affected map[string][2]string) error {
@@ -198,7 +217,7 @@ func (p codexReplayMerge) keepHistory(ctx context.Context, tx *sql.Tx, affected 
 	}
 	for _, row := range p.retained {
 		warning := row.evidence.Warning
-		if len(p.held) != 0 {
+		if len(p.held) != 0 && !row.evidence.unpaid() {
 			warning = codexResponseConflict
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE usage_request_facts
@@ -266,7 +285,7 @@ func codexDuplicateGuardian(previous []codexLedgerRow, e Event) bool {
 	}
 	var matches int
 	for _, row := range previous {
-		if !row.evidence.Measured || row.evidence.Scope != codexExecution || !codexSameVector(row, e) {
+		if !row.evidence.proven() || row.evidence.Scope != codexExecution || !codexSameVector(row, e) {
 			continue
 		}
 		for _, guardian := range e.Facts.codexResponse.Representations {
@@ -531,7 +550,7 @@ func (p codexReplayMerge) clearResolved(ctx context.Context, tx *sql.Tx, digest,
 				return false
 			}
 			return !slices.ContainsFunc(settled, func(e Event) bool {
-				return e.Facts.codexResponse.Measured && (replayPosition(e, "codex_response") == pos ||
+				return e.Facts.codexResponse.proven() && (replayPosition(e, "codex_response") == pos ||
 					e.SourcePath == pos.path && e.SourceOffset == pos.offset && p.booked[e.Key])
 			})
 		})

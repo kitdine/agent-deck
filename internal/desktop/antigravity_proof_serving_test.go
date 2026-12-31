@@ -26,7 +26,7 @@ func proofServingContext(t *testing.T) context.Context {
 }
 
 // predecessorSchema stands for a core schema whose publications the current
-// one may retain. Schemas 43 and 44 themselves retain none.
+// one may retain. Schemas 43 to 45 themselves retain none.
 const predecessorSchema = store.CurrentSchemaVersion - 1
 
 func servingPredecessorFixture(t *testing.T) (Service, *store.Store, *store.Store) {

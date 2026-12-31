@@ -210,7 +210,7 @@ func TestClaudeRequestIndexBackupUpgradesEarlierSchemas(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { core.Close() })
-			if v, err := core.SchemaVersion(t.Context()); err != nil || v != 44 {
+			if v, err := core.SchemaVersion(t.Context()); err != nil || v != 45 {
 				t.Fatalf("schema=%d: %v", v, err)
 			}
 			expect := func(requests, sources int) {

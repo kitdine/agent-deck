@@ -21,6 +21,7 @@ import "github.com/kitdine/agent-deck/internal/store"
 // can be retained.
 // Migration 44 adds the Claude request index, which decides what is counted.
 // It requires a same-version publication.
+// The Codex recount migration changes what is counted and requires one as well.
 func compatibleServingCoreSchema(stored, current int) bool {
 	if stored <= 0 || current > store.CurrentSchemaVersion {
 		return false
@@ -50,7 +51,7 @@ func compatibleServingCoreSchema(stored, current int) bool {
 }
 
 // retainedCoreSchema decides which stored core schema may still be served.
-// Tests replace it: schemas 43 and 44 retain no predecessor, and the rules for a
+// Tests replace it: schemas 43 to 45 retain no predecessor, and the rules for a
 // retained one must keep working for the next additive migration.
 var retainedCoreSchema = compatibleServingCoreSchema
 

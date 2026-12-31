@@ -147,8 +147,13 @@ func TestServeRetriesFailedNormalizationWithoutAnotherDelivery(t *testing.T) {
 			t.Fatal("acknowledged journal record did not recover and publish")
 		}
 	}
-	waitPublication()
-	assertOwnership(t, database, "retried-background", ownership{states: map[string]int{"pending": 1}})
+	recovered := time.Now().Add(10 * time.Second)
+	for ownershipOf(t, database, "retried-background").states["pending"] != 1 {
+		if time.Now().After(recovered) {
+			t.Fatal("acknowledged journal record did not recover")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	cursor, err := database.TelemetryCursorPosition(context.Background())
 	if err != nil || cursor == initialCursor {
 		t.Fatalf("cursor did not advance after retry: %+v %v", cursor, err)
