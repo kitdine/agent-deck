@@ -220,9 +220,20 @@ final class ResidentRefreshActionTests: XCTestCase {
 			nativeAction: try XCTUnwrap(button.action))
 	}
 
+	/// Uses the control once and returns when the Widget publication of its
+	/// round is over, or its failure is shown. It does not wait for the refresh
+	/// loop to end: the next action has to work without that.
 	private func perform(_ action: Action, on surface: Surface, failing: Bool = false, within limit: Duration = .seconds(20)) async throws {
+		let coordinator = surface.model.coordinator
 		let before = surface.host.refreshCount
-		surface.host.behavior = failing ? .failure(HelperExecutionError.timedOut) : .envelope(Self.data)
+		let end = ContinuousClock.now + limit
+		func left() -> Duration { ContinuousClock.now.duration(to: end) }
+		func release() {
+			surface.host.behavior = failing ? .failure(HelperExecutionError.timedOut) : .envelope(Self.data)
+			surface.host.resume()
+		}
+		surface.host.behavior = failing ? .suspendedFailure(HelperExecutionError.timedOut) : .suspendedEnvelope(Self.data)
+		defer { release() }
 		switch action {
 		case .action: XCTAssertTrue(NSApp.sendAction(surface.nativeAction, to: surface.button.target, from: surface.button))
 		case .keyboard: XCTAssertTrue(NSApp.sendAction(NSSelectorFromString("keyboardRefresh"), to: surface.model, from: nil))
@@ -240,7 +251,24 @@ final class ResidentRefreshActionTests: XCTestCase {
 			NSApp.postEvent(try event(.leftMouseUp), atStart: true)
 			button.mouseDown(with: try event(.leftMouseDown))
 		}
-		try await wait(limit) { surface.host.refreshCount > before && !surface.model.isRefreshing && surface.button.isEnabled }
+		// A round reads its data after its quota has been queried and published.
+		// So whatever is published once the held data goes on belongs to it.
+		try await wait(left(), "\(action): its data round to start") { surface.host.refreshCount > before }
+		XCTAssertTrue(surface.model.isRefreshing, "\(action)")
+		let earlier = coordinator.widgetPublication
+		release()
+		if failing {
+			try await wait(left(), "\(action): its failure to show") {
+				if case .failed = coordinator.fullAttempt { return true }
+				return false
+			}
+		} else {
+			try await wait(left(), "\(action): its Widget publication, still \(earlier)") { coordinator.widgetPublication != earlier }
+			guard case .succeeded = coordinator.widgetPublication else {
+				return XCTFail("\(action): the Widget publication ended as \(coordinator.widgetPublication)")
+			}
+		}
+		try await wait(left(), "\(action): the button to be usable again") { !surface.model.isRefreshing && surface.button.isEnabled }
 		XCTAssertEqual(surface.host.refreshCount, before + 1, "\(action)")
 	}
 
@@ -414,10 +442,14 @@ final class ResidentRefreshActionTests: XCTestCase {
 		return try XCTUnwrap(shown.clients.first { $0.client == "claude" })
 	}
 
-	private func wait(_ limit: Duration = .seconds(15), for condition: () throws -> Bool) async throws {
+	private func wait(_ limit: Duration = .seconds(15), _ event: String = "the fixture", file: StaticString = #filePath, line: UInt = #line,
+	                  for condition: () throws -> Bool) async throws {
 		let deadline = ContinuousClock.now + limit
 		while try !condition() {
-			guard ContinuousClock.now < deadline else { throw HelperExecutionError.timedOut }
+			guard ContinuousClock.now < deadline else {
+				XCTFail("still waiting for \(event)", file: file, line: line)
+				throw HelperExecutionError.timedOut
+			}
 			try await Task.sleep(for: .milliseconds(10))
 		}
 	}

@@ -3780,7 +3780,7 @@ public final class DesktopRefreshCoordinator {
 		update(\.observedUsageRound, nil)
 		successResetToken &+= 1
 		update(\.fullAttempt, .running(generation: currentGeneration))
-		if explicitQuota { explicitManualRefreshGeneration = currentGeneration }
+		if !request.buttonQuota.isEmpty { explicitManualRefreshGeneration = currentGeneration }
 		update(\.state, .refreshing(previous: latestSnapshot))
 		update(\.scanProgress, .waiting)
 

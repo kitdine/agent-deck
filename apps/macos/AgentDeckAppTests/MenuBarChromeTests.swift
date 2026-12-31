@@ -47,6 +47,10 @@ actor RefreshEntryProcess: EmbeddedHelperProcess {
 		}
 	}
 
+	/// What one button press sends, as `namedCommands` shows it.
+	static let buttonCommands: [[String]] = [["--format", "json", "desktop", "quota-refresh", "--manual"], RefreshEntryProcess.read + ["fresh"]]
+	var namedCommands: [[String]] { Self.namingFreshRequests(commands) }
+
 	/// The native harness supplies a separately built agentdeck_acceptance
 	/// peer. Never launch the app's product helper against an account home.
 	/// The hosted route of scripts/test-macos-app.sh makes a longer suffix.
@@ -754,23 +758,29 @@ final class MenuBarChromeTests: XCTestCase {
 		coordinator.setFullAttemptTerminalHandler {
 			if host.refreshCount >= 2 { finished.fulfill() }
 		}
-		let commandsPerPress = [["--format", "json", "desktop", "quota-refresh", "--manual"], ["--format", "json", "quota"]]
+		let commandsPerPress = RefreshEntryProcess.buttonCommands
 
 		model.refreshFromButton()
 		await fulfillment(of: [publicationEntered], timeout: 5)
 		XCTAssertEqual(model.refreshActionState, .succeeded)
 		XCTAssertFalse(model.isRefreshing)
 		XCTAssertEqual(coordinator.widgetPublication, .neverPublished)
-		let firstCommands = await process.commands
+		let firstCommands = await process.namedCommands
 		XCTAssertEqual(firstCommands, commandsPerPress)
 
 		let secondDate = "2026-08-13T10:01:00Z"
 		host.behavior = .envelope(WireFixture.envelope(generatedAt: secondDate))
 		model.refreshFromButton()
+		// The second quota request must go out while the first publication is still held.
+		let manualCommand = commandsPerPress[0]
+		let deadline = ContinuousClock.now + .seconds(5)
+		while await process.commands.filter({ $0 == manualCommand }).count < 2, ContinuousClock.now < deadline { await Task.yield() }
+		let commandsBeforeRelease = await process.commands
+		XCTAssertEqual(commandsBeforeRelease.filter { $0 == manualCommand }.count, 2)
 		releasePublication.finish()
 		await fulfillment(of: [finished], timeout: 5)
 
-		let commands = await process.commands
+		let commands = await process.namedCommands
 		XCTAssertEqual(commands, commandsPerPress + commandsPerPress)
 		XCTAssertEqual(host.refreshCount, 2)
 		XCTAssertEqual(try store.read().generatedAt, secondDate)
