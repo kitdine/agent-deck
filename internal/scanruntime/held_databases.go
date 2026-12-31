@@ -35,6 +35,8 @@ type HeldDatabases struct {
 	observed, settled string
 	// resumed is set once settled takes earlier processes into account.
 	resumed bool
+	// gone is set while a scan found none of the databases it had counted.
+	gone bool
 }
 
 func NewHeldDatabases(stateRoot, home string) *HeldDatabases {
@@ -75,11 +77,13 @@ func (h *HeldDatabases) Scan(ctx context.Context, scan HeldScan) (map[string]int
 	if h.observed == "" {
 		// A database that was counted and is gone is a failure once. One that
 		// was never there is no source.
-		if registered, err := h.registered(ctx, scan.Core); err != nil || !registered {
+		registered, err := h.registered(ctx, scan.Core)
+		if err != nil || !registered {
 			h.settled = ""
 			return nil, err
 		}
 	}
+	h.gone = h.observed == ""
 	changes, err := h.run(ctx, scan, nil)
 	if h.settled = h.observed; err != nil && (!ingest.IsSourceReadError(err) || ingest.NeedsRetry(err)) {
 		h.settled = unsettled
@@ -101,6 +105,10 @@ func (h *HeldDatabases) resume(ctx context.Context, core *store.Store) error {
 	h.resumed = err == nil
 	return err
 }
+
+// Gone tells whether the last scan reported that a counted database is gone. The
+// empty fingerprint then has to be kept, so that it is not reported again.
+func (h *HeldDatabases) Gone() bool { return h.gone }
 
 func (h *HeldDatabases) registered(ctx context.Context, core *store.Store) (bool, error) {
 	for _, database := range h.databases {

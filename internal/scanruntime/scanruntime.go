@@ -2069,7 +2069,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 					if r.native != nil {
 						settled[sessionorigin.AntigravityWatchFingerprint] = *r.native
 					}
-					if err := core.SetSettings(ctx, settled); err != nil {
+					if err := core.SettleCheckpoint(ctx, settled); err != nil {
 						r.failSession(withStage("watch_fingerprint", err), time.Since(started).Milliseconds())
 						return
 					}

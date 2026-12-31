@@ -1,10 +1,12 @@
 package scanruntime
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/kitdine/agent-deck/internal/doctor"
 	"github.com/kitdine/agent-deck/internal/platform"
 )
 
@@ -35,6 +37,10 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	platform.SetInstallationResolver(isolatedStateTestResolver{account})
+	// Every served publication reads the health.
+	doctor.DefaultRegistrationProbe = func(context.Context, bool) doctor.RegistrationDetails {
+		return doctor.RegistrationDetails{Applicable: false, ApplicabilityReason: "canonical_host_absent"}
+	}
 	code := m.Run()
 	_ = os.RemoveAll(base)
 	os.Exit(code)

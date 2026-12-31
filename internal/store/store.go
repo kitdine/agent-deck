@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1310,6 +1311,30 @@ func (s *Store) SetSettingsAnd(ctx context.Context, values map[string]string, up
 		return fmt.Errorf("%w: %v", ErrSettingsSecureFilesFailed, err)
 	}
 	return nil
+}
+
+// SettleCheckpoint stores the parts of a watch checkpoint together. A missing
+// part reads as an empty one, so an empty part only replaces what is there and
+// adds no setting: each one that changes advances the published revisions. An
+// empty part that says more than a missing one is named in meant.
+func (s *Store) SettleCheckpoint(ctx context.Context, parts map[string]string, meant ...string) error {
+	settled := make(map[string]string, len(parts))
+	var empty []string
+	for key, value := range parts {
+		if value == "" && !slices.Contains(meant, key) {
+			empty = append(empty, key)
+		} else {
+			settled[key] = value
+		}
+	}
+	return s.SetSettingsAnd(ctx, settled, func(tx *sql.Tx) error {
+		for _, key := range empty {
+			if _, err := tx.ExecContext(ctx, `UPDATE settings SET value='' WHERE key=? AND value<>''`, key); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) DeleteSetting(ctx context.Context, key string) error {

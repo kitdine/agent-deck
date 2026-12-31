@@ -161,6 +161,11 @@ func sourceFailure(s *RegistrationSource, reason string) {
 	}
 }
 
+// DefaultRegistrationProbe serves a Service without a probe of its own. Tests
+// of other packages replace it, as each call starts three system processes and
+// reads the registrations of the machine.
+var DefaultRegistrationProbe = probeRegistration
+
 func probeRegistration(ctx context.Context, full bool) RegistrationDetails {
 	budget := registrationBudget(full)
 	total, cancel := context.WithTimeout(ctx, budget)

@@ -417,6 +417,7 @@ func TestOwnershipPackageEntrypointInventory(t *testing.T) {
 		"store.Store.BindAntigravityProof":      "method on an already guarded Store handle with an unexported proof lease; re-checks platform.GuardStateRoot before file inspection",
 		"store.TryAntigravityProofRound":        "requires two already guarded Store handles rooted at root (Store.path is unexported); delegates to guarded reserveProofRound and bindAntigravityProof",
 		"store.NewAntigravityProofRound":        "wrapper over store.TryAntigravityProofRound requiring two already guarded Store handles rooted at root",
+		"scanruntime.NewHeldDatabases":          "lazy constructor; its scans take a supplied guarded Store under the caller's maintenance barrier",
 		"desktop.Service.RefreshQuota":          "AcquireQuotaRefreshLock guards before quota work; supplied Store owns its handle",
 		"desktop.Service.RefreshQuotaCycle":     "caller supplies a guarded RefreshCore and holds the quota refresh lock",
 		"desktop.Service.BuildSubscription":     "supplied guarded Store; quota APIs own their lock",

@@ -259,7 +259,7 @@ func (s Service) Check(ctx context.Context, full bool) (Report, error) {
 	}
 	probe := s.RegistrationProbe
 	if probe == nil {
-		probe = probeRegistration
+		probe = DefaultRegistrationProbe
 	}
 	report.add(boundedRegistrationCheck(ctx, full, probe))
 	return report, nil

@@ -79,6 +79,10 @@ func TestMain(m *testing.M) {
 	doctorRegistrationProbe = func(context.Context, bool) doctor.RegistrationDetails {
 		return doctor.RegistrationDetails{Applicable: false, ApplicabilityReason: "canonical_host_absent"}
 	}
+	if os.Getenv("AGENTDECK_NATIVE_REGISTRATION_ACCEPTANCE") != "1" {
+		// The scans in this process publish the health too.
+		doctor.DefaultRegistrationProbe = doctorRegistrationProbe
+	}
 	machineIdentity = func(context.Context) (string, error) { return "synthetic-machine", nil }
 	code := m.Run()
 	_ = store.CloseReadPools()

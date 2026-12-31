@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/usage"
 	"github.com/kitdine/agent-deck/internal/watch"
 )
 
@@ -156,7 +158,7 @@ func TestUsageRebuildKeepsUnreadOpenCode(t *testing.T) {
 	f := openCodeSources(t)
 	const checkpoint = "SELECT group_concat(key||'='||value) FROM (SELECT * FROM settings WHERE key LIKE 'watch.fingerprint.usage%' ORDER BY key)"
 	before := f.query(checkpoint)
-	if strings.Count(before, "=") != 3 {
+	if strings.Count(before, "=") != 2 {
 		t.Fatalf("watch checkpoint %q", before)
 	}
 	f.exec("ALTER TABLE session_message RENAME COLUMN data TO content")
@@ -315,7 +317,7 @@ func TestWatchCheckpointOutlivesScans(t *testing.T) {
 			f.ok("usage", step.action)
 			waitForScanCheckpoint(t, f.state)
 			if step.change == nil || scan == 1 {
-				f.quietFor(300 * time.Millisecond)
+				f.quiet()
 			}
 		}
 	}
@@ -327,9 +329,14 @@ func TestWatchCheckpointOutlivesScans(t *testing.T) {
 	f.wantInput("after the watch", "32")
 }
 
-// watchUsage runs a usage watch until step has no more to do. It is called with
-// each event, while no scan runs.
 func (f *openCodeCLI) watchUsage(step func(event watch.Event, count int) (done bool)) {
+	f.t.Helper()
+	f.watch("usage", step)
+}
+
+// watch runs a watch until step has no more to do. It is called with each
+// event, while no scan runs.
+func (f *openCodeCLI) watch(domains string, step func(event watch.Event, count int) (done bool)) {
 	f.t.Helper()
 	ctx, cancel := context.WithTimeout(f.t.Context(), time.Minute)
 	defer cancel()
@@ -346,7 +353,7 @@ func (f *openCodeCLI) watchUsage(step func(event watch.Event, count int) (done b
 		}
 	})
 	command := newRootCommand(bytes.NewReader(nil), out)
-	command.SetArgs([]string{"--state-dir", f.state, "--format", "ndjson", "watch", "--domains", "usage", "--interval", "25ms"})
+	command.SetArgs([]string{"--state-dir", f.state, "--format", "ndjson", "watch", "--domains", domains, "--interval", "25ms"})
 	if err := command.ExecuteContext(ctx); err != nil {
 		f.t.Fatal(err)
 	}
@@ -362,20 +369,39 @@ func (f lineFunc) Write(line []byte) (int, error) {
 	return len(line), nil
 }
 
-// quietFor lets a watch poll on and fails the test on any further event.
-func (f *openCodeCLI) quietFor(duration time.Duration) {
+// quiet starts a usage watch and fails the test if it scans.
+func (f *openCodeCLI) quiet() {
 	f.t.Helper()
-	ctx, cancel := context.WithTimeout(f.t.Context(), duration)
-	defer cancel()
-	var out bytes.Buffer
-	command := newRootCommand(bytes.NewReader(nil), &out)
-	command.SetArgs([]string{"--state-dir", f.state, "--format", "ndjson", "watch", "--domains", "usage", "--interval", "25ms"})
-	if err := command.ExecuteContext(ctx); err != nil {
+	if scanned := f.scannedDomains("usage"); scanned != "" {
+		f.t.Fatalf("a watch without a change scanned %q", scanned)
+	}
+}
+
+// scannedDomains names the domains that a new watch scans in its first poll. A
+// changed extension root tells when that is over: a poll takes the snapshots of
+// all domains before it scans the changed ones, and the extensions are last.
+func (f *openCodeCLI) scannedDomains(domains string) string {
+	f.t.Helper()
+	marker := filepath.Join(f.home, ".codex", "config.toml")
+	kept, err := os.ReadFile(marker)
+	if err != nil && !os.IsNotExist(err) {
 		f.t.Fatal(err)
 	}
-	if out.Len() != 0 {
-		f.t.Fatalf("a watch without a change scanned:\n%s", out.String())
+	if err := os.WriteFile(marker, append(kept, "# changed\n"...), 0o600); err != nil {
+		f.t.Fatal(err)
 	}
+	var scanned []string
+	f.watch(domains+",extension", func(event watch.Event, _ int) bool {
+		if event.Domain == "extension" {
+			return true
+		}
+		if event.Type != "scan_completed" {
+			f.t.Errorf("event %+v", event)
+		}
+		scanned = append(scanned, event.Domain)
+		return false
+	})
+	return strings.Join(scanned, ",")
 }
 
 func TestWatchReadsOpenCode(t *testing.T) {
@@ -415,13 +441,13 @@ func TestWatchReadsOpenCode(t *testing.T) {
 	if _, err := os.Stat(sessions); !os.IsNotExist(err) {
 		t.Fatalf("a usage watch touched the session index: %v", err)
 	}
-	f.quietFor(400 * time.Millisecond)
+	f.quiet()
 
 	// Nothing is written while no source changed, also when the retry of a
 	// session is due. The next change tries it.
 	f.core(`UPDATE opencode_session_state SET current_status='pending',current_reason='view_timeout_retry',
 	  current_retry=json_object('inventory','','object',json_extract(head_evidence,'$.current.object'),'attempts',1,'next','2026-01-01T00:00:00Z')`)
-	f.quietFor(400 * time.Millisecond)
+	f.quiet()
 	state := func() string { return f.query("SELECT current_status FROM opencode_session_state") }
 	if state() != "pending" {
 		t.Fatalf("a watch without a change left the session %s", state())
@@ -436,7 +462,41 @@ func TestWatchReadsOpenCode(t *testing.T) {
 	if state() != "finalized" {
 		t.Fatalf("the watch left the session %s", state())
 	}
-	f.quietFor(400 * time.Millisecond)
+	f.quiet()
+}
+
+// A counted database that is gone is reported once, by whichever watch finds it
+// first, and also if no checkpoint had its part yet.
+func TestWatchReportsGoneOpenCodeOnce(t *testing.T) {
+	for _, stored := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stored=%t", stored), func(t *testing.T) {
+			f := openCodeSources(t)
+			f.ok("usage", "scan")
+			waitForScanCheckpoint(t, f.state)
+			if !stored {
+				f.core("DELETE FROM settings WHERE key=?", usage.OpenCodeWatchFingerprint)
+			}
+			f.source.Close()
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				if err := os.Remove(f.path() + suffix); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+			}
+			for i, reason := range []string{"source_unreadable", "", ""} {
+				f.codexFile(fmt.Sprintf("watch-%d", i))
+				f.watchUsage(func(event watch.Event, _ int) bool {
+					if event.Type != "scan_completed" || event.Reason != reason || event.Changes != 1 {
+						t.Errorf("watch %d: event %+v", i, event)
+					}
+					return true
+				})
+			}
+			if got := f.query("SELECT coalesce(group_concat(key),'') FROM settings WHERE value=''"); got != usage.OpenCodeWatchFingerprint {
+				t.Errorf("empty settings %q", got)
+			}
+			f.wantInput("after the database is gone", "11")
+		})
+	}
 }
 
 // A read that failed for another reason than the source's content is tried

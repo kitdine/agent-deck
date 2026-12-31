@@ -714,5 +714,5 @@ func (s *Service) settleFingerprint(ctx context.Context, inventory Inventory) er
 	}
 	settled := map[string]string{WatchFingerprint: inventory.Fingerprint}
 	maps.Copy(settled, s.WatchParts)
-	return s.Store.SetSettings(ctx, settled)
+	return s.Store.SettleCheckpoint(ctx, settled)
 }

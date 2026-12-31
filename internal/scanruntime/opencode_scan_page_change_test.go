@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -100,6 +101,9 @@ func (g *pageChangeGate) Page(ctx context.Context, m ingest.LogicalMark, after, 
 }
 
 func TestOpenCodeScanPageChangePinnedWAL(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires Darwin birth time")
+	}
 	const child = "AGENTDECK_TEST_OC_PINNED_WAL"
 	if os.Getenv(child) != "1" {
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOpenCodeScanPageChangePinnedWAL$", "-test.v")
@@ -511,6 +515,9 @@ func (g *pageChangeForkCancel) Page(ctx context.Context, m ingest.LogicalMark, a
 }
 
 func TestOpenCodeScanPageChangeForkReadError(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires Darwin birth time")
+	}
 	const child = "AGENTDECK_TEST_OC_FORK_READ"
 	if os.Getenv(child) != "1" {
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOpenCodeScanPageChangeForkReadError$", "-test.v")

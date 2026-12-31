@@ -37,6 +37,30 @@ func TestDoctorIncludesLaunchServicesDiagnostic(t *testing.T) {
 	t.Fatal("normal doctor report lacks LaunchServices diagnosis")
 }
 
+func TestServiceWithoutAProbeUsesTheDefaultOne(t *testing.T) {
+	root := t.TempDir()
+	db, err := store.Open(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	original, calls := DefaultRegistrationProbe, 0
+	t.Cleanup(func() { DefaultRegistrationProbe = original })
+	DefaultRegistrationProbe = func(ctx context.Context, full bool) RegistrationDetails {
+		calls++
+		return deterministicRegistration(ctx, full)
+	}
+	service := Service{StateRoot: root, Home: t.TempDir(), Workdir: t.TempDir()}
+	for _, own := range []func(context.Context, bool) RegistrationDetails{nil, deterministicRegistration} {
+		service.RegistrationProbe = own
+		if _, err := service.Check(t.Context(), false); err != nil || calls != 1 {
+			t.Fatalf("own probe %t: the default one was asked %d times: %v", own != nil, calls, err)
+		}
+	}
+}
+
 func registrationFixture() RegistrationDetails {
 	return RegistrationDetails{Applicable: true, Host: RegistrationSource{Source: "host_application_urls", Complete: true, Entries: []RegistrationEntry{{Path: "/canonical.app", Canonical: true, State: "canonical", Version: "1", Build: "1"}}}, Widget: RegistrationSource{Source: "widget_pluginkit", Complete: true, Entries: []RegistrationEntry{{Path: "/canonical.appex", Canonical: true, State: "canonical", Version: "1", Build: "1"}}}}
 }

@@ -3702,7 +3702,7 @@ func newSessionCommand(opts *commandOptions) *cobra.Command {
 				if nativeErr == nil {
 					settled[sessionorigin.AntigravityWatchFingerprint] = native
 				}
-				return core.SetSettings(ctx, settled)
+				return core.SettleCheckpoint(ctx, settled)
 			})
 			if err != nil {
 				return err
@@ -3855,7 +3855,7 @@ func validateOptionalSessionClient(client string) error {
 }
 
 var extensionScanFingerprintPersist = func(ctx context.Context, database *store.Store, fingerprint string) error {
-	return database.SetSettings(ctx, map[string]string{
+	return database.SettleCheckpoint(ctx, map[string]string{
 		"watch.fingerprint.extension": fingerprint,
 		"extension.sync_incomplete":   "",
 	})
@@ -4150,8 +4150,9 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 		var usageInventory usage.Inventory
 		var usageSources []ingest.Source
 		var usageCheckpoint map[string]string
+		var databases *scanruntime.HeldDatabases
 		if requested["usage"] {
-			databases := scanruntime.NewHeldDatabases(stateDir, home)
+			databases = scanruntime.NewHeldDatabases(stateDir, home)
 			filtered = append(filtered, watch.Source{Domain: "usage", Snapshot: func(ctx context.Context) (string, error) {
 				if err := openCore(ctx); err != nil {
 					return "", err
@@ -4251,7 +4252,7 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				}
 				checkpoint, checkpointErr := sessionCheckpointFingerprintFromRaw(ctx, sessions, inventoryFingerprint)
 				if checkpointErr == nil {
-					checkpointErr = database.SetSettings(ctx, map[string]string{"watch.fingerprint.session": classified.Checkpoint(checkpoint), sessionorigin.AntigravityWatchFingerprint: native})
+					checkpointErr = database.SettleCheckpoint(ctx, map[string]string{"watch.fingerprint.session": classified.Checkpoint(checkpoint), sessionorigin.AntigravityWatchFingerprint: native})
 				}
 				if checkpointErr != nil {
 					return 0, checkpointErr
@@ -4303,7 +4304,10 @@ func newWatchCommand(opts *commandOptions) *cobra.Command {
 				}
 				switch domain {
 				case "usage":
-					return database.SetSettings(ctx, usageCheckpoint)
+					if databases.Gone() {
+						return database.SettleCheckpoint(ctx, usageCheckpoint, usage.OpenCodeWatchFingerprint)
+					}
+					return database.SettleCheckpoint(ctx, usageCheckpoint)
 				case "session":
 					// Its scan kept the parts of the checkpoint already.
 					return nil

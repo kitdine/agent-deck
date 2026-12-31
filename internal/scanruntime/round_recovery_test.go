@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -307,6 +308,60 @@ func TestPhysicalMaintenanceDrainsWorker(t *testing.T) {
 	}
 }
 
+// The child has been reaped, but its scan lock must still be present.
+// Only Darwin can establish that this owner is dead.
+func checkCrashedScanLock(t *testing.T, root string, pid int, acquire func() error) {
+	t.Helper()
+	path := filepath.Join(root, "scan.lock")
+	before, err := os.Lstat(path)
+	if err != nil || !before.Mode().IsRegular() {
+		t.Fatalf("expected regular scan lock after exit: %v", err)
+	}
+	token, err := os.ReadFile(path)
+	if err != nil || !bytes.HasPrefix(token, []byte(fmt.Sprintf("v1:%d:", pid))) {
+		t.Fatalf("expected scan lock from child %d: %v", pid, err)
+	}
+	err = acquire()
+	if runtime.GOOS == "darwin" {
+		if err != nil {
+			t.Fatalf("reclaim dead child's scan lock: %v", err)
+		}
+		return
+	}
+	var busy *store.ErrLockContention
+	if !errors.Is(err, store.ErrStateBusy) || !errors.As(err, &busy) ||
+		busy.Resource != "scan" || busy.Reason != string(store.LockReasonOwnerUnknown) {
+		t.Fatalf("expected scan contention with unknown owner, got %#v", err)
+	}
+	if after, err := os.Lstat(path); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("unknown owner's scan lock replaced: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(token, got) {
+		t.Fatalf("unknown owner's scan lock changed: %v", err)
+	}
+}
+
+// Only the parent of a reaped test child can set its private lock aside.
+// Exercise receipt and inventory recovery separately from owner detection.
+func prepareCrashReplay(t *testing.T, home string, pid int) {
+	t.Helper()
+	if runtime.GOOS == "darwin" {
+		return // The next scanner must reclaim the dead child's lock itself.
+	}
+	root := filepath.Join(home, ".agentdeck")
+	checkCrashedScanLock(t, root, pid, func() error {
+		lock, err := store.AcquireScanLock(t.Context(), root, 0)
+		if err != nil {
+			return err
+		}
+		return lock.Release()
+	})
+	path := filepath.Join(root, "scan.lock")
+	if err := os.Rename(path, path+".exited"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPhysicalMaintenanceCrashAndPrivateIntent(t *testing.T) {
 	root, _, err := prepareStateRoot(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
@@ -322,18 +377,27 @@ func TestPhysicalMaintenanceCrashAndPrivateIntent(t *testing.T) {
 	if f, err := tryIntent(root, unix.LOCK_SH); err == nil {
 		f.Close()
 		t.Fatal("shared lock while held")
+	} else if !errors.Is(err, errMaintenance) {
+		t.Fatal(err)
 	}
 	if err = p.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	<-p.done
-	release, err := AcquireCoreMaintenance(t.Context(), root, time.Second)
+	intent, err := tryIntent(root, unix.LOCK_EX)
 	if err != nil {
+		t.Fatalf("intent not released after exit: %v", err)
+	}
+	if err = intent.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err = release(); err != nil {
-		t.Fatal(err)
-	}
+	checkCrashedScanLock(t, root, p.Process.Pid, func() error {
+		release, err := AcquireCoreMaintenance(t.Context(), root, time.Second)
+		if err != nil {
+			return err
+		}
+		return release()
+	})
 	if after, err := os.Stat(path); err != nil || !os.SameFile(before, after) {
 		t.Fatalf("intent replaced: %v", err)
 	}
