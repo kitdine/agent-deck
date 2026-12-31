@@ -1,6 +1,7 @@
 """Inert hosted-XCTest orchestration tests. No builds or services. Project parsing uses plutil."""
 import contextlib
 import copy
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
 import json
@@ -11,8 +12,11 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
+import time
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -481,6 +485,255 @@ class SelectorTests(unittest.TestCase):
             self.assertTrue(allowed(routing, "/bin/cat", home / "old.app/Contents/Helpers/agentdeck"))
             self.assertFalse(allowed(routing, "/bin/test", "-x", home / "old.app/Contents/Helpers/agentdeck"))
 
+    def test_resident_policies_write_nothing_outside_the_root(self):
+        with tempfile.TemporaryDirectory(prefix="agentdeck-macos-xctest.", dir="/private/tmp") as tmp:
+            root, temp = Path(tmp, "root"), Path(tmp, "T")
+            slot = temp / "TemporaryItems/NSIRD_xcodebuild_aB3dE6"
+            root.mkdir()
+            slot.mkdir(parents=True)
+            (slot / "x.plist").touch()
+            with patch.object(g, "mac_temporary", return_value=temp):
+                profiles = [g.sandbox_rules(root, Path("/Applications/Xcode.app/Contents/Developer"), stage, files)
+                            for stage, files in (("test-run", ()), ("routing-run", (root / g.INNER_HELPER,)))]
+            for profile in profiles:
+                def allowed(*args):
+                    return subprocess.run(["/usr/bin/sandbox-exec", "-p", profile, *args], capture_output=True,
+                                          stdin=subprocess.DEVNULL).returncode == 0
+                self.assertTrue(allowed("/bin/mkdir", "-p", root / "tmp/a"))
+                for args in (("/bin/mkdir", temp / "x"), ("/bin/mkdir", slot.parent / "NSIRD_xcodebuild_123456"),
+                             ("/usr/bin/touch", slot / "x.plist"), ("/usr/bin/touch", slot / "y.plist"),
+                             ("/bin/chmod", "0500", slot), ("/bin/chmod", "0500", slot.parent), ("/bin/rm", slot / "x.plist"),
+                             ("/bin/mv", slot / "x.plist", root / "x.plist"), ("/bin/rmdir", slot.parent),
+                             ("/usr/bin/touch", f"/private/var/tmp/{Path(tmp).name}"),
+                             *(("/bin/sh", "-c", ": > /dev/" + name) for name in ("null", "zero", "ptmx", "tty")),
+                             ("/usr/bin/script", "-q", root / "tmp/typescript", "/usr/bin/true")):
+                    self.assertFalse(allowed(*args), args)
+
+    def test_stage_processes_follow_only_the_descendants_of_the_stage(self):
+        stranger = subprocess.Popen(["/bin/sleep", "20"], start_new_session=True)
+        orphan = None
+        try:
+            record, started = {}, time.time()
+            # The child starts a grandchild, which outlives it as an orphan.
+            code = ("import os, subprocess, time; time.sleep(.1); p = subprocess.Popen(['/bin/sleep', '5'], stdout=2); "
+                    "print(os.getpid(), p.pid, flush=True); time.sleep(.2)")
+            with g.stage_processes(record):
+                output = subprocess.run([sys.executable, "-I", "-S", "-c", code], stdout=subprocess.PIPE, check=True).stdout
+                time.sleep(.2)
+            ended = time.time()
+            child, orphan = map(int, output.split())
+            lives = {pid: (born, seen) for pid, born, seen, _ in record["spans"]}
+            self.assertEqual(set(lives), {child, orphan})
+            self.assertTrue(started - .1 <= lives[child][0] <= lives[orphan][0] <= lives[child][1] < lives[orphan][1] <= ended)
+            self.assertGreater(lives[orphan][1] - lives[child][1], .1)
+            self.assertIsNone(record["gap"])
+        finally:
+            stranger.kill()
+            stranger.wait()
+            if orphan:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(orphan, 9)
+
+    def test_stage_processes_sample_a_whole_tree_and_once_more_at_the_end(self):
+        for last in (False, True):
+            watch = g.StageProcesses()
+            tree = subprocess.Popen(["/bin/sh", "-c", "/bin/sleep 5 & echo $!; wait"], stdout=subprocess.PIPE)
+            leaf = int(tree.stdout.readline())
+            try:
+                if last:
+                    watch.done.set()
+                    watch.run()
+                else:
+                    watch.sample()
+                self.assertEqual([span[0] for span in watch.spans], [tree.pid, leaf])
+            finally:
+                os.kill(leaf, 9)
+                tree.communicate()
+
+    def test_stage_processes_see_children_that_live_for_milliseconds(self):
+        record = {}
+        with g.stage_processes(record):
+            subprocess.run(["/bin/bash", "-c", "for i in {1..50}; do /usr/bin/true; done"], check=True)
+        # Leave room for a busy machine; sampling by time alone sees a few.
+        self.assertGreater(len(record["spans"]), 40)
+
+    def test_stage_processes_failures_do_not_reach_the_stage(self):
+        class Stuck(g.StageProcesses):
+            def join(self, timeout=None):
+                pass
+
+            def is_alive(self):
+                return True
+
+        seen = [[1, 2.0, 3.0, {5, 4}]]
+        for gap, broken in (
+            ("observer-start", patch.object(g.ctypes, "CDLL", side_effect=OSError)),
+            ("observer-start", patch.object(g.StageProcesses, "start", side_effect=RuntimeError)),
+            ("observer-stopped", patch.object(g.StageProcesses, "sample", side_effect=OSError)),
+            ("observer-stopped", patch.object(g.StageProcesses, "sample", lambda watch: (watch.spans.extend(seen), 1 / 0))),
+            ("observer-late", patch.object(g, "StageProcesses", Stuck)),
+            ("observer-empty", patch.object(g.StageProcesses, "sample")),
+            (None, patch.object(g.StageProcesses, "sample", lambda watch: watch.spans.__setitem__(slice(None), seen))),
+        ):
+            with self.subTest(gap=gap):
+                record = dict(gap=None, spans=[])
+                with broken, patch.object(g.threading, "excepthook") as reported:
+                    try:
+                        with g.stage_processes(record):
+                            time.sleep(.05)
+                    except Exception as error:
+                        self.fail(f"the watcher reached the stage: {error!r}")
+                reported.assert_not_called()
+                self.assertEqual(record["gap"], gap)
+                if gap is None:
+                    self.assertEqual(record["spans"], [[1, 2.0, 3.0, [4, 5]]])
+        with self.assertRaises(KeyError), g.stage_processes({}):
+            raise KeyError
+
+    def watch(self, *processes):
+        # An observer over a table of processes: number -> parent, birth, threads.
+        table = dict(processes)
+
+        class Library:
+            def proc_listchildpids(self, pid, pids, size):
+                found = [child for child, info in table.items() if info[0] == pid]
+                pids[:len(found)] = found
+                return len(found)
+
+            def proc_pidinfo(self, pid, flavor, arg, buffer, size):
+                if pid not in table:
+                    return 0
+                parent, born, threads = table[pid]
+                if flavor == 28:
+                    buffer[:len(threads)] = threads
+                    return 8 * len(threads)
+                g.struct.pack_into("I", buffer, 16, parent)
+                g.struct.pack_into("QQ", buffer, 120, int(born), round(born % 1 * 1e6))
+                return size
+
+        table[os.getpid()] = (1, 50, [1])
+        with patch.object(g.ctypes, "CDLL", return_value=Library()), patch.object(g.StageProcesses, "watch"):
+            watch = g.StageProcesses()
+        watch.watch = lambda pid: None
+        return watch, table
+
+    def at(self, watch, moment):
+        with patch.object(g.time, "time", return_value=moment):
+            watch.sample()
+
+    def test_a_reused_process_number_is_another_process(self):
+        me = os.getpid()
+        text = "Sandbox: xctest(777) deny(1) file-write-data /dev/ptmx"
+
+        def rows(watch, moment, thread):
+            stamp = datetime.fromtimestamp(moment).astimezone().strftime("%Y-%m-%d %H:%M:%S.%f%z")
+            event = dict(processID=0, subsystem="com.apple.sandbox.reporting", category="violation", timestamp=stamp,
+                         threadID=thread, eventMessage=text)
+            found = g.public_denials([event], 100, 120, watch.spans)
+            return len(found["rows"]), found["unbound_events"]
+
+        watch, table = self.watch()
+        table[777] = (me, 105, [7])
+        self.at(watch, 110)
+        # Another process gets the number before the next look.
+        table[777] = (1, 112, [8])
+        self.at(watch, 114)
+        self.assertEqual(watch.spans, [[777, 105, 110, {7}]])
+        self.assertEqual([rows(watch, *event) for event in ((103, 6), (109, 7), (113, 8), (111, 8), (111, 7))],
+                         [(0, 1), (1, 0), (0, 1), (0, 1), (1, 0)])
+        # The same number, back in the stage, is one more process of it.
+        table[777] = (me, 115, [9])
+        self.at(watch, 116)
+        self.assertEqual(watch.spans, [[777, 105, 110, {7}], [777, 115, 116, {9}]])
+        self.assertEqual(rows(watch, 113, 8), (0, 1))
+
+    def test_a_number_reused_between_two_looks_is_not_taken_over(self):
+        me = os.getpid()
+        # The number changes after its threads were read, and before the check.
+        watch, table = self.watch()
+        table[777] = (me, 105, [7])
+        self.at(watch, 110)
+        identity = watch.identity
+
+        def reused(pid):
+            if pid == 777:
+                table[777] = (1, 112, [8])
+            return identity(pid)
+        table[777] = (me, 105, [7, 6])
+        watch.identity = reused
+        self.at(watch, 114)
+        self.assertEqual((watch.spans, watch.alive), ([[777, 105, 110, {7}]], []))
+        # A listed child that is no longer a child of its parent.
+        watch, table = self.watch()
+        table[777], identity = (me, 105, [7]), watch.identity
+        watch.identity = reused
+        self.at(watch, 110)
+        self.assertEqual(watch.spans, [])
+        # A parent whose number already means a stranger with children.
+        watch, table = self.watch()
+        table[777] = (me, 105, [7])
+        self.at(watch, 110)
+        children = watch.children
+
+        def stolen(pid):
+            if pid == 777:
+                table.update({777: (1, 112, [8]), 778: (777, 113, [9])})
+            return children(pid)
+        watch.children = stolen
+        self.at(watch, 114)
+        self.assertEqual([span[:3] for span in watch.spans], [[777, 105, 114]])
+
+    def test_children_from_before_the_stage_are_known_by_birth(self):
+        me = os.getpid()
+        watch, table = self.watch((777, (me, 60, [7])), (778, (777, 61, [8])))
+        self.at(watch, 110)
+        self.assertEqual(watch.spans, [])
+        table[777] = (me, 112, [9])
+        self.at(watch, 114)
+        self.assertEqual([span[:2] for span in watch.spans], [[777, 112], [778, 61]])
+
+    def test_an_unreadable_process_list_is_a_failure(self):
+        for count in (-1, 1024):
+            watch, _ = self.watch()
+            watch.library = unittest.mock.Mock(proc_listchildpids=lambda *_: count)
+            with self.assertRaises(ValueError):
+                watch.sample()
+
+    def test_stage_processes_know_the_threads_of_a_process(self):
+        watch = g.StageProcesses()
+        self.assertIn(threading.get_native_id(), watch.threads(os.getpid()))
+        self.assertEqual(watch.threads(0x7ffffff0), [])
+
+    def test_sandbox_denials_bind_real_events_to_the_stage(self):
+        # Inert tools under a synthetic profile. The kernel charges a refused
+        # spawn to the caller, which is how a test runner fails to start.
+        profile = ('(version 1)(allow default)(deny file-write* (literal "/dev/null") (literal "/dev/ptmx"))'
+                   '(deny process-exec (literal "/bin/date"))')
+        inner = ("import os\nfor path, actions in (('/bin/date', []), ('/usr/bin/true', [(os.POSIX_SPAWN_OPEN, 1, '/dev/null', 1, 0)])):\n"
+                 "    try: os.posix_spawn(path, [path], {}, file_actions=actions)\n    except PermissionError: pass\n")
+        command = ["/usr/bin/sandbox-exec", "-p", profile]
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp)
+            # A stranger with the same refusals at the same time.
+            stranger = subprocess.Popen([*command, sys.executable, "-I", "-S", "-c", "import time\nwhile True:\n    " +
+                                         inner.replace("\n", "\n    ") + "time.sleep(.05)"], stdin=subprocess.DEVNULL)
+            try:
+                time.sleep(.3)
+                with self.assertRaises(SystemExit) as caught:
+                    g.hosted_stage(evidence, "resident", [*command, sys.executable, "-I", "-S", "-c",
+                                                          inner + "import time; time.sleep(.2)\nraise SystemExit(65)"], None)
+            finally:
+                stranger.kill()
+                stranger.wait()
+            self.assertEqual(caught.exception.code, 65)
+            found = g.hosted_diagnostics(evidence)["phase_denials"]["resident"]
+            if found.get("unavailable"):
+                self.skipTest("this account cannot read the kernel log")
+            self.assertEqual([(row["process"], row["operation"], row["kind"], row["target"], row["count"]) for row in found["rows"]
+                              if row["operation"] != "file-read-data"],
+                             [("unlisted", "process-exec", "exec", "/bin/*", 1), ("unlisted", "file-write-data", "device", "/dev/null", 1)])
+            self.assertGreater(found["unbound_events"], 0)
+
 
 class HostedTests(unittest.TestCase):
     def setUp(self):
@@ -876,7 +1129,9 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(diag["fixtures"], ["Permission denied"])
         self.assertIn("missing in-process inheritance and handshake proof", diag["resident-stage"])
         self.assertEqual(diag["phase_results"]["resident"], dict(passed=1, failed=1, skipped=1, other=0))
-        self.assertEqual(diag["phase_logs"]["resident"], ["TEST FAILED", "Test Suite", "Operation not permitted"])
+        # The log words themselves say nothing reliable, so they are only counted.
+        self.assertNotIn("phase_logs", diag)
+        self.assertEqual(diag["phase_exit"]["resident"]["lines"], 3)
 
     def test_parse_stage_failure_exports_redacted_markers(self):
         (self.e / "invocation.exit").write_text("65")
@@ -897,22 +1152,27 @@ class HostedTests(unittest.TestCase):
         self.assertNotIn("/private/secret", text)
         self.assertNotIn("resident.xcresult", text)
         diag = json.loads(text)["diagnostics"]
-        self.assertNotIn("resident", diag["phase_logs"])
-        self.assertNotIn("routing-parse", diag["phase_logs"])
-        self.assertEqual(diag["phase_logs"]["resident-parse"], [
-            "Operation not permitted", "Permission denied", "Error:",
-        ])
-        self.assertEqual(diag.get("phase_facts"), {"resident-parse": [
-            dict(line=1, count=1, errors=["EACCES"], paths=["<other-path>"]),
-            dict(line=2, count=1, errors=["EPERM"]),
-        ]})
+        self.assertNotIn("phase_logs", diag)
+        self.assertEqual(diag.get("phase_facts"), {"resident-parse": []})
         self.assertEqual(diag["phase_exit"], {"resident-parse": dict(
-            exit_code=65, lines=2, rows=2, omitted_rows=0, unclassified_failures=0)})
+            exit_code=65, lines=2, unavailable="evidence-missing")})
+
+    # What NSLog and os_log put before a line of xcodebuild, and its lifetime.
+    native = "2026-12-30 11:22:33.444 xcodebuild[12:3f45] "
+    moment = datetime(2026, 12, 30, 11, 22, 33, 444000).timestamp()
+    spans = [[12, moment - 5, moment + 5, [7]]]
+
+    def phase_facts(self, text, root=None):
+        try:
+            return g.public_phase_facts(text, root, self.spans)
+        except ValueError as error:
+            self.fail(f"log text aborted the summary: {error}")
 
     def phase_diagnostics(self, log, name="resident", code="65"):
         (self.e / "invocation.exit").write_text("65")
         (self.e / (name + ".exit")).write_text(code)
         (self.e / (name + ".log")).write_text(log)
+        g.dump(self.e / (name + "-processes.json"), dict(gap=None, spans=self.spans))
         public = io.StringIO()
         with contextlib.redirect_stdout(public):
             g.hosted_summary(self.e)
@@ -921,22 +1181,25 @@ class HostedTests(unittest.TestCase):
     def assert_closed_vocabulary(self, facts):
         # Independent of the parser: the whole result is a listed constant or a number.
         labels = {label for label, _ in g.PHASE_PATH_BASES} | {"<other-path>", "...", "<root>", "<other-xctest-root>"}
-        names = labels | g.PHASE_PATH_NAMES | {"*", "", *g.PHASE_FOLDER_NAMES} | {"*" + suffix for suffix in g.PHASE_PATH_SUFFIXES}
-        allowed = dict(
-            errors={name for name, _ in g.PHASE_ERRORS} | {"unclassified"},
-            operations={name for name, _ in g.PHASE_OPERATIONS}, objects={name for name, _ in g.PHASE_OBJECTS},
-            identifiers=set(g.PHASE_IDENTIFIERS) | {"com.apple.*"}, tools=set(g.PHASE_TOOLS), denied=g.PHASE_SBPL | {"other"},
-        )
+        names = (labels | g.PHASE_PATH_NAMES | {"*", "", "<uuid>", *g.PHASE_FOLDER_NAMES} | {"*" + suffix for suffix in g.PHASE_PATH_SUFFIXES}
+                 | {prefix + "*" for prefix in g.PHASE_PATH_PREFIXES})
         for row in facts:
-            self.assertLessEqual(set(row), {"line", "count", "domains", "paths", *allowed})
-            self.assertTrue(type(row["line"]) is int and type(row["count"]) is int)
-            for key, values in allowed.items():
-                self.assertLessEqual(set(row.get(key, ())), values)
+            self.assertLessEqual(set(row), {"line", "count", "process", "origin", "domains", "paths", "identifiers",
+                                            "operation", "kind", "target", "first_ms"})
+            self.assertTrue(type(row.get("line", 0)) is int and type(row["count"]) is int)
+            self.assertIn(row.get("process", "unlisted"), (*g.PHASE_TOOLS, "unlisted"))
+            self.assertEqual(row.get("origin", "unconfirmed"), "unconfirmed")
+            self.assertIn(row.get("operation", "unlisted"), g.PHASE_SBPL | {"unlisted"})
+            self.assertIn(row.get("kind", "other"), ("exec", "network", "mach", "device", "file", "other"))
+            self.assertLessEqual(set(row.get("identifiers", ())), {*g.PHASE_IDENTIFIERS, "com.apple.*"})
+            target = row.get("target", "none")
+            services = {*g.PHASE_IDENTIFIERS, *(name + ".*" for name in g.PHASE_IDENTIFIERS), "com.apple.*"}
+            named = {"none", "unlisted", "redacted", "remote", "local"} | (services if row.get("kind") == "mach" else set())
             for item in row.get("domains", ()):
                 self.assertIn(item["domain"], g.PHASE_DOMAINS | {"other"})
                 self.assertLessEqual(set(item), {"domain", "code"})
                 self.assertIn(item.get("code", "other"), {"other", *g.PHASE_CODES.get(item["domain"], ())})
-            for path in row.get("paths", ()):
+            for path in (*row.get("paths", ()), *([] if target in named else [target])):
                 label = next((label for label in sorted(labels, key=len, reverse=True)
                               if path == label or path.startswith(label + "/")), None)
                 self.assertIsNotNone(label, path)
@@ -967,137 +1230,293 @@ class HostedTests(unittest.TestCase):
             "error: CANARY \"\" '' \u201c\u201d Error Domain= Code= deny(1) com.apple. / ~ // \"/\"",
             "error: {\"path\":\"\\/Users\\/CANARY\\/x\"} C:\\CANARY \\u0043ANARY",
         ]
-        text, diag = self.phase_diagnostics("\n".join(shapes) + "\n")
+        text, diag = self.phase_diagnostics("".join(prefix + shape + "\n" for shape in shapes for prefix in ("", self.native)))
         self.assertNotIn("canary", text.lower())
+        self.assertEqual(diag["phase_exit"]["resident"]["unconfirmed_lines"], len(shapes))
         self.assert_closed_vocabulary(diag["phase_facts"]["resident"])
-        for index, shape in enumerate(shapes):
-            with self.subTest(shape=index):
-                facts, _ = g.public_phase_facts(shape)
-                self.assertNotIn("canary", json.dumps(facts).lower())
-                self.assert_closed_vocabulary(facts)
         # Unseen shapes: recombine fragments without regard for any grammar.
         rng = random.Random(20261230)
         fragments = [piece for shape in shapes for piece in re.findall(r"\s+|[^\s\w]+|\w+", shape)]
-        for _ in range(300):
-            facts, _ = g.public_phase_facts("error: " + "".join(rng.choices(fragments, k=40)))
-            self.assertNotIn("canary", json.dumps(facts).lower())
-            self.assert_closed_vocabulary(facts)
+        noise = ["error: " + "".join(rng.choices(fragments, k=40)) for _ in range(300)]
+        for shape in (*shapes, *noise):
+            with self.subTest(shape=shape):
+                facts, _ = self.phase_facts(self.native + shape.replace("\n", " "))
+                denials = [row for operation in ("file-write-data", "mach-lookup", "network-outbound", "canary-op")
+                           for row in self.denials(*(f"{shape[:20]}(12) deny(1) {operation} {target}"
+                                                     for target in (shape, "/" + shape, "com.apple." + shape)))["rows"]]
+                self.assertNotIn("canary", json.dumps([facts, denials]).lower())
+                self.assert_closed_vocabulary([*facts, *denials])
 
-    def test_phase_facts_tell_the_eperm_candidates_apart(self):
-        temp = "/private/var/folders/24/8k48jl6d249/T"
-        root = "/private/tmp/agentdeck-macos-xctest.Ab12Cd34"
-        fixture = "/private/tmp/agentdeck-macos-xctest.Ef56Gh78"
-        cases = [
-            # C1: a write outside the private root.
-            ("sh: /dev/null: Operation not permitted", dict(errors=["EPERM"], paths=["/dev/null"])),
-            (f"Failed to create directory \"{temp}/com.apple.dt.xcodebuild/x\". Error: Operation not permitted",
-             dict(errors=["EPERM"], paths=["<darwin-temp>/com.apple.dt.xcodebuild/*"], operations=["create"],
-                  objects=["directory"])),
-            (f"error: cache {temp[:-1]}C/com.apple.DeveloperTools/a/b.db: Operation not permitted",
-             dict(errors=["EPERM"], paths=["<darwin-cache>/com.apple.DeveloperTools/*/*.db"])),
-            ("Unable to create log store directory at '/Users/runner/Library/Developer/Xcode/x': (1) Operation not permitted",
-             dict(errors=["EPERM"], paths=["<user-home>/Library/Developer/Xcode/*"], operations=["create"],
-                  objects=["directory", "log"])),
-            (f"error: open {fixture}/tmp/x: Operation not permitted",
-             dict(errors=["EPERM"], paths=["<other-xctest-root>/tmp/*"], operations=["open"])),
-            # C2: a local socket or the network.
-            (f"Unable to create a unix domain socket at path {root}/tmp/x.sock: 1 Operation not permitted",
-             dict(errors=["EPERM"], paths=["<root>/tmp/*.sock"], operations=["create"], objects=["socket"])),
-            ("Sandbox: xctest(12) deny(1) network-bind local:*:0",
-             dict(errors=["sandbox-deny"], denied=["network-bind"], objects=["sandbox"], tools=["xctest"])),
-            # C3: a denied service or tool.
-            ("deny(1) mach-lookup com.apple.lsd.mapdb",
-             dict(errors=["sandbox-deny"], denied=["mach-lookup"], identifiers=["com.apple.lsd.mapdb"])),
-            ("Failed to posix_spawn process at path /usr/bin/codesign with error: Operation not permitted",
-             dict(errors=["EPERM"], paths=["/usr/bin/codesign"], operations=["launch"])),
-            # C4: a write to the sealed products.
-            (f"error: Failed to write {root}/build/DerivedData/Build/Products/Resident.checked.xctestrun: Operation not permitted",
-             dict(errors=["EPERM"], paths=["<root>/build/DerivedData/Build/Products/Resident.checked.xctestrun"],
-                  operations=["write"])),
-            ("You don\u2019t have permission to save the file \u201cx.plist\u201d in the folder \u201cProducts\u201d.",
-             dict(errors=["no-permission"], paths=[".../*.plist", ".../Products"], operations=["write"], objects=["directory"])),
-            # C5: read-only inputs or a nested sandbox.
-            ("sandbox-exec: sandbox_apply: Operation not permitted",
-             dict(errors=["EPERM"], operations=["sandbox-apply"], tools=["sandbox-exec"])),
-            (f"error: open {root}/source/apps/x: Operation not permitted",
-             dict(errors=["EPERM"], paths=["<root>/source/apps/*"], operations=["open"])),
-            # C6: runner policy.
-            ("error: TCC access not authorized", dict(errors=["not-authorized"], objects=["tcc"])),
-            ("xctest: Library not loaded: code signature rejected by security policy",
-             dict(errors=["library-not-loaded", "code-signature-invalid"], operations=["load"],
-                  objects=["code-signature", "policy"], tools=["xctest"])),
+    def violation(self, text, after=1.0, **changes):
+        # The shape and the envelope of a kernel report.
+        stamp = datetime.fromtimestamp(self.moment + after, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f+0000")
+        return dict(dict(processID=0, subsystem="com.apple.sandbox.reporting", category="violation",
+                         timestamp=stamp, threadID=99, eventMessage="Sandbox: " + text), **changes)
+
+    def denials(self, *events, root=None):
+        return g.public_denials([event if isinstance(event, dict) else self.violation(event) for event in events],
+                                self.moment, self.moment + 9, self.spans, root)
+
+    def test_phase_facts_come_only_from_lines_that_name_their_writer(self):
+        event = "Error Domain=NSPOSIXErrorDomain Code=1 \"Operation not permitted\" UserInfo={NSFilePath=/dev/null}"
+        fact = dict(domains=[dict(domain="NSPOSIXErrorDomain", code=1)], paths=["/dev/null"], origin="unconfirmed")
+        unknown = [
+            # Recorded echoes of sandbox-exec, with the headings of a test log inside.
+            "sandbox-exec: SYNTH\nTesting failed:\nFailed to open /dev/null: Operation not permitted\n\nBacktrace: \n"
+            "/private/tmp/a.sb:2:2:\n\t(error \"SYNTH\\nTesting failed:\")",
+            "sandbox-exec: execvp() of '/usr/bin/xctest' failed: Operation not permitted",
+            # A quotation of a test, and errors whose writer is not stated.
+            "a.swift:1: error: -[A.B testC] : XCTAssertEqual failed: (\"x\nTesting failed:\n" + event + "\")",
+            "Test Case '-[A.B testC]' failed (0.1 seconds).", "** TEST EXECUTE FAILED **",
+            "xctest: Error: /dev/null: Operation not permitted", "xcodebuild: error: " + event, event,
+            "xcodebuild[12:3f45] " + event, "x " + self.native + event, "\t" + self.native + event,
+            self.native.replace("12:3f45", "12") + event,
+            # The full prefix of a process that is not of this stage, or was not at that time.
+            self.native.replace("12:", "13:") + event, self.native.replace("11:22:33", "11:22:22") + event,
+            self.native.replace("11:22:33", "11:22:44") + event, self.native.replace("2026-12-30", "2026-13-30") + event,
+            "Sandbox: xctest(12) deny(1) file-write-data /dev/null",
         ]
-        seen = []
-        for line, expected in cases:
-            with self.subTest(line=line):
-                rows, info = g.public_phase_facts(line + "\n", root.removeprefix("/private"))
-                self.assertEqual(rows, [dict(line=1, count=1, **expected)])
-                self.assertEqual(info["unclassified_failures"], 0)
-                self.assertNotIn(expected, seen)
-                seen.append(expected)
+        for text in unknown:
+            with self.subTest(text=text):
+                count = len(text.splitlines())
+                for before, after in (("", ""), (self.native + event + "\n", ""), ("", "\n" + self.native + event)):
+                    facts, info = self.phase_facts(before + text + after)
+                    expected = [dict(fact, line=1 if before else count + 1, count=1)] if before or after else []
+                    self.assertEqual(facts, expected)
+                    self.assertEqual((info["unconfirmed_lines"], info["unknown_lines"]), (len(expected), count))
+        self.assertEqual(self.phase_facts(self.native.replace("xcodebuild", "private") + event)[0],
+                         [dict(fact, line=1, count=1)])
+        # An explicit zone wins over the zone of this machine.
+        zoned = datetime.fromtimestamp(self.moment, timezone(timedelta(hours=5))).strftime("%Y-%m-%d %H:%M:%S.444+0500")
+        self.assertEqual(self.phase_facts(self.native.replace(self.native[:23], zoned) + event)[1]["unconfirmed_lines"], 1)
+        self.assertEqual(g.public_phase_facts(self.native + event)[1]["unknown_lines"], 1)
+        # Unknown lines take no row, whatever their number or place.
+        for lines in ([*unknown * 30, self.native + event], [self.native + event, *unknown * 30]):
+            facts, info = self.phase_facts("\n".join(lines))
+            self.assertEqual([dict(row, line=0) for row in facts], [dict(fact, line=0, count=1)])
+            self.assertEqual((info["rows"], info["omitted_rows"], info["unconfirmed_lines"]), (1, 0, 1))
 
-    def test_phase_facts_tell_the_sandbox_exec_stages_apart(self):
-        # Messages recorded from the real tool with inert targets.
-        for line, expected in (
-            ("sandbox-exec: syntax error: expecting ')'", dict(errors=["unclassified"], operations=["sandbox-profile"])),
-            ("sandbox-exec: unbound variable: x at <input string>, line 1, column 19",
-             dict(errors=["unclassified"], operations=["sandbox-profile"])),
-            ("sandbox-exec: no version specified", dict(errors=["unclassified"], operations=["sandbox-profile"])),
-            ("sandbox-exec: invalid version number 9 at <input string>, line 1, column 10",
-             dict(errors=["unclassified"], operations=["sandbox-profile"])),
-            ("sandbox-exec: invalid data type of path filter; expected pattern, got integer",
-             dict(errors=["unclassified"], operations=["sandbox-profile"])),
-            ("sandbox-exec: unterminated bracket expression in \"x\"", dict(errors=["unclassified"])),
-            ("sandbox-exec: /private/tmp/x/none.sb: No such file or directory", dict(errors=["ENOENT"], paths=["/tmp/*/*.sb"])),
-            ("sandbox-exec: sandbox_apply: Operation not permitted", dict(errors=["EPERM"], operations=["sandbox-apply"])),
-            ("sandbox-exec: execvp() of '/usr/bin/xctest' failed: Operation not permitted",
-             dict(errors=["EPERM"], paths=["/usr/bin/xctest"], operations=["launch"])),
-            ("sandbox-exec: execvp() of '/nope/x' failed: No such file or directory",
-             dict(errors=["ENOENT"], paths=["<other-path>"], operations=["launch"])),
-            # An unknown stage names the tool and nothing else.
-            ("sandbox-exec: Operation not permitted", dict(errors=["EPERM"])),
+    def test_phase_facts_read_no_meaning_from_prose(self):
+        for text in ("Could not connect to testmanagerd while launching the test runner", "Operation not permitted",
+                     "Failed to save: Permission denied", "There is a problem launching using posix_spawn (error code: 1).",
+                     "The operation couldn\u2019t be completed. (NSPOSIXErrorDomain error 1.)", "xctest crashed", "deny(1) mach-lookup x"):
+            with self.subTest(text=text):
+                self.assertEqual(self.phase_facts(self.native + text), ([], dict(
+                    lines=1, unconfirmed_lines=1, unknown_lines=0, rows=0, omitted_rows=0)))
+
+    @staticmethod
+    def result(*rows, **changes):
+        return dict(dict(rows=list(rows), omitted_rows=0, unconfirmed_rows=[], omitted_unconfirmed_rows=0, stage_processes=1,
+                         unbound_events=0, unbound_listed_events=0), **changes)
+
+    def test_sandbox_denials_name_the_refused_target(self):
+        root = "/tmp/agentdeck-macos-xctest.Ab12Cd34"
+        temp = "/private/var/folders/x1/abc/T"
+        for text, operation, kind, target in (
+            # Shapes recorded from the kernel for inert tools; names and roots are synthetic.
+            ("file-write-create " + temp + "/TemporaryItems/NSIRD_xcodebuild_aB3dE6",
+             "file-write-create", "file", "<darwin-temp>/TemporaryItems/NSIRD_xcodebuild_*"),
+            ("file-write-create " + temp + "/TemporaryItems/NSIRD_private_aB3dE6",
+             "file-write-create", "file", "<darwin-temp>/TemporaryItems/NSIRD_*"),
+            ("file-write-create " + temp + "/com.apple.dt.Xcode/TestReport/private",
+             "file-write-create", "file", "<darwin-temp>/com.apple.dt.Xcode/TestReport/*"),
+            ("file-write-create " + temp + "/0FDDB049-7571-4B1C-8E0E-0123456789AB",
+             "file-write-create", "file", "<darwin-temp>/<uuid>"),
+            (f"file-write-data /private{root}/a private name.app", "file-write-data", "file", "<root>/*.app"),
+            ("file-write-data /dev/null", "file-write-data", "device", "/dev/null"),
+            ("file-write-data /dev/ptmx", "file-write-data", "device", "/dev/ptmx"),
+            ("file-ioctl /dev/ttys012", "file-ioctl", "device", "/dev/ttys*"),
+            ("file-write-data /dev/private", "file-write-data", "device", "/dev/*"),
+            ("process-exec* /usr/bin/open", "process-exec", "exec", "/usr/bin/*"),
+            ("mach-lookup com.apple.lsd.mapdb", "mach-lookup", "mach", "com.apple.lsd.mapdb"),
+            ("mach-lookup com.apple.lsd.private", "mach-lookup", "mach", "com.apple.lsd.*"),
+            ("mach-lookup com.apple.private-name", "mach-lookup", "mach", "com.apple.*"),
+            ("mach-lookup private.name", "mach-lookup", "mach", "unlisted"),
+            ("network-outbound remote:*:9", "network-outbound", "network", "remote"),
+            ("network-bind local:*:0", "network-bind", "network", "local"),
+            ("network-outbound /private/var/run/mDNSResponder", "network-outbound", "network", "/var/run/mDNSResponder"),
+            ("network-outbound private", "network-outbound", "network", "unlisted"),
+            ("file-write-data <private>", "file-write-data", "file", "redacted"),
+            ("private-operation", "unlisted", "other", "none"),
         ):
-            with self.subTest(line=line):
-                facts = dict(expected, tools=["sandbox-exec"])
-                self.assertEqual(g.public_line_facts(line), facts)
-                # The published summary must keep the line even when nothing else failed.
-                text, diag = self.phase_diagnostics(line + "\n\nBacktrace: \n<input string>:1:19:\n\tprivatename\n")
-                self.assertEqual(diag["phase_facts"]["resident"], [dict(line=1, count=1, **facts)])
-                self.assertNotIn("privatename", text)
-        # Running the tool is not a report from it.
-        self.assertEqual(g.public_phase_facts("/usr/bin/sandbox-exec -f x.sb tool\nsandbox-exec started\n")[0], [])
+            with self.subTest(text=text):
+                expected = dict(process="xctest", operation=operation, kind=kind, target=target, count=2, first_ms=1000)
+                result = self.denials(*["xctest(12) deny(1) " + text] * 2, root=root)
+                self.assertEqual(result, self.result(expected))
+                self.assert_closed_vocabulary(result["rows"])
+
+    def test_sandbox_denials_belong_to_a_process_of_the_stage(self):
+        event = "xctest(12) deny(1) file-write-data /dev/null"
+        self.assertEqual(self.denials("private(12) deny(1) file-write-data /dev/null")["rows"][0]["process"], "unlisted")
+        # Same names and targets, but another process, another life of the same
+        # number, or not a report of the kernel.
+        for other, listed in (
+            ("xctest(13) deny(1) file-write-data /dev/null", 1), (self.violation(event, 5.5), 1),
+            ("private(13) deny(1) file-write-data /dev/null", 0), (self.violation(event, processID=12), 0),
+            (self.violation(event, subsystem="x"), 0), (self.violation(event, category="x"), 0),
+            (self.violation("", eventMessage="x Sandbox: " + event), 0),
+            (self.violation("xctest(13) deny(1) file-write-data /dev/null", threadID=7), 1),
+        ):
+            with self.subTest(other=other):
+                self.assertEqual(self.denials(other), self.result(unbound_events=1, unbound_listed_events=listed))
+        # After the last check only a thread that was seen proves the process.
+        self.assertEqual(len(self.denials(self.violation(event, 5.5, threadID=7))["rows"]), 1)
+        # The query is cut to seconds, so the edges of the stage are checked again.
+        for after in (-.5, 9.5):
+            self.assertEqual(self.denials(self.violation(event, after))["unbound_events"], 0)
+            self.assertEqual(self.denials(self.violation(event, after))["rows"], [])
+        # The kernel folds repeats of one refusal and tells them later.
+        def folded(text, after=2.0, threadID=99):
+            return self.violation("", after, threadID=threadID, eventMessage="3 duplicate reports for Sandbox: " + text)
+        # Neither the time nor the thread of that report is that of the refusal.
+        weak = dict(operation="file-write-data", kind="device", target="/dev/null", count=3)
+        for late in (folded(event), folded(event, threadID=7), folded(event, 9.5)):
+            self.assertEqual(self.denials(late), self.result(unconfirmed_rows=[weak]))
+            both = self.denials(event, late)
+            self.assertEqual(([row["count"] for row in both["rows"]], both["unconfirmed_rows"]), ([1], [weak]))
+        for after, unbound in ((2.0, 1), (9.5, 0)):
+            self.assertEqual(self.denials(folded(event.replace("12", "13"), after)),
+                             self.result(unbound_events=unbound, unbound_listed_events=unbound))
+        young = [[12, self.moment + 3, self.moment + 5, []]]
+        for early in (folded(event), json.loads(json.dumps(self.violation(event, 2)))):
+            self.assertEqual(g.public_denials([early], self.moment, self.moment + 9, young)["unbound_events"], 1)
+        # Refused reads give way to anything else; the order stays that of time.
+        reads = [self.violation(f"xctest(12) deny(1) file-read-data /usr/{a}/{b}", .1) for a in ("bin", "lib")
+                 for b in sorted(g.PHASE_PATH_NAMES)[:30]]
+        many = self.denials(*reads, event)
+        self.assertEqual((len(many["rows"]), many["omitted_rows"], many["rows"][-1]["target"]), (40, 21, "/dev/null"))
+
+    def test_diagnostics_without_a_result_name_the_gap_and_keep_the_exit(self):
+        seen = self.violation("xctest(12) deny(1) file-write-data /dev/null")
+        found = self.result(dict(process="xctest", operation="file-write-data", kind="device", target="/dev/null", count=1,
+                                 first_ms=1000))
+        dump = g.dump
+
+        def log(*events, finished=1, missing=0, probe=1, attempt=1):
+            def answer(argv, tries):
+                if tries < attempt:
+                    return json.dumps(dict(count=0, finished=1)).encode()
+                stage = [self.violation(f"cat(5) deny(1) file-read-data {self.e.resolve()}/{self.stage}.probe{tries}", 10)] * probe
+                lines = [*events, *stage, dict(count=len(events) + probe + missing, finished=finished)]
+                return "\n".join(line if isinstance(line, str) else json.dumps(line) for line in lines).encode()
+            return answer
+
+        def broken(error):
+            def answer(argv, tries):
+                raise error
+            return answer
+
+        def full(kind):
+            def write(path, value):
+                if path.name.endswith(kind):
+                    path.write_text("{")
+                    raise OSError(28, "No space left on device")
+                dump(path, value)
+            return write
+
+        denied, late = subprocess.CalledProcessError(64, "log"), subprocess.TimeoutExpired("log", 90)
+        both = "observer-start", "observer-stopped", "observer-late", "observer-empty"
+        for gap, answer, writer, denials, lines in (
+            (None, log(seen), dump, found, 1), (None, log(seen, attempt=3), dump, found, 1), (None, log(), dump, self.result(), 1),
+            *((gap, log(seen), dump, gap, gap) for gap in both),
+            (None, broken(denied), dump, "log-query", 1), (None, broken(late), dump, "log-query", 1),
+            (None, broken(OSError()), dump, "log-query", 1), (None, lambda *_: b"not json\n", dump, "log-parse", 1),
+            (None, lambda *_: b"", dump, "log-parse", 1), (None, log("[1]"), dump, "log-parse", 1),
+            (None, log(dict(eventMessage="x")), dump, "log-parse", 1), (None, log(seen, finished=0), dump, "log-incomplete", 1),
+            (None, log(seen, missing=1), dump, "log-incomplete", 1), (None, log(seen, probe=0), dump, "log-silent", 1),
+            (None, log(seen, attempt=4), dump, "log-silent", 1),
+            (None, log(seen), full("-denials.json"), "evidence-missing", 1),
+            (None, log(seen), full("-processes.json"), found, "evidence-missing"),
+        ):
+            self.stage = "resident-parse" if denials == "log-parse" else "resident"
+            with self.subTest(gap=gap, denials=denials, lines=lines):
+                for path in self.e.glob(self.stage + "[.-]*"):
+                    path.unlink()
+                queries, probes = [], []
+
+                @contextlib.contextmanager
+                def processes(record):
+                    yield
+                    record.update(gap=gap, spans=self.spans)
+
+                def run(argv, **options):
+                    if argv[0] == "/usr/bin/log":
+                        queries.append(argv)
+                        return subprocess.CompletedProcess(argv, 0, answer(argv, len(queries)))
+                    if argv[0] == "/usr/bin/sandbox-exec":
+                        self.assertIn(json.dumps(argv[-1]), argv[2])
+                        probes.append(argv)
+                        return subprocess.CompletedProcess(argv, 1)
+                    options["stderr"].write((self.native + "/dev/null\n").encode())
+                    return subprocess.CompletedProcess(argv, 65)
+
+                clock = iter([self.moment, self.moment + 9])
+                with patch.object(g.subprocess, "run", run), patch.object(g.time, "sleep"), \
+                        patch.object(g, "dump", writer), patch.object(g, "stage_processes", processes), \
+                        patch.object(g.time, "time", lambda: next(clock, self.moment + 11)):
+                    try:
+                        g.hosted_stage(self.e, self.stage, ["tool"], g.SAFE_ENV)
+                    except SystemExit as error:
+                        self.assertEqual(error.code, 65)
+                    except Exception as error:
+                        self.fail(f"diagnostics replaced the exit: {error!r}")
+                try:
+                    diagnostics = g.hosted_diagnostics(self.e)
+                except ValueError as error:
+                    self.fail(f"a cut file aborted the summary: {error}")
+                self.assertEqual(diagnostics["phase_denials"][self.stage],
+                                 dict(unavailable=denials) if isinstance(denials, str) else denials)
+                info = diagnostics["phase_exit"][self.stage]
+                self.assertEqual(info, dict(exit_code=65, lines=1, unavailable=lines) if isinstance(lines, str) else dict(
+                    exit_code=65, lines=1, unconfirmed_lines=1, unknown_lines=0, rows=1, omitted_rows=0))
+                self.assertEqual(len(queries), 0 if gap else 3 if denials == "log-silent" else len(probes))
+                for query in queries:
+                    self.assertEqual([query[query.index(option) + 1] for option in ("--start", "--end")],
+                                     [f"@{int(self.moment)}", f"@{int(self.moment + 11) + 1}"])
+
+    def test_diagnostics_belong_to_failed_test_stages(self):
+        for name, status in (("ordinary", 0), ("restart1", 65), ("routing-parse", 64), ("peer-build", 65)):
+            calls = []
+
+            def denials(*args):
+                calls.append(args[1])
+                return dict(rows=[])
+            with patch.object(g.subprocess, "run", return_value=subprocess.CompletedProcess([], status)), \
+                    patch.object(g, "sandbox_denials", denials):
+                try:
+                    g.hosted_stage(self.e, name, ["tool"], g.SAFE_ENV)
+                    code = 0
+                except SystemExit as error:
+                    code = error.code or "raised"
+            self.assertEqual(code, status)
+            self.assertEqual(calls, [name] if status and name != "peer-build" else [])
+        self.assertEqual(set(g.hosted_diagnostics(self.e).get("phase_denials", ())), {"restart1", "routing-parse"})
+
+    def test_the_stage_ends_when_its_command_does(self):
+        # Closing the observer takes time that belongs to nobody.
+        clock = [100.0]
+
+        @contextlib.contextmanager
+        def slow(record):
+            yield
+            clock[0] += 50
+        with patch.object(g.subprocess, "run", return_value=subprocess.CompletedProcess([], 65)), \
+                patch.object(g.time, "time", lambda: clock[0]), patch.object(g, "stage_processes", slow), \
+                patch.object(g, "sandbox_denials", return_value={}) as denials, self.assertRaises(SystemExit):
+            g.hosted_stage(self.e, "resident", ["tool"], g.SAFE_ENV)
+        self.assertEqual(denials.call_args.args[2:4], (100, 100))
 
     def test_phase_fact_fields_are_bounded(self):
         names = ("null", "zero", "tty", "ptmx", "random", "urandom", "fd", "stdin", "stdout", "stderr")
         facts = g.public_line_facts("error: " + " ".join("/dev/" + name for name in names))
-        self.assertEqual(facts["paths"], ["/dev/" + name for name in names[:g.PHASE_FIELD_LIMIT]])
-
-    def test_phase_facts_do_not_label_lookalikes(self):
-        for line, expected in (
-            ("** TEST EXECUTE FAILED **", dict(errors=["test-failure"])),
-            ("x: No such file or directory", dict(errors=["ENOENT"])),
-            ("x: Read-only file system", dict(errors=["EROFS"])),
-            ("The test runner crashed before establishing connection", dict(
-                errors=["no-connection", "crashed"], objects=["test-runner"])),
-            ("Failed to establish connection to the IDE", dict(errors=["unclassified"], operations=["connect"])),
-            ("Restarting after unexpected exit, crash, or test timeout", dict(errors=["restarted"])),
-            ("error: scheme does not exist", dict(errors=["missing"])),
-            ("Test timed out", dict(errors=["timed-out"])), ("read: Operation timed out", dict(
-                errors=["ETIMEDOUT"], operations=["read"])),
-            ("dlopen checks the code signature", dict(operations=["load"], objects=["code-signature"])),
-            ("error: bundle com.apple.dt.xcodebuild", dict(errors=["unclassified"], identifiers=["com.apple.dt.xcodebuild"])),
-            ("XCTAssertEqual failed: (\"T\") is not (\"Products\")", dict(errors=["unclassified"])),
-            ("error: \u201cT\u201d", dict(errors=["unclassified"], paths=[".../T"])),
-            ("error: /Users/Shared/x ~/Library/x", dict(errors=["unclassified"], paths=["/Users/Shared/*", "~/Library/*"])),
-            ("Failed to roll log file", dict(errors=["unclassified"], operations=["rotate"], objects=["log"])),
-            ("error: x.open-file save.x", dict(errors=["unclassified"])),
-        ):
-            with self.subTest(line=line):
-                self.assertEqual(g.public_line_facts(line), expected)
+        self.assertEqual(facts["paths"], ["/dev/" + name for name in names[:8]])
+        # A path keeps its base and as many components.
+        deep = g.public_line_facts("error: /usr/" + "/".join(["bin", "lib"] * 5))
+        self.assertEqual(deep["paths"], ["/usr/" + "/".join(["bin", "lib"] * 4)])
 
     def test_phase_root_is_told_from_the_fixture_root(self):
         root, fixture = ("/private/tmp/agentdeck-macos-xctest." + name for name in ("Ab12Cd34", "Ef56Gh78"))
-        log = f"error: {root}/tmp/a {fixture}/tmp/b \u201cagentdeck-macos-xctest.Ef56Gh78\u201d\n"
+        log = self.native + f"error: {root}/tmp/a {fixture}/tmp/b \u201cagentdeck-macos-xctest.Ef56Gh78\u201d\n"
 
         def paths():
             text, diag = self.phase_diagnostics(log)
@@ -1118,11 +1537,11 @@ class HostedTests(unittest.TestCase):
         line = ('error = Error Domain=NSCocoaErrorDomain Code=513 "You don\u2019t have permission to save in \u201cT\u201d." '
                 "UserInfo={NSFilePath=/dev/null, NSUnderlyingError=0x1 {Error Domain=NSPOSIXErrorDomain Code=1 "
                 '"Operation not permitted"}}\n')
-        rows, _ = g.public_phase_facts(line)
+        rows, _ = self.phase_facts(self.native + line)
         self.assertEqual(rows, [dict(
-            line=1, count=1, errors=["EPERM", "no-permission"],
+            line=1, count=1, origin="unconfirmed",
             domains=[dict(domain="NSCocoaErrorDomain", code=513), dict(domain="NSPOSIXErrorDomain", code=1)],
-            paths=[".../T", "/dev/null"], operations=["write"])])
+            paths=[".../T", "/dev/null"])])
 
     def test_phase_facts_take_codes_only_from_listed_values_in_nserror_positions(self):
         def domains(line):
@@ -1138,10 +1557,8 @@ class HostedTests(unittest.TestCase):
                 with self.subTest(line=line):
                     self.assertEqual(domains(line), [cocoa])
         for line, expected in (
-            ("12:00 xcodebuild[1:2] [MT] Error: Error Domain=NSPOSIXErrorDomain Code=1 \"x\"", [posix]),
+            ("[MT] Error: Error Domain=NSPOSIXErrorDomain Code=1 \"x\"", [posix]),
             ("NSUnderlyingError=0x6f {Error Domain=NSPOSIXErrorDomain Code=1 \"x\"}", [posix]),
-            ("The operation couldn\u2019t be completed. (NSPOSIXErrorDomain error 1.)", [posix]),
-            ("The operation couldn\u2019t be completed. (NSPOSIXErrorDomain error 1 - Operation not permitted)", [posix]),
             ("NSLocalizedDescription = Error Domain=NSPOSIXErrorDomain Code=1", []),
             ("(NSPOSIXErrorDomain error 1.)", []),
             # A number without a listed meaning stays unpublished in any position.
@@ -1160,48 +1577,36 @@ class HostedTests(unittest.TestCase):
 
     def test_phase_facts_survive_empty_quotes(self):
         try:
-            facts = g.public_line_facts('x "" \'\' \u201c\u201d: Operation not permitted')
+            facts = g.public_line_facts('x "" \'\' \u201c\u201d: /dev/null')
         except TypeError:
             self.fail("empty quotes must not abort the summary")
-        self.assertEqual(facts, dict(errors=["EPERM"]))
+        self.assertEqual(facts, dict(paths=["/dev/null"]))
 
-    def test_phase_facts_keep_decisive_lines_in_any_position(self):
-        denial = dict(errors=["EPERM"], paths=["/dev/null"], operations=["open"])
-
+    def test_phase_facts_keep_denials_in_any_position(self):
         def rows(*lines):
-            return [{key: value for key, value in row.items() if key not in ("line", "count")}
-                    for row in g.public_phase_facts("\n".join(lines))[0]]
+            return self.phase_facts("".join(self.native + line + "\n" for line in lines))
 
-        self.assertIn(denial, rows("Test Case '-[A b]' failed: open /dev/null: Operation not permitted"))
-        self.assertIn(dict(paths=["/dev/null"]), rows("Testing failed:", "  one", "  two", "  /dev/null"))
-        self.assertIn(dict(paths=["/dev/null"]), rows("Operation not permitted", "/dev/null"))
-        self.assertNotIn(dict(paths=["/dev/null"]), rows("Operation not permitted", "a", "b", "c", "/dev/null"))
-        self.assertIn(dict(errors=["EPERM"]), rows("error: " + "x" * 5000 + " Operation not permitted"))
-        # Identical facts collapse, and a denial outranks any number of other failures.
+        # Identical facts collapse, and a denial outranks any number of other rows.
         noise = [f"Error Domain=NSPOSIXErrorDomain Code={code} \"x\"" for code in range(40, 80)]
-        found, info = g.public_phase_facts("\n".join([*noise, "open /dev/null: Operation not permitted", *noise]))
-        self.assertEqual(len(found), g.PHASE_ROW_LIMIT)
-        self.assertIn(dict(line=41, count=1, **denial), found)
-        self.assertEqual([row["line"] for row in found], sorted(row["line"] for row in found))
-        # A denial known only by its code ranks the same.
-        for domain, code in (("NSCocoaErrorDomain", 513), ("NSPOSIXErrorDomain", 13)):
-            line = f"Error Domain={domain} Code={code} \"x\""
-            self.assertIn(41, [row["line"] for row in g.public_phase_facts("\n".join([*noise, line]))[0]])
-        self.assertEqual(info, dict(lines=81, rows=41, omitted_rows=41 - g.PHASE_ROW_LIMIT, unclassified_failures=0))
-
-    def test_phase_facts_only_count_unknown_text(self):
-        text, diag = self.phase_diagnostics("private prose one\nerror: private prose two\n", "resident-parse", "64")
-        self.assertNotIn("prose", text)
-        self.assertEqual(diag["phase_facts"]["resident-parse"], [dict(line=2, count=1, errors=["unclassified"])])
-        self.assertEqual(diag["phase_exit"]["resident-parse"], dict(
-            exit_code=64, lines=2, rows=1, omitted_rows=0, unclassified_failures=1))
+        for domain, code in (("NSCocoaErrorDomain", 513), ("NSPOSIXErrorDomain", 1), ("NSPOSIXErrorDomain", 13)):
+            found, info = rows(*noise, f"Error Domain={domain} Code={code} \"x\"", *noise)
+            self.assertEqual(len(found), 24)
+            self.assertIn(dict(line=41, count=1, origin="unconfirmed", domains=[dict(domain=domain, code=code)]), found)
+            self.assertEqual([row["line"] for row in found], sorted(row["line"] for row in found))
+            self.assertEqual(found[0]["count"], 2)
+            self.assertEqual(info, dict(lines=81, unconfirmed_lines=81, unknown_lines=0, rows=41, omitted_rows=17))
+        # An error outranks a line that only names a path or a service.
+        names = [f"/usr/bin/{name}" for name in sorted(g.PHASE_PATH_NAMES)[:30]]
+        self.assertIn(31, [row["line"] for row in rows(*names, noise[0])[0]])
+        self.assertEqual(rows("x com.apple.testmanagerd.control")[0], [dict(
+            line=1, count=1, origin="unconfirmed", identifiers=["com.apple.testmanagerd.control"])])
 
     def test_phase_exit_reports_a_signal_only_for_a_signalled_process(self):
         for name, status, code, signal in (("resident", 137, 137, None), ("routing", 255, 255, None),
                                            ("ordinary", -9, 137, 9), ("restart1", 65, 65, None)):
             with self.subTest(status=status):
                 with patch.object(g.subprocess, "run", return_value=subprocess.CompletedProcess([], status)), \
-                        self.assertRaises(SystemExit) as caught:
+                        patch.object(g, "sandbox_denials", return_value={}), self.assertRaises(SystemExit) as caught:
                     g.hosted_stage(self.e, name, ["tool"], g.SAFE_ENV)
                 self.assertEqual(caught.exception.code, code)
                 exit_info = g.hosted_diagnostics(self.e)["phase_exit"][name]

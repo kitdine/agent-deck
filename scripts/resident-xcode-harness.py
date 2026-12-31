@@ -2,6 +2,8 @@
 """Private macOS build and XCTest guards for the resident Helper suite."""
 
 import copy
+import ctypes
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -10,16 +12,18 @@ import plistlib
 import pwd
 import re
 import secrets
+import select
 import shlex
 import shutil
 import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from functools import wraps
 
 
@@ -2362,16 +2366,142 @@ def hosted_result(repo, phase, path):
     return dict(passed=list(cases.values()).count("Passed"), skipped=list(cases.values()).count("Skipped"))
 
 
+class DiagnosticGap(Exception):
+    # A fixed name for why there is no result. An empty result is a fact instead.
+    pass
+
+
+@contextmanager
+def diagnostic_step(gap):
+    try:
+        yield
+    except DiagnosticGap:
+        raise
+    except Exception:
+        raise DiagnosticGap(gap) from None
+
+
+class StageProcesses(threading.Thread):
+    # Record what this process starts from now on, with all descendants, while one
+    # stage runs. It only observes: the kernel announces each fork, exec and exit,
+    # and the timeout covers a parent that forked before it was watched.
+    # A number may be reused, so a process is its number and its birth. Whatever
+    # was read before a check of both belongs to that process: a span is
+    # [number, birth, last time known alive, threads]. Thread numbers are unique.
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.library = ctypes.CDLL("/usr/lib/libproc.dylib")
+        self.gap, self.done, self.alive, self.spans = None, threading.Event(), [], []
+        self.own = [os.getpid(), self.identity(os.getpid())[1]]
+        self.known = {(pid, info[1]) for pid in self.children(self.own[0]) if (info := self.identity(pid))}
+        self.forks = select.kqueue()
+        self.watch(self.own[0])
+
+    def watch(self, pid):
+        with suppress(ProcessLookupError):
+            self.forks.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                              select.KQ_NOTE_FORK | select.KQ_NOTE_EXEC | select.KQ_NOTE_EXIT)], 0)
+
+    def children(self, pid):
+        pids = (ctypes.c_int * 1024)()
+        count = self.library.proc_listchildpids(pid, pids, ctypes.sizeof(pids))
+        require(0 <= count < len(pids), "unreadable process list")
+        return pids[:count]
+
+    def identity(self, pid):
+        # PROC_PIDTBSDINFO, including a child that nobody has reaped yet: the
+        # parent and the birth, read at one moment.
+        info = ctypes.create_string_buffer(136)
+        if self.library.proc_pidinfo(pid, 3, ctypes.c_uint64(1), info, len(info)) != len(info):
+            return None
+        seconds, micros = struct.unpack_from("QQ", info.raw, 120)
+        return struct.unpack_from("I", info.raw, 16)[0], seconds + micros / 1e6
+
+    def threads(self, pid):
+        # PROC_PIDLISTTHREADIDS, the numbers that the kernel log carries too.
+        ids = (ctypes.c_uint64 * 1024)()
+        return ids[:max(0, self.library.proc_pidinfo(pid, 28, ctypes.c_uint64(0), ids, ctypes.sizeof(ids))) // 8]
+
+    def confirm(self, span):
+        threads, moment = self.threads(span[0]), time.time()
+        info = self.identity(span[0])
+        if not info or info[1] != span[1]:
+            return False
+        span[2] = moment
+        span[3].update(threads)
+        return True
+
+    def sample(self):
+        self.alive = [span for span in self.alive if self.confirm(span)]
+        parents = [self.own, *self.alive]
+        for parent in parents:
+            for pid in self.children(parent[0]):
+                info = self.identity(pid)
+                if not info or info[0] != parent[0] or (pid, info[1]) in self.known:
+                    continue
+                current = self.identity(parent[0])
+                if not current or current[1] != parent[1]:
+                    # The number of the parent already means another process.
+                    break
+                span = [pid, info[1], info[1], set()]
+                self.known.add((pid, info[1]))
+                self.spans.append(span)
+                self.watch(pid)
+                if self.confirm(span):
+                    self.alive.append(span)
+                    parents.append(span)
+
+    def run(self):
+        try:
+            while not self.done.is_set():
+                self.forks.control(None, 64, .02)
+                self.sample()
+            self.sample()
+        except Exception:
+            self.gap = "observer-stopped"
+
+
+@contextmanager
+def stage_processes(record):
+    # Diagnostics only: whatever fails here must not change the stage.
+    try:
+        observer = StageProcesses()
+        observer.start()
+    except Exception:
+        observer = None
+        record["gap"] = "observer-start"
+    try:
+        yield
+    finally:
+        if observer:
+            observer.done.set()
+            observer.join(5)
+            if observer.is_alive():
+                record["gap"] = "observer-late"
+            else:
+                # The stage itself is a process, so none at all is a failure too.
+                record["gap"] = observer.gap or (None if observer.spans else "observer-empty")
+                record["spans"] = [[*span[:3], sorted(span[3])] for span in observer.spans]
+
+
 def hosted_stage(evidence, name, argv, env, output=None):
     dump(evidence / (name + ".argv.json"), argv)
-    with (evidence / (name + ".log")).open("xb") as log:
+    test, record, started = name.removesuffix("-parse") in PHASES, dict(gap=None, spans=[]), time.time()
+    with (evidence / (name + ".log")).open("xb") as log, stage_processes(record) if test else nullcontext():
         result = subprocess.run(argv, env=env, close_fds=True, stdout=output or log, stderr=log)
+        ended = time.time()
     code = result.returncode if result.returncode >= 0 else 128 - result.returncode
     (evidence / (name + ".exit")).write_text(str(code) + "\n")
     if result.returncode < 0:
         # The encoded exit alone cannot tell a signal from an ordinary exit.
         (evidence / (name + ".signal")).write_text(str(-result.returncode) + "\n")
     if code:
+        if test:
+            # Nothing here may replace the real exit, not even a full disk.
+            with suppress(Exception):
+                dump(evidence / (name + "-processes.json"), record)
+            with suppress(Exception):
+                dump(evidence / (name + "-denials.json"), sandbox_denials(evidence, name, started, ended, record))
         raise SystemExit(code)
 
 
@@ -2782,92 +2912,11 @@ def public_phase_results(path):
     return counts
 
 
-PHASE_MARKERS = (
-    "TEST FAILED", "TEST SUCCEEDED", "TEST EXECUTE FAILED", "Testing failed:",
-    "Test Suite", "Operation not permitted", "Permission denied", "No such file",
-    "sandbox", "timed out", "crashed", "signal", "Failed to", "Error:", "error:",
-    "not found", "exceeded", "preconditionFailure",
-)
 # Phase logs carry free text from Xcode, XCTest, Foundation and test processes.
 # Nothing copied from them is safe to publish, whatever redaction runs first.
-# The tables below are the complete public vocabulary: a pattern selects a
-# constant label and the matched text is dropped. Text no table knows is only
-# counted. Extend the tables to learn more; never echo a match.
-# A label must state no more than its text proves: a tool name is not an
-# operation, and a name shaped like a path is not a location.
-PHASE_ERRORS = tuple((name, re.compile(pattern, re.I)) for name, pattern in (
-    ("EPERM", r"operation not permitted|\berrno\s*[=: ]\s*1\b"),
-    ("EACCES", r"permission denied|\berrno\s*[=: ]\s*13\b"),
-    ("ENOENT", r"no such file|\berrno\s*[=: ]\s*2\b"),
-    ("missing", r"(?:does not|doesn't) exist"),
-    ("EDOM", r"numerical argument out of domain|\berrno\s*[=: ]\s*33\b"),
-    ("EROFS", r"read-only file system|\berrno\s*[=: ]\s*30\b"),
-    ("EEXIST", r"\bfile exists\b"),
-    ("ENOSPC", r"no space left on device"),
-    ("ETIMEDOUT", r"\boperation timed out\b"),
-    ("timed-out", r"(?<!operation )\btimed out\b"),
-    ("ECONNREFUSED", r"connection refused"),
-    ("no-permission", r"(?:don't|do not) have permission|not have permission"),
-    ("not-authorized", r"not authori[sz]ed|authorization denied"),
-    ("sandbox-deny", r"\bdeny\(\d+\)|sandbox (?:restriction|violation)|(?:denied|blocked|prohibited) by (?:the )?sandbox"),
-    ("connection-interrupted", r"connection (?:was )?interrupted"),
-    ("connection-invalid", r"connection (?:was )?invalid"),
-    ("connection-lost", r"lost connection to"),
-    ("early-exit", r"early unexpected exit|exited with code -?\d+ before|exited early"),
-    ("no-connection", r"before establishing connection|never finished bootstrapping"),
-    ("restarted", r"\brestarting after\b"),
-    ("crashed", r"\bcrashed\b"),
-    ("fatal-error", r"\bfatal error\b"),
-    ("library-not-loaded", r"library not loaded|image not found"),
-    ("code-signature-invalid", r"code signature (?:is )?(?:invalid|not valid|rejected)"),
-    ("test-failure", r"\btest (?:execute )?failed\b|\btesting failed\b"),
-))
-# sandbox-exec speaks only when it fails, often without any word for failure.
-PHASE_FAILURE = re.compile(r"\berrors?\b|\bfail(?:ed|ure)\b|\bunable to\b|\b(?:could|can)(?:n't| ?not)\b|"
-                           r"(?<![\w./-])sandbox-exec: ", re.I)
-PHASE_DENIALS = {"EPERM", "EACCES", "EROFS", "no-permission", "not-authorized", "sandbox-deny"}
-
-
-def phase_words(*rows):
-    # Whole words only: "read-only" is not a read, nor "sandbox-exec" a sandbox.
-    return tuple((name, re.compile(r"(?<![\w.-])(?:" + pattern + r")(?![\w-]|\.\w)", re.I)) for name, pattern in rows)
-
-
-PHASE_OPERATIONS = phase_words(
-    # sandbox-exec reports three stages: reading its profile, applying it, and
-    # starting the target. Only the first two concern the sandbox itself.
-    ("sandbox-profile", r"sandbox-exec: (?:syntax error|unbound variable|no version specified|"
-                        r"invalid version number|invalid data type)"),
-    ("sandbox-apply", r"sandbox_(?:apply|init)\w*"),
-    ("launch", r"launch|launched|launching|spawn|spawned|posix_spawnp?|exec(?:l|le|lp|v|ve|vp|vpe|vP)"),
-    ("write", r"write|writing|written|save|saved|saving"),
-    ("create", r"create|creating|mkdir|mkstemp|mkdtemp"),
-    ("open", r"open|opened|opening"),
-    ("read", r"read|reading"),
-    ("load", r"load|loaded|loading|dlopen"),
-    ("remove", r"remove|removed|removing|delete|deleted|deleting|unlink"),
-    ("rename", r"move|moved|moving|rename|renamed|renaming"),
-    ("rotate", r"roll log"),
-    ("copy", r"copy|copied|copying"),
-    ("attributes", r"chmod|chown|setxattr|utimes|set(?:ting)? (?:\w+ )?attributes"),
-    ("connect", r"connect|connecting|(?<!before )establish(?:ing)? (?:a )?connection"),
-    ("bind", r"bind|listen"),
-    ("lookup", r"look ?up|bootstrap_look_up"),
-)
-PHASE_OBJECTS = phase_words(
-    ("directory", r"(?<!file or )directory|folder"),
-    ("log", r"log (?:file|store)"),
-    ("result-bundle", r"result bundle"),
-    ("socket", r"sockets?"),
-    ("loopback", r"localhost|127\.0\.0\.1"),
-    ("xpc", r"xpc"),
-    ("daemon", r"daemon"),
-    ("test-runner", r"test runner"),
-    ("sandbox", r"sandbox"),
-    ("code-signature", r"code signature|library validation"),
-    ("tcc", r"tccd?"),
-    ("policy", r"syspolicyd?|(?:execution|security) policy|gatekeeper"),
-)
+# The tables below are the complete public vocabulary: a structured position
+# selects a constant and the text is dropped. Extend the tables to learn more;
+# never echo a match, and never read a meaning out of prose.
 # Sandbox reports name an exact SBPL operation; keep the ones Darwin defines.
 PHASE_SBPL = frozenset((
     "file-read-data", "file-read-metadata", "file-read-xattr", "file-write-create", "file-write-data",
@@ -2888,6 +2937,10 @@ PHASE_DOMAINS = frozenset((
     "IDETargetAppLaunchCoordinatorErrorDomain", "IDEFoundationSchemeActionErrorDomain",
     "IDETestOperationsObserverErrorDomain", "FBSOpenApplicationErrorDomain",
     "FBSOpenApplicationServiceErrorDomain", "RBSServiceErrorDomain", "RBSRequestErrorDomain",
+    "XCTHDaemonControllerErrorDomain", "XCTHTestRunFileSerializationErrorDomain", "com.apple.dt.xctest.error",
+    "com.apple.dt.CoreDeviceError", "com.apple.dt.IDEContainerErrorDomain", "DVTDeviceErrorDomain",
+    "DVTCoreDeviceErrorDomain", "IDELaunchCoreDeviceErrorDomain", "IDELaunchAppExtensionErrorDomain",
+    "IDERunOperationWorkerUnavailabilityErrorDomain", "IDEActivityLogSerializationErrorDomain",
 ))
 # Codes with a documented meaning in a domain that has a stable list. Any other
 # number is text, wherever it stands.
@@ -2902,15 +2955,13 @@ PHASE_CODES = {
 }
 PHASE_DENIAL_CODES = {("NSPOSIXErrorDomain", 1), ("NSPOSIXErrorDomain", 13), ("NSPOSIXErrorDomain", 30),
                       ("NSCocoaErrorDomain", 257), ("NSCocoaErrorDomain", 513), ("NSCocoaErrorDomain", 642)}
-# The places where Foundation itself prints a domain and code: the outermost
-# error, before any description; an underlying error; and the text it supplies
-# when an error has no description. A description can imitate only the last two.
+# The two places where NSError prints itself: the outermost error, before any
+# description, and an underlying error.
 PHASE_NSERROR = re.compile(
     r"^(?:[^\"\u201c={]*\berror ?= ?)?[^\"\u201c={]*?\bError Domain=([\w.]{1,80}) Code=(-?\d+)(?![\w.-])|"
-    r"\bNSUnderlyingError=0x[0-9a-f]+ \{Error Domain=([\w.]{1,80}) Code=(-?\d+)(?![\w.-])|"
-    r"\bcouldn't be completed\. \(([\w.]{1,80}) error (-?\d+)(?=\.\)| - )")
+    r"\bNSUnderlyingError=0x[0-9a-f]+ \{Error Domain=([\w.]{1,80}) Code=(-?\d+)(?![\w.-])")
 # An identifier maps to its longest listed name, never to its own spelling. It
-# may name a service, a bundle or a log subsystem; the row's operation tells.
+# may name a service, a bundle or a log subsystem.
 PHASE_IDENTIFIERS = tuple(sorted((
     "com.apple.lsd", "com.apple.lsd.mapdb", "com.apple.lsd.modifydb", "com.apple.launchservicesd",
     "com.apple.coreservices.launchservicesd", "com.apple.coreservices.appleevents", "com.apple.LaunchServices",
@@ -2921,9 +2972,28 @@ PHASE_IDENTIFIERS = tuple(sorted((
     "com.apple.logd", "com.apple.diagnosticd", "com.apple.runningboard", "com.apple.windowserver",
     "com.apple.distributed_notifications", "com.apple.system.notification_center",
     "com.apple.system.opendirectoryd", "com.apple.metadata.mds", "com.apple.FSEvents",
+    "com.apple.testmanagerd.control", "com.apple.dt.testmanagerd.control", "com.apple.dt", "com.apple.dt.Xcode",
+    "com.apple.dt.XCTest", "com.apple.dt.DVTFoundation", "com.apple.dt.DVTCoreDevice", "com.apple.dt.DVTLocalComputer",
+    "com.apple.DVTFoundation", "com.apple.DeveloperTools", "com.apple.CrashReporter", "com.apple.crashreport",
+    "com.apple.osanalytics", "com.apple.SwiftTesting", "com.apple.coresymbolicationd", "com.apple.security",
+    "com.apple.coreservices", "com.apple.system", "com.apple.xpc",
+    # The families that a sandbox rule refuses, as launchd registers them.
+    "com.apple.lsd.advertisingidentifiers", "com.apple.lsd.diagnostics", "com.apple.lsd.dissemination",
+    "com.apple.lsd.encryption", "com.apple.lsd.extensions", "com.apple.lsd.open", "com.apple.lsd.openurl",
+    "com.apple.lsd.personaobserver", "com.apple.lsd.plugin", "com.apple.lsd.trustedsignatures",
+    "com.apple.security.syspolicy.exec", "com.apple.security.syspolicy.kext", "com.apple.securityd.xpc",
+    "com.apple.securityd.general",
 ), key=len, reverse=True))
 PHASE_TOOLS = ("xcodebuild", "xcresulttool", "xctest", "sandbox-exec", "testmanagerd", "xcrun", "codesign", "spctl",
                "lsregister", "launchd", "dyld", "debugserver", "agentdeck", "resident-pipe-peer")
+# NSLog and os_log put this before a line. It is text all the same: a process of
+# the stage at that moment makes it plausible, not proven, and a test may quote
+# it. So the line is unconfirmed, and the name in it is not published.
+PHASE_RECORD = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[.]\d{1,6})([+-]\d{4})? ([^\[\]]{1,64})\[(\d+):[0-9a-f]+\] ")
+SANDBOX_REPORT = re.compile(r"(?:(\d+) duplicate reports? for )?Sandbox: (.{1,64})\((\d+)\) deny\(\d+\) "
+                            r"([a-z][a-z0-9-]*)[*]?(?: (.+))?", re.S)
+SANDBOX_KINDS = (("process-exec", "exec"), ("network", "network"), ("system-socket", "network"), ("mach-", "mach"),
+                 ("file-", "file"))
 # Path components that may be named. Everything else in a path becomes "*".
 PHASE_PATH_NAMES = frozenset((
     *PHASE_TOOLS, *(target + ".xctest" for target in HOSTED_TARGETS), *(phase + ".xcresult" for phase in PHASES),
@@ -2938,13 +3008,15 @@ PHASE_PATH_NAMES = frozenset((
     "System", "Developer", "Toolchains", "Platforms", "MacOSX.platform", "Agents", "Xcode", "CoreSimulator",
     "CoreServices", "CoreServices.framework", "LaunchServices.framework", "Caches", "Preferences", "Containers",
     "Group Containers", "Application Support", "Keychains", "Saved Application State", "DiagnosticReports",
-    "Staging", "Data", "Info.plist", "database.sqlite3", "mDNSResponder", "usbmuxd", "syslog", "dyld", "mds",
+    "Staging", "Data", "TemporaryItems", "TestReport", "Info.plist", "database.sqlite3",
+    "mDNSResponder", "usbmuxd", "syslog", "dyld", "mds",
     "com.apple.DeveloperTools", "com.apple.dt.Xcode", "com.apple.dt.xcodebuild", "com.apple.dt.XCTest",
     "com.apple.dt.xctest.tool", "xcrun_db", "clang", "swift", "sh", "bash", "env",
 ))
 PHASE_PATH_SUFFIXES = (".log", ".plist", ".xcresult", ".xctestrun", ".xctest", ".app", ".framework", ".dylib",
                        ".db", ".sqlite", ".sqlite3", ".json", ".sb", ".sock", ".socket", ".tmp", ".lock",
                        ".bundle", ".xpc", ".xcactivitylog")
+PHASE_PATH_PREFIXES = ("NSIRD_xcodebuild_", "NSIRD_xctest_", "NSIRD_xcresulttool_", "NSIRD_", "ttys")
 PHASE_PATH_BASES = tuple((label, re.compile(pattern)) for label, pattern in (
     ("<xctest-root>", r"/tmp/agentdeck-macos-xctest\.[^/]*"),
     ("<evidence>", r"/tmp/agentdeck-resident-evidence\.[^/]*"),
@@ -2964,14 +3036,17 @@ PHASE_PATH_BASES = tuple((label, re.compile(pattern)) for label, pattern in (
 ))
 PHASE_FOLDER_NAMES = ("T", "C")
 PHASE_ROW_LIMIT = 24
+SANDBOX_ROW_LIMIT = 40
 PHASE_FIELD_LIMIT = 8
-PHASE_CONTEXT_LINES = 3
 
 
 def public_path_name(name):
     if name in PHASE_PATH_NAMES:
         return name
-    return next(("*" + suffix for suffix in PHASE_PATH_SUFFIXES if name.endswith(suffix)), "*")
+    if re.fullmatch(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}", name):
+        return "<uuid>"
+    prefix = next((prefix + "*" for prefix in PHASE_PATH_PREFIXES if name.startswith(prefix)), None)
+    return prefix or next(("*" + suffix for suffix in PHASE_PATH_SUFFIXES if name.endswith(suffix)), "*")
 
 
 def public_root(path, root):
@@ -3000,12 +3075,17 @@ def public_path(text, root):
     return "<other-path>"
 
 
+def public_identifiers(text):
+    return [next((known for known in PHASE_IDENTIFIERS if name == known or name.startswith(known + ".")), "com.apple.*")
+            for name in re.findall(r"\bcom\.apple\.[\w.-]*\w", text) if not name.endswith("ErrorDomain")]
+
+
 def public_line_facts(line, root=None):
     # Every string and every NSError code returned here is a table constant.
     line = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", line).replace("\u2019", "'").replace("\\/", "/")
     domains = []
     for match in PHASE_NSERROR.finditer(line):
-        name, code = next(pair for pair in (match.group(1, 2), match.group(3, 4), match.group(5, 6)) if pair[0])
+        name, code = next(pair for pair in (match.group(1, 2), match.group(3, 4)) if pair[0])
         if name in PHASE_DOMAINS:
             known = [value for value in PHASE_CODES.get(name, ()) if str(value) == code]
             domains.append(dict(domain=name, code=known[0] if known else "other"))
@@ -3042,56 +3122,167 @@ def public_line_facts(line, root=None):
     line = re.sub(r"\"([^\"]*)\"|(?<!\w)'([^']*)'", take_quoted, line)
     line = re.sub(r"(?<![\w.~<>/-])(?:~(?=/)|/(?=[\w.]))(?:Application Support|Group Containers|"
                   r"Saved Application State|[^\s'\"\u201c\u201d:,;(){}\[\]<>])*", take_path, line)
-    identifiers = [next((known for known in PHASE_IDENTIFIERS if name == known or name.startswith(known + ".")),
-                        "com.apple.*")
-                   for name in re.findall(r"\bcom\.apple\.[\w.-]*\w", line) if not name.endswith("ErrorDomain")]
-    denied = [name if name in PHASE_SBPL else "other"
-              for name in re.findall(r"\bdeny\(\d+\)\s+([a-z][a-z0-9-]*)", line)]
-    facts = dict(
-        errors=[name for name, pattern in PHASE_ERRORS if pattern.search(line)],
-        domains=domains, denied=denied, paths=paths, identifiers=identifiers,
-        operations=[name for name, pattern in PHASE_OPERATIONS if pattern.search(line)],
-        objects=[name for name, pattern in PHASE_OBJECTS if pattern.search(line)],
-        tools=[name for name in PHASE_TOOLS if re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w-]|\.\w)", line)],
-    )
-    if not facts["errors"] and PHASE_FAILURE.search(line):
-        facts["errors"] = ["unclassified"]
+    facts = dict(domains=domains, paths=paths, identifiers=public_identifiers(line))
     for key, values in facts.items():
         facts[key] = [value for index, value in enumerate(values) if value not in values[:index]][:PHASE_FIELD_LIMIT]
     return {key: values for key, values in facts.items() if values}
 
 
-def public_phase_facts(text, root=None):
-    # Rows keep log order. A line that reports no failure is a row only next to
-    # one that does, so a path or name on a continuation line survives.
-    lines = [public_line_facts(line, root) for line in text.splitlines()]
-    targets = ("denied", "paths", "identifiers", "operations", "objects")
-    anchors = [index for index, facts in enumerate(lines) if facts.get("errors") or facts.get("domains")]
-    ranks = {}
-    for index in anchors:
-        facts = lines[index]
-        denial = (bool(PHASE_DENIALS.intersection(facts.get("errors", ()))) or
-                  any((item["domain"], item.get("code")) in PHASE_DENIAL_CODES for item in facts.get("domains", ())))
-        target = any(facts.get(key) for key in targets)
-        ranks[index] = (0 if target else 1) if denial else (2 if target else 3)
-    context = {}
-    for index in anchors:
-        for near in range(max(0, index - PHASE_CONTEXT_LINES), min(len(lines), index + PHASE_CONTEXT_LINES + 1)):
-            if near not in ranks and any(lines[near].get(key) for key in targets):
-                context[near] = min(context.get(near, 3), 1 if ranks[index] < 2 else 3)
-    ranks.update(context)
-    rows = {}
-    for index in sorted(ranks):
-        key = json.dumps(lines[index], sort_keys=True)
-        row = rows.setdefault(key, dict(line=index + 1, count=0, rank=ranks[index], facts=lines[index]))
-        row["count"] += 1
-        row["rank"] = min(row["rank"], ranks[index])
-    kept = sorted(rows.values(), key=lambda row: (row["rank"], row["line"]))[:PHASE_ROW_LIMIT]
-    public = [dict(line=row["line"], count=row["count"], **row["facts"])
-              for row in sorted(kept, key=lambda row: row["line"])]
-    unclassified = sum(facts.get("errors") == ["unclassified"] and len(facts) == 1 for facts in lines)
-    return public, dict(lines=len(lines), rows=len(rows), omitted_rows=len(rows) - len(kept),
-                        unclassified_failures=unclassified)
+def log_moment(text, zone=None):
+    form = "%Y-%m-%d %H:%M:%S.%f"
+    return (datetime.strptime(text + zone, form + "%z") if zone else datetime.strptime(text, form)).timestamp()
+
+
+def public_process(name):
+    return name if name in PHASE_TOOLS else "unlisted"
+
+
+def public_phase_facts(text, root=None, spans=()):
+    # Any other line is counted and nothing else: it is neither an event nor a
+    # quotation, because its words cannot say which.
+    lines, rows, prefixed = text.splitlines(), {}, 0
+    for index, line in enumerate(lines):
+        record = PHASE_RECORD.match(line)
+        try:
+            # The prefix is cut to milliseconds, so it may precede the birth.
+            moment = log_moment(record[1], record[2]) if record else None
+            if not record or not any(span[0] == int(record[4]) and span[1] - .001 <= moment <= span[2] for span in spans):
+                continue
+        except ValueError:
+            continue
+        prefixed += 1
+        facts = public_line_facts(line[record.end():], root)
+        if facts:
+            denial = any((item["domain"], item.get("code")) in PHASE_DENIAL_CODES for item in facts.get("domains", ()))
+            row = rows.setdefault(json.dumps(facts, sort_keys=True), dict(
+                rank=0 if denial else 1 if "domains" in facts else 2,
+                public=dict(facts, origin="unconfirmed", line=index + 1, count=0)))
+            row["public"]["count"] += 1
+    kept = sorted(rows.values(), key=lambda row: (row["rank"], row["public"]["line"]))[:PHASE_ROW_LIMIT]
+    return sorted((row["public"] for row in kept), key=lambda row: row["line"]), dict(
+        lines=len(lines), unconfirmed_lines=prefixed, unknown_lines=len(lines) - prefixed, rows=len(rows),
+        omitted_rows=len(rows) - len(kept))
+
+
+def public_service(name):
+    # Tell a listed service from another one of its family.
+    if name in PHASE_IDENTIFIERS:
+        return name
+    return next((known + ".*" for known in PHASE_IDENTIFIERS if name.startswith(known + ".")),
+                "com.apple.*" if name.startswith("com.apple.") else "unlisted")
+
+
+def public_denial(process, operation, target, root):
+    kind = next((kind for prefix, kind in SANDBOX_KINDS if operation.startswith(prefix)), "other")
+    if kind == "file" and target.startswith("/dev/"):
+        kind = "device"
+    if target.startswith("/"):
+        target = public_path(target, root)
+    elif kind == "mach":
+        target = public_service(target)
+    elif kind == "network" and target.startswith(("remote:", "local:")):
+        target = target[:target.index(":")]
+    else:
+        target = "redacted" if target == "<private>" else "unlisted" if target else "none"
+    return dict(process=public_process(process), operation=operation if operation in PHASE_SBPL else "unlisted",
+                kind=kind, target=target)
+
+
+def denial_rows(rows):
+    # Refused reads are common and harmless, so they give way first.
+    kept = sorted(rows.values(), key=lambda row: (row["operation"].startswith("file-read"), row["first_ms"]))[:SANDBOX_ROW_LIMIT]
+    return sorted(kept, key=lambda row: row["first_ms"]), len(rows) - len(kept)
+
+
+def public_denials(events, started, ended, spans, root=None):
+    # The kernel sends these with the sandbox subsystem, which no process can
+    # do. One is ours if its process was known alive then, or if it comes from a
+    # thread of that process, even just before the end.
+    # The kernel folds repeats of one refusal and reports their number later, when
+    # another refusal follows. That tells neither their time nor their thread, and
+    # by then the process number may be reused. So repeats are only unconfirmed.
+    rows, unconfirmed, unbound, listed = {}, {}, 0, 0
+    for event in events:
+        report = SANDBOX_REPORT.fullmatch(event["eventMessage"]) if (
+            event["processID"] == 0 and event["subsystem"] == "com.apple.sandbox.reporting"
+            and event["category"] == "violation") else None
+        moment = log_moment(event["timestamp"][:-5], event["timestamp"][-5:])
+        repeats = int(report[1] or 0) if report else 0
+        if moment < started or moment > ended and not repeats:
+            continue
+        mine = [span for span in spans if report and span[0] == int(report[3])]
+        if repeats:
+            target = unconfirmed if any(span[1] <= moment for span in mine) else None
+        else:
+            bound = any(span[1] <= moment <= span[2] or event["threadID"] in span[3] for span in mine)
+            target = rows if bound else None
+        if target is None:
+            if moment <= ended:
+                unbound += 1
+                listed += bool(report) and report[2] in PHASE_TOOLS
+            continue
+        facts = public_denial(report[2], report[4], report[5] or "", root)
+        if target is unconfirmed:
+            del facts["process"]
+        row = target.setdefault(json.dumps(facts, sort_keys=True), dict(facts, count=0, first_ms=int((moment - started) * 1000)))
+        row["count"] += repeats or 1
+    kept, omitted = denial_rows(rows)
+    weak, omitted_weak = denial_rows(unconfirmed)
+    for row in weak:
+        # The time of the report is not the time of the refusal.
+        del row["first_ms"]
+    return dict(rows=kept, omitted_rows=omitted, unconfirmed_rows=weak, omitted_unconfirmed_rows=omitted_weak,
+                stage_processes=len(spans), unbound_events=unbound, unbound_listed_events=listed)
+
+
+def sandbox_events(started, ended):
+    with diagnostic_step("log-query"):
+        output = subprocess.run([
+            "/usr/bin/log", "show", "--start", f"@{int(started)}", "--end", f"@{int(ended) + 1}", "--style", "ndjson",
+            "--predicate", 'processID == 0 AND subsystem == "com.apple.sandbox.reporting" AND category == "violation"'],
+            env=SAFE_ENV, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=90).stdout
+    with diagnostic_step("log-parse"):
+        *events, footer = [json.loads(line) for line in output.splitlines()]
+        complete = footer["finished"] == 1 and footer["count"] == len(events)
+    if not complete:
+        raise DiagnosticGap("log-incomplete")
+    return events
+
+
+def sandbox_denials(evidence, name, started, ended, record):
+    # Make refusals of our own once the stage is over. They push out the repeats
+    # that the kernel still holds, and as soon as the log shows one, the log is
+    # readable and has caught up. Without it, no events would mean nothing.
+    try:
+        if record["gap"]:
+            raise DiagnosticGap(record["gap"])
+        with diagnostic_step("log-query"):
+            folder = canonical(evidence)
+        for attempt in range(1, 4):
+            probe = folder / f"{name}.probe{attempt}"
+            with diagnostic_step("log-query"):
+                probe.touch()
+                subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-read-data (literal "
+                                f"{quote(probe)}))", "/bin/cat", str(probe)], env=SAFE_ENV, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10)
+                time.sleep(attempt)
+            events = sandbox_events(started, time.time())
+            with diagnostic_step("log-parse"):
+                if any(str(folder / name) + ".probe" in event["eventMessage"] for event in events):
+                    return public_denials(events, started, ended, record["spans"], phase_root(evidence, name))
+        raise DiagnosticGap("log-silent")
+    except DiagnosticGap as error:
+        return dict(unavailable=str(error))
+    except Exception:
+        return dict(unavailable="unexpected")
+
+
+def optional_json(path, missing):
+    # A diagnostic file may be absent or cut short.
+    try:
+        return load(path)
+    except (OSError, ValueError):
+        return missing
 
 
 def phase_root(evidence, name):
@@ -3108,7 +3299,11 @@ def phase_root(evidence, name):
 
 def public_phase_log_diagnostics(evidence, name, exit_text):
     text = (evidence / (name + ".log")).read_text(errors="replace")
-    facts, exit_info = public_phase_facts(text, phase_root(evidence, name))
+    record = optional_json(evidence / (name + "-processes.json"), dict(gap="evidence-missing"))
+    facts, exit_info = public_phase_facts(text, phase_root(evidence, name), [] if record["gap"] else record["spans"])
+    if record["gap"]:
+        # No line could be checked, which is not the same as none that fits.
+        exit_info = dict(lines=exit_info["lines"], unavailable=record["gap"])
     if re.fullmatch(r"\d{1,3}", exit_text):
         exit_info["exit_code"] = int(exit_text)
     # An ordinary exit may also be above 128. Only the recorded wait status
@@ -3116,7 +3311,7 @@ def public_phase_log_diagnostics(evidence, name, exit_text):
     signal_path = evidence / (name + ".signal")
     if signal_path.is_file() and re.fullmatch(r"[1-9]\d?", signal_path.read_text().strip()):
         exit_info["signal"] = int(signal_path.read_text())
-    return [key for key in PHASE_MARKERS if key in text], facts, exit_info
+    return facts, exit_info
 
 
 def hosted_diagnostics(evidence):
@@ -3187,9 +3382,9 @@ def hosted_diagnostics(evidence):
                                     for node in (LS_NODE, POLICY_NODE)}
             result["policy_skips"] = text.count(POLICY_SKIPPED)
     phase_results = {}
-    phase_logs = {}
     phase_facts = {}
     phase_exit = {}
+    phase_denials = {}
     for phase in PHASES:
         res_path = evidence / (phase + "-results.json")
         if res_path.is_file():
@@ -3202,16 +3397,18 @@ def hosted_diagnostics(evidence):
             if exit_path.is_file() and log_path.is_file():
                 exit_text = exit_path.read_text().strip()
                 if exit_text != "0":
-                    phase_logs[log_name], phase_facts[log_name], phase_exit[log_name] = \
+                    phase_facts[log_name], phase_exit[log_name] = \
                         public_phase_log_diagnostics(evidence, log_name, exit_text)
+                    phase_denials[log_name] = optional_json(evidence / (log_name + "-denials.json"),
+                                                            dict(unavailable="evidence-missing"))
     if phase_results:
         result["phase_results"] = phase_results
-    if phase_logs:
-        result["phase_logs"] = phase_logs
     if phase_facts:
         result["phase_facts"] = phase_facts
     if phase_exit:
         result["phase_exit"] = phase_exit
+    if phase_denials:
+        result["phase_denials"] = phase_denials
     return result
 
 
