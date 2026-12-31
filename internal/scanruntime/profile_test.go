@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kitdine/agent-deck/internal/desktop"
 	"github.com/kitdine/agent-deck/internal/perftrace"
 )
 
@@ -304,5 +305,124 @@ func TestServingRoundRecordsEveryBatch(t *testing.T) {
 	}
 	if counts := scanEnd(t, records); counts["read_bytes"] <= 0 || counts["decoded_records"] <= 0 {
 		t.Fatalf("serving batches did not share ingest counters: %v", counts)
+	}
+}
+
+func a5CallbackFixture() (desktop.ServingSnapshot, A5Expectation) {
+	day := time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC)
+	want := A5Expectation{
+		CachedPublication: "cached",
+		Day:               day,
+		Tokens:            map[string]int64{"input_tokens": 17, "output_tokens": 3, "cached_input_tokens": 0},
+	}
+	var callback desktop.ServingSnapshot
+	callback.Header.PublicationID = "published"
+	callback.Header.Freshness = "current"
+	callback.Header.Generation.StateIdentity = "isolated-state"
+	callback.Header.Generation.CoreEpoch = 1
+	callback.Header.Generation.SessionEpoch = 1
+	callback.Header.Timezone = "UTC"
+	callback.Header.WindowStart = "2026-10-09T00:00:00Z"
+	callback.Header.WindowEnd = "2026-10-10T00:00:00Z"
+	callback.Header.UsageCoverage.State = "complete"
+	callback.Header.UsageCoverage.Committed = 2
+	callback.Header.UsageCoverage.Sources = 2
+	callback.Payload.Data.Usage.Available = true
+	callback.Payload.Data.Usage.Tokens = map[string]int64{"input_tokens": 17, "output_tokens": 3, "cached_input_tokens": 0}
+	return callback, want
+}
+
+func TestA5CallbackEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*desktop.ServingSnapshot)
+		want   A5Rejection
+	}{
+		{"valid", func(*desktop.ServingSnapshot) {}, ""},
+		{"empty_publication", func(s *desktop.ServingSnapshot) { s.Header.PublicationID = "" }, A5MissingPublication},
+		{"cached_publication", func(s *desktop.ServingSnapshot) { s.Header.PublicationID = "cached" }, A5CachedPublication},
+		{"stale_generation", func(s *desktop.ServingSnapshot) { s.Header.Freshness = "stale" }, A5InvalidGeneration},
+		{"empty_state_identity", func(s *desktop.ServingSnapshot) { s.Header.Generation.StateIdentity = "" }, A5InvalidGeneration},
+		{"invalid_core_epoch", func(s *desktop.ServingSnapshot) { s.Header.Generation.CoreEpoch = 0 }, A5InvalidGeneration},
+		{"invalid_session_epoch", func(s *desktop.ServingSnapshot) { s.Header.Generation.SessionEpoch = 0 }, A5InvalidGeneration},
+		{"wrong_day_start", func(s *desktop.ServingSnapshot) { s.Header.WindowStart = "2026-10-08T00:00:00Z" }, A5WrongDay},
+		{"wrong_day_end", func(s *desktop.ServingSnapshot) { s.Header.WindowEnd = "2026-10-11T00:00:00Z" }, A5WrongDay},
+		{"wrong_timezone", func(s *desktop.ServingSnapshot) { s.Header.Timezone = "America/Los_Angeles" }, A5WrongDay},
+		{"unavailable", func(s *desktop.ServingSnapshot) { s.Payload.Data.Usage.Available = false }, A5Unavailable},
+		{"missing_column", func(s *desktop.ServingSnapshot) { delete(s.Payload.Data.Usage.Tokens, "output_tokens") }, A5WrongTokens},
+		{"extra_column", func(s *desktop.ServingSnapshot) { s.Payload.Data.Usage.Tokens["cache_read_tokens"] = 0 }, A5WrongTokens},
+		{"wrong_value", func(s *desktop.ServingSnapshot) { s.Payload.Data.Usage.Tokens["output_tokens"] = 2 }, A5WrongTokens},
+		{"swapped_values", func(s *desktop.ServingSnapshot) {
+			tokens := s.Payload.Data.Usage.Tokens
+			tokens["input_tokens"], tokens["output_tokens"] = tokens["output_tokens"], tokens["input_tokens"]
+		}, A5WrongTokens},
+		{"missing_zero_column", func(s *desktop.ServingSnapshot) { delete(s.Payload.Data.Usage.Tokens, "cached_input_tokens") }, A5WrongTokens},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callback, expect := a5CallbackFixture()
+			tc.change(&callback)
+			if rejection := A5CallbackRejection(callback, expect); rejection != tc.want {
+				t.Errorf("rejection = %q, want %q", rejection, tc.want)
+			}
+		})
+	}
+}
+
+func TestA5CallbackZeroCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		state     string
+		committed int
+		want      A5Rejection
+	}{
+		{"partial", "partial", 2, A5UnprovenZero},
+		{"undercommitted", "complete", 1, A5UnprovenZero},
+		{"complete", "complete", 2, ""},
+	} {
+		for _, shape := range []string{"explicit_zero_columns", "empty_table"} {
+			t.Run(tc.name+"/"+shape, func(t *testing.T) {
+				callback, expect := a5CallbackFixture()
+				if shape == "empty_table" {
+					clear(expect.Tokens)
+					clear(callback.Payload.Data.Usage.Tokens)
+				}
+				for key := range expect.Tokens {
+					expect.Tokens[key] = 0
+					callback.Payload.Data.Usage.Tokens[key] = 0
+				}
+				callback.Header.UsageCoverage.State = tc.state
+				callback.Header.UsageCoverage.Committed = tc.committed
+				if rejection := A5CallbackRejection(callback, expect); rejection != tc.want {
+					t.Errorf("rejection = %q, want %q", rejection, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestA5CacheWait(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		available bool
+		readErr   error
+		cached    bool
+	}{
+		{"readable", true, nil, true},
+		{"unavailable", false, nil, false},
+		{"unreadable", true, os.ErrNotExist, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous, expect := a5CallbackFixture()
+			previous.Header.PublicationID = expect.CachedPublication
+			previous.Payload.Data.Usage.Available = tc.available
+			wait := A5CacheWait(previous, tc.readErr)
+			if (wait != nil) != tc.cached || wait != nil && *wait != 0 {
+				t.Fatalf("cache wait = %v, want a zero sample only when cached=%t", wait, tc.cached)
+			}
+			round := A5Round{Expectation: expect}
+			if err := round.Finish(); err == nil {
+				t.Fatal("cache state satisfied a round without callbacks")
+			}
+		})
 	}
 }

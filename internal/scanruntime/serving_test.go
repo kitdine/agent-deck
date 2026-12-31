@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -907,10 +908,12 @@ func TestFinalServingPublicationSurvivesAGenerationConflict(t *testing.T) {
 		conflicts int
 		calls     int
 		published bool
+		failUsage bool
 	}{
 		{name: "settled round's only publication", settled: true, conflicts: 1, calls: 2, published: true},
 		{name: "no-cache final publication", conflicts: 1, calls: 2, published: true},
 		{name: "persistent conflict stays bounded", settled: true, conflicts: servingPublishAttempts + 1, calls: servingPublishAttempts},
+		{name: "settled round with usage failure skips publication", settled: true, failUsage: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -938,20 +941,45 @@ func TestFinalServingPublicationSurvivesAGenerationConflict(t *testing.T) {
 			r := newRound(home)
 			r.serving = true
 			r.cacheNow = client.Now
+			if test.settled {
+				r.beforeServingBatch = func(int) { t.Error("settled App refresh entered the batched scanner") }
+			}
+			if test.failUsage {
+				r.openCore = func(context.Context, string) (*store.Store, error) {
+					return nil, errors.New("injected usage database open failure")
+				}
+			}
 			calls := 0
 			var published string
-			r.publishFullServing = func(ctx context.Context, stateRoot string) (desktop.ServingSnapshot, error) {
+			r.publishFullServing = func(ctx context.Context, stateRoot string) (desktop.ServingSnapshot, bool, error) {
 				calls++
 				if calls <= test.conflicts {
-					return desktop.ServingSnapshot{}, desktop.ErrServingChanged
+					return desktop.ServingSnapshot{}, false, desktop.ErrServingChanged
 				}
-				publication, err := r.desktopService(stateRoot).PublishServingSnapshot(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: desktop.DefaultRecentLimit}, false)
+				publication, committed, err := r.desktopService(stateRoot).PublishObservedSnapshotWithCommit(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: desktop.DefaultRecentLimit}, false, nil)
 				published = publication.Header.PublicationID
-				return publication, err
+				return publication, committed, err
 			}
 			r.execute(ctx, root, false)
-			if result, err := r.wait(ctx, ScopeBoth); err != nil || result.Usage.State != "completed" || result.Session.State != "completed" {
-				t.Fatalf("round failed: %+v %v", result, err)
+			s := &server{}
+			_, result, err := s.await(ctx, r, wireRequest{Scope: ScopeBoth, AppOwned: true}, nil)
+			if err != nil || (!test.failUsage && result.ErrorFor(ScopeBoth) != nil) ||
+				(test.failUsage && result.Usage.State != "failed") {
+				t.Fatalf("unexpected scan domain outcomes: %+v %v", result, err)
+			}
+			want := FinalPublicationResult{State: FinalPublicationFailed}
+			switch {
+			case test.published:
+				snapshot, err := r.desktopService(root).ReadServingSnapshot(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = FinalPublicationResult{State: FinalPublicationSucceeded, PublicationID: snapshot.Header.PublicationID}
+			case test.failUsage:
+				want.State = FinalPublicationNotAttempted
+			}
+			if result.FinalPublication == nil || *result.FinalPublication != want {
+				t.Fatalf("App terminal publication = %+v, want %+v", result.FinalPublication, want)
 			}
 			if calls != test.calls {
 				t.Fatalf("publication attempts = %d, want %d", calls, test.calls)
@@ -963,7 +991,7 @@ func TestFinalServingPublicationSurvivesAGenerationConflict(t *testing.T) {
 				t.Fatalf("round kept %+v, want publication %s", final, published)
 			}
 			if !test.published && test.settled && final != nil {
-				t.Fatalf("a failed publication was installed: %+v", final.Header)
+				t.Fatalf("an unexpected publication was installed: %+v", final.Header)
 			}
 		})
 	}

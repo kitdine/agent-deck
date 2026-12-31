@@ -94,8 +94,8 @@ func TestServingRetriesAFailedPublication(t *testing.T) {
 	f.now = f.now.AddDate(0, 0, -1)
 	f.file("later", 1000, true)
 	f.complete(true, func(r *round) {
-		r.publishFullServing = func(context.Context, string) (desktop.ServingSnapshot, error) {
-			return desktop.ServingSnapshot{}, errors.New("injected publication failure")
+		r.publishFullServing = func(context.Context, string) (desktop.ServingSnapshot, bool, error) {
+			return desktop.ServingSnapshot{}, false, errors.New("injected publication failure")
 		}
 	})
 	if got := f.published().Header; got.PublicationID != last || got.Freshness != "stale" || f.input() != 1110 {

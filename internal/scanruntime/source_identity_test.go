@@ -30,9 +30,9 @@ func TestUsagePublicationSurvivesSessionFailure(t *testing.T) {
 		return nil, errors.New("session index unavailable")
 	}
 	publications := 0
-	r.publishFullServing = func(ctx context.Context, stateRoot string) (desktop.ServingSnapshot, error) {
+	r.publishFullServing = func(ctx context.Context, stateRoot string) (desktop.ServingSnapshot, bool, error) {
 		publications++
-		return r.desktopService(stateRoot).PublishServingSnapshot(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: desktop.DefaultRecentLimit}, false)
+		return r.desktopService(stateRoot).PublishObservedSnapshotWithCommit(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: desktop.DefaultRecentLimit}, false, nil)
 	}
 	r.executeProduction(context.Background(), root, false)
 	if r.result.Usage.State != "completed" || r.result.Session.State != "failed" {

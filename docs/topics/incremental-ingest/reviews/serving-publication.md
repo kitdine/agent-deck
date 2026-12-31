@@ -128,3 +128,54 @@ Antigravity Gemini Neon xhigh 独立复评。HEAD `89c1f2c3a5747effc1b4f2ecd749a
 #### 📝 总结
 
 既有 18 项桌面和存储定向检查及 4 项扫描检查均有普通和 race 通过证据。按源文件指纹核对 12 项变异，均以行为断言失败。复评另用 `scripts/run-go-test.sh -overlay` 验证等连接期间取消、非 UTC 上界及自举未知保护，三项通过。原 50 次重读夹具已移除。无预热普通首读一次约 25.93 ms。跨进程语义测试预载静态定价，不预读槽或文件。race 初跑的 query_failure 曾超时，单项独占复测通过，未确定初次超时根因。前三轮发现均关闭。真实维护与多客户端接线留待下游验收。
+
+## Round 5 — 2026-12-31
+
+### 📋 任务评审
+
+📊 综合评分 91/100
+
+Verdict: FAIL
+Completion gate: NOT_VERIFIED
+
+评审对象是任务完成后的一项增补：App 私有终态携带本轮最终发布结果。来由是 helper-resident-service 任务 7 开工前发现，最终发布失败时 App 仍收到双域完成，并以本轮稍早的今日预览结算刷新成功。用户 2026-12-31 裁定由本专题在只给 App 用的私有终态里带出最终发布是否成功以及成功时的发布 ID，CLI 的输出与双域完成语义不变。
+
+候选在 `2a7f3b5030366fbcb48bde6e45a3653a779abd61` 之上，已跟踪差异指纹 `cabcb115ee7aedc2e0a72d44ecedbdbea54353a9`，另有新文件 `internal/scanruntime/app_publication_test.go`。作者为 Codex Plus 账号，评审为 Claude 的独立会话。
+
+#### 结论
+
+主体实现正确，没有发现会让 App 误报刷新成功的路径。CLI v1 的编码不在候选差异内，新字段泄漏到 CLI 流时既有测试会失败。回执格式号不需要变。既有用例没有被削弱，新增状态都在既有锁之下。
+
+#### 🟡 建议改进
+
+- `II-APT-R1-F1`（P3）：纯 App 轮的最终快照已落盘、回执尚未写入时 worker 中断，重启恢复后一律写成 `not_attempted`，而原轮实际成功。不会误报成功，目前也没有同 ID 重连的调用者，但 helper-resident-service 任务 7 会按这份约定接入。
+- `II-APT-R1-F2`（P3）：当天完整快照已可读时 App 刷新走普通扫描路径。把这条路径改成不记录最终结果，相关用例仍全部通过。
+
+#### 验证与未验证
+
+`internal/desktop` 整包 302 项通过、2 项跳过；`cmd/agentdeck` 相关选择器 28 项通过；`internal/scanruntime` 相关选择器 307 项通过。`go vet`、`gofmt`、`git diff --check` 与文档检查通过。9 项变异击杀 4 项，存活的 5 项中 1 项构成 F2，其余 4 项不改变外部行为。race、全量套件、真实语料与 Swift 没有运行。
+
+作者建议写入稳定契约的文字本轮不写入 `docs/specs/cli-design.md`：其中描述的 App 核验行为要到 helper-resident-service 任务 7 才实现，随该任务一并修订。
+
+## Round 6 — 2026-12-31
+
+### 🔄 修复复评
+
+📊 综合评分 97/100
+
+✅ Verdict: PASS
+Completion gate: NOT_VERIFIED
+
+候选指纹 `b7905888076356b993c3bafa3b385a4e75cbd3cf`。评审还原出上一轮内容并确认指纹吻合，本轮已跟踪文件只改了三个。
+
+- `II-APT-R1-F1` closed：纯 App 轮中断后原终态未持久化时，同 ID 重放返回取消并省略发布字段，表示结果未知；`architecture.md` 的取值定义与此一致。作者的用例在子进程里运行真实 worker。评审另在快照落盘后、写回执前真正结束 worker 再重启，结果正确。恢复后仍报成功的只有两种情况：原终态已经持久化；同轮有 CLI 请求而重跑，这时报的是重跑后实际落盘的新 ID。
+- `II-APT-R1-F2` closed：普通扫描路径的成功、失败、未尝试三种终态都有断言，上一轮存活的那项变异现在会让测试失败。
+- 没有新增发现。生产代码相对上一轮的行为变化只有「恢复取消时省略字段」一处。
+
+给 helper-resident-service 任务 7 的接口说明完整且与实现一致。App 与 CLI 同轮恢复时会重跑，终态里的发布 ID 可能与中断前收到的不同，接入方应按终态里的 ID 核验快照。
+
+#### 验证与未验证
+
+`internal/desktop` 整包 302 项通过、2 项跳过；`cmd/agentdeck` 相关选择器 28 项通过；`internal/scanruntime` 相关选择器 309 项通过。静态检查通过。4 项变异击杀 3 项，存活的 1 项由后续的第二次持久化检查兜住，外部行为不变。
+
+完成门禁保持 `NOT_VERIFIED`：评审通过后的本机 race 尚未运行，Swift 一侧的解码与结算属于 helper-resident-service 任务 7。

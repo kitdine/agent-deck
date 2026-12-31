@@ -1690,6 +1690,77 @@ func TestMaintenanceRefusesNewRequests(t *testing.T) {
 	refused("after the round")
 }
 
+func TestImportingProgressBeforeFirstBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		failUsagePlan bool
+	}{
+		{name: "both plans ready"},
+		{name: "usage plan failed", failUsagePlan: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBatchRounds(t)
+			f.file("physical", 1000, true)
+			d, source := newBatchDatabase(t, sourceid.OpenCode)
+			d.sessions["database-member"] = []int64{5}
+			f.databases = []*databaseSource{source}
+			if tc.failUsagePlan {
+				f.companions = &companionSource{
+					plan: func(context.Context, *store.Store, []ingest.Source) (companionPlan, error) {
+						return companionPlan{}, errors.New("usage companion planning failed")
+					},
+				}
+			}
+
+			var checkingSequence uint64
+			var progress Progress
+			f.run(t.Context(), false, func(r *round) {
+				r.afterDiscovery = func([]ingest.Source) { checkingSequence = r.progressSnapshot().Sequence }
+				r.beforeImport = func() { progress = r.progressSnapshot() }
+			})
+			if progress.Stage != "importing" {
+				t.Fatalf("before first batch: stage = %q, want importing", progress.Stage)
+			}
+			if session := progress.Session; session.State != "processing" || session.Total == nil || *session.Total != 1 {
+				t.Errorf("before first batch: session = %+v, want processing with total 1", session)
+			}
+			if tc.failUsagePlan {
+				if progress.Usage.State != "failed" {
+					t.Errorf("before first batch: usage = %+v, want failed", progress.Usage)
+				}
+				return
+			}
+			if usage := progress.Usage; usage.State != "processing" || usage.Total == nil || *usage.Total != 2 {
+				t.Errorf("before first batch: usage = %+v, want processing with total 2", usage)
+			}
+			if progress.Sequence != checkingSequence+1 {
+				t.Errorf("before first batch: progress sequence advanced from %d to %d, want one update", checkingSequence, progress.Sequence)
+			}
+		})
+	}
+
+	t.Run("session plan failed", func(t *testing.T) {
+		f := newBatchRounds(t)
+		f.file("physical", 1000, true)
+		var progress Progress
+		f.run(t.Context(), false, func(r *round) {
+			r.openSessions = func(context.Context, string) (*store.Store, error) {
+				return nil, errors.New("session store unavailable")
+			}
+			r.beforeImport = func() { progress = r.progressSnapshot() }
+		})
+		if progress.Stage != "importing" {
+			t.Fatalf("before first batch: stage = %q, want importing", progress.Stage)
+		}
+		if session := progress.Session; session.State != "failed" {
+			t.Errorf("before first batch: session = %+v, want failed", session)
+		}
+		if usage := progress.Usage; usage.State != "processing" || usage.Total == nil || *usage.Total != 1 {
+			t.Errorf("before first batch: usage = %+v, want processing with total 1", usage)
+		}
+	})
+}
+
 // The usage count goes towards what the round's inventory accepted: files and
 // members of the databases alike, whether they are read or only confirmed, and
 // towards what was accepted before a member failed.
