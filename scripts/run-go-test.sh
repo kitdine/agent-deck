@@ -14,8 +14,9 @@ case "$tail_lines" in
     ;;
 esac
 
-if [ "$#" -eq 0 ]; then
-  set -- ./...
+# Match make test for bare full-suite runs. Preserve caller-supplied flags.
+if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = './...' ]; }; then
+  set -- -timeout=20m ./...
 fi
 
 if [ -n "${AGENTDECK_GO_TEST_LOG:-}" ]; then

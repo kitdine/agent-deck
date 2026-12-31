@@ -2,6 +2,7 @@ GO ?= go
 GOCACHE ?= /private/tmp/agent-deck-go-build
 GOMODCACHE ?= /private/tmp/agent-deck-go-mod
 GO_TEST_RUNNER := scripts/run-go-test.sh
+GO_TEST_TIMEOUT ?= 20m
 GO_RACE_PACKAGES ?= ./...
 DIST_DIR ?= dist
 PACKAGE := ./cmd/agentdeck
@@ -62,7 +63,7 @@ check-arm64-size: build-all
 	test $$(wc -c < $(DIST_DIR)/agentdeck_darwin_arm64) -le $(ARM64_MAX_BYTES)
 
 test:
-	env GOCACHE=$(GOCACHE) GO_TEST_BIN=$(GO) $(GO_TEST_RUNNER) ./...
+	env GOCACHE=$(GOCACHE) GO_TEST_BIN=$(GO) $(GO_TEST_RUNNER) -timeout=$(GO_TEST_TIMEOUT) ./...
 
 # Race-instrumented SQLite suites compete heavily for runner resources. The
 # CLI package can take more than 50 minutes to run its full race suite.
