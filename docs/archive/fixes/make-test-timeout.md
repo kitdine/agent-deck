@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-30
+retired: 2026-12-30
 ---
 
 # 缺陷：托管 macOS 上 make test 在单包运行 10 分钟时超时
@@ -86,7 +87,7 @@ Completion gate: NOT_VERIFIED
 
 Verdict: PASS
 
-Completion gate: NOT_VERIFIED
+Completion gate: VERIFIED
 
 ### 发现关闭判定
 
@@ -101,3 +102,9 @@ Completion gate: NOT_VERIFIED
 ### 未验证事项
 
 未执行产品全量 Go 测试、全量 race、托管复跑、发布预检或原生 App 构建。本修复不改 Go 代码与用例；新超时在托管 macOS 上的效果由本修复 PR 的 `go_checks` 证实。
+
+### 证据收口
+
+复评通过后，候选原样提交为 `8ba8e2cc83d2aaf7034472a8e0737b7c4314b850`，四个代码文件与复评时逐字节一致，该提交相对候选只多出两轮评审记录。本修复不改 Go 代码与用例，判据为评审与 L2 两项；L2 取评审者在第 2 轮候选上执行的检查：`make -n test` 的展开结果、`make check-go-test-runner`、`scripts/ci` 的 153 项 Python 测试、脚本语法与空白检查，以及五项变异。产品全量 Go 测试未在本机执行，新超时在托管 macOS 上的效果由本修复 PR 的 `go_checks` 证实。
+
+完成证据记在 CEv1 工作单元 `fix:make-test-timeout` 下，内容状态为提交 `8ba8e2cc` 上四个代码文件与本记录的树哈希，评审与 L2 两项判据各有一条通过证据，门禁查询结果为 VERIFIED。本记录随修复在同一 PR 中归档。
