@@ -42,7 +42,7 @@ updated: 2026-12-24
 | 4. `reconcile-projection` | [x] | [x] |
 | 5. `combined-usage` | [x] | [x] |
 | 6. `cli-reconcile` | [x] | [x] |
-| 7. `desktop-usage-wire` | [ ] | [ ] |
+| 7. `desktop-usage-wire` | [x] | [x] |
 | 8. `menubar-usage` | [ ] | [ ] |
 | 9. `widget-usage` | [ ] | [ ] |
 | 10. `isolated-acceptance` | [ ] | [ ] |
