@@ -515,7 +515,19 @@ def prepare_sparkle(root, evidence):
         raise ValueError(category) from None
 
 
-def sandbox_rules(root, developer, stage, allowed=()):
+def hosted_writes(developer, temp):
+    # What a hosted run showed that xcodebuild itself cannot do without: start the
+    # test runner on /dev/null and on a terminal that this process opened, and save
+    # its own files atomically, which goes through a scratch folder of its own. The
+    # rule names the program, so the tests and every other tool stay refused.
+    slot = f"^{temp}/TemporaryItems/NSIRD_xcodebuild_" + "[A-Za-z0-9]" * 6 + "(/|$)"
+    return (f'(require-all (process-path {quote(developer / "usr/bin/xcodebuild")}) (require-any '
+            '(literal "/dev/null") (literal "/dev/ptmx") '
+            '(require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")) '
+            f'(regex #{quote(slot)})))')
+
+
+def sandbox_rules(root, developer, stage, allowed=(), *, hosted=False):
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     temp, cache = (mac_temporary(f"DARWIN_USER_{name}_DIR") for name in ("TEMP", "CACHE"))
     app = root / APP_PRODUCT
@@ -559,7 +571,10 @@ def sandbox_rules(root, developer, stage, allowed=()):
         sentinel = literals(root / INHERITANCE_CANARY)
         rules += [f"(deny file-read-data {sentinel} (with errno 1))", f"(deny file-write* {sentinel})"]
     if stage in ("go", "embedded", "inspect", "test-run"):
-        rules.append(f"(deny file-write* (require-not (require-any {subpath(root)})))")
+        writable = subpath(root)
+        if hosted and stage == "test-run":
+            writable += " " + hosted_writes(developer, temp)
+        rules.append(f"(deny file-write* (require-not (require-any {writable})))")
     if stage == "registration":
         # Native Xcode still writes its logs atomically from macOS scratch space.
         scratch = subpath(root, temp, cache / "com.apple.DeveloperTools")
@@ -673,7 +688,8 @@ def prepare(repo, root, evidence, developer, selected, opted_in, hosted=False):
         allowed["routing-run"] = ()
     for stage, files in allowed.items():
         policy = "routing-run" if stage == "test-run" and suite == ROUTING_SUITE else stage
-        text = sandbox_rules(root, developer, policy, files)
+        # hosted_context alone sets this key, from the runner and its processes.
+        text = sandbox_rules(root, developer, policy, files, hosted="hosted" in cfg)
         (root / f"{stage}.sb").write_text(text)
         (evidence / f"{stage}.sb").write_text(text)
 

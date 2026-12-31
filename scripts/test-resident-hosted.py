@@ -3,6 +3,7 @@ import contextlib
 import copy
 from datetime import datetime, timedelta, timezone
 import functools
+import hashlib
 import importlib.util
 import io
 import json
@@ -510,6 +511,102 @@ class SelectorTests(unittest.TestCase):
                              ("/usr/bin/script", "-q", root / "tmp/typescript", "/usr/bin/true")):
                     self.assertFalse(allowed(*args), args)
 
+    # The rules of a local run for one fixed input. A change here is a change of
+    # the local sandbox and needs its own decision.
+    LOCAL_RULES = {
+        "go": "bacd2f1c5fab9de378b24e3ae64c5d4d5a4cc702d25ad07a3eb2bb7fe45b34ef",
+        "embedded": "195c5e89884d7c37d71a8e235e37145875b9777f80db2ece8f8f73dd6ee9e93a",
+        "inspect": "bafde8a03bba1d6c373d7b09e10fcd9858de8248e5d41b3ee63f034d71c41571",
+        "build": "557dfa4c7bb5193eb92934cc1c743ce59d7baeb7b8d26076ad741ccf6e58821b",
+        "test-build": "88a6461917e519e3d90ddb9cdd530021f81580e813af9dfd667da991da8b6e8d",
+        "registration": "3d87c4388fbf755fe49209b43d619d21e617522023b8b8b2a86bcb5550f57433",
+        "test-run": "df309a8eb99cccfb9ce39cf490fe6ac0aad1964c91dd91dd86a38be8b43667f9",
+        "routing-run": "0a953dcf025eda2d076d37b469972d8d312add7ae1224a975bf6024d7551a04c",
+    }
+
+    @staticmethod
+    def fixed_rules(stage, **options):
+        root = Path("/private/tmp/agentdeck-macos-xctest.FIXED")
+        folders = {"DARWIN_USER_TEMP_DIR": Path("/private/var/folders/ab/cd/T"), "DARWIN_USER_CACHE_DIR": Path("/private/var/folders/ab/cd/C")}
+        with patch.object(g, "mac_temporary", side_effect=folders.get), patch.object(g, "canonical", side_effect=lambda path: path), \
+                patch.object(g.pwd, "getpwuid", return_value=type("User", (), dict(pw_dir="/Users/nobody"))):
+            return g.sandbox_rules(root, Path("/Applications/Xcode.app/Contents/Developer"), stage, (root / "tool",), **options)
+
+    def test_local_rules_are_pinned(self):
+        for stage, digest in self.LOCAL_RULES.items():
+            with self.subTest(stage=stage):
+                self.assertEqual(hashlib.sha256(self.fixed_rules(stage).encode()).hexdigest(), digest)
+
+    def test_hosted_rules_add_one_exception_to_the_test_stages(self):
+        release = (' (require-all (process-path "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild") (require-any '
+                   '(literal "/dev/null") (literal "/dev/ptmx") '
+                   '(require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")) '
+                   '(regex #"^/private/var/folders/ab/cd/T/TemporaryItems/NSIRD_xcodebuild_' + "[A-Za-z0-9]" * 6 + '(/|$)")))')
+        for stage in self.LOCAL_RULES:
+            with self.subTest(stage=stage):
+                text = self.fixed_rules(stage, hosted=True)
+                self.assertEqual(text.count(release), 1 if stage in ("test-run", "routing-run") else 0)
+                self.assertEqual(text.replace(release, ""), self.fixed_rules(stage))
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").exists(), "requires Darwin sandbox")
+    def test_hosted_release_serves_one_program_and_nothing_near_it(self):
+        # This interpreter stands in for xcodebuild. It cannot run under the whole
+        # profile everywhere, so take the one rule that holds the release.
+        name = g.ctypes.create_string_buffer(4096)
+        g.ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(os.getpid(), name, len(name))
+        code = """if True:
+            import json, os, sys
+            root, temp, terminal = sys.argv[1:]
+            slot, result = temp + "/TemporaryItems/NSIRD_xcodebuild_123456", {}
+            def attempt(label, action):
+                try: action(); result[label] = True
+                except PermissionError: result[label] = False
+            def spawn(path, target):
+                files = [(os.POSIX_SPAWN_OPEN, 1, target, os.O_RDWR, 0)] if target else []
+                if os.waitstatus_to_exitcode(os.waitpid(os.posix_spawn(path[0], path, {}, file_actions=files), 0)[1]): raise PermissionError
+            def create(path): os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+            def atomic():
+                os.mkdir(slot); create(slot + "/x"); os.rename(slot + "/x", root + "/x"); os.rmdir(slot)
+            attempt("atomic", atomic)
+            attempt("null", lambda: os.close(os.open("/dev/null", os.O_WRONLY)))
+            attempt("spawn-null", lambda: spawn(["/usr/bin/true"], "/dev/null"))
+            attempt("terminal", lambda: spawn(["/usr/bin/true"], os.ttyname(os.openpty()[1])))
+            attempt("foreign-terminal", lambda: os.close(os.open(terminal, os.O_WRONLY | os.O_NOCTTY)))
+            attempt("zero", lambda: os.close(os.open("/dev/zero", os.O_WRONLY)))
+            for label in ("TemporaryItems/NSIRD_xctest_123456", "TemporaryItems/NSIRD_xcodebuild_1234567", "TemporaryItems/NSIRD_xcodebuild_12345",
+                          "TemporaryItems/other", "NSIRD_xcodebuild_123456", "12345678-1234-1234-1234-123456789ABC"):
+                attempt(label, lambda: os.mkdir(temp + "/" + label))
+            attempt("items", lambda: os.chmod(temp + "/TemporaryItems", 0o700))
+            attempt("child", lambda: spawn(["/bin/mkdir", slot], None))
+            print(json.dumps(result))
+        """
+        with tempfile.TemporaryDirectory(prefix="agentdeck-macos-xctest.", dir="/private/tmp") as tmp:
+            root, temp = Path(tmp, "root"), Path(tmp, "T")
+            root.mkdir()
+            (temp / "TemporaryItems").mkdir(parents=True)
+            developer = Path("/Applications/Xcode.app/Contents/Developer")
+            terminal, other = os.openpty()
+            try:
+                for hosted, program in ((True, os.fsdecode(name.value)), (True, "/usr/bin/true"), (False, None)):
+                    for stage in ("test-run", "routing-run"):
+                        with self.subTest(hosted=hosted, program=program, stage=stage), patch.object(g, "mac_temporary", return_value=temp):
+                            lines = g.sandbox_rules(root, developer, stage, hosted=hosted).splitlines()
+                            rule = next(line for line in lines if line.startswith("(deny file-write* (require-not (require-any "))
+                            if program:
+                                rule = rule.replace(g.quote(developer / "usr/bin/xcodebuild"), g.quote(program))
+                                self.assertIn(g.quote(program), rule)
+                            output = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)" + rule, sys.executable,
+                                                     "-I", "-S", "-B", "-c", code, root, temp, os.ttyname(other)],
+                                                    capture_output=True, stdin=subprocess.DEVNULL, check=True).stdout
+                            found = json.loads(output)
+                            served = {"atomic", "null", "spawn-null", "terminal"} if program and program != "/usr/bin/true" else set()
+                            self.assertEqual({label for label, done in found.items() if done}, served)
+                            self.assertEqual(len(found), 14)
+                            self.assertEqual(os.listdir(temp / "TemporaryItems"), [])
+            finally:
+                os.close(terminal)
+                os.close(other)
+
     def test_stage_processes_follow_only_the_descendants_of_the_stage(self):
         stranger = subprocess.Popen(["/bin/sleep", "20"], start_new_session=True)
         orphan = None
@@ -893,6 +990,40 @@ class HostedTests(unittest.TestCase):
             self.assertIn(g.subpath(path), policy)
         self.assertIn("(deny file-write-unlink " + g.literals(*[p for p in products.parents if p.is_relative_to(root)]) + ")", policy)
         self.assertNotIn("agentdeck-read-routing", (root / "test-run.sb").read_text())
+
+    def test_only_a_hosted_preparation_writes_the_release(self):
+        root = self.prepared_profiles(g.SUITE, hosted=True)
+        hosted = {path.name: path.read_text() for path in root.glob("*.sb")}
+        self.assertEqual({name for name, text in hosted.items() if "NSIRD_xcodebuild_" in text}, {"test-run.sb", "routing-run.sb"})
+        self.assertEqual(hosted, {path.name: path.read_text() for path in self.e.glob("*.sb")})
+        shutil.rmtree(root)
+        for selected in (g.SUITE, g.ROUTING_SUITE):
+            root = self.prepared_profiles(selected)
+            for path in root.glob("*.sb"):
+                self.assertNotIn("process-path", path.read_text())
+            shutil.rmtree(root)
+
+    def test_a_copied_runner_environment_does_not_make_a_local_run_hosted(self):
+        # Every variable of a real job, set by hand on some other machine.
+        env = {"AGENTDECK_HOSTED_DESKTOP": "github-hosted", "GITHUB_REPOSITORY": "kitdine/agent-deck", "GITHUB_JOB": "desktop",
+               "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "push", "RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64", "CI": "true",
+               "GITHUB_WORKFLOW_REF": "kitdine/agent-deck/.github/workflows/ci.yml@refs/heads/main", "GITHUB_SHA": "a" * 40,
+               "GITHUB_WORKSPACE": "/Users/runner/work/agent-deck/agent-deck", "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1"}
+        workspace = Path(env["GITHUB_WORKSPACE"])
+        home = type("User", (), dict(pw_dir="/Users/somebody"))
+        with patch.dict(os.environ, env, clear=True), patch.object(g.sys, "platform", "darwin"), \
+                patch.object(g.os, "uname", return_value=type("Machine", (), dict(machine="arm64"))), \
+                patch.object(g, "canonical", side_effect=lambda path: path), patch.object(g, "prepare") as prepare:
+            with patch.object(g.pwd, "getpwuid", return_value=home), self.assertRaisesRegex(ValueError, "runner home"):
+                g.hosted_prepare(workspace, self.r, self.e, self.dev, self.f)
+            # Even with the account and the folder of a runner, its worker must be an ancestor.
+            home.pw_dir = "/Users/runner"
+            with patch.object(g.pwd, "getpwuid", return_value=home), \
+                    patch.object(g, "runner_worker", side_effect=ValueError("missing runner worker")) as worker, \
+                    self.assertRaisesRegex(ValueError, "missing runner worker"):
+                g.hosted_prepare(workspace, self.r, self.e, self.dev, self.f)
+        worker.assert_called_once()
+        prepare.assert_not_called()
 
     def test_routing_profile_digest_changes_with_policy(self):
         root = self.prepared_profiles(g.SUITE, hosted=True)

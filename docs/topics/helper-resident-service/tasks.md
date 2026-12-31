@@ -75,6 +75,18 @@ macos_child env HOME="$home" CFFIXED_USER_HOME="$home" AGENTDECK_TEST_HOME="$hom
 shasum -a 256 -c "$sandbox/helper.sha256"
 ```
 
+resident 与 routing 两组测试在 `scripts/resident-xcode-harness.py` 生成的沙箱规则内运行，默认禁止写私有构建根以外的任何位置。规则分两种：
+
+- **本机**：没有例外。各阶段规则由 `test_local_rules_are_pinned` 按摘要钉住，改动须另行决定。
+- **仅托管放行**：只加在这两组测试的规则上，并且只对所选 Xcode 的 `usr/bin/xcodebuild` 这一个可执行文件生效，测试进程和其他工具仍被拒绝。放行三项写入，依据是托管运行的内核拒绝记录：
+  - `/dev/null`：启动测试运行器时用作标准输入输出。
+  - `/dev/ptmx` 与本进程自己打开的伪终端：同样用于启动测试运行器，不含其他终端。
+  - 系统临时目录下 `TemporaryItems/NSIRD_xcodebuild_` 加六位字母数字的暂存目录：`xcodebuild` 原子保存自己的文件时必经，写入目标仍须在构建根内。
+
+托管身份由 `hosted_context` 判定：须同时满足工作流变量、runner 账户、检出路径与提交，且进程祖先中有 runner 的 `Runner.Worker`。只设置环境变量不能获得放行。
+
+以下操作在托管上仍被拒绝：创建 launchd 任务、查询 LaunchServices 与钥匙串服务、网络、`/private/var/tmp`、系统临时目录的其他位置和用户主目录。增加放行须先有托管运行给出的被拒记录，并说明为何不能更窄。
+
 仅执行定向验证。L2/L3 独立评审通过后由精确候选 CI 或一次对应回归补齐，Go 核心用 `scripts/run-go-test.sh ./...`，按影响执行 `make vet`、`make build-all`、`make check-arm64-size` 和隔离 `bash scripts/test-macos-app.sh`。文档收口 L0 用 `python3 scripts/check-docs.py`、`make check-whitespace` 与 `git diff --check`。
 
 ### 1. `load-control`
