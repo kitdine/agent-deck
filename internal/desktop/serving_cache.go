@@ -31,9 +31,9 @@ const (
 	// servingContentVersion changes when the same inputs project to different
 	// content. It is checked only when the stored document is read; the
 	// desktop validates the header's versions, which stay as they are.
-	// Version 3 carries the tree warnings that earlier content omitted, such
-	// as session_tree_response_conflict.
-	servingContentVersion = 3
+	// Version 4 prevents reuse of files written before OpenCode model
+	// identities were screened across the public projections.
+	servingContentVersion = 4
 	servingFilename       = "desktop-serving-snapshot.json"
 	servingMaxBytes       = 8 << 20
 )
@@ -108,6 +108,7 @@ func (s Service) BuildToday(ctx context.Context) (Result, error) {
 		return Result{}, err
 	}
 	defer core.Close()
+	generation := readUsageGeneration(ctx, core.DB)
 	coverage, err := core.ReadSourceCoverage(ctx)
 	if err != nil {
 		return Result{}, err
@@ -122,6 +123,7 @@ func (s Service) BuildToday(ctx context.Context) (Result, error) {
 	result.Snapshot.Usage = usageSnapshot(presentation.Summary, from, to)
 	result.Snapshot.Usage.Presentation = presentation
 	result.Snapshot.Pricing = presentation.RequestPricing
+	s.projectOpenCodeUsage(ctx, core, generation, &result)
 	observed, observedErr := time.Parse(time.RFC3339Nano, coverage.ObservedAt)
 	if coverage.State == "complete" && (observedErr != nil || observed.Before(from)) {
 		coverage.State = "unknown"
@@ -153,6 +155,7 @@ func withholdUnprovenZero(result *Result) {
 	result.Snapshot.Usage.Available = false
 	result.Snapshot.Usage.Presentation = usage.EmptyPresentationReport()
 	result.Snapshot.Pricing = nil
+	result.Snapshot.openCodeReconciliation = nil
 }
 
 func coverageWarning(state string) string {
@@ -291,6 +294,9 @@ func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, t
 	sessions.Close()
 	if err != nil {
 		return ServingSnapshot{}, err
+	}
+	if result.openCodeCoverage != "" && usageCoverage.State == "complete" {
+		usageCoverage.State = result.openCodeCoverage
 	}
 	freshness, observedThrough := "current", usageCoverage.ObservedAt
 	if evidence != nil {

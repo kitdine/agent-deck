@@ -501,8 +501,8 @@ INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fix
 		t.Fatal(err)
 	}
 	var doc servingDocument
-	if err := json.Unmarshal(original, &doc); err != nil || doc.ContentVersion != 3 {
-		t.Fatalf("expected content 3: %v", err)
+	if err := json.Unmarshal(original, &doc); err != nil || doc.ContentVersion != servingContentVersion {
+		t.Fatalf("expected content %d, got %d: %v", servingContentVersion, doc.ContentVersion, err)
 	}
 	want := full.Header.Generation
 	want.CoreSchema = store.CurrentSchemaVersion
@@ -597,6 +597,7 @@ INSERT INTO usage_request_facts(event_key,facts_json) VALUES('codex:response:fix
 	}{
 		{"document format", func(d *servingDocument) { d.FormatVersion++ }},
 		{"content", func(d *servingDocument) { d.ContentVersion = 2 }},
+		{"pre-disclosure content", func(d *servingDocument) { d.ContentVersion = 3 }},
 		{"compiled pricing", func(d *servingDocument) { d.CompiledPricing += "-changed" }},
 		{"checksum", func(d *servingDocument) { d.Checksum = strings.Repeat("0", len(d.Checksum)) }},
 	} {

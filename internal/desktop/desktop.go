@@ -5,19 +5,28 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
+	"net/url"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kitdine/agent-deck/internal/doctor"
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/provider"
 	"github.com/kitdine/agent-deck/internal/quota"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin"
+	"github.com/kitdine/agent-deck/internal/sourceid"
 	"github.com/kitdine/agent-deck/internal/store"
 	"github.com/kitdine/agent-deck/internal/usage"
 )
@@ -66,6 +75,9 @@ type Snapshot struct {
 	// session; a consumer never reads that as a scoped figure. A publication
 	// without this key predates it, which a consumer shows as legacy.
 	SessionScopeView *SessionScopeView `json:"session_scope_view,omitempty"`
+
+	openCodeReconciliation *desktopReconciliation
+	openCodeDecoded        bool
 }
 
 type ProviderSnapshot struct {
@@ -249,6 +261,8 @@ type Service struct {
 	RegistrationProbe func(context.Context, bool) doctor.RegistrationDetails
 	// Nil uses usage.ReadPriceFreshnessFacts on the serving read's core handle.
 	readPriceFreshnessFacts func(context.Context, *sql.DB) (usage.PriceFreshnessFacts, error)
+	// Nil uses the bounded store reader for committed OpenCode slot evidence.
+	readOpenCodeHistory func(context.Context, string, ingest.Container) (store.OpenCodeHistory, error)
 
 	StateRoot string
 	Home      string
@@ -269,11 +283,12 @@ type Service struct {
 }
 
 type Result struct {
-	usageErr        error
-	Snapshot        Snapshot
-	Partial         bool
-	Warnings        []string
-	DerivedCacheHit bool
+	usageErr         error
+	openCodeCoverage string
+	Snapshot         Snapshot
+	Partial          bool
+	Warnings         []string
+	DerivedCacheHit  bool
 }
 
 func (s Service) Build(ctx context.Context, request Request) (Result, error) {
@@ -304,6 +319,7 @@ func (s Service) Build(ctx context.Context, request Request) (Result, error) {
 		result.warn("subscription_unavailable")
 	} else {
 		s.loadProvider(ctx, core, &result)
+		generation := readUsageGeneration(ctx, core.DB)
 		if payload, cached := s.loadDerivedSnapshotCache(ctx, core, now, request.WireVersion); cached {
 			s.applyDerivedSnapshotPayload(now, &result, payload)
 			result.DerivedCacheHit = true
@@ -311,6 +327,7 @@ func (s Service) Build(ctx context.Context, request Request) (Result, error) {
 			s.loadUsage(ctx, core, now, &result)
 			s.loadWorkSignals(ctx, core, now, &result)
 		}
+		s.projectOpenCodeUsage(ctx, core, generation, &result)
 		s.loadSubscription(ctx, core, now, &result)
 		if closeErr := core.Close(); closeErr != nil {
 			result.warn("state_close_failed")
@@ -1164,4 +1181,830 @@ func nonNilStrings(values []string) []string {
 		return []string{}
 	}
 	return values
+}
+
+const desktopOpenCode = string(sourceid.OpenCode)
+
+var desktopOpenCodeSlot = ingest.Container{Client: sourceid.OpenCode, Slot: ingest.OpenCodeDatabaseSlot}
+
+type desktopReconciliation struct {
+	State            usage.LogicalCurrentStatus `json:"state"`
+	Reason           *string                    `json:"reason"`
+	AsOf             *string                    `json:"as_of"`
+	PendingCount     *int                       `json:"pending_count"`
+	UnavailableCount *int                       `json:"unavailable_count"`
+}
+
+type usageGeneration struct{ epoch, revision int64 }
+
+const usageGenerationQuery = `SELECT d.epoch,g.revision FROM derived_snapshot_generation d JOIN serving_generation g ON g.singleton=1 WHERE d.singleton=1`
+
+func readUsageGeneration(ctx context.Context, db *sql.DB) (generation usageGeneration) {
+	if err := db.QueryRowContext(ctx, usageGenerationQuery).Scan(&generation.epoch, &generation.revision); err != nil {
+		return usageGeneration{}
+	}
+	return generation
+}
+
+func (s Service) projectOpenCodeUsage(ctx context.Context, core *store.Store, before usageGeneration, result *Result) {
+	presentation := &result.Snapshot.Usage.Presentation
+	index := slices.IndexFunc(presentation.Scopes, func(scope usage.PresentationScope) bool { return scope.Client == desktopOpenCode })
+	if index < 0 {
+		return
+	}
+	readHistory := s.readOpenCodeHistory
+	if readHistory == nil {
+		readHistory = store.ReadOpenCodeHistory
+	}
+	evidence, err := readHistory(ctx, s.StateRoot, desktopOpenCodeSlot)
+	sameGeneration := err == nil && before.epoch != 0 && evidence.Epoch == before.epoch &&
+		evidence.Revision <= before.revision && readUsageGeneration(ctx, core.DB) == before
+	if sameGeneration && evidence.State == store.ContainerUnregistered {
+		presentation.Scopes = slices.Delete(presentation.Scopes, index, index+1)
+		for i := range presentation.Scopes {
+			presentation.Scopes[i].OpenCodeHistory = nil
+		}
+		filterOpenCodePeriods(result, nil)
+		return
+	}
+
+	scope := &presentation.Scopes[index]
+	reconciliation := &desktopReconciliation{State: usage.LogicalCurrentUnavailable}
+	result.Snapshot.openCodeReconciliation = reconciliation
+	coverage := "unknown"
+	history := usage.OpenCodeHistoryCoverage{State: "unavailable"}
+	if scope.OpenCodeHistory != nil {
+		history.AsOf = scope.OpenCodeHistory.AsOf
+	}
+	if sameGeneration {
+		switch {
+		case evidence.History == store.OpenCodeHistoryComplete && evidence.State == store.ContainerCovered:
+			history.State, coverage = "complete", "complete"
+		case evidence.History == store.OpenCodeHistoryPartial:
+			history.State, coverage = "partial", "partial"
+		case evidence.State == store.ContainerUnavailable:
+			coverage = "partial"
+		}
+		if evidence.HistoryObservedAt != "" {
+			history.AsOf = &evidence.HistoryObservedAt
+		}
+		if evidence.State == store.ContainerCovered || evidence.History == store.OpenCodeHistoryPartial {
+			if current := readDesktopReconciliation(ctx, core.DB, before); current != nil {
+				result.Snapshot.openCodeReconciliation = current
+			}
+		}
+	}
+	if readUsageGeneration(ctx, core.DB) != before {
+		history.State, coverage = "unavailable", "unknown"
+		result.Snapshot.openCodeReconciliation = reconciliation
+	}
+	if coverage != "complete" {
+		result.openCodeCoverage = coverage
+		result.warn(coverageWarning(coverage))
+		retainOpenCodePeriods(result, scope)
+		if coverage == "partial" && history.State == "unavailable" && scope.Daily.Available {
+			history.State = "partial"
+		}
+	}
+	for i := range presentation.Scopes {
+		switch presentation.Scopes[i].Client {
+		case "all", desktopOpenCode:
+			presentation.Scopes[i].OpenCodeHistory = &history
+		}
+	}
+}
+
+func readDesktopReconciliation(ctx context.Context, db *sql.DB, before usageGeneration) *desktopReconciliation {
+	ctx, cancel := context.WithTimeout(ctx, store.VerifyServingGenerationBudget)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil
+	}
+	defer tx.Rollback()
+	var generation usageGeneration
+	if err := tx.QueryRowContext(ctx, usageGenerationQuery).Scan(&generation.epoch, &generation.revision); err != nil || generation != before {
+		return nil
+	}
+	report, err := usage.ReadOpenCodeReconciliation(ctx, tx, desktopOpenCodeSlot, usage.OpenCodeReconcileOptions{Location: time.UTC})
+	if err != nil {
+		return nil
+	}
+	totals := report.Totals
+	out := &desktopReconciliation{State: totals.Status, PendingCount: totals.PendingCount, UnavailableCount: totals.UnavailableCount}
+	switch totals.Reason {
+	case usage.CurrentViewLimit, usage.CurrentViewTimeout, usage.CurrentDeferred,
+		"current_read_failed", "source_changed", "reappeared", "absence_unconfirmed", "unproven", "not_finalized":
+		out.Reason = &totals.Reason
+	}
+	if _, err := time.Parse(time.RFC3339Nano, totals.VerifiedAt); err == nil {
+		out.AsOf = &totals.VerifiedAt
+	}
+	return out
+}
+
+func retainOpenCodePeriods(result *Result, scope *usage.PresentationScope) {
+	periods := map[string]bool{}
+	scope.Periods.Items = slices.DeleteFunc(scope.Periods.Items, func(period usage.PresentationPeriod) bool {
+		if period.Totals.Events == 0 {
+			return true
+		}
+		periods[period.Period] = true
+		return false
+	})
+	filterOpenCodePeriods(result, periods)
+	if len(periods) == 0 {
+		scope.Periods.Available = false
+		scope.Hourly.Available = false
+		scope.Hourly.Items = []usage.PresentationHourlyItem{}
+	}
+	scope.Quality.Items = slices.DeleteFunc(scope.Quality.Items, func(item usage.PresentationQualityItem) bool { return !periods[item.Period] })
+	scope.Pricing.Items = slices.DeleteFunc(scope.Pricing.Items, func(item usage.PresentationPricingItem) bool { return !periods[item.Period] })
+	scope.Quality.Available = len(scope.Quality.Items) > 0
+	scope.Pricing.Available = len(scope.Pricing.Items) > 0
+	// Day and rhythm series still describe counted history outside the three
+	// period windows. A confirmed empty series has no event anywhere.
+	if !slices.ContainsFunc(scope.Daily.Items, func(item usage.PresentationDailyItem) bool { return item.Value.Events > 0 }) {
+		scope.Daily = usage.PresentationDaily{Items: []usage.PresentationDailyItem{}}
+		scope.Rhythm = usage.PresentationRhythm{Intensities: []int{}, Tokens: []int64{}, ProviderCosts: []string{}, CostIncomplete: []bool{}}
+	}
+}
+
+func filterOpenCodePeriods(result *Result, periods map[string]bool) {
+	presentation := &result.Snapshot.Usage.Presentation
+	presentation.ClientSubtotals.Items = slices.DeleteFunc(presentation.ClientSubtotals.Items, func(item usage.PresentationClientSubtotal) bool {
+		return item.Client == desktopOpenCode && !periods[item.Period]
+	})
+	if result.Snapshot.Pricing == nil {
+		return
+	}
+	// Keep the unfiltered report privately for model annotation provenance,
+	// including daily prices beyond the display periods.
+	pricing := *result.Snapshot.Pricing
+	pricing.Scopes = slices.DeleteFunc(slices.Clone(pricing.Scopes), func(scope usage.PricingScope) bool {
+		return scope.Client == desktopOpenCode && len(periods) == 0
+	})
+	for i := range pricing.Scopes {
+		scope := &pricing.Scopes[i]
+		if scope.Client == desktopOpenCode {
+			scope.Periods = slices.DeleteFunc(slices.Clone(scope.Periods), func(period usage.PricingPeriod) bool { return !periods[period.Period] })
+		}
+	}
+	result.Snapshot.Pricing = &pricing
+}
+
+// Keep the usage package's report types available to Go callers. The
+// desktop transport adds its own scope and row fields at serialization.
+type snapshotFields Snapshot
+
+type desktopSnapshotWire struct {
+	snapshotFields
+	Usage   desktopUsageWire    `json:"usage"`
+	Pricing *desktopPricingWire `json:"pricing,omitempty"`
+}
+
+type desktopUsageWire struct {
+	UsageSnapshot
+	Presentation desktopPresentationWire `json:"presentation"`
+}
+
+type desktopPresentationWire struct {
+	usage.PresentationReport
+	Scopes []desktopScopeWire `json:"scopes"`
+}
+
+type desktopScopeWire struct {
+	usage.PresentationScope
+	Periods         desktopPeriodsWire             `json:"periods"`
+	HistoryCoverage *usage.OpenCodeHistoryCoverage `json:"history_coverage,omitempty"`
+	Reconciliation  *desktopReconciliation         `json:"reconciliation,omitempty"`
+}
+
+type desktopPeriodsWire struct {
+	usage.PresentationPeriods
+	Items []desktopPeriodWire `json:"items"`
+}
+
+type desktopPeriodWire struct {
+	usage.PresentationPeriod
+	Models []desktopModelWire `json:"models"`
+}
+
+type desktopModelWire struct {
+	usage.PresentationModel
+	ModelID string `json:"model_id,omitempty"`
+}
+
+type desktopPricingWire struct {
+	usage.PricingPresentation
+	Scopes []desktopPricingScopeWire `json:"scopes"`
+}
+
+type desktopPricingScopeWire struct {
+	usage.PricingScope
+	Periods []desktopPricingPeriodWire `json:"periods"`
+}
+
+type desktopPricingPeriodWire struct {
+	usage.PricingPeriod
+	Models []desktopPricingModelWire `json:"models"`
+}
+
+type desktopPricingModelWire struct {
+	usage.PricingRow
+	ModelID string `json:"model_id,omitempty"`
+}
+
+func (s Snapshot) MarshalJSON() ([]byte, error) {
+	disclosure := s.openCodeModelDisclosure()
+	if s.openCodeReconciliation == nil && len(disclosure.observedKeys) == 0 {
+		return json.Marshal(snapshotFields(s))
+	}
+	presentation := s.Usage.Presentation
+	wire := desktopSnapshotWire{snapshotFields: snapshotFields(s)}
+	wire.Usage = desktopUsageWire{UsageSnapshot: s.Usage, Presentation: desktopPresentationWire{PresentationReport: presentation,
+		Scopes: make([]desktopScopeWire, 0, len(presentation.Scopes))}}
+	for _, scope := range presentation.Scopes {
+		item := desktopScopeWire{PresentationScope: scope, HistoryCoverage: scope.OpenCodeHistory,
+			Periods: desktopPeriodsWire{PresentationPeriods: scope.Periods, Items: make([]desktopPeriodWire, 0, len(scope.Periods.Items))}}
+		item.OpenCodeHistory = nil
+		item.Pricing = disclosure.presentationPricing(scope.Client, scope.Pricing)
+		if item.HistoryCoverage != nil {
+			item.Reconciliation = s.openCodeReconciliation
+		}
+		for _, period := range scope.Periods.Items {
+			row := desktopPeriodWire{PresentationPeriod: period, Models: make([]desktopModelWire, 0, len(period.Models))}
+			models := period.Models
+			if scope.Client == "all" && disclosure.hidden[period.Period] {
+				models = s.otherClientModels(period)
+			}
+			for _, model := range models {
+				entry := desktopModelWire{PresentationModel: model}
+				if model.Client == desktopOpenCode {
+					key, native := disclosure.row(period.Period, model.ProviderID, model.Model)
+					if key == "" {
+						continue
+					}
+					entry.Model = key
+					if native {
+						entry.ModelID = model.Model
+					} else {
+						entry.ProviderID = ""
+					}
+				}
+				row.Models = append(row.Models, entry)
+			}
+			item.Periods.Items = append(item.Periods.Items, row)
+		}
+		wire.Usage.Presentation.Scopes = append(wire.Usage.Presentation.Scopes, item)
+	}
+	wire.Pricing = disclosure.encodePricing(s.Pricing)
+	return json.Marshal(wire)
+}
+
+// otherClientModels ranks the All rows that remain when OpenCode's group is
+// withheld. All was cut to its row limit with OpenCode in it, so the rows come
+// from each client's own scope: it holds that client's leading models, and any
+// row in the combined ranking is in one of them. All's row count is the limit,
+// or every model when nothing was cut. Shares stay relative to all usage.
+func (s Snapshot) otherClientModels(all usage.PresentationPeriod) []usage.PresentationModel {
+	var models []usage.PresentationModel
+	for _, scope := range s.Usage.Presentation.Scopes {
+		if scope.Client == "all" || scope.Client == desktopOpenCode {
+			continue
+		}
+		for _, period := range scope.Periods.Items {
+			if period.Period != all.Period {
+				continue
+			}
+			for _, model := range period.Models {
+				share := "0.00"
+				if all.Totals.Tokens > 0 {
+					part := big.NewRat(model.Value.Tokens, all.Totals.Tokens)
+					share = part.Mul(part, big.NewRat(100, 1)).FloatString(2)
+				}
+				model.Client, model.Share = scope.Client, &share
+				models = append(models, model)
+			}
+		}
+	}
+	slices.SortFunc(models, func(a, b usage.PresentationModel) int {
+		return cmp.Or(cmp.Compare(b.Value.Tokens, a.Value.Tokens), cmp.Compare(a.Client, b.Client), cmp.Compare(a.Model, b.Model))
+	})
+	return models[:min(len(models), len(all.Models))]
+}
+
+func (d openCodeDisclosure) encodePricing(pricing *usage.PricingPresentation) *desktopPricingWire {
+	if pricing == nil {
+		return nil
+	}
+	wire := &desktopPricingWire{PricingPresentation: *pricing, Scopes: make([]desktopPricingScopeWire, 0, len(pricing.Scopes))}
+	for _, scope := range pricing.Scopes {
+		item := desktopPricingScopeWire{PricingScope: scope, Periods: make([]desktopPricingPeriodWire, 0, len(scope.Periods))}
+		item.Daily = d.pricingBuckets(scope.Client, "daily", scope.Daily)
+		item.Hourly = d.pricingBuckets(scope.Client, "hourly", scope.Hourly)
+		item.Rhythm = d.pricingBuckets(scope.Client, "rhythm", scope.Rhythm)
+		for _, period := range scope.Periods {
+			row := desktopPricingPeriodWire{PricingPeriod: period, Models: make([]desktopPricingModelWire, 0, len(period.Models))}
+			row.Pricing = d.pricingReport(scope.Client, period.Period, pricingPart{family: "period", period: period.Period}, row.Pricing)
+			row.Providers = d.pricingRows(scope.Client, period.Period, "provider", row.Providers)
+			row.Tiers = d.pricingRows(scope.Client, period.Period, "tier", row.Tiers)
+			row.Quality = d.pricingRows(scope.Client, period.Period, "quality", row.Quality)
+			if row.Peak != nil {
+				peak := *row.Peak
+				part := pricingPart{family: "daily", key: peak.Key}
+				if period.Period == "today" {
+					part.family = "hourly"
+				}
+				peak.Pricing = d.pricingReport(scope.Client, period.Period, part, peak.Pricing)
+				row.Peak = &peak
+			}
+			for _, model := range period.Models {
+				entry := desktopPricingModelWire{PricingRow: model}
+				if model.Client == desktopOpenCode {
+					key, native := d.row(period.Period, model.ProviderID, model.Model)
+					if key == "" {
+						continue
+					}
+					entry.Key, entry.Model = key, key
+					entry.Mappings = slices.DeleteFunc(slices.Clone(model.Mappings), func(mapping usage.PricingRowMapping) bool {
+						return !publicOpenCodeName(mapping.ResolvedModel)
+					})
+					entry.Pricing = d.pricingReport(desktopOpenCode, period.Period, pricingPart{}, entry.Pricing)
+					if native {
+						entry.ModelID = model.Model
+					} else {
+						entry.ProviderID = ""
+					}
+				}
+				row.Models = append(row.Models, entry)
+			}
+			item.Periods = append(item.Periods, row)
+		}
+		wire.Scopes = append(wire.Scopes, item)
+	}
+	return wire
+}
+
+func (s *Snapshot) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, (*snapshotFields)(s)); err != nil {
+		return err
+	}
+	s.openCodeReconciliation = nil
+	s.openCodeDecoded = false
+	if !slices.ContainsFunc(s.Usage.Presentation.Scopes, func(scope usage.PresentationScope) bool { return scope.Client == desktopOpenCode }) {
+		return nil
+	}
+	var wire desktopSnapshotWire
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	for i, scope := range wire.Usage.Presentation.Scopes {
+		if scope.HistoryCoverage != nil {
+			s.Usage.Presentation.Scopes[i].OpenCodeHistory = scope.HistoryCoverage
+			if scope.Reconciliation != nil {
+				s.openCodeReconciliation = scope.Reconciliation
+			}
+		}
+	}
+	if s.openCodeReconciliation == nil {
+		return nil
+	}
+	s.openCodeDecoded = true
+	for i, scope := range wire.Usage.Presentation.Scopes {
+		for j, period := range scope.Periods.Items {
+			for k, model := range period.Models {
+				if model.Client == desktopOpenCode {
+					entry := &s.Usage.Presentation.Scopes[i].Periods.Items[j].Models[k]
+					if key := desktopOpenCodeModelKey(model.ProviderID, model.ModelID); key != "" && key == model.Model {
+						entry.Model = model.ModelID
+					} else {
+						entry.ProviderID = ""
+					}
+				}
+			}
+		}
+	}
+	if wire.Pricing != nil {
+		for i, scope := range wire.Pricing.Scopes {
+			for j, period := range scope.Periods {
+				for k, model := range period.Models {
+					if model.Client == desktopOpenCode {
+						entry := &s.Pricing.Scopes[i].Periods[j].Models[k]
+						if key := desktopOpenCodeModelKey(model.ProviderID, model.ModelID); key != "" && key == model.Model && key == model.Key {
+							entry.Key, entry.Model = model.ModelID, model.ModelID
+						} else {
+							entry.ProviderID = ""
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+var (
+	// A drive letter counts as one when a directory follows or nothing does:
+	// "C:/x", "D:models/x", "D:". "a:b" is a name with a tag. "file:" with a
+	// directory is always local.
+	openCodeDrive = regexp.MustCompile(`(?i)(^|/)([a-z]:$|([a-z]|file):.*/)`)
+	// A variable for a directory: "$HOME/x", "%USERPROFILE%/x".
+	openCodeVariable = regexp.MustCompile(`^(\$[^/]+|%[^/%]+%)/`)
+	// A network address without a scheme: "localhost/x", "10.0.0.5/x",
+	// "gpu.example:8000/x". A tag never precedes a slash.
+	openCodeHostStart = regexp.MustCompile(`(?i)^(localhost|\d+(\.\d+){3}|[^/]*[^/:]:\d+)/`)
+	// An ARN, alone or behind a router prefix: "arn:aws:x", "bedrock/arn:aws:x".
+	openCodeARN = regexp.MustCompile(`(?i)(^|[^a-z0-9])arn:[^:]*:`)
+	// Conventional first directories of a local path. They count only from
+	// three segments on; "models/gemini-3-pro" is a namespace and a model.
+	openCodeDirectories = map[string]bool{
+		"checkpoints": true, "data": true, "desktop": true, "documents": true, "downloads": true,
+		"etc": true, "home": true, "media": true, "mnt": true, "models": true, "opt": true,
+		"private": true, "root": true, "srv": true, "tmp": true, "users": true, "usr": true,
+		"var": true, "volumes": true, "weights": true, "workspace": true,
+	}
+)
+
+// publicOpenCodeName decides from the name's own shape whether a provider or
+// model may be published. Names and namespace/model forms are public, as they
+// are for the other clients. Paths, URLs and ARNs are not, percent-encoded or
+// otherwise. The provider has no say: a configuration key proves nothing
+// about the model behind it.
+func publicOpenCodeName(value string) bool {
+	if strings.TrimSpace(value) == "" || len(value) > 256 || !utf8.ValidString(value) {
+		return false
+	}
+	for {
+		if strings.ContainsFunc(value, func(r rune) bool { return !unicode.IsPrint(r) }) || openCodeLocator(value) {
+			return false
+		}
+		decoded, err := url.PathUnescape(value)
+		if err != nil || decoded == value {
+			return true
+		}
+		value = decoded
+	}
+}
+
+// openCodeLocator also reads what follows each separator, so a locator behind
+// a prefix counts: "https://x", "local:../x", "file=/srv/x", "x (/srv/x)".
+// No model name uses a backslash.
+func openCodeLocator(value string) bool {
+	if strings.Contains(value, `\`) || openCodeARN.MatchString(value) {
+		return true
+	}
+	for {
+		value = strings.TrimSpace(value)
+		if openCodeLocatorStart(value) {
+			return true
+		}
+		next := strings.IndexAny(value, " :=,;|()[]{}<>\"'")
+		if next < 0 {
+			return false
+		}
+		value = value[next+1:]
+	}
+}
+
+func openCodeLocatorStart(value string) bool {
+	if value == "." || value == ".." || value == "~" || openCodeDrive.MatchString(value) ||
+		openCodeVariable.MatchString(value) || openCodeHostStart.MatchString(value) {
+		return true
+	}
+	segments := strings.Split(value, "/")
+	if len(segments) == 1 {
+		return false
+	}
+	for _, segment := range segments {
+		// Covers "/a", "a//b", "a/", "./a", "a/../b" and ".cache/a".
+		if segment == "" || segment[0] == '.' {
+			return true
+		}
+	}
+	first := segments[0]
+	// "~author/family-latest" is a public router alias; "~user/a/b" is a home.
+	return first == "~" || len(segments) > 2 && (first[0] == '~' || openCodeDirectories[strings.ToLower(first)])
+}
+
+func desktopOpenCodeModelKey(provider, model string) string {
+	if publicOpenCodeName(provider) && publicOpenCodeName(model) {
+		return usage.QualifiedOpenCodeModel(provider, model)
+	}
+	return ""
+}
+
+// Read a qualified label only to check disclosure. It never recovers a
+// native identity for rows whose optional identity fields were absent.
+func publicOpenCodeKey(key string) bool {
+	left, right, found := strings.Cut(key, "/")
+	if !found {
+		return false
+	}
+	provider, leftErr := url.PathUnescape(left)
+	model, rightErr := url.PathUnescape(right)
+	return leftErr == nil && rightErr == nil && key != "" && desktopOpenCodeModelKey(provider, model) == key
+}
+
+type openCodeModelIdentity struct {
+	provider, model string
+}
+
+// Disclosure is shared by base rows, price rows and price annotations.
+// A bad identity makes the OpenCode model group unavailable for that period.
+// The usage and price aggregates still represent all admitted ledger facts.
+type openCodeDisclosure struct {
+	decoded      bool
+	observedKeys map[string]bool
+	hidden       map[string]bool
+	aliases      map[string]map[string]string
+	// otherUnpriced holds the unpriced names of the other clients. All's
+	// aggregate lists name models without a client, so a name OpenCode shares
+	// with another client is still that client's.
+	otherUnpriced map[pricingPart]map[string]bool
+}
+
+// pricingPart addresses one aggregate report of a pricing scope.
+type pricingPart struct{ family, period, provider, key string }
+
+func (s Snapshot) openCodeModelDisclosure() openCodeDisclosure {
+	d := openCodeDisclosure{decoded: s.openCodeDecoded, observedKeys: map[string]bool{}, hidden: map[string]bool{}, aliases: map[string]map[string]string{},
+		otherUnpriced: map[pricingPart]map[string]bool{}}
+	periods := map[string]map[openCodeModelIdentity]string{}
+	add := func(period, provider, model, alias string) {
+		rows := periods[period]
+		if rows == nil {
+			rows = map[openCodeModelIdentity]string{}
+			periods[period] = rows
+		}
+		key := openCodeModelIdentity{provider, model}
+		if _, exists := rows[key]; !exists || alias != "" {
+			rows[key] = alias
+		}
+		d.observedKeys[d.observedKey(provider, model)] = true
+	}
+	for _, scope := range s.Usage.Presentation.Scopes {
+		for _, notes := range scope.Pricing.Items {
+			observe := func(key string) {
+				if scope.Client == desktopOpenCode {
+					d.observedKeys[key] = true
+				} else if key, ok := strings.CutPrefix(key, desktopOpenCode+"/"); scope.Client == "all" && ok {
+					d.observedKeys[key] = true
+				}
+			}
+			for _, key := range notes.UnpricedIdentifiers {
+				observe(key)
+			}
+			for _, row := range notes.MappedIdentifiers {
+				observe(row.Identifier)
+			}
+		}
+		for _, period := range scope.Periods.Items {
+			for _, model := range period.Models {
+				if model.Client == desktopOpenCode {
+					add(period.Period, model.ProviderID, model.Model, "")
+				}
+			}
+		}
+	}
+	prices := cmp.Or(s.Usage.Presentation.RequestPricing, s.Pricing)
+	if prices != nil {
+		// The single-client pricing scope has the same accounting facts as
+		// All and keeps their OpenCode ancestry for aggregate annotations.
+		for _, scope := range prices.Scopes {
+			if scope.Client != desktopOpenCode {
+				if scope.Client != "all" {
+					d.observeOtherPrices(scope)
+				}
+				continue
+			}
+			for _, period := range scope.Periods {
+				for _, model := range period.Models {
+					add(period.Period, model.ProviderID, model.Model, trustedDesktopModelAlias(model))
+				}
+				d.observePriceKeys(period.Pricing)
+			}
+			for _, day := range scope.Daily {
+				d.observePriceKeys(day.Pricing)
+			}
+		}
+	}
+	for period, rows := range periods {
+		publicKeys := map[string]bool{}
+		aliases := map[string]string{}
+		for identity, alias := range rows {
+			key, _ := d.publicRowKey(identity.provider, identity.model)
+			if key == "" && alias != "" {
+				key = desktopOpenCodeModelKey(identity.provider, alias)
+				if key != "" {
+					aliases[d.observedKey(identity.provider, identity.model)] = key
+				}
+			}
+			if key == "" || publicKeys[key] {
+				d.hidden[period] = true
+			}
+			publicKeys[key] = true
+		}
+		d.aliases[period] = aliases
+	}
+	return d
+}
+
+func (d openCodeDisclosure) observeOtherPrices(scope usage.PricingScope) {
+	add := func(part pricingPart, report *usage.PricingReport) {
+		if report == nil {
+			return
+		}
+		for _, key := range report.UnpricedModels {
+			if d.otherUnpriced[part] == nil {
+				d.otherUnpriced[part] = map[string]bool{}
+			}
+			d.otherUnpriced[part][key] = true
+		}
+	}
+	for _, day := range scope.Daily {
+		add(pricingPart{family: "daily", key: day.Key}, day.Pricing)
+	}
+	for _, hour := range scope.Hourly {
+		add(pricingPart{family: "hourly", key: hour.Key}, hour.Pricing)
+	}
+	for _, period := range scope.Periods {
+		add(pricingPart{family: "period", period: period.Period}, period.Pricing)
+		for _, row := range period.Tiers {
+			add(pricingPart{"tier", period.Period, row.Provider, row.Key}, row.Pricing)
+		}
+		for _, row := range period.Quality {
+			add(pricingPart{"quality", period.Period, row.Provider, row.Key}, row.Pricing)
+		}
+	}
+}
+
+func (d openCodeDisclosure) observePriceKeys(report *usage.PricingReport) {
+	if report != nil {
+		for _, key := range report.UnpricedModels {
+			d.observedKeys[key] = true
+		}
+	}
+}
+
+func trustedDesktopModelAlias(row usage.PricingRow) string {
+	var alias string
+	calls := 0
+	for _, mapping := range row.Mappings {
+		switch mapping.EvidenceClass {
+		case "response_fact", "confirmed_alias":
+		default:
+			return ""
+		}
+		if !publicOpenCodeName(mapping.ResolvedModel) || alias != "" && alias != mapping.ResolvedModel ||
+			mapping.Calls <= 0 || mapping.Calls > int64(row.Calls-calls) {
+			return ""
+		}
+		alias = mapping.ResolvedModel
+		calls += int(mapping.Calls)
+	}
+	if calls != row.Calls {
+		return ""
+	}
+	return alias
+}
+
+func (d openCodeDisclosure) observedKey(provider, model string) string {
+	if d.decoded && provider == "" {
+		return model
+	}
+	return usage.QualifiedOpenCodeModel(provider, model)
+}
+
+func (d openCodeDisclosure) publicRowKey(provider, model string) (key string, native bool) {
+	if d.decoded && provider == "" {
+		if publicOpenCodeKey(model) {
+			return model, false
+		}
+		return "", false
+	}
+	key = desktopOpenCodeModelKey(provider, model)
+	return key, key != ""
+}
+
+func (d openCodeDisclosure) row(period, provider, model string) (key string, native bool) {
+	if d.hidden[period] {
+		return "", false
+	}
+	if key, native = d.publicRowKey(provider, model); key != "" {
+		return key, native
+	}
+	return d.aliases[period][d.observedKey(provider, model)], false
+}
+
+func (d openCodeDisclosure) annotation(period, key string) string {
+	if d.hidden[period] || period == "" && len(d.hidden) > 0 {
+		return ""
+	}
+	if key = cmp.Or(d.aliases[period][key], key); publicOpenCodeKey(key) {
+		return key
+	}
+	return ""
+}
+
+func (d openCodeDisclosure) presentationPricing(client string, pricing usage.PresentationPricing) usage.PresentationPricing {
+	if client != "all" && client != desktopOpenCode {
+		return pricing
+	}
+	pricing.Items = slices.Clone(pricing.Items)
+	for i := range pricing.Items {
+		item := &pricing.Items[i]
+		identifier := func(value string) (label string, openCode bool) {
+			if client != "all" {
+				return d.annotation(item.Period, value), true
+			}
+			key, openCode := strings.CutPrefix(value, desktopOpenCode+"/")
+			if !openCode {
+				return value, false
+			}
+			if label = d.annotation(item.Period, key); label != "" {
+				label = desktopOpenCode + "/" + label
+			}
+			return label, true
+		}
+		unpriced := make([]string, 0, len(item.UnpricedIdentifiers))
+		var reasons map[string]string
+		for _, key := range item.UnpricedIdentifiers {
+			if label, _ := identifier(key); label != "" {
+				unpriced = append(unpriced, label)
+				if reason, ok := item.UnpricedReasons[key]; ok {
+					if reasons == nil {
+						reasons = map[string]string{}
+					}
+					reasons[label] = reason
+				}
+			}
+		}
+		mapped := make([]usage.PresentationMappedIdentifier, 0, len(item.MappedIdentifiers))
+		for _, row := range item.MappedIdentifiers {
+			label, openCode := identifier(row.Identifier)
+			if label == "" {
+				continue
+			}
+			row.Identifier = label
+			if openCode {
+				row.Groups = slices.DeleteFunc(slices.Clone(row.Groups), func(mapping usage.PresentationMappingGroup) bool {
+					return !publicOpenCodeName(mapping.ResolvedModel)
+				})
+				if len(row.Groups) == 0 {
+					continue
+				}
+			}
+			mapped = append(mapped, row)
+		}
+		item.UnpricedIdentifiers, item.UnpricedReasons, item.MappedIdentifiers = unpriced, reasons, mapped
+	}
+	return pricing
+}
+
+func (d openCodeDisclosure) pricingReport(client, period string, part pricingPart, pricing *usage.PricingReport) *usage.PricingReport {
+	if pricing == nil || len(pricing.UnpricedModels) == 0 || (client != "all" && client != desktopOpenCode) {
+		return pricing
+	}
+	out := *pricing
+	out.UnpricedModels = make([]string, 0, len(pricing.UnpricedModels))
+	for _, key := range pricing.UnpricedModels {
+		observed := client == desktopOpenCode || d.observedKeys[key]
+		if client == "all" && (!observed || d.otherUnpriced[part][key]) {
+			out.UnpricedModels = append(out.UnpricedModels, key)
+		}
+		if observed {
+			if label := d.annotation(period, key); label != "" && !slices.Contains(out.UnpricedModels, label) {
+				out.UnpricedModels = append(out.UnpricedModels, label)
+			}
+		}
+	}
+	return &out
+}
+
+func (d openCodeDisclosure) pricingBuckets(client, family string, buckets []usage.PricingTimeBucket) []usage.PricingTimeBucket {
+	out := slices.Clone(buckets)
+	for i := range out {
+		part := pricingPart{family: family, key: out[i].Key}
+		if family == "rhythm" {
+			// Only All has these cells. They cover the 30-day period.
+			part = pricingPart{family: "period", period: "30d"}
+		}
+		out[i].Pricing = d.pricingReport(client, "", part, out[i].Pricing)
+	}
+	return out
+}
+
+func (d openCodeDisclosure) pricingRows(client, period, family string, rows []usage.PricingRow) []usage.PricingRow {
+	out := slices.DeleteFunc(slices.Clone(rows), func(row usage.PricingRow) bool {
+		return row.Client == desktopOpenCode && row.ProviderID != "" && !publicOpenCodeName(row.ProviderID)
+	})
+	for i := range out {
+		row := &out[i]
+		if family == "provider" && row.Client != desktopOpenCode {
+			continue // OpenCode has provider rows of its own.
+		}
+		row.Pricing = d.pricingReport(cmp.Or(row.Client, client), period, pricingPart{family, period, row.Provider, row.Key}, row.Pricing)
+	}
+	return out
 }

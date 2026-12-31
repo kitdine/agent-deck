@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kitdine/agent-deck/internal/doctor"
+	"github.com/kitdine/agent-deck/internal/ingest"
 	"github.com/kitdine/agent-deck/internal/session"
 	"github.com/kitdine/agent-deck/internal/sessionorigin"
 	"github.com/kitdine/agent-deck/internal/store"
@@ -754,4 +755,52 @@ func TestConfiguredObserverProjectsReachBothDesktopSessionViews(t *testing.T) {
 	if after := revision(); after != before {
 		t.Fatalf("the desktop read advanced the index: %d -> %d", before, after)
 	}
+}
+
+func TestOpenCodeDesktopUsageKeepsSessionScopeContract(t *testing.T) {
+	root := scopeFixture(t)
+	s := scopeService(t, root)
+	ctx := t.Context()
+	asOf := fixtureNow
+	batch, err := s.SessionScopeBatch(ctx, SessionScopeRequest{Scope: "all", AsOf: asOf, RecentLimit: DefaultRecentLimit})
+	if err != nil || len(batch.Views) != 12 {
+		t.Fatalf("batch has %d views: %v", len(batch.Views), err)
+	}
+	var generation string
+	for i, view := range batch.Views {
+		client := []string{"all", "codex", "claude", "antigravity"}[i/3]
+		period := []string{"today", "7d", "30d"}[i%3]
+		if !view.Available || view.Selection == nil || view.Selection.Client != client || view.Selection.Period != period ||
+			view.GenerationID == nil || view.GeneratedAt == nil || *view.GeneratedAt != asOf.UTC().Format(time.RFC3339Nano) {
+			t.Fatalf("%s/%s: %+v", client, period, view)
+		}
+		if i == 0 {
+			generation = *view.GenerationID
+		} else if *view.GenerationID != generation {
+			t.Fatal("session batch mixed generations")
+		}
+	}
+	if _, err := s.SessionScopeView(ctx, SessionScopeRequest{Scope: "all", Client: "opencode", Period: "today", RecentLimit: DefaultRecentLimit}); !errors.Is(err, ErrInvalidSessionScope) {
+		t.Fatalf("OpenCode origin scope was accepted: %v", err)
+	}
+	result, err := s.Build(ctx, Request{WireVersion: 1, RecentLimit: DefaultRecentLimit})
+	if err != nil || !result.Snapshot.Sessions.Available || result.Snapshot.Sessions.Total != 5 {
+		t.Fatalf("legacy session totals: %+v, %v", result.Snapshot.Sessions, err)
+	}
+	for _, item := range result.Snapshot.Sessions.Periods.Items {
+		if item.Client == "opencode" {
+			t.Fatal("OpenCode appeared in legacy session periods")
+		}
+	}
+	for _, item := range result.Snapshot.Sessions.WorkSignals.Activity.Items {
+		if item.Client == "opencode" {
+			t.Fatal("OpenCode appeared in work signals")
+		}
+	}
+}
+
+// UseOpenCodeHistoryReaderForTest lets the integration fixture expire just
+// the T2 query, leaving the rest of the desktop publication on a live context.
+func UseOpenCodeHistoryReaderForTest(service *Service, read func(context.Context, string, ingest.Container) (store.OpenCodeHistory, error)) {
+	service.readOpenCodeHistory = read
 }
