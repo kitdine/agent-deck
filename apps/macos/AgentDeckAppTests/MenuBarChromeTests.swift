@@ -168,6 +168,28 @@ private actor ChromeQuotaModeRecorder: DesktopQuotaRefreshing {
 	func fetchSubscription() async -> DesktopSubscriptionSnapshotV1? { nil }
 }
 
+private actor RefreshWidgetPublicationGate: WidgetSessionScopeReading {
+	let entered: XCTestExpectation
+	let release: AsyncStream<Void>
+	private var didEnter = false
+
+	init(entered: XCTestExpectation, release: AsyncStream<Void>) {
+		self.entered = entered
+		self.release = release
+	}
+
+	func widgetSessionScopeView(
+		_ selection: DesktopSessionScopeSelectionV1, generationID: String?, asOf: String
+	) async throws -> DesktopSessionScopeViewV1 {
+		if !didEnter {
+			didEnter = true
+			entered.fulfill()
+			for await _ in release { break }
+		}
+		throw HelperExecutionError.malformedOutput
+	}
+}
+
 private final class ClientFilterBoundsCapture: @unchecked Sendable {
 	private let lock = NSLock()
 	private var stored: [String: CGRect] = [:]
@@ -705,6 +727,83 @@ final class MenuBarChromeTests: XCTestCase {
 		_ = button.accessibilityPerformPress()
 		let afterPress = await waitForModes(3)
 		XCTAssertEqual(afterPress, ["periodic", "legacy", "explicit"])
+	}
+
+	func testRefreshButtonDispatchesAgainWhileWidgetPublicationIsPending() async throws {
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+		addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+		let publicationEntered = expectation(description: "the first Widget publication is waiting for its session summary")
+		let (release, releasePublication) = AsyncStream<Void>.makeStream()
+		let reader = RefreshWidgetPublicationGate(entered: publicationEntered, release: release)
+		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+		let process = RefreshEntryProcess()
+		let runner = EmbeddedHelperRunner(appBundleURL: Bundle.main.bundleURL, process: process,
+			environment: ["HOME": directory.path], ownershipSession: NativeOwnershipSession(accountHome: { directory }))
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let coordinator = DesktopRefreshCoordinator(host: host, quotaRefresher: runner, snapshotStore: store,
+			widgetSessionScopeCollector: WidgetSessionScopeBatchCollector(reader: reader))
+		let model = MenuBarViewModel(coordinator: coordinator,
+			switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
+			preferences: DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()))
+		defer {
+			coordinator.stopAppWork()
+			releasePublication.finish()
+		}
+		let finished = expectation(description: "both button refreshes finished publishing")
+		coordinator.setFullAttemptTerminalHandler {
+			if host.refreshCount >= 2 { finished.fulfill() }
+		}
+		let commandsPerPress = [["--format", "json", "desktop", "quota-refresh", "--manual"], ["--format", "json", "quota"]]
+
+		model.refreshFromButton()
+		await fulfillment(of: [publicationEntered], timeout: 5)
+		XCTAssertEqual(model.refreshActionState, .succeeded)
+		XCTAssertFalse(model.isRefreshing)
+		XCTAssertEqual(coordinator.widgetPublication, .neverPublished)
+		let firstCommands = await process.commands
+		XCTAssertEqual(firstCommands, commandsPerPress)
+
+		let secondDate = "2026-08-13T10:01:00Z"
+		host.behavior = .envelope(WireFixture.envelope(generatedAt: secondDate))
+		model.refreshFromButton()
+		releasePublication.finish()
+		await fulfillment(of: [finished], timeout: 5)
+
+		let commands = await process.commands
+		XCTAssertEqual(commands, commandsPerPress + commandsPerPress)
+		XCTAssertEqual(host.refreshCount, 2)
+		XCTAssertEqual(try store.read().generatedAt, secondDate)
+	}
+
+	func testRefreshButtonStillRejectsRepeatPressesBeforeStartAndWhileRunning() async {
+		let quota = ChromeQuotaModeRecorder()
+		let envelope = WireFixture.envelope()
+		let host = StubDesktopHost(behavior: .suspendedEnvelope(envelope))
+		let model = await makeModel(host: host, quotaRefresher: quota)
+		defer {
+			host.resume()
+			model.coordinator.stopAppWork()
+		}
+		let finished = expectation(description: "the refresh loop drained")
+		model.coordinator.setFullAttemptTerminalHandler { finished.fulfill() }
+
+		model.refreshFromButton()
+		model.refreshFromButton()
+		let deadline = ContinuousClock.now + .seconds(5)
+		while host.refreshCount == 0, ContinuousClock.now < deadline { await Task.yield() }
+		guard host.refreshCount == 1 else { return XCTFail("the first refresh did not reach the suspended host") }
+		XCTAssertTrue(model.isRefreshing)
+		model.refreshFromButton()
+		await Task.yield()
+		XCTAssertTrue(model.isRefreshing)
+		host.behavior = .envelope(envelope)
+		host.resume()
+		await fulfillment(of: [finished], timeout: 5)
+
+		let modes = await quota.modes
+		XCTAssertEqual(modes, ["explicit"])
+		XCTAssertEqual(host.refreshCount, 1)
 	}
 
 	func testFixedHeightPopoverPinsHeaderToTheTopEdge() async throws {
