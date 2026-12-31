@@ -35,6 +35,7 @@ created: 2026-12-19
 | 9a. `opencode-conformance` | [x] | [x] |
 | 10. `corpus-reconciliation` | [x] | [x] |
 | 11. `contract-reconciliation` | [x] | [x] |
+| 12. `otel-undercount-wiring` | [ ] | [ ] |
 
 ## 顺序与并行
 
@@ -42,9 +43,10 @@ created: 2026-12-19
 1 ──┬── 2 ── 3 ── 4 ── 5 ── 7 ──┬── 8
     └── 6                       └── 9 ──┬── 10 ──┐
                                       └── 9a ──┴── 11
+第一段纯规则、T1 改键、I3、T2 逻辑页、T7 额度 ── 12（装配）
 ```
 
-- 任务 2、3、4、5、7 都要改 `internal/usage/usage.go`，按上面的顺序串行，同一时间只有一位写入者。
+- 任务 2、3、4、5、7、12 都要改 `internal/usage/usage.go`，按上面的顺序串行，同一时间只有一位写入者。
 - 任务 6 只动额度包，任务 1 完成后可与主线并行。
 - 任务 8 对照已评审原型改原生代码，任务 7 完成后可与任务 9 并行。
 - 任务 9a 依赖 9，可与任务 10 并行并在任务 11 前完成。
@@ -263,6 +265,30 @@ bash scripts/check-topic-docs.sh versioned-client-adapters
 git diff --check
 ```
 
+## 12. `otel-undercount-wiring`
+
+- **内容。** 将第一段纯规则接入 Codex 观测入库、日志发布、普通结算和逐线程重判。按[遥测替代判据](architecture.md#遥测替代判据)处理无响应 ID 的确定缺失、代表与暂缓。任务 4 中无 ID 的续写时间门槛只保留给旧式日志。迁移分页播种历史，核对停止与唤醒、账本和覆盖、备份恢复、状态及诊断，按[补计调度](architecture.md#otel-补计调度)验证争用、回滚和恢复。任务 12 负责同步稳定设计、手册与发版说明，说明旧终态重判、确定缺失补计、歧义待核、标记移除和升级影响。
+- **提交边界。** 迁移与播种、执行准入、响应账本、历史合并、改键与来源脱离、观测入库和发布唤醒须在同一提交交付，避免只改变历史或准入而遗漏账本载入。
+- **文件。**
+  - `internal/store/{store,migrations,codex_recount*,telemetry*,source_coverage}.go`、`internal/store/storetest/` 及故障注入用例。
+  - `internal/usage/{codex_history,codex_response_ledger,usage,telemetry_execution,request_facts,quota_sample,session_quota}.go`、`internal/telemetry/{config,journal,receiver,reconcile,status}.go`、`internal/backup/backup.go`、`internal/doctor/doctor.go`、`cmd/agentdeck/telemetry.go` 及相关测试、`internal/scanruntime/codex_recount_test.go`。
+  - `internal/desktop/serving_schema.go` 及兼容测试、`desktop/fixtures/v1/`、`cmd/agentdeck/testdata/snapshot-performance/`、`apps/macos/AgentDeckShared/DesktopWire.swift`、`apps/macos/AgentDeckTests/`、`apps/macos/AgentDeckVerification/main.swift`。
+  - `docs/specs/cli-design.md`、`docs/specs/cli-manual.md` 与本版发版说明。
+- **依赖。** [第一段纯规则](reviews/otel-undercount-rules.md)、T1 含改键修复、I3 普通结算。装配时在 T2 逻辑页和 T7 额度迁移之后登记 `CodexRecountSchemaVersion`，同步核心、发布、桌面与恢复契约。
+- **测试要点。** 双向到达、迟到投影、旧式与导入负对照、缺额、停标、续批和重启。验证正常接收、纯待定、硬错、提交前取消、提交结果未知及后续确认，逐键核对已提交前缀、未消费段、两处通知与无输入恢复。按[性能条款](requirements.md#otel-补计调度验收)核对冻结无转计入的安静重测有效样本（空闲率 ≥75% 且配对合格）。有转计入与高碰撞跨线程投影沿用此前正式矩阵，仅核对 WAL 持锁与驱动最大值各 ≤500 ms、正常接收和桌面完整读无 BUSY 外泄，不再重测。
+- **真实数据验收。** 沿用任务 10 的冻结语料与隔离规则，从未经本版中间迁移的 v0.9.0、v0.10.0 原始升级快照各验一次。固定同一份来源字节，分别在独立克隆先跑未含本项的对照，再跑候选。以冻结观测与日志原文独立建立预期清单，逐键对照，按归属与执行线程、模型、UTC 日、客户端版本汇总。两臂只允许预期补计差额，其他事件不变，核对等待项、重复与撤回。报告只含计数。测量核心迁移时单列 `telemetry_observations(lower(thread_id), state)` 表达式索引建立耗时。
+- **验证级别。** L3（迁移、并发与持久性）。下列为受影响包与 CLI 选择器，修复和评审轮只选相关用例。评审通过后在本地跑受影响整包和相关竞态检查，并核对 vet。托管 macOS CI 覆盖 `DesktopWireTests`、`DesktopRefreshCoordinatorTests`、`EmbeddedHelperRunnerTests`、`AgentDeckVerification` 和 `desktop/fixtures/v1/verify.swift`。普通整包与竞态检查都要显式给出超时。下列命令适用于当前分支，装配后按合入后的 Makefile 和测试包装器传入超时。
+
+```sh
+scripts/run-go-test.sh -timeout=20m ./internal/store ./internal/telemetry ./internal/desktop
+scripts/run-go-test.sh -timeout=20m ./internal/usage
+scripts/run-go-test.sh -timeout=20m ./internal/backup ./internal/doctor ./internal/scanruntime ./internal/session ./internal/sessionorigin
+scripts/run-go-test.sh -timeout=20m ./cmd/agentdeck -run 'Telemetry|Doctor|ServingSchema'
+# 评审通过后的 L3 检查
+make test-race GO_RACE_TIMEOUT=75m GO_RACE_PACKAGES='./internal/store/... ./internal/telemetry ./internal/desktop ./internal/usage ./internal/backup ./internal/doctor ./internal/scanruntime ./internal/session ./internal/sessionorigin ./cmd/agentdeck'
+make vet
+```
+
 ## 覆盖核对
 
 | 需求 | 任务 |
@@ -275,10 +301,12 @@ git diff --check
 | G6 未知格式 | 7、8 |
 | G7 额度登记 | 6 |
 | G8 下游接口 | 1、2、3、4、5、9、9a |
-| AC1、AC2 | 10 |
+| AC1 | 10 |
+| AC2 | 10、12 |
 | AC3 | 4、9 |
 | AC4 | 7、9 |
-| AC5、AC6 | 4、5、9 |
+| AC5 | 4、5、9、12 |
+| AC6 | 4、5、9 |
 | AC7 | 2 |
 | AC8 | 6 |
 | AC9、AC10 | 9 |
