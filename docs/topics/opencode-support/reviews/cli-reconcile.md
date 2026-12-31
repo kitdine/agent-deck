@@ -273,3 +273,72 @@ exit=0  heavy scripts/run-go-test.sh -p 1 -timeout 60m ./cmd/agentdeck -run '^Te
 - `replaced-ordinary`，`internal/usage/usage.go`，`if reparse || sourceMutated || p.codexReread || entry.commandRebuild {` → `if reparse || sourceMutated || p.codexReread {`。`heavy scripts/run-go-test.sh -p 1 -timeout 60m -overlay '<overlay/replaced-ordinary.json>' ./internal/usage -run '^TestRebuildCountsCheckpointedSourcesAsReplaced$'` 退出 `1`，`--- FAIL: TestRebuildCountsCheckpointedSourcesAsReplaced`。
 - `replaced-compressed`，`internal/usage/usage.go`，`if reset && (reparse || sourceMutated || p.codexReread || entry.commandRebuild) {` → `if reset && (reparse || sourceMutated || p.codexReread) {`。`heavy scripts/run-go-test.sh -p 1 -timeout 60m -overlay '<overlay/replaced-compressed.json>' ./internal/usage -run '^TestRebuildCountsCheckpointedSourcesAsReplaced$/^compressed_codex_rollout$'` 退出 `1`，`--- FAIL: TestRebuildCountsCheckpointedSourcesAsReplaced`。
 - `adapter-default-first`，`internal/ingest/adaptertest/contract_test.go`，`ingest.MustRegistry(append([]ingest.Format{format}, ingest.DefaultRegistry().Formats()...)...)` → `ingest.MustRegistry(append(ingest.DefaultRegistry().Formats(), format)...)`。`heavy scripts/run-go-test.sh -p 1 -timeout 60m -overlay '<overlay/adapter-default-first.json>' ./internal/ingest/adaptertest -run '^TestSessionReplayCompletesThroughItsRegistry$'` 退出 `1`，`--- FAIL: TestSessionReplayCompletesThroughItsRegistry`。
+
+## Round 5 — 2026-12-30
+
+### 🔄 托管 CI 修复第一轮独立复评
+
+📊 综合评分 94/100
+
+Verdict: FAIL
+Completion gate: NOT_VERIFIED
+
+#### 评审元数据与范围
+
+- **被评审状态**为 `t3/opencode-usage-design` 上的未提交候选。HEAD `57e97bb74f3e3cd5c1e0fb4514188d41957e7e9c`，跟踪 diff `2ba8209c80a2a140b184e71b7315d3980c8da77b`，全量 `a70df2d4d01b019eab8bc45e2880717e259dc7ce`，16 个文件。`internal/store/watch_checkpoint_test.go` 的 blob 为 `ad8ebe003d3e65473c635c3e9c0979911bfb2a2c`。起止一致。
+- **作者与评审者**为同一作者线程的 Claude（`claude-opus-5-6`）及独立只读评审的 Codex 主账号（`gpt-6.2-sol`，`high`）。对照托管失败、兄弟分支锁行为与快照字节合约，使用隔离合成输入做定向测试和变异。
+
+#### 🔴 必须修复的问题
+
+无新增 P1/P2。
+
+#### 🟡 建议改进
+
+- **OCS-T6-R5-CI-RE1-F1（P3，`cmd/agentdeck/main.go:4171`、`:4305`、`internal/store/migrations.go:529`）**。合成 HOME 没有 Antigravity。普通扫描未创建空 native 片段，仅新增 Codex 日志再运行 usage watch，正对照成功入账，但 settings 表多了一个 `watch.fingerprint.usage.antigravity=''`，额外推进订阅投影修订。该片段的缺键与空值在读取时等价。需让前台用量按同一事务保存有值的片段，并保留在 OpenCode 已确认消失时有意义的空哨兵。**本轮 open，须关闭后通过。**
+
+#### 🟢 核查通过的行为
+
+普通扫描快照用原参考文件通过。恢复空项写入的变异精确使字节 78819 从 2 变为 4，根因是两条空 Antigravity 设置，不涉及 `replaced`。上一轮的定向选择器未覆盖快照字节契约。非 Darwin 的 OpenCode 用例在父进程启动子进程前跳过，保留 macOS 的实际 WAL 与 fork 条件。崩溃锁修正沿用兄弟分支在 `d198759e` 的测试逻辑，八个 Linux race 分片已在该分支的托管运行通过。本候选的 macOS 父子恢复用例通过，生产锁回收策略未改。所有权清单和测试探针的范围已验证。历史关闭项定向复现通过。
+
+#### 📝 验证与未验证项
+
+- `heavy scripts/run-go-test.sh -p 1 -timeout 60m ./cmd/agentdeck -run '^TestSnapshotPerformanceContractSyntheticCorpus$'` 退出 0。相关 CLI、运行时、所有权、usage 定向及 store 整包通过。
+- 隔离变异恢复空项、禁用旧片段清空、绕过测试缺省探针，三项均退出 1 并有 `--- FAIL`，无构建失败。doctor 经限制真实探针的夹具补跑验证，真实登记分支、Linux 当前候选、托管重跑、原生 App、race 及新的普通整包耗时未验证。Makefile 超时单独处理。
+
+## Round 6 — 2026-12-30
+
+### 🔄 托管 CI 修复第二轮独立复评
+
+📊 综合评分 97/100
+
+✅ Verdict: PASS
+Completion gate: NOT_VERIFIED
+
+#### 评审元数据与范围
+
+- **被评审状态**为 `t3/opencode-usage-design` 上的未提交候选。HEAD `57e97bb74f3e3cd5c1e0fb4514188d41957e7e9c`，跟踪 diff `ee8f93b8324c5fef075acc6604681656af961c8a`，全量 `a6ce5edf10d45173eeb7ef320b3a21f58d02665d`，17 个文件。`internal/store/watch_checkpoint_test.go` 的 blob 为 `baf1ade2c9f9ee808cf6951546c408190430fdd1`。起止一致。提交 SHA 待主控补录。
+- **作者与评审者**为同一作者线程的 Claude（`claude-opus-5-6`）及同一独立只读评审线程的 Codex 主账号（`gpt-6.2-sol`，`high`）。方法包括重跑原始复现、从指定主线提交验证扩展标记行为、定向与小包验证、隔离事务和判定变异。
+
+#### 🔴 必须修复的问题
+
+无。
+
+#### 🟡 建议改进
+
+无本轮目标内新增发现。`docs/topics/health-recovery/architecture.md:56` 的旧 helper 名可在文档对账时改为“一次数据库事务”，持续准确描述保存指纹与清除已有标记的窄边界。公开事务与健康契约保持，历史验收不改写。
+
+#### 🟢 关闭判定
+
+- **OCS-T6-R5-CI-RE1-F1 closed。** 纯 Codex 活动继续入账，usage watch 不创建空 Antigravity 项。旧 native 值在来源消失时清空。已有计量的 OpenCode 库消失时，在有或没有旧 checkpoint 的两种起始状态都只报告一次，保留有意义的空哨兵。真实变化、冷启动失败重试、其他来源变化、旧组合键与稳定重启边界均通过。
+- **并入的扩展检查点修复关闭。** 在指定的 `origin/main ff1106a58c1d03f15dbf02ea1623112fc6ae5737` 的合成运行中，首个成功扫描会写出一条空 `extension.sync_incomplete`。候选不创建该行，失败仍设置 `true`，成功与指纹写入在同一事务中清除已有标记。先提交指纹再清除的变异在手工与 watch 两个事务断言上失败。此项与 Task 6 使用同一检查点机制，无公开契约变更。
+- 整合前各轮的 F1–F7、RE1-F1–F3、RE2-F1 保持关闭。`TestSnapshotPerformanceContractSyntheticCorpus` 使用原参考文件通过。
+
+#### 📝 验证、边界与任务检查点
+
+使用 `heavy scripts/run-go-test.sh -p 1 -timeout 60m` 逐条串行运行，相关 CLI、运行时、usage、所有权定向及 extension 整包通过。store 分段加补跑覆盖整包，共 317 项通过、8 项条件跳过。首次分段一次遥测取消路径 panic，候选和干净 HEAD 各单独复跑 12 次均通过，未确认根因或与本轮改动的关联。doctor 仅执行可安全隔离的用例。独立变异覆盖空 Antigravity 插入、丢失旧值清空、拆分事务、遗漏 OpenCode 消失哨兵和扩展空标记，均由实际 `--- FAIL` 捕获。指定的主线合成行为对照产生预期断言失败。文档与 diff 空白检查通过。
+
+未运行本候选 Linux race、真实来源、原生登记和 App 构建，没有触发托管 CI，也未验证普通大包整包超时。任务的提交、推送建议以主控完成所需门禁为条件。
+
+#### 提交与后续验证
+
+第 4 轮通过的候选提交为 `c5a2e9d74a48ad2180793ac226db88e1e1fc96a6`，在其上的托管 CI 失败引出第 5、6 轮。第 6 轮通过的候选由主控原样提交为 `bc445781f8ac25ba5c981de1a11e09513006fb04`，提交内容与该轮评审指纹一致。评审后的本机整包与 `-race` 验证、托管 Linux race 与原生测试在该提交上进行，完成门禁待其结果。
