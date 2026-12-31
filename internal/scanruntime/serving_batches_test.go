@@ -2102,3 +2102,154 @@ func TestDatabaseGrowthDoesNotHurryAList(t *testing.T) {
 		}
 	})
 }
+
+func TestA5ServingBatchesFirstFullCallback(t *testing.T) {
+	t.Run("subtotal_then_full", func(t *testing.T) {
+		callback, expect := a5CallbackFixture()
+		round := A5Round{Expectation: expect}
+		subtotal := callback
+		subtotal.Header.PublicationID = "priority-batch"
+		subtotal.Header.UsageCoverage.State = "partial"
+		subtotal.Header.UsageCoverage.Committed = 1
+		subtotal.Payload.Data.Usage.Tokens = maps.Clone(callback.Payload.Data.Usage.Tokens)
+		subtotal.Payload.Data.Usage.Tokens["input_tokens"] = 11
+		if first, rejection := round.Observe(subtotal); first || rejection != A5WrongTokens {
+			t.Errorf("subtotal first=%t rejection=%q, want wrong tokens", first, rejection)
+		}
+		if first, rejection := round.Observe(callback); !first || rejection != "" {
+			t.Errorf("full callback first=%t rejection=%q, want first match", first, rejection)
+		}
+		callback.Header.PublicationID = "later"
+		if first, rejection := round.Observe(callback); first || rejection != "" {
+			t.Errorf("later full callback first=%t rejection=%q, want subsequent match", first, rejection)
+		}
+		if err := round.Finish(); err != nil {
+			t.Errorf("completed match: %v", err)
+		}
+	})
+
+	t.Run("subtotal_only", func(t *testing.T) {
+		callback, expect := a5CallbackFixture()
+		callback.Payload.Data.Usage.Tokens["input_tokens"] = 11
+		round := A5Round{Expectation: expect}
+		round.Observe(callback)
+		if err := round.Finish(); err == nil {
+			t.Error("round with only a subtotal succeeded")
+		}
+	})
+}
+
+func TestA5ServingBatchPublications(t *testing.T) {
+	oldLocal := time.Local
+	time.Local = time.UTC
+	t.Cleanup(func() { time.Local = oldLocal })
+	day := time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC)
+	noon := day.Add(12 * time.Hour)
+	yesterday := noon.AddDate(0, 0, -1)
+	type callback struct {
+		first     bool
+		rejection A5Rejection
+		coverage  string
+	}
+	for _, tc := range []struct {
+		name       string
+		lateEvent  time.Time
+		input      int64
+		output     int64
+		wantPrefix []callback
+	}{
+		{"subtotal_then_full", noon, 40, 2, []callback{
+			{false, A5WrongTokens, "partial"}, {true, "", "complete"},
+		}},
+		{"partial_with_full_tokens", yesterday, 17, 1, []callback{
+			{true, "", "partial"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			writeServingSource(t, home, "today", noon, 17)
+			late := writeServingSource(t, home, "late", tc.lateEvent, 23)
+			if err := os.Chtimes(late, yesterday, yesterday); err != nil {
+				t.Fatal(err)
+			}
+			round := A5Round{Expectation: A5Expectation{Day: day, Tokens: map[string]int64{
+				"input_tokens": tc.input, "output_tokens": tc.output, "cached_input_tokens": 0,
+				"cache_read_tokens": 0, "cache_creation_tokens": 0, "cache_write_5m_tokens": 0,
+				"cache_write_1h_tokens": 0, "cache_write_tokens": 0,
+			}}}
+			root, _, err := prepareStateRoot(filepath.Join(home, ".agentdeck"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			attached, firstDelivered, workerDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			r := newRound(home)
+			r.cacheNow = func() time.Time { return noon }
+			r.cancelWork = cancel
+			var priorityMissing string
+			r.beforeServingBatch = func(index int) {
+				if index != 1 {
+					return
+				}
+				r.mu.RLock()
+				published := r.publication != nil
+				r.mu.RUnlock()
+				if !published {
+					priorityMissing = "no priority publication before history"
+					return
+				}
+				// Stop the history batch until the actual subscriber sees the
+				// priority snapshot. Bound this wait independently so a broken
+				// subscriber can still return its final callback for diagnosis.
+				timer := time.NewTimer(3 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-firstDelivered:
+				case <-timer.C:
+					priorityMissing = "priority publication was not delivered"
+				case <-ctx.Done():
+				}
+			}
+			localRounds.Lock()
+			localRounds.byState[root] = r
+			localRounds.Unlock()
+			defer func() {
+				cancel()
+				<-workerDone
+				localRounds.Lock()
+				delete(localRounds.byState, root)
+				localRounds.Unlock()
+			}()
+			go func() {
+				defer close(workerDone)
+				select {
+				case <-attached:
+					r.execute(ctx, root, false)
+				case <-ctx.Done():
+				}
+			}()
+
+			var got []callback
+			deliverFirst := sync.OnceFunc(func() { close(firstDelivered) })
+			attach := sync.OnceFunc(func() { close(attached) })
+			client := Client{
+				ForceLocal: true, AppOwned: true, Home: home, StateRoot: root, Now: r.cacheNow,
+				OnPublication: func(snapshot desktop.ServingSnapshot) {
+					first, rejection := round.Observe(snapshot)
+					got = append(got, callback{first, rejection, snapshot.Header.UsageCoverage.State})
+					deliverFirst()
+				},
+			}
+			if _, err := client.RequestWithProgress(ctx, ScopeBoth, func(Progress) { attach() }); err != nil {
+				t.Fatalf("serving request: %v; observed callbacks = %+v", err, got)
+			}
+			if priorityMissing != "" {
+				t.Fatalf("%s; observed callbacks = %+v, want prefix %+v", priorityMissing, got, tc.wantPrefix)
+			}
+			if len(got) < len(tc.wantPrefix) || !slices.Equal(got[:len(tc.wantPrefix)], tc.wantPrefix) {
+				t.Fatalf("serving callbacks = %+v, want prefix %+v", got, tc.wantPrefix)
+			}
+		})
+	}
+}

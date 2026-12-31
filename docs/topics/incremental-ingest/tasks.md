@@ -381,8 +381,12 @@ test ! -e "$t2_trial/c/PARTIAL"
 test -s "$t2_trial/stable/agentdeck.sqlite3"
 test -s "$t2_trial/stable/sessions.sqlite3"
 /bin/cp -cRp "$t2_trial/stable" "$t2_trial/o"
-bash "$t2_a5/build-a5-probe.sh" "$reference_repo" "$t2_trial/reference" "$t2_trial/diag/reference"
-bash "$t2_a5/build-a5-probe.sh" "$candidate_repo" "$t2_trial/candidate" "$t2_trial/diag/candidate"
+# 先从隔离副本的原始记录验证 UTC 日，再加入哨兵。旧版首次扫描及两类种子必须使用已加入哨兵的副本。
+/usr/local/bin/python3 "$t2_a5/prepare-a5-day.py" prepare "$t2_trial/c/home" "${day_utc:?}" \
+  "$t2_trial/expect.json" "$t2_trial/diag/day-before-old.json" \
+  "$t2_trial/diag/sentinel-base.jsonl" "$t2_trial/diag/sentinel-append.jsonl"
+A5_REQUIRE_CLEAN=1 bash "$t2_a5/build-a5-probe.sh" "$reference_repo" "$t2_trial/reference" "$t2_trial/diag/reference" "$candidate_repo" "$t2_trial/expect.json"
+A5_REQUIRE_CLEAN=1 bash "$t2_a5/build-a5-probe.sh" "$candidate_repo" "$t2_trial/candidate" "$t2_trial/diag/candidate" "$candidate_repo" "$t2_trial/expect.json"
 "$t2_trial/run" old "$t2_trial/c/home" "$t2_trial/o" "" ndjson scan > "$t2_trial/diag/old.ndjson"
 jq -es 'last | .type=="result" and .partial==false and .data.usage.state=="completed" and .data.session.state=="completed"' "$t2_trial/diag/old.ndjson"
 ```
@@ -421,12 +425,17 @@ if test -f "$t2_trial/o/desktop-serving-snapshot.json"; then
 fi
 ```
 
+单源格将 `diag/sentinel-append.jsonl` 追加到隔离 HOME 的 `.codex/sessions/agentdeck-a5-sentinel.jsonl`。用 `diag/sentinel-base.jsonl` 原位恢复该文件，保留 inode，再按上述步骤恢复种子。日期校验在每一计时试次启动前执行，两侧采用相同流程。
+
 每一试次在本轮已有 `o`、独立预期 `expect.json` 与空私有 trace 目录后，用以下相同入口。`side` 只取 reference 或 candidate，`scenario` 只取 ready、cold、upgrade，`day_utc` 是两侧共同的 UTC 业务日。warm 调用也走此入口，trace 参数为空且预期参数为 `-`。
 
 ```bash
+/usr/local/bin/python3 "$t2_a5/prepare-a5-day.py" verify "$t2_trial/c/home" "$day_utc" \
+  "$t2_trial/expect.json" "$t2_trial/diag/$trial_id-day.json"
 mkdir -m 700 "$t2_trial/trace-$trial_id"
 "$t2_trial/run" "$side" "$t2_trial/c/home" "$t2_trial/o" "$t2_trial/trace-$trial_id" json \
-  "$scenario" "$day_utc" "$t2_trial/expect.json" > "$t2_trial/diag/$trial_id.ndjson"
+  "$scenario" "$day_utc" "$t2_trial/expect.json" "$t2_trial/diag/$side/build.json" \
+  "$t2_trial/diag/$trial_id-day.json" > "$t2_trial/diag/$trial_id.ndjson"
 jq -es 'any(.[]; .kind=="callback" and .first_valid==true) and (last | .kind=="done" and .final_ready)' \
   "$t2_trial/diag/$trial_id.ndjson"
 ```
