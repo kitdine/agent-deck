@@ -1067,6 +1067,7 @@ class HostedTests(unittest.TestCase):
             self.assertIn(g.subpath(path), policy)
         self.assertIn("(deny file-write-unlink " + g.literals(*[p for p in products.parents if p.is_relative_to(root)]) + ")", policy)
         self.assertNotIn("agentdeck-read-routing", (root / "test-run.sb").read_text())
+        self.assertEqual({path.stem for path in root.glob("*.sb")}, set(g.HOSTED_PROFILES))
 
     def test_only_a_hosted_preparation_writes_the_release(self):
         root = self.prepared_profiles(g.SUITE, hosted=True)
@@ -1351,6 +1352,9 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(diag["fixtures"], ["Permission denied"])
         self.assertIn("missing in-process inheritance and handshake proof", diag["resident-stage"])
         self.assertEqual(diag["phase_results"]["resident"], dict(passed=1, failed=1, skipped=1, other=0))
+        self.assertEqual(diag.get("phase_targets"), dict(resident={
+            g.SHARED: dict(passed=1, failed=1, skipped=1, other=0),
+            **{name: dict(passed=0, failed=0, skipped=0, other=0) for name in (g.APP_TESTS, g.WIDGET_TESTS)}}))
         # The log words themselves say nothing reliable, so they are only counted.
         self.assertNotIn("phase_logs", diag)
         self.assertEqual(diag["phase_exit"]["resident"]["lines"], 3)
@@ -1728,7 +1732,8 @@ class HostedTests(unittest.TestCase):
                                      [f"@{int(self.moment)}", f"@{int(self.moment + 11) + 1}"])
 
     def test_diagnostics_belong_to_failed_test_stages(self):
-        for name, status in (("ordinary", 0), ("restart1", 65), ("routing-parse", 64), ("peer-build", 65)):
+        for name, status in (("ordinary", 0), ("restart1", 65), ("ordinary-parse", 64), ("resident", 65),
+                             ("routing-parse", 64), ("peer-build", 65)):
             calls = []
 
             def denials(*args):
@@ -1742,8 +1747,11 @@ class HostedTests(unittest.TestCase):
                 except SystemExit as error:
                     code = error.code or "raised"
             self.assertEqual(code, status)
-            self.assertEqual(calls, [name] if status and name != "peer-build" else [])
-        self.assertEqual(set(g.hosted_diagnostics(self.e).get("phase_denials", ())), {"restart1", "routing-parse"})
+            # Only a stage inside our sandbox has refusals to look for.
+            self.assertEqual(calls, [name] if name in ("resident", "routing-parse") else [])
+        self.assertEqual(g.hosted_diagnostics(self.e).get("phase_denials"), {
+            "resident": dict(rows=[]), "routing-parse": dict(rows=[]),
+            "restart1": dict(unavailable="not-sandboxed"), "ordinary-parse": dict(unavailable="not-sandboxed")})
 
     def test_the_stage_ends_when_its_command_does(self):
         # Closing the observer takes time that belongs to nobody.
@@ -1771,18 +1779,23 @@ class HostedTests(unittest.TestCase):
         root, fixture = ("/private/tmp/agentdeck-macos-xctest." + name for name in ("Ab12Cd34", "Ef56Gh78"))
         log = self.native + f"error: {root}/tmp/a {fixture}/tmp/b \u201cagentdeck-macos-xctest.Ef56Gh78\u201d\n"
 
-        def paths():
-            text, diag = self.phase_diagnostics(log)
+        def paths(name="resident"):
+            text, diag = self.phase_diagnostics(log, name)
             self.assertNotIn("Ab12", text)
             self.assertNotIn("Ef56", text)
-            return diag["phase_facts"]["resident"][0]["paths"]
+            return diag["phase_facts"][name][0]["paths"]
 
         unknown = [".../<xctest-root>", "<xctest-root>/tmp/*"]
         self.assertEqual(paths(), unknown)
         argv = self.e / "resident.argv.json"
-        argv.write_text(json.dumps(["/usr/bin/sandbox-exec", "-f", root + "/test-run.sb", "xcodebuild"]))
-        self.assertEqual(paths(), [".../<other-xctest-root>", "<root>/tmp/*", "<other-xctest-root>/tmp/*"])
-        for bad in ("[]", "{}", "[1, \"-f\", 2]", "not json", json.dumps(["x", "-p", root + "/a"]), json.dumps(["x", "-f", "/a/b"])):
+        known = [".../<other-xctest-root>", "<root>/tmp/*", "<other-xctest-root>/tmp/*"]
+        # With and without a sandbox, and for the reader, the bundle names the root.
+        for name, command in (("resident", ["/usr/bin/sandbox-exec", "-f", root + "/test-run.sb", "xcodebuild", "-resultBundlePath"]),
+                              ("ordinary", ["xcodebuild", "-resultBundlePath"]), ("restart1-parse", ["xcresulttool", "--path"])):
+            (self.e / (name + ".argv.json")).write_text(json.dumps([*command, f"{root}/{name.removesuffix('-parse')}.xcresult", "x"]))
+            self.assertEqual(paths(name), known, name)
+        for bad in ("[]", "{}", "[1, \"-f\", 2]", "not json", json.dumps(["x", root + "/ordinary.xcresult"]),
+                    json.dumps(["x", "/a/b/resident.xcresult"]), json.dumps([root + "/a/resident.xcresult"])):
             argv.write_text(bad)
             self.assertEqual(paths(), unknown, bad)
 
@@ -2000,6 +2013,20 @@ class HostedTests(unittest.TestCase):
             # Only the reader of a sandboxed bundle goes without a bootstrap: a test
             # run needs one, and the other bundles are read without these limits.
             self.assertEqual(env.get("XPC_NULL_BOOTSTRAP"), "1" if name in ("resident-parse", "routing-parse") else None, name)
+            # The resident groups and their readers run inside our sandbox. The App
+            # does not start its tests there, so the others are plain commands.
+            profile = dict(resident="test-run.sb", routing="routing-run.sb").get(name.removesuffix("-parse"))
+            tool = str(self.dev / "usr/bin" / ("xcresulttool" if output else "xcodebuild"))
+            self.assertEqual(argv[:4] if profile else argv[:1],
+                             ["/usr/bin/sandbox-exec", "-f", str(self.r / profile), tool] if profile else [tool], name)
+            self.assertEqual(any("sandbox" in item or item.endswith(".sb") for item in argv), bool(profile), name)
+            if not profile:
+                # What keeps them away from the real state of a user instead.
+                home = str(self.f / ("home" if name.startswith("ordinary") else "restart"))
+                for key, value in dict(HOME=home, CFFIXED_USER_HOME=home, AGENTDECK_TEST_HOME=home,
+                                       TMPDIR=str(self.f / "tmp") + "/").items():
+                    self.assertEqual((env.get(key), env.get("TEST_RUNNER_" + key)), (value, value), name)
+                self.assertNotIn("AGENTDECK_ALLOW_DEBUG_REAL_STATE", env)
             if output:
                 self.assertEqual(name in ("resident-parse", "routing-parse"), env["TMPDIR"] == str(self.r / "tmp") + "/")
                 output.write(json.dumps({"testNodes": self.cases[name.removesuffix("-parse")]}).encode())
@@ -2012,11 +2039,9 @@ class HostedTests(unittest.TestCase):
             if name in ("resident", "routing"):
                 expected = g.SUITE if name == "resident" else "AgentDeckSharedTests/ResidentReadRoutingTests"
                 self.assertEqual([a for a in argv if a.startswith("-only-testing:")], ["-only-testing:" + expected])
-                profile = "test-run.sb" if name == "resident" else "routing-run.sb"
-                self.assertIn(str(self.r / profile), argv)
                 if self.prove and name == "resident":
                     (self.r / g.HANDSHAKE).write_text(g.inheritance_identity(self.r) + "\n" + g.sha(self.inner) + "\n")
-                self.assertEqual(env["TEST_RUNNER_AGENTDECK_RESIDENT_XCTEST_ROOT"], str(self.r))
+                self.assertEqual(env.get("TEST_RUNNER_AGENTDECK_RESIDENT_XCTEST_ROOT"), str(self.r))
                 self.assertNotIn("AGENTDECK_NATIVE_FIXTURE_ROOT", env)
             elif name == "ordinary":
                 self.assertIn("-skip-testing:" + g.SUITE, argv)
@@ -2024,7 +2049,6 @@ class HostedTests(unittest.TestCase):
                 self.assertEqual(env["TEST_RUNNER_AGENTDECK_NATIVE_FIXTURE_ROOT"], str(self.f))
             else:
                 self.assertEqual(env["TEST_RUNNER_AGENTDECK_SETTINGS_RESTART_PHASE"], name[-1])
-                self.assertEqual(env["HOME"], str(self.f / "restart"))
             (evidence / (name + ".log")).write_text("")
             if name == fail:
                 raise SystemExit(65)
@@ -3299,8 +3323,6 @@ class HostedTests(unittest.TestCase):
         workspace.mkdir(parents=True)
         for name in ("go.mod", "go.sum", "vendor/inert"):
             (root / "source" / name).touch()
-        (root / "ordinary.sb").write_text("(version 1)\n(allow default)\n")
-        shutil.copyfile(root / "ordinary.sb", self.e / "ordinary.sb")
         g.freeze_tree(root / "source", excluded=g.FIXED_HELPER.parent.relative_to("source"))
         g.freeze_tree(root / "goroot")
         g.freeze_file(root / "configuration.json")
@@ -3315,10 +3337,10 @@ class HostedTests(unittest.TestCase):
              patch.object(g, "source_files", return_value={"tracked": ["0o644", "a" * 64]}):
             g.hosted_inputs(root, self.e)
             # Negative case isolated to readonly check: before/after match if writable, so only readonly rejects.
-            (root / "ordinary.sb").chmod(0o600)
+            (root / "routing-run.sb").chmod(0o600)
             with self.assertRaisesRegex(ValueError, "readonly private input violated"):
                 g.hosted_inputs(root, self.e)
-            g.freeze_file(root / "ordinary.sb")
+            g.freeze_file(root / "routing-run.sb")
             # Simulate a process restoring write bits and creating Xcode user workspace state.
             g.make_writable(root / "source")
             userdata = workspace / "xcuserdata/secret-user.xcuserdatad/UserInterfaceState.xcuserstate"

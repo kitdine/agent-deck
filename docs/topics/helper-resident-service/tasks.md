@@ -85,9 +85,32 @@ resident 与 routing 两组测试在 `scripts/resident-xcode-harness.py` 生成�
 
 结果解析不需要放行。结果包第一次被读取时，`xcresulttool` 会在系统临时目录新建一个随机名目录，在里面生成结果数据库，再存回结果包；它不理会 `TMPDIR`。本机入口 `scripts/test-resident-xcode.sh` 与托管入口解析这两组结果时，都只给 `xcresulttool` 设 `XPC_NULL_BOOTSTRAP=1`，系统临时目录便改用 `TMPDIR`，即构建根内的 `tmp`。这个变量没有公开文档，若系统改变其行为，解析会像从前一样被拒绝，不会扩大可写范围；`test_a_process_without_a_bootstrap_takes_its_temporary_folder_from_tmpdir` 核对该行为，`test_shell_gives_only_the_result_reader_no_bootstrap` 核对本机脚本。`xcodebuild` 需要与系统测试服务通信，不设此变量。
 
+托管的 `ordinary` 与两次重启不套外层沙箱，测试运行和结果解析都直接调用工具；其中测试运行与 `scripts/test-macos-app.sh` 的本机流程一样不套沙箱。这是用户 2026-12-30 的裁定：「这几个阶段不套沙箱」。这三个阶段含以 App 为宿主的测试，`xcodebuild` 经 LaunchServices 打开宿主 App；调用者在沙箱内时，App 会启动，但收不到参数、环境变量和输出重定向，因此不会加载测试包。放行 `job-creation` 不能改变这一点。
+
+不套沙箱不放宽隔离要求：
+
+- 主目录、临时目录与 `AGENTDECK_TEST_HOME` 仍指向本次运行的夹具目录，App 使用 Debug 身份，App Group 改用该主目录下的替身目录；缺少隔离主目录时，宿主 App 拒绝启动。
+- 这三个阶段运行期间，没有规则阻止测试进程改写封存产物、源码与证据目录。每个阶段前后核对封存产物、源码和工具链，留下的改动会使运行失败；改后又复原的写入，以及对证据目录的写入，不在核对范围内。
+
 托管身份由 `hosted_context` 判定：须同时满足工作流变量、runner 账户、检出路径与提交，且进程祖先中有 runner 的 `Runner.Worker`。只设置环境变量不能获得放行。
 
-以下操作在托管上仍被拒绝：创建 launchd 任务、查询 LaunchServices 与钥匙串服务、网络、`/private/var/tmp`、系统临时目录的其他位置和用户主目录。增加放行须先有托管运行给出的被拒记录，并说明为何不能更窄。
+以下操作在托管的 resident 与 routing 中仍被拒绝：创建 launchd 任务、查询 LaunchServices 与钥匙串服务、网络、`/private/var/tmp`、系统临时目录的其他位置和用户主目录。增加放行须先有托管运行给出的被拒记录，并说明为何不能更窄。
+
+托管测试阶段失败时，摘要的 `phase_denials` 给出该阶段的沙箱拒绝诊断，不参与通过判定。`ordinary` 与两次重启（含各自的结果解析）没有外层沙箱，不查询内核日志，固定输出 `{"unavailable": "not-sandboxed"}`，表示不适用。resident 与 routing 列出内核日志中的拒绝，读法：
+
+- `rows`：已归属到本阶段进程的拒绝。
+- `unconfirmed_rows`：内核合并上报的重复拒绝，时间与线程不明，只作参考。
+- `unbound_events`：阶段时间内未能归属的记录数，可能是其他进程的拒绝，也可能是本阶段的。
+- `unavailable`：没有诊断结果，值为固定的原因名，不表示没有拒绝。
+
+拒绝列表不完整，**空列表不能证明阶段内没有发生拒绝**，缺少某一条也不能证明它没有发生：
+
+- 内核日志的时钟与系统时间有偏差，本机约 7 分钟的测量中，日志落后从 17.7 毫秒增至 28.7 毫秒。阶段最开头几十毫秒的拒绝可能因此被漏掉，或计入 `unbound_events`。
+- 内核日志会漏记：本机 6 个进程各被拒绝一次，只查到 2 条记录，原因未定位。阶段结束后的探针回执只证明日志可读且该回执可见，不证明此前的拒绝都已记录。
+
+同一摘要的 `phase_targets` 给出失败阶段内各测试目标的计数。某个目标没有任何通过、只有 1 项失败时，先查它的宿主是否启动并加载了测试包，再查具体用例。`phase_targets` 与是否套沙箱无关，各阶段都适用。
+
+成功摘要不含上述诊断，字段和格式不因这三个阶段不套沙箱而改变。其中 `digests` 是各 JSON 证据文件的内容摘要，随各阶段的命令、规则文本和每次运行的临时路径变化，因此两次成功运行的摘要字节不会相同，不能逐字节比对。
 
 仅执行定向验证。L2/L3 独立评审通过后由精确候选 CI 或一次对应回归补齐，Go 核心用 `scripts/run-go-test.sh ./...`，按影响执行 `make vet`、`make build-all`、`make check-arm64-size` 和隔离 `bash scripts/test-macos-app.sh`。文档收口 L0 用 `python3 scripts/check-docs.py`、`make check-whitespace` 与 `git diff --check`。
 

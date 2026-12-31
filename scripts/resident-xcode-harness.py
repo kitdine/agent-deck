@@ -766,7 +766,7 @@ def private_inputs(root):
     return result, files
 
 
-HOSTED_PROFILES = ("go", "build", "embedded", "test-build", "test-run", "inspect", "routing-run", "ordinary")
+HOSTED_PROFILES = ("go", "build", "embedded", "test-build", "test-run", "inspect", "routing-run")
 
 
 def freeze_file(path):
@@ -1796,18 +1796,17 @@ def hosted_prepare(repo, root, evidence, developer, fixture):
             "unexpected Debug team")
     dump(evidence / "binding.json", dict(root=root_identity(root), fixture=root_identity(fixture),
                                         config=sha(root / "configuration.json")))
-    # The ordinary group needs its original App host and driver privileges.
-    # Both groups are denied writes to the products, source and sealed inputs.
+    # The resident groups are denied writes to the products, source and sealed
+    # inputs. The other tests run without a sandbox of ours, see hosted_run.
     products = (root / APP_PRODUCT).parent.parent
     protected = [products, root / "source", root / "goroot", root / "resident-pipe-peer",
-                 root / "configuration.json", evidence, *sorted(root.glob("*.sb")), root / "ordinary.sb"]
+                 root / "configuration.json", evidence, *sorted(root.glob("*.sb"))]
     ancestors = [p for p in products.parents if p.is_relative_to(root)]
     protection = ('(deny file-write* ' + subpath(*protected) + ')\n'
                   '(deny file-write-unlink ' + literals(*ancestors) + ')\n')
-    for name in ("embedded", "test-run", "routing-run", "ordinary"):
+    for name in ("embedded", "test-run", "routing-run"):
         path = root / (name + ".sb")
-        base = path.read_text() if name != "ordinary" else "(version 1)\n(allow default)\n"
-        path.write_text(base + protection)
+        path.write_text(path.read_text() + protection)
         shutil.copyfile(path, evidence / path.name)
     # Keep only the excluded Helper output directory writable. Freeze the rest
     # of the private source snapshot, configuration, and policies read-only so
@@ -1883,7 +1882,6 @@ def hosted_inputs(root, evidence):
         dump(evidence / "input-drift.json", private_input_drift(before, after, before_files, after_files))
         raise ValueError("private input or toolchain changed")
     require_hosted_readonly(root, include_goroot=True)
-    require(sha(root / "ordinary.sb") == sha(evidence / "ordinary.sb"), "ordinary protection changed")
     return cfg
 
 
@@ -2505,7 +2503,8 @@ def stage_processes(record):
 
 def hosted_stage(evidence, name, argv, env, output=None):
     dump(evidence / (name + ".argv.json"), argv)
-    test, record, started = name.removesuffix("-parse") in PHASES, dict(gap=None, spans=[]), time.time()
+    phase, record, started = name.removesuffix("-parse"), dict(gap=None, spans=[]), time.time()
+    test = phase in PHASES
     with (evidence / (name + ".log")).open("xb") as log, stage_processes(record) if test else nullcontext():
         result = subprocess.run(argv, env=env, close_fds=True, stdout=output or log, stderr=log)
         ended = time.time()
@@ -2520,7 +2519,9 @@ def hosted_stage(evidence, name, argv, env, output=None):
             with suppress(Exception):
                 dump(evidence / (name + "-processes.json"), record)
             with suppress(Exception):
-                dump(evidence / (name + "-denials.json"), sandbox_denials(evidence, name, started, ended, record))
+                # Without a sandbox of ours, refusals would only be those of others.
+                dump(evidence / (name + "-denials.json"), sandbox_denials(evidence, name, started, ended, record)
+                     if phase in HOSTED_SUITES else dict(unavailable="not-sandboxed"))
         raise SystemExit(code)
 
 
@@ -2614,11 +2615,17 @@ def hosted_run(root, evidence, fixture, phase):
     if phase in HOSTED_SUITES:
         inheritance_check(root, evidence, after=phase == "routing")
         profile = root / ("test-run.sb" if phase == "resident" else "routing-run.sb")
+        prefix = ["/usr/bin/sandbox-exec", "-f", str(profile)]
         values = plan["runner"]
         args = ["-only-testing:" + HOSTED_SUITES[phase], "-test-timeouts-enabled", "YES",
                 "-maximum-test-execution-time-allowance", "60"]
     else:
-        profile = root / "ordinary.sb"
+        # Xcode opens the host App of these tests through LaunchServices, which
+        # drops the arguments and the environment of whatever a sandboxed process
+        # opens. So they run as in the plain route of test-macos-app.sh, without a
+        # sandbox of ours. They keep the isolated home, and hosted_check compares
+        # the sealed products and the source again after every phase.
+        prefix = []
         home = fixture / ("home" if phase == "ordinary" else "restart")
         values = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), TMPDIR=str(fixture / "tmp") + "/",
                       AGENTDECK_TEST_HOME=str(home))
@@ -2632,7 +2639,6 @@ def hosted_run(root, evidence, fixture, phase):
             values.update(AGENTDECK_SETTINGS_RESTART_PHASE=phase[-1])
     env.update(values)
     env.update({"TEST_RUNNER_" + name: value for name, value in values.items()})
-    prefix = ["/usr/bin/sandbox-exec", "-f", str(profile)]
     bundle = root / (phase + ".xcresult")
     require(not bundle.exists(), "stale result bundle")
     command = prefix + [str(developer / "usr/bin/xcodebuild"), "-jobs", "4", "-xctestrun", plan[key],
@@ -2906,7 +2912,7 @@ def public_plan_issue(path):
     return dict(reason=reason, target=target, detail=detail)
 
 
-def public_phase_results(path):
+def public_phase_results(path, target=None):
     counts = dict(passed=0, failed=0, skipped=0, other=0)
     try:
         data = load(path)
@@ -2915,10 +2921,11 @@ def public_phase_results(path):
     if not isinstance(data, dict) or not isinstance(data.get("testNodes"), list):
         return None
 
-    def visit(node):
+    def visit(node, inside):
         if not isinstance(node, dict):
             return
-        if node.get("nodeType") == "Test Case":
+        inside = inside or node.get("name") == target
+        if inside and node.get("nodeType") == "Test Case":
             outcome = node.get("result")
             if outcome == "Passed":
                 counts["passed"] += 1
@@ -2929,10 +2936,10 @@ def public_phase_results(path):
             else:
                 counts["other"] += 1
         for child in node.get("children", ()):
-            visit(child)
+            visit(child, inside)
 
     for item in data["testNodes"]:
-        visit(item)
+        visit(item, target is None)
     return counts
 
 
@@ -3233,6 +3240,8 @@ def public_denials(events, started, ended, spans, root=None):
     # The kernel folds repeats of one refusal and reports their number later, when
     # another refusal follows. That tells neither their time nor their thread, and
     # by then the process number may be reused. So repeats are only unconfirmed.
+    # The clock of the log may be tens of milliseconds behind. Refusals from the
+    # very beginning of the stage may then be missing here, or count as unbound.
     rows, unconfirmed, unbound, listed = {}, {}, 0, 0
     for event in events:
         report, moment = denial_report(event)
@@ -3309,7 +3318,8 @@ def probe_logged(event, probes):
 def sandbox_denials(evidence, name, started, ended, record):
     # Make refusals of our own once the stage is over. They push out the repeats
     # that the kernel still holds, and as soon as the log shows one, the log is
-    # readable and has caught up. Without it, no events would mean nothing.
+    # readable and has caught up. Without it, no events would mean nothing. Even
+    # with it they do not prove that nothing was refused: the log may miss some.
     try:
         if record["gap"]:
             raise DiagnosticGap(record["gap"])
@@ -3338,14 +3348,13 @@ def optional_json(path, missing):
 
 
 def phase_root(evidence, name):
-    # hosted_run starts every phase as: sandbox-exec -f <root>/<profile>.sb ...
+    # Every command of hosted_run names the result bundle: <root>/<phase>.xcresult
+    bundle = "/" + name.removesuffix("-parse") + ".xcresult"
     try:
-        argv = load(evidence / (name + ".argv.json"))
-        if argv[1] != "-f":
-            return None
-        root = str(Path(argv[2]).parent).removeprefix("/private")
-    except (OSError, ValueError, TypeError, LookupError):
+        root, = (item for item in load(evidence / (name + ".argv.json")) if item.endswith(bundle))
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
+    root = root.removesuffix(bundle).removeprefix("/private")
     return root if re.fullmatch(r"/tmp/agentdeck-macos-xctest\.[^/]+", root) else None
 
 
@@ -3385,7 +3394,7 @@ def hosted_diagnostics(evidence):
                    "Sparkle", "package dependencies", "Package.resolved", "error:", "CodeSign ",
                    "hosted build graph", "hosted Go build", "Go build metadata", "private input",
                    "private input or toolchain changed", "private input link leaves its tree",
-                   "unsupported private build input", "readonly private input", "ordinary protection",
+                   "unsupported private build input", "readonly private input",
                    "lock descriptor", "unexpected build node", "unauthorized planned build node", "unverified policy skip",
                    "test configuration", "native test plan", "xctestrun", "test host", "XCTest bundle",
                    "target dependency", "product bundle set", "architecture", "handshake",
@@ -3434,6 +3443,7 @@ def hosted_diagnostics(evidence):
                                     for node in (LS_NODE, POLICY_NODE)}
             result["policy_skips"] = text.count(POLICY_SKIPPED)
     phase_results = {}
+    phase_targets = {}
     phase_facts = {}
     phase_exit = {}
     phase_denials = {}
@@ -3449,12 +3459,17 @@ def hosted_diagnostics(evidence):
             if exit_path.is_file() and log_path.is_file():
                 exit_text = exit_path.read_text().strip()
                 if exit_text != "0":
+                    if phase in phase_results:
+                        # A host that never ran its tests shows as one failure.
+                        phase_targets[phase] = {name: public_phase_results(res_path, name) for name in HOSTED_TARGETS}
                     phase_facts[log_name], phase_exit[log_name] = \
                         public_phase_log_diagnostics(evidence, log_name, exit_text)
                     phase_denials[log_name] = optional_json(evidence / (log_name + "-denials.json"),
                                                             dict(unavailable="evidence-missing"))
     if phase_results:
         result["phase_results"] = phase_results
+    if phase_targets:
+        result["phase_targets"] = phase_targets
     if phase_facts:
         result["phase_facts"] = phase_facts
     if phase_exit:
