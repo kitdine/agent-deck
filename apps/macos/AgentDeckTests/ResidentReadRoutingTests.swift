@@ -285,7 +285,7 @@ final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {
         let fixture = try makeFixture()
         let snapshot = try servingCoordinatorFixture(id: "upgrade", full: true)
         let serving = try Self.envelope("desktop.serving", snapshot)
-        let stream = try usageRoundPublication(snapshot) + usageRoundStream(scan: false)
+        let stream = try usageRoundPublication(snapshot) + usageRoundStream(scan: false, publicationID: snapshot.header.publicationID)
         let started = expectation(description: "restore started the migration")
         started.assertForOverFulfill = false
         let process = fixture.process(locations: [.migration], finite: [
@@ -912,7 +912,7 @@ final class ResidentReadRoutingTests: XCTestCase, @unchecked Sendable {
             bytes.append(chunk)
             bytes.append(10)
         }
-        let bootstrapOutput = try usageRoundPublication(snapshot) + usageRoundStream(scan: false)
+        let bootstrapOutput = try usageRoundPublication(snapshot) + usageRoundStream(scan: false, publicationID: snapshot.header.publicationID)
         let process = fixture.process(finite: [
             .scan: .init(exitStatus: 0, stdout: successfulScanStream()),
             .snapshot: .init(exitStatus: 0, stdout: snapshotOutput),

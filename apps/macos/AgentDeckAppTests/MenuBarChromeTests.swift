@@ -10,6 +10,12 @@ import XCTest
 actor RefreshEntryProcess: EmbeddedHelperProcess {
 	private(set) var commands: [[String]] = []
 
+	private let onCommand: @Sendable ([String]) -> Void
+
+	init(onCommand: @escaping @Sendable ([String]) -> Void = { _ in }) {
+		self.onCommand = onCommand
+	}
+
 	func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration) async throws -> HelperProcessOutput {
 		if arguments == ["desktop", "state-location", "--format", "json"] {
 			let location: [String: Any] = ["installed": false, "state_root": try XCTUnwrap(environment["HOME"]) + "/state"]
@@ -18,6 +24,7 @@ actor RefreshEntryProcess: EmbeddedHelperProcess {
 			]))
 		}
 		commands.append(arguments)
+		onCommand(arguments)
 		return HelperProcessOutput(exitStatus: 0, stdout: Data(#"{"data":{"gate_reasons":{},"alerts":[]}}"#.utf8))
 	}
 
@@ -741,7 +748,17 @@ final class MenuBarChromeTests: XCTestCase {
 		let (release, releasePublication) = AsyncStream<Void>.makeStream()
 		let reader = RefreshWidgetPublicationGate(entered: publicationEntered, release: release)
 		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
-		let process = RefreshEntryProcess()
+		let manualCommand = RefreshEntryProcess.buttonCommands[0]
+		let (manualCommands, observed) = AsyncStream<[String]>.makeStream()
+		let process = RefreshEntryProcess { command in
+			if command == manualCommand { _ = observed.yield(command) }
+		}
+		let secondManual = expectation(description: "the second button sends its own manual command")
+		let observeSecond = Task {
+			var iterator = manualCommands.makeAsyncIterator()
+			_ = await iterator.next()
+			if await iterator.next() == manualCommand { secondManual.fulfill() }
+		}
 		let runner = EmbeddedHelperRunner(appBundleURL: Bundle.main.bundleURL, process: process,
 			environment: ["HOME": directory.path], ownershipSession: NativeOwnershipSession(accountHome: { directory }))
 		let store = AppGroupSnapshotStore(directoryURL: directory)
@@ -753,6 +770,8 @@ final class MenuBarChromeTests: XCTestCase {
 		defer {
 			coordinator.stopAppWork()
 			releasePublication.finish()
+			observed.finish()
+			observeSecond.cancel()
 		}
 		let finished = expectation(description: "both button refreshes finished publishing")
 		coordinator.setFullAttemptTerminalHandler {
@@ -772,9 +791,7 @@ final class MenuBarChromeTests: XCTestCase {
 		host.behavior = .envelope(WireFixture.envelope(generatedAt: secondDate))
 		model.refreshFromButton()
 		// The second quota request must go out while the first publication is still held.
-		let manualCommand = commandsPerPress[0]
-		let deadline = ContinuousClock.now + .seconds(5)
-		while await process.commands.filter({ $0 == manualCommand }).count < 2, ContinuousClock.now < deadline { await Task.yield() }
+		await fulfillment(of: [secondManual], timeout: 5)
 		let commandsBeforeRelease = await process.commands
 		XCTAssertEqual(commandsBeforeRelease.filter { $0 == manualCommand }.count, 2)
 		releasePublication.finish()

@@ -1237,7 +1237,15 @@ final class MenuBarViewModelTests: XCTestCase {
 			usage["source_issues"] = [["path": "synthetic-source", "category": "transcript", "reason": "unreadable"]]
 		}
 		let session = sessionFailed ? ["state": "failed", "error_code": "scan_failed"] : ["state": "completed"]
-		lines.append(try event("terminal", ["round_id": id, "usage": usage, "session": session]))
+		var terminal: [String: Any] = ["round_id": id, "usage": usage, "session": session]
+		// A completed usage domain can install a final snapshot even when
+		// the session domain fails. Its matching ID does not change that exit.
+		if generatedAt != nil {
+			terminal["final_publication"] = ["state": "succeeded", "publication_id": id]
+		} else if sessionFailed {
+			terminal["final_publication"] = ["state": "failed"]
+		}
+		lines.append(try event("terminal", terminal))
 		let error = Data(#"{"schema_version":1,"command":"desktop.bootstrap","error":{"code":"runtime_error"}}"#.utf8)
 		return HelperProcessLinesOutput(exitStatus: sessionFailed ? 1 : 0, stdoutLines: lines,
 			stdoutBytes: lines.reduce(0) { $0 + $1.count + 1 }, stderr: sessionFailed ? error : Data())
@@ -1275,6 +1283,25 @@ final class MenuBarViewModelTests: XCTestCase {
 		await model.coordinator.requestExplicitManualRefresh()
 		XCTAssertEqual(try store.read().generatedAt, "2026-08-13T10:03:00Z")
 		XCTAssertEqual(model.coordinator.servingHeader?.publicationID, "upgraded")
+	}
+
+	func testLegacyCompletedBootstrapUsesExistingFirstReadErrorAndRetry() async throws {
+		let (model, sender) = try roundModel()
+		defer { sender.finish() }
+		// The compatible old worker can complete both domains with no
+		// publication evidence or displayable frame.
+		sender.yield(try roundReply("legacy-cold"))
+		await model.coordinator.requestExplicitManualRefresh()
+		XCTAssertEqual(model.surface, .errorSurface)
+		XCTAssertEqual(model.refreshActionState, .failed)
+		XCTAssertEqual(model.errorCopy, t(DesktopCopy.firstRefreshFailed))
+		XCTAssertEqual(model.errorBodyCopy, t(DesktopCopy.firstRefreshEmpty))
+		XCTAssertNil(model.coordinator.latestSnapshot)
+
+		sender.yield(try roundReply("retry", generatedAt: "2026-08-13T10:00:00Z"))
+		await model.coordinator.requestExplicitManualRefresh()
+		XCTAssertEqual(model.coordinator.servingHeader?.publicationID, "retry")
+		XCTAssertEqual(model.refreshActionState, .succeeded)
 	}
 
 	func testUsageRoundSurvivesFiltersAndReopenAndAnnouncesOncePerCompletion() async throws {
@@ -1336,6 +1363,11 @@ final class MenuBarViewModelTests: XCTestCase {
 					generatedAt: date, envelope: envelope))
 				await model.coordinator.requestExplicitManualRefresh()
 
+				guard case let .failed(_, issue, _) = model.coordinator.fullAttempt else {
+					return XCTFail("the published session failure confirmed refresh success: " + name)
+				}
+				XCTAssertEqual(issue, .helper(.nonZeroExit(1)), name)
+				XCTAssertEqual(model.coordinator.servingHeader?.publicationID, "failed", name)
 				XCTAssertEqual(model.sessionsPanel.scope.rows.last?.title, lastTitle, name)
 				let subtitle = try XCTUnwrap(model.sessionsPanel.scope.rows.last?.session.subtitle, name)
 				XCTAssertEqual(host.bounds.width, CGFloat(width), name)
@@ -1566,8 +1598,11 @@ final class MenuBarViewModelTests: XCTestCase {
 			sender.yield(try roundReply("failed", count: .max, partial: true, sessionFailed: true,
 				generatedAt: expectedDate == fresh ? fresh : nil))
 			await model.coordinator.requestExplicitManualRefresh()
-			let deadline = ContinuousClock.now + .seconds(3)
-			while model.snapshot?.generatedAt != expectedDate, ContinuousClock.now < deadline { await Task.yield() }
+			guard case let .failed(_, issue, _) = model.coordinator.fullAttempt else {
+				return XCTFail("the session domain failure did not fail the refresh")
+			}
+			XCTAssertEqual(issue, .helper(.nonZeroExit(1)))
+			XCTAssertEqual(model.coordinator.servingHeader?.publicationID, expectedDate.map { $0 == old ? "saved" : "failed" })
 			XCTAssertEqual(model.snapshot?.generatedAt, expectedDate)
 			XCTAssertEqual(model.freshnessText, expectedDate.map { DesktopFormat.age($0, now: model.currentDate) })
 			XCTAssertEqual(model.surface, expectedDate == nil ? .errorSurface : .dataSurface)

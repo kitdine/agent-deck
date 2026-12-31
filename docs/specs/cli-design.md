@@ -1,7 +1,7 @@
 ---
 status: active
-version: 59
-updated: 2026-12-30
+version: 60
+updated: 2026-12-31
 created: 2026-07-14
 ---
 
@@ -1974,6 +1974,28 @@ never fabricated zeroes. A failed replacement preserves the last valid data.
 Publication identity, schema, epoch, ownership, permissions, size, corruption,
 and local-day validity are checked before binding a cached value.
 
+The App's private v2 bootstrap terminal reports the final publication outcome
+in `terminal.data.final_publication`, separately from the usage and session
+results. `succeeded` includes the `publication_id` of the final snapshot whose
+installation was confirmed on disk. `failed` means the final publication was
+attempted without confirmation of installation. `not_attempted` means the worker
+confirmed it did not reach final publication. These two outcomes omit the ID.
+A missing field means the outcome is unknown. Replaying a persisted receipt
+preserves the recorded outcome, including an absent field. The public v1 CLI
+scan stream retains its existing bytes and domain outcomes.
+
+The App confirms refresh success when both domains complete and the
+`succeeded` ID matches a snapshot verified for the current ownership and
+generation. On receipt replay or recovery, it checks the ID from the terminal
+against the current verified snapshot. A preview or a prior ID provides no
+final confirmation. A failed publication preserves the latest valid display
+data and follows the existing refresh failure handling. An unattempted
+publication follows the existing cancellation or domain failure handling.
+For a completed round with an absent or unrecognized publication outcome, the
+App keeps valid display data without recording refresh success or failure. If
+no valid data is available, the App shows the existing first-read failure
+surface with its retry action.
+
 The default engine remains finite. File events trigger bounded updates; wake
 and re-enabling automatic updates trigger bounded reconciliation. Disabling
 automatic updates stops App file watching and polling, while startup, manual,
@@ -3553,8 +3575,10 @@ write action; it holds no state of its own that matters.
   stream before decoding `desktop snapshot`'s wire-v1 envelope. Waiting,
   source checking, processed import counts, and statistics are shown while the
   helper is still running. Valid serving publications may be delivered during
-  a refresh. A refresh failure retains the latest displayable publication and
-  the retry state. Closing the popover detaches only its presentation while the helper and
+  a refresh. [Serving Publications and Optional Telemetry](#serving-publications-and-optional-telemetry)
+  defines how the private terminal confirms refresh success and when the App
+  shows the first-read failure surface. A refresh failure retains the latest
+  displayable publication and the retry state. Closing the popover detaches only its presentation while the helper and
   worker continue; reopening observes current coordinator state without replaying
   every event. The app parses no text output, reads no
   database directly, opens no port, and makes no network request outside the
@@ -5544,6 +5568,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 60 | 2026-12-31 | Defines the App-only bootstrap terminal publication outcome, receipt replay, refresh confirmation, and the first-read retry surface for a completed round with an unknown publication and no valid display data. |
 | 59 | 2026-12-30 | Splits the full race suite for manual release preflight into six arm64 macOS shards, with at most three running concurrently. |
 | 58 | 2026-12-29 | Holds unexplained cumulative usage for review when one scan detects both Codex log truncation and an append. If another program truncates the live log and a scan precedes the next append, an unchanged Codex counter can cause a silent overcount that later scans and rebuilds do not correct. |
 | 57 | 2026-12-29 | Admits `usage hook event` by the marks of its caller: events with a Cursor mark are ignored for both clients, and a Claude event requires `CLAUDECODE=1`. An ignored event exits `0` without output, state access, or a refusal record, and establishes no Hook boundary, so attribution uses its existing fallbacks. The installed Hook command is unchanged. |

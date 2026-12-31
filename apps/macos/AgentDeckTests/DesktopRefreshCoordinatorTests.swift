@@ -2900,22 +2900,21 @@ private final class HeldBootstrapProcess: EmbeddedHelperProcess, @unchecked Send
 	private let head: [Data]
 	private let tail: [Data]
 	private let exitStatus: Int32
+	private let afterHead: @Sendable () -> Void
 	private let lock = NSLock()
 	private var gate: CheckedContinuation<Void, Never>?
 	private var released = false
-	private(set) var starts = 0
+	private var startedCount = 0
+	var starts: Int { lock.withLock { startedCount } }
 
-	init(head: [Data], tail: [Data], exitStatus: Int32 = 0) {
+	init(head: [Data], tail: [Data], exitStatus: Int32 = 0, afterHead: @escaping @Sendable () -> Void = {}) {
 		self.head = head
 		self.tail = tail
 		self.exitStatus = exitStatus
+		self.afterHead = afterHead
 	}
 
-	private func countStart() {
-		lock.lock()
-		starts += 1
-		lock.unlock()
-	}
+	private func countStart() { lock.withLock { startedCount += 1 } }
 
 	func release() {
 		lock.lock()
@@ -2942,6 +2941,7 @@ private final class HeldBootstrapProcess: EmbeddedHelperProcess, @unchecked Send
 		// Like the real helper, it answers the call's `--request-id`.
 		let onLine: @Sendable (Data) -> Void = { line in onLine(answeringRequest(HelperProcessOutput(exitStatus: 0, stdout: line), arguments).stdout) }
 		head.forEach(onLine)
+		afterHead()
 		await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
 			lock.lock()
 			if released {
@@ -2957,13 +2957,17 @@ private final class HeldBootstrapProcess: EmbeddedHelperProcess, @unchecked Send
 	}
 }
 
-final class BootstrapSessionScopeDeliveryTests: XCTestCase {
+final class BootstrapSessionScopeDeliveryTests: XCTestCase, @unchecked Sendable {
 	private func line(_ type: String, _ data: Any) throws -> Data {
 		try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": "desktop.bootstrap", "type": type, "data": data])
 	}
 
-	private func terminal(_ state: String, session: String? = nil) throws -> Data {
-		try line("terminal", ["usage": ["state": state], "session": ["state": session ?? state]])
+	private func terminal(_ state: String, session: String? = nil, publication: String? = nil) throws -> Data {
+		var payload: [String: Any] = ["usage": ["state": state], "session": ["state": session ?? state]]
+		if let publication {
+			payload["final_publication"] = ["state": "succeeded", "publication_id": publication]
+		}
+		return try line("terminal", payload)
 	}
 
 	private func batch(publication: String, views: [DesktopSessionScopeViewV1], asOf: String) throws -> Data {
@@ -2986,18 +2990,24 @@ final class BootstrapSessionScopeDeliveryTests: XCTestCase {
 		let publication = try line("publication", JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)))
 		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
 		defer { try? FileManager.default.removeItem(at: directory) }
-		let process = HeldBootstrapProcess(head: [publication, try terminal("completed")],
+		let process = HeldBootstrapProcess(head: [publication, try terminal("completed", publication: snapshot.header.publicationID)],
 			tail: [try batch(publication: "publication-final", views: views, asOf: fixture.asOf)])
 		let runner = try runner(process, in: directory)
 
-		let returned = try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { _ in })
-		XCTAssertEqual(returned?.header.publicationID, "publication-final", "returned while the helper is still held open")
+		let returnedBeforeBatch = expectation(description: "bootstrap settled while its own batch is held")
+		let call = Task {
+			let value = try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { _ in })
+			returnedBeforeBatch.fulfill()
+			return value
+		}
+		await fulfillment(of: [returnedBeforeBatch], timeout: 5)
 
 		let foreign = await runner.widgetSessionScopeDelivered(publication: "publication-other")
 		XCTAssertNil(foreign)
 		async let waiting = runner.widgetSessionScopeDelivered(publication: "publication-final")
-		try await Task.sleep(for: .milliseconds(50))
 		process.release()
+		let returned = try await call.value
+		XCTAssertEqual(returned?.header.publicationID, "publication-final")
 		let delivered = await waiting
 		XCTAssertEqual(delivered, WidgetSessionScopeDelivery(asOf: fixture.asOf, views: views))
 		// It stays available to every publish of that publication.
@@ -3006,7 +3016,7 @@ final class BootstrapSessionScopeDeliveryTests: XCTestCase {
 		XCTAssertEqual(process.starts, 1, "the batch came from the bootstrap helper itself")
 
 		// A new stream discards the previous delivery.
-		let next = HeldBootstrapProcess(head: [publication, try terminal("completed")], tail: [])
+		let next = HeldBootstrapProcess(head: [publication, try terminal("completed", publication: snapshot.header.publicationID)], tail: [])
 		next.release()
 		_ = try await EmbeddedHelperRunner(appBundleURL: try makeEmbeddedHelperBundle(in: directory), process: next,
 			environment: ["HOME": directory.path], timeout: .seconds(5))
@@ -3025,12 +3035,17 @@ final class BootstrapSessionScopeDeliveryTests: XCTestCase {
 			[try line("session_scope_batch", ["publication_id": "publication-final"])]] {
 			let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
 			defer { try? FileManager.default.removeItem(at: directory) }
-			let process = HeldBootstrapProcess(head: [publication, try terminal("completed")], tail: tail)
+			let process = HeldBootstrapProcess(head: [publication, try terminal("completed", publication: snapshot.header.publicationID)], tail: tail)
 			let runner = try runner(process, in: directory)
-			_ = try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { _ in })
+			let returnedBeforeBatch = expectation(description: "bootstrap settled with its batch still held")
+			let call = Task {
+				_ = try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { _ in })
+				returnedBeforeBatch.fulfill()
+			}
+			await fulfillment(of: [returnedBeforeBatch], timeout: 5)
 			async let waiting = runner.widgetSessionScopeDelivered(publication: "publication-final")
-			try await Task.sleep(for: .milliseconds(50))
 			process.release()
+			try await call.value
 			let delivered = await waiting
 			XCTAssertNil(delivered)
 		}
@@ -3043,10 +3058,12 @@ final class BootstrapSessionScopeDeliveryTests: XCTestCase {
 		let publication = try line("publication", JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)))
 		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
 		defer { try? FileManager.default.removeItem(at: directory) }
-		let process = HeldBootstrapProcess(head: [publication, try terminal("failed")], tail: [], exitStatus: 1)
+		let sentTerminal = expectation(description: "this helper delivered its incomplete terminal")
+		let process = HeldBootstrapProcess(head: [publication, try terminal("failed")], tail: [], exitStatus: 1,
+			afterHead: { sentTerminal.fulfill() })
 		let runner = try runner(process, in: directory)
 		let call = Task { try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { _ in }) }
-		try await Task.sleep(for: .milliseconds(100))
+		await fulfillment(of: [sentTerminal], timeout: 5)
 		let early = await runner.widgetSessionScopeDelivered(publication: "publication-final")
 		XCTAssertNil(early, "no batch is promised for a round that did not complete")
 		process.release()
@@ -3170,7 +3187,7 @@ extension DesktopRefreshCoordinatorTests {
 			])
 			let process = UsageRoundProcess([
 				.output(.init(exitStatus: 0, stdout: response)),
-				.output(.init(exitStatus: 0, stdout: publication + usageRoundStream(scan: false, count: count, round: id))),
+				.output(.init(exitStatus: 0, stdout: publication + usageRoundStream(scan: false, count: count, round: id, publicationID: current.header.publicationID))),
 			])
 			let runner = EmbeddedHelperRunner(appBundleURL: bundle, process: process,
 				environment: ["HOME": home.path], ownershipSession: NativeOwnershipSession(accountHome: { home }),
@@ -3222,7 +3239,7 @@ extension DesktopRefreshCoordinatorTests {
 			let lines = try (scenario == "new" ? usageRoundPublication(fresh) : Data()) + failure
 			var outputs: [TestHelperBehavior] = []
 			if scenario == "old" {
-				outputs.append(.output(.init(exitStatus: 0, stdout: try usageRoundPublication(saved) + usageRoundStream(scan: false))))
+				outputs.append(.output(.init(exitStatus: 0, stdout: try usageRoundPublication(saved) + usageRoundStream(scan: false, publicationID: saved.header.publicationID))))
 			}
 			outputs.append(.output(.init(exitStatus: 1, stdout: lines, stderr: usageRoundFailure(scan: false))))
 			let runner = try usageRoundRunner(UsageRoundProcess(outputs))
@@ -3230,7 +3247,6 @@ extension DesktopRefreshCoordinatorTests {
 			if scenario == "old" { await coordinator.requestExplicitManualRefresh() }
 			await coordinator.requestExplicitManualRefresh()
 			let expected = scenario == "empty" ? nil : (scenario == "old" ? saved : fresh)
-			for _ in 0..<100 where coordinator.servingHeader != expected?.header { await Task.yield() }
 			XCTAssertEqual(coordinator.usageRoundObservation?.malformed, 3)
 			XCTAssertEqual(coordinator.latestSnapshot, expected?.payload)
 			XCTAssertEqual(coordinator.servingHeader, expected?.header)
@@ -3242,8 +3258,8 @@ extension DesktopRefreshCoordinatorTests {
 		let a = try servingCoordinatorFixture(id: "first", full: true, time: "09:00:00")
 		let b = try servingCoordinatorFixture(id: "second", full: true)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: b.header.generatedAt))
-		let first = try usageRoundPublication(a) + usageRoundStream(scan: false, round: "A")
-		let second = try usageRoundPublication(b) + usageRoundStream(scan: false, count: "1", round: "B")
+		let first = try usageRoundPublication(a) + usageRoundStream(scan: false, round: "A", publicationID: a.header.publicationID)
+		let second = try usageRoundPublication(b) + usageRoundStream(scan: false, count: "1", round: "B", publicationID: b.header.publicationID)
 		func terminal(_ id: String) throws -> Data {
 			let stream = usageRoundStream(scan: false, round: id)
 			return try Data(XCTUnwrap(stream.split(separator: 10).last)) + Data([10])
@@ -3269,7 +3285,8 @@ extension DesktopRefreshCoordinatorTests {
 				XCTAssertEqual(coordinator.state, .ready(a.payload))
 			} else {
 				XCTAssertEqual(coordinator.servingHeader, b.header)
-				XCTAssertEqual(coordinator.state, .degraded(previous: b.payload, issue: .helper(.malformedOutput)))
+				XCTAssertEqual(coordinator.state, .ready(b.payload))
+				XCTAssertEqual(coordinator.fullAttempt, .idle)
 			}
 			coordinator.stopAppWork()
 			XCTAssertNil(coordinator.usageRoundObservation)
@@ -3293,7 +3310,7 @@ extension DesktopRefreshCoordinatorTests {
 		let snapshot = try servingCoordinatorFixture(id: "retained", full: true)
 		let prefix = try usageRoundPublication(snapshot)
 		func bootstrap(_ id: String, _ count: String?) -> TestHelperBehavior {
-			.output(.init(exitStatus: 0, stdout: prefix + usageRoundStream(scan: false, count: count, round: id)))
+			.output(.init(exitStatus: 0, stdout: prefix + usageRoundStream(scan: false, count: count, round: id, publicationID: snapshot.header.publicationID)))
 		}
 		let a = bootstrap("opaque-z", "3")
 		let scan = TestHelperBehavior.output(.init(exitStatus: 0, stdout: usageRoundStream(scan: true, count: "2")))
@@ -3315,7 +3332,7 @@ extension DesktopRefreshCoordinatorTests {
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 		let prefix = try usageRoundPublication(snapshot)
 		func success(_ count: String, _ round: String) -> TestHelperBehavior {
-			.output(.init(exitStatus: 0, stdout: prefix + usageRoundStream(scan: false, count: count, round: round)))
+			.output(.init(exitStatus: 0, stdout: prefix + usageRoundStream(scan: false, count: count, round: round, publicationID: snapshot.header.publicationID)))
 		}
 		let process = UsageRoundProcess([success("3", "one"), success("1", "two"), success("4", "two"),
 			success("3", "three"), success("0", "four"), success("1", "five")])
@@ -3351,7 +3368,7 @@ extension DesktopRefreshCoordinatorTests {
 	func testUsageRoundEarlyDeliveryIgnoresLateTerminalAndBatch() async throws {
 		let snapshot = try servingCoordinatorFixture(id: "settled", full: true)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
-		let head = try usageRoundPublication(snapshot) + usageRoundStream(scan: false)
+		let head = try usageRoundPublication(snapshot) + usageRoundStream(scan: false, publicationID: snapshot.header.publicationID)
 		let batch = Data(#"{"schema_version":2,"command":"desktop.bootstrap","type":"session_scope_batch","data":{}}"#.utf8)
 		let process = HeldBootstrapProcess(head: head.split(separator: 10).map { Data($0) },
 			tail: usageRoundStream(scan: false, count: "9", round: "late").split(separator: 10).map { Data($0) } + [batch])
@@ -3384,7 +3401,7 @@ extension DesktopRefreshCoordinatorTests {
 				var bytes = try JSONSerialization.data(withJSONObject: ["schema_version": 2, "command": name, "type": "publication",
 					"data": JSONSerialization.jsonObject(with: JSONEncoder().encode(servingCoordinatorFixture(id: "full", full: true)))])
 				bytes.append(10)
-				bytes.append(Data(#"{"schema_version":2,"command":"desktop.bootstrap","type":"terminal","data":{"round_id":"a","usage":{"state":"completed","changes":{"malformed":3}},"session":{"state":"completed"}}}"#.utf8))
+				bytes.append(usageRoundStream(scan: false, publicationID: "full"))
 				data = bytes
 			}
 			let snapshot = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: desktopFixtureData("snapshot-complete.json")))

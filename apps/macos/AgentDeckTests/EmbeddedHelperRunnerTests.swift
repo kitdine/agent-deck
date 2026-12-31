@@ -486,8 +486,9 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
 			case .snapshot: result = .success(try await runner.snapshot(recentLimit: 5).data)
 			case .serving: result = .success(try await runner.readServingSnapshot().payload.data)
 			case .bootstrap:
-				let last = try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { _ in published.add() })
-				result = .success(try XCTUnwrap(last).payload.data)
+				let final = try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { published.add($0) })
+				XCTAssertNil(final, "the older helper's publication has no corresponding final outcome")
+				result = .success(try XCTUnwrap(published.latest).payload.data)
 			}
 		} catch { result = .failure(error) }
 		let calls = await process.calls
@@ -774,8 +775,15 @@ func snapshotChunkLines(_ payload: Data, chunkBytes: Int) throws -> [Data] {
 private final class PublicationCounter: @unchecked Sendable {
 	private let lock = NSLock()
 	private var value = 0
+	private var publication: DesktopServingSnapshotV2?
 	var count: Int { lock.withLock { value } }
-	func add() { lock.withLock { value += 1 } }
+	var latest: DesktopServingSnapshotV2? { lock.withLock { publication } }
+	func add(_ snapshot: DesktopServingSnapshotV2) {
+		lock.withLock {
+			value += 1
+			publication = snapshot
+		}
+	}
 }
 
 func successfulScanStream() -> Data {
@@ -1549,7 +1557,8 @@ private let usageRoundIssue = #"[{"path":"fixture","category":"transcript","reas
 // Keep the raw count token: JSONSerialization would normalize 3.0 and 3e0.
 func usageRoundStream(scan: Bool, count: String? = "3", usage: String = "completed",
 	session: String = "completed", usageIssues: String? = nil, sessionIssues: String? = nil,
-	partial: Bool = false, round: String = "round-a", failure: String = "scan_failed") -> Data {
+	partial: Bool = false, round: String = "round-a", failure: String = "scan_failed",
+	publicationID: String? = nil) -> Data {
 	let changes = count.map { #","changes":{"malformed":\#($0)}"# } ?? ""
 	let issues = usageIssues.map { #","source_issues":\#($0)"# } ?? ""
 	let other = sessionIssues.map { #","source_issues":\#($0)"# } ?? ""
@@ -1559,8 +1568,10 @@ func usageRoundStream(scan: Bool, count: String? = "3", usage: String = "complet
 		: #""schema_version":2,"command":"desktop.bootstrap""#
 	let progress = #""sequence":2,"stage":"completed","usage":{"state":"\#(usage)","committed":2,"skipped":0},"session":{"state":"\#(session)","committed":2,"skipped":0}"#
 	let first = #"{\#(header),"type":"progress","data":{\#(progress)}\#(scan ? ",\"partial\":false" : "")}"#
+	// Result.FinalPublication is set only for App-owned whole-round results.
+	let publication = publicationID.map { #","final_publication":{"state":"succeeded","publication_id":"\#($0)"}"# } ?? ""
 	let last = scan ? #"{\#(header),"type":"result","data":{"scope":"both",\#(domains)},"partial":\#(partial)}"#
-		: #"{\#(header),"type":"terminal","data":{"round_id":"\#(round)",\#(domains)}}"#
+		: #"{\#(header),"type":"terminal","data":{"round_id":"\#(round)",\#(domains)\#(publication)}}"#
 	return Data((first + "\n" + last + "\n").utf8)
 }
 
@@ -1582,7 +1593,7 @@ extension EmbeddedHelperRunnerTests {
 		let snapshot = try servingCoordinatorFixture(id: "boot", full: true)
 		let line = try usageRoundPublication(snapshot)
 		let replayed = HelperProcessOutput(exitStatus: 0, stdout: line).answering("an-earlier-request").stdout
-		let tail = usageRoundStream(scan: false, count: "0")
+		let tail = usageRoundStream(scan: false, count: "0", publicationID: snapshot.header.publicationID)
 		for (name, echoes, publication, answered) in [("own", true, line, true), ("replayed", false, replayed, false), ("unanswered", false, line, false)] {
 			let process = UsageRoundProcess([.output(.init(exitStatus: 0, stdout: publication + tail))], echoes: echoes)
 			let result = try await usageRoundRunner(process).bootstrapServingSnapshot(progress: { _ in }, publication: { _ in })
@@ -1670,21 +1681,23 @@ extension EmbeddedHelperRunnerTests {
 
 	@MainActor func testUsageRoundOnlyStrictPositiveInt64AndKnownCoverage() async throws {
 		for scan in [false, true] {
+			let publicationID = scan ? nil : "fixture"
 			for count in [nil, "null", "0", "-1", "true", "\"3\"", "3.5", "3.0", "3e0", "9223372036854775808", "1,\"malformed\":3"] {
-				let result = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: scan, count: count)), scan: scan)
+				let result = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: scan, count: count, publicationID: publicationID)), scan: scan)
 				XCTAssertNil(result.usageRoundObservation, count ?? "absent")
 				guard case .succeeded = result.fullAttempt else { return XCTFail("invalid statistic damaged the snapshot") }
 			}
 			for issues in ["null", "true", "{}", "[1]", "[{}]", "\"bad\""] {
-				let result = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: scan, usageIssues: issues)), scan: scan)
+				let result = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: scan, usageIssues: issues, publicationID: publicationID)), scan: scan)
 				XCTAssertNil(result.usageRoundObservation)
 				guard case .succeeded = result.fullAttempt else { return XCTFail("unknown coverage damaged the snapshot") }
 			}
-			let max = usageRoundStream(scan: scan, count: String(Int64.max), usageIssues: "[]")
+			let max = usageRoundStream(scan: scan, count: String(Int64.max), usageIssues: "[]", publicationID: publicationID)
 			let result = try await usageResult(.init(exitStatus: 0, stdout: max), scan: scan)
 			XCTAssertEqual(result.usageRoundObservation?.malformed, Int64.max)
 			XCTAssertEqual(result.usageRoundObservation?.hasSourceIssues, false)
-			let legacy = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: scan)), scan: scan, paired: false)
+			let legacy = try await usageResult(.init(exitStatus: 0, stdout: usageRoundStream(scan: scan, publicationID: publicationID)),
+				scan: scan, paired: false)
 			XCTAssertNil(legacy.usageRoundObservation)
 			guard case .succeeded = legacy.fullAttempt else { return XCTFail("legacy success changed") }
 		}
@@ -1714,7 +1727,11 @@ extension EmbeddedHelperRunnerTests {
 				if failed || scan {
 					guard case let .failed(_, issue, _) = result.fullAttempt else { return XCTFail("failure changed: " + name) }
 					XCTAssertEqual(issue, .helper(failed ? .nonZeroExit(1) : .malformedOutput))
-				} else if case .succeeded = result.fullAttempt {} else { XCTFail("bootstrap lost valid publication") }
+				} else {
+					XCTAssertNotNil(result.latestSnapshot, "domain observation must retain a usable publication")
+					// The Go domain-boundary encoder fixture also omits final_publication.
+					XCTAssertEqual(result.fullAttempt, .idle, "a domain-only terminal provides no final publication evidence")
+				}
 			}
 		}
 	}
@@ -1735,7 +1752,8 @@ extension EmbeddedHelperRunnerTests {
 				generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema])
 			let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 			let prefix = scan ? Data() : try usageRoundPublication(snapshot)
-			let retry = prefix + usageRoundStream(scan: scan, count: "0", round: "retry")
+			let retry = prefix + usageRoundStream(scan: scan, count: "0", round: "retry",
+				publicationID: scan ? nil : snapshot.header.publicationID)
 			let process = UsageRoundProcess([
 				.output(.init(exitStatus: 1, stdout: stdout, stderr: stderr)),
 				.output(.init(exitStatus: 0, stdout: retry)),

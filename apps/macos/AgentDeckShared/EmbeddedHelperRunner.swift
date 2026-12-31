@@ -1424,17 +1424,15 @@ public struct EmbeddedHelperRunner: Sendable {
 		return .failed(code: failure.code, currentRevision: failure.currentRevision)
 	}
 
-	/// Returns as soon as the stream's terminal line reports a completed round.
-	/// The helper may still be running then: it follows that line with the
-	/// default scope's Widget batch for the last publication, which reaches
-	/// the Widget collector through `widgetSessionScopeDelivered` instead of a
-	/// second helper. A round that did not complete is reported, as before,
-	/// when the helper has exited.
+	/// A matching, validated publication can settle at the terminal line. The
+	/// helper may still be handing that publication's Widget batch over. A
+	/// replay can name a publication that was never delivered on this stream.
 	public func bootstrapServingSnapshot(
 		progress: @escaping @Sendable (DesktopScanProgress) -> Void,
 		publication: @escaping @Sendable (DesktopServingSnapshotV2) -> Void
 	) async throws -> DesktopServingSnapshotV2? {
 		_ = try await resolveStateRoot()
+		if Task.isCancelled { throw HelperExecutionError.cancelled }
 		let capture = DesktopBootstrapCapture()
 		let round = DesktopUsageRoundCall.claim(paired: pairedUsageHelper)
 		let settlement = DesktopBootstrapSettlement(round: round)
@@ -1459,6 +1457,7 @@ public struct EmbeddedHelperRunner: Sendable {
 						timeout: .seconds(24 * 60 * 60),
 						maximumLineBytes: 8 * 1024 * 1024, maximumLines: 0,
 						onLine: { line in
+							guard !capture.isCancelled else { return }
 							if line.count > 8 * 1024 * 1024 { round?.discard() }
 							do {
 								let probe = try JSONDecoder().decode(DesktopBootstrapProbe.self, from: line)
@@ -1470,21 +1469,16 @@ public struct EmbeddedHelperRunner: Sendable {
 									let event = try JSONDecoder().decode(DesktopBootstrapPublication.self, from: line)
 									try event.data.validate()
 									let prepared = event.data.answering(quotaRequestID)
-									capture.install(prepared)
-									publication(prepared)
+									if capture.install(prepared) { publication(prepared) }
 								case "progress":
 									let event = try JSONDecoder().decode(DesktopBootstrapProgress.self, from: line)
-									capture.noteProgress(event.data)
-									progress(event.data)
+									if capture.noteProgress(event.data) { progress(event.data) }
 								case "terminal":
-									if round != nil { capture.noteTerminal(DesktopUsageRoundTerminal.decode(line, bootstrap: true)) }
-									guard let event = try? JSONDecoder().decode(DesktopBootstrapTerminal.self, from: line),
-										event.data.usage.state == "completed", event.data.session.state == "completed"
-									else { break }
-									capture.finish()
-									if capture.isComplete, let latest = capture.latest {
-										delivered.expect(token, publication: latest.header.publicationID)
-										settlement.resume(.success(latest), observation: capture.observation(exitStatus: 0, stderr: Data()))
+									let event = try JSONDecoder().decode(DesktopBootstrapTerminal.self, from: line)
+									let observation = round == nil ? nil : DesktopUsageRoundTerminal.decode(line, bootstrap: true)
+									if let verified = capture.finish(event.data, observation: observation) {
+										delivered.expect(token, publication: verified.header.publicationID)
+										settlement.resume(.success(.streamed(verified)), observation: capture.observation(exitStatus: 0, stderr: Data()))
 									}
 								case "session_scope_batch":
 									capture.noteBatch()
@@ -1502,27 +1496,64 @@ public struct EmbeddedHelperRunner: Sendable {
 						}
 					)
 				}
-				let observation = output.stdoutLineTruncated || output.stderrTruncated || Task.isCancelled ? nil
-					: capture.observation(exitStatus: output.exitStatus, stderr: output.stderr)
-				guard output.exitStatus == 0 else {
-					settlement.resume(.failure(HelperExecutionError.nonZeroExit(output.exitStatus)), observation: observation)
-					return
-				}
-				guard !output.stdoutLineTruncated, !output.stderrTruncated, capture.isComplete,
-					let latest = capture.latest
-				else {
+				if Task.isCancelled { throw HelperExecutionError.cancelled }
+				let truncated = output.stdoutLineTruncated || output.stderrTruncated
+				let observation = truncated ? nil : capture.observation(exitStatus: output.exitStatus, stderr: output.stderr)
+				let terminal = truncated ? nil : capture.receivedTerminal
+				if output.exitStatus != 0 {
+					let cancelled = terminal?.wasCancelled == true
+					settlement.resume(.failure(cancelled ? HelperExecutionError.cancelled : .nonZeroExit(output.exitStatus)), observation: observation)
+				} else if let terminal, terminal.domainsCompleted {
+					settlement.resume(.success(.terminal(terminal)), observation: observation)
+				} else {
 					settlement.resume(.failure(HelperExecutionError.malformedOutput), observation: observation)
-					return
 				}
-				settlement.resume(.success(latest), observation: observation)
 			} catch {
 				settlement.resume(.failure(error))
 			}
 		}
-		return try await withTaskCancellationHandler {
-			try await withCheckedThrowingContinuation { settlement.install($0) }
-		} onCancel: {
-			run.cancel()
+		let completion: DesktopBootstrapCompletion
+		do {
+			completion = try await withTaskCancellationHandler {
+				try await withCheckedThrowingContinuation { settlement.install($0) }
+			} onCancel: {
+				capture.cancel()
+				run.cancel()
+			}
+		} catch {
+			if Task.isCancelled {
+				await run.value
+				throw HelperExecutionError.cancelled
+			}
+			throw error
+		}
+		if Task.isCancelled {
+			await run.value
+			throw HelperExecutionError.cancelled
+		}
+
+		switch completion {
+		case let .streamed(snapshot):
+			return snapshot
+		case let .terminal(terminal):
+			switch terminal.finalPublication?.state {
+			case "succeeded":
+				guard let id = terminal.publicationID else { throw HelperExecutionError.malformedOutput }
+				// A durable receipt proves what happened then. Verify what is
+				// readable now, including after a CLI obligation was rerun.
+				let snapshot = try await readServingSnapshot()
+				if Task.isCancelled { throw HelperExecutionError.cancelled }
+				guard snapshot.header.publicationID == id else { throw DesktopBootstrapPublicationFailure() }
+				return snapshot
+			case "failed":
+				throw DesktopBootstrapPublicationFailure()
+			case "not_attempted":
+				throw HelperExecutionError.cancelled
+			default:
+				// Compatible older workers and receipts can omit the outcome.
+				// An unrecognized outcome likewise supplies no publication proof.
+				return nil
+			}
 		}
 	}
 
@@ -2054,10 +2085,42 @@ private struct DesktopBootstrapProbe: Decodable {
 private struct DesktopBootstrapPublication: Decodable { let data: DesktopServingSnapshotV2 }
 private struct DesktopBootstrapProgress: Decodable { let data: DesktopScanProgress }
 private struct DesktopBootstrapTerminal: Decodable {
-	struct Part: Decodable { let state: String }
-	struct Result: Decodable { let usage: Part; let session: Part }
+	struct Part: Decodable, Sendable {
+		let state: String
+		let errorCode: String?
+		enum CodingKeys: String, CodingKey { case state, errorCode = "error_code" }
+	}
+	struct FinalPublication: Decodable, Sendable {
+		let state: String
+		let publicationID: String?
+		enum CodingKeys: String, CodingKey { case state, publicationID = "publication_id" }
+	}
+	struct Result: Decodable, Sendable {
+		let usage: Part
+		let session: Part
+		let finalPublication: FinalPublication?
+		enum CodingKeys: String, CodingKey { case usage, session, finalPublication = "final_publication" }
+
+		var domainsCompleted: Bool { usage.state == "completed" && session.state == "completed" }
+		var wasCancelled: Bool {
+			let incomplete = [usage, session].filter { $0.state != "completed" }
+			return !incomplete.isEmpty && incomplete.allSatisfy { $0.state == "failed" && $0.errorCode == "cancelled" }
+		}
+		var publicationID: String? {
+			guard finalPublication?.state == "succeeded", let id = finalPublication?.publicationID, !id.isEmpty else { return nil }
+			return id
+		}
+	}
 	let data: Result
 }
+
+private enum DesktopBootstrapCompletion: Sendable {
+	case streamed(DesktopServingSnapshotV2)
+	case terminal(DesktopBootstrapTerminal.Result)
+}
+
+private struct DesktopBootstrapPublicationFailure: Error {}
+
 private struct DesktopBootstrapSessionScopeBatch: Decodable {
 	struct Batch: Decodable {
 		let publicationID: String
@@ -2074,11 +2137,11 @@ private final class DesktopBootstrapSettlement: @unchecked Sendable {
 	private let lock = NSLock()
 	private let round: DesktopUsageRoundCall?
 	init(round: DesktopUsageRoundCall?) { self.round = round }
-	private var continuation: CheckedContinuation<DesktopServingSnapshotV2?, Error>?
-	private var result: Result<DesktopServingSnapshotV2?, Error>?
+	private var continuation: CheckedContinuation<DesktopBootstrapCompletion, Error>?
+	private var result: Result<DesktopBootstrapCompletion, Error>?
 	private var settled = false
 
-	func install(_ continuation: CheckedContinuation<DesktopServingSnapshotV2?, Error>) {
+	func install(_ continuation: CheckedContinuation<DesktopBootstrapCompletion, Error>) {
 		lock.lock()
 		if let result {
 			lock.unlock()
@@ -2089,7 +2152,7 @@ private final class DesktopBootstrapSettlement: @unchecked Sendable {
 		lock.unlock()
 	}
 
-	func resume(_ result: Result<DesktopServingSnapshotV2?, Error>, observation: DesktopUsageRoundTerminal? = nil) {
+	func resume(_ result: Result<DesktopBootstrapCompletion, Error>, observation: DesktopUsageRoundTerminal? = nil) {
 		lock.lock()
 		guard !settled else { lock.unlock(); return }
 		settled = true
@@ -2200,46 +2263,63 @@ final class DeliveredSessionScopeBatches: @unchecked Sendable {
 private final class DesktopBootstrapCapture: @unchecked Sendable {
 	private let lock = NSLock()
 	private var value: DesktopServingSnapshotV2?
-	private var terminal = false
+	private var terminal: DesktopBootstrapTerminal.Result?
 	private var failed = false
+	private var cancelled = false
 	private var pending: DesktopUsageRoundTerminal?
 	private var lastProgress: DesktopScanProgress?
-	private var sawTerminal = false
 	private var invalidObservation = false
 
-	func install(_ value: DesktopServingSnapshotV2) {
+	func install(_ value: DesktopServingSnapshotV2) -> Bool {
 		lock.withLock {
-			if sawTerminal { invalidObservation = true }
+			guard acceptsStreamEvent() else { return false }
 			self.value = value
+			return true
 		}
 	}
 
-	func noteProgress(_ progress: DesktopScanProgress) {
+	func noteProgress(_ progress: DesktopScanProgress) -> Bool {
 		lock.withLock {
-			if sawTerminal || lastProgress?.stage == .completed || lastProgress.map({ $0.sequence >= progress.sequence }) == true {
+			guard acceptsStreamEvent() else { return false }
+			if lastProgress?.stage == .completed || lastProgress.map({ $0.sequence >= progress.sequence }) == true {
 				invalidObservation = true
+				return false
 			}
 			lastProgress = progress
+			return true
 		}
 	}
 
-	func noteTerminal(_ candidate: DesktopUsageRoundTerminal?) {
+	func finish(_ terminal: DesktopBootstrapTerminal.Result, observation: DesktopUsageRoundTerminal?) -> DesktopServingSnapshotV2? {
 		lock.withLock {
-			if sawTerminal { invalidObservation = true }
-			sawTerminal = true
-			pending = candidate
+			guard acceptsStreamEvent() else { return nil }
+			self.terminal = terminal
+			pending = observation
+			guard terminal.domainsCompleted, let id = terminal.publicationID, value?.header.publicationID == id else { return nil }
+			return value
 		}
+	}
+
+	// Called with the lock held. Nothing after the first terminal can change
+	// the publication or scan progress for that round.
+	private func acceptsStreamEvent() -> Bool {
+		guard !failed, !cancelled else { return false }
+		guard terminal == nil else {
+			invalidObservation = true
+			return false
+		}
+		return true
 	}
 
 	func noteBatch() {
 		lock.withLock {
-			if !terminal { invalidObservation = true }
+			if terminal?.domainsCompleted != true { invalidObservation = true }
 		}
 	}
 
 	func observation(exitStatus: Int32, stderr: Data) -> DesktopUsageRoundTerminal? {
 		lock.withLock {
-			guard !failed, !invalidObservation, let pending, pending.matchesExit(exitStatus, stderr: stderr) else { return nil }
+			guard !failed, !cancelled, !invalidObservation, let pending, pending.matchesExit(exitStatus, stderr: stderr) else { return nil }
 			if let progress = lastProgress {
 				guard progress.stage == .completed, progress.usage.state == "completed",
 					progress.session.state == (pending.sessionFailure == nil ? "completed" : "failed")
@@ -2248,15 +2328,20 @@ private final class DesktopBootstrapCapture: @unchecked Sendable {
 			return pending
 		}
 	}
-	func finish() { lock.lock(); defer { lock.unlock() }; terminal = true }
-	func fail() { lock.lock(); defer { lock.unlock() }; failed = true }
-	var latest: DesktopServingSnapshotV2? { lock.lock(); defer { lock.unlock() }; return value }
-	var isComplete: Bool { lock.lock(); defer { lock.unlock() }; return terminal && !failed }
+
+	func fail() { lock.withLock { failed = true } }
+	func cancel() { lock.withLock { cancelled = true } }
+	var isCancelled: Bool { lock.withLock { cancelled } }
+	var receivedTerminal: DesktopBootstrapTerminal.Result? {
+		lock.withLock { failed || cancelled ? nil : terminal }
+	}
 }
 
 @MainActor
 public protocol DesktopSnapshotBootstrapping {
 	func readServingSnapshot() async throws -> DesktopServingSnapshotV2
+	/// Returns the verified final publication, or nil when the completed
+	/// round provides no recognized final publication outcome.
 	func bootstrapServingSnapshot(progress: @escaping @Sendable (DesktopScanProgress) -> Void,
 		publication: @escaping @Sendable (DesktopServingSnapshotV2) -> Void) async throws -> DesktopServingSnapshotV2?
 }
@@ -3786,32 +3871,7 @@ public final class DesktopRefreshCoordinator {
 
 		if let bootstrap = host as? any DesktopSnapshotBootstrapping {
 			let quotaTask = Task { [weak self] in await self?.runRoundQuota(request, mode: .standalone) ?? [] }
-			do {
-				let prepared = try await observingUsageRound(usageRound, generation: currentGeneration) {
-					try await bootstrap.bootstrapServingSnapshot(
-						progress: { [weak self] progress in Task { @MainActor in self?.publishProgress(progress, generation: currentGeneration) } },
-						publication: { [weak self] prepared in Task { @MainActor in
-							guard let self, self.generation == currentGeneration else { return }
-							self.installServingPublication(prepared)
-						} }
-					)
-				}
-				guard currentGeneration == generation, !Task.isCancelled else { return }
-				guard let prepared else { throw HelperExecutionError.malformedOutput }
-				installServingPublication(prepared)
-				// A narrower result may leave a compatible older full snapshot
-				// visible. It cannot stand in for a new-schema terminal result.
-				if let envelope = latestSnapshot, servingHeader?.generation.coreSchema == prepared.header.generation.coreSchema {
-					await publishSuccess(envelope, generation: currentGeneration)
-				} else {
-					update(\.scanProgress, nil)
-					publishFailure(.unavailable, generation: currentGeneration)
-				}
-			} catch {
-				if !Task.isCancelled, !(error is CancellationError), (error as? HelperExecutionError) != .cancelled {
-					publishFailure(.helper((error as? HelperExecutionError) ?? .malformedOutput), generation: currentGeneration)
-				}
-			}
+			await performBootstrap(bootstrap, generation: currentGeneration, usageRound: usageRound)
 			for result in await quotaTask.value {
 				guard currentGeneration == generation, !Task.isCancelled else { return }
 				await publishStandaloneQuota(result, retryEqual: false)
@@ -3849,6 +3909,81 @@ public final class DesktopRefreshCoordinator {
 		} catch {
 			publishFailure(.unavailable, generation: currentGeneration)
 		}
+	}
+
+	private enum BootstrapUpdate: Sendable {
+		case progress(DesktopScanProgress)
+		case publication(DesktopServingSnapshotV2)
+	}
+
+	private func performBootstrap(_ bootstrap: any DesktopSnapshotBootstrapping, generation: Int, usageRound: DesktopUsageRoundCall) async {
+		// Consume callbacks in wire order and drain this round's events
+		// before settling it. A queued preview cannot replace the verified
+		// terminal snapshot, and progress cannot outlive App ownership.
+		let (updates, sender) = AsyncStream<BootstrapUpdate>.makeStream()
+		let applyUpdates = Task { @MainActor in
+			for await update in updates {
+				guard generation == self.generation, !self.appWorkStopped else { break }
+				switch update {
+				case let .progress(progress): acceptProgress(progress)
+				case let .publication(snapshot): installServingPublication(snapshot)
+				}
+			}
+		}
+		let result: Result<DesktopServingSnapshotV2?, Error>
+		do {
+			let verified = try await observingUsageRound(usageRound, generation: generation) {
+				try await bootstrap.bootstrapServingSnapshot(
+					progress: { _ = sender.yield(.progress($0)) },
+					publication: { _ = sender.yield(.publication($0)) }
+				)
+			}
+			result = .success(verified)
+		} catch {
+			result = .failure(error)
+		}
+		sender.finish()
+		await applyUpdates.value
+		guard generation == self.generation, !Task.isCancelled, !appWorkStopped else { return }
+
+		do {
+			guard let verified = try result.get() else {
+				// A new helper can join a compatible old worker before any
+				// cache exists. Reuse the first-read error and retry surface.
+				if latestSnapshot == nil {
+					update(\.scanProgress, nil)
+					publishFailure(.unavailable, generation: generation)
+				} else {
+					endUnconfirmedBootstrap()
+				}
+				return
+			}
+			installServingPublication(verified)
+			// A same-day narrow or held final publication can leave a
+			// compatible wider view visible until it is ready to be replaced.
+			if verified.header.matchesCurrentDay(now: wallNow()), let envelope = latestSnapshot,
+				servingHeader?.generation.coreSchema == verified.header.generation.coreSchema {
+				await publishSuccess(envelope, generation: generation)
+			} else {
+				update(\.scanProgress, nil)
+				publishFailure(.unavailable, generation: generation)
+			}
+		} catch is CancellationError {
+			endUnconfirmedBootstrap()
+		} catch HelperExecutionError.cancelled {
+			endUnconfirmedBootstrap()
+		} catch is DesktopBootstrapPublicationFailure {
+			update(\.scanProgress, nil)
+			publishFailure(.unavailable, generation: generation)
+		} catch {
+			publishFailure(.helper((error as? HelperExecutionError) ?? .malformedOutput), generation: generation)
+		}
+	}
+
+	private func endUnconfirmedBootstrap() {
+		update(\.scanProgress, nil)
+		update(\.fullAttempt, .idle)
+		update(\.state, latestSnapshot.map { .ready($0) } ?? .uninitialized)
 	}
 
 	/// The ordinary sources of one round run one after the other: the second

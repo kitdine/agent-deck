@@ -22,6 +22,7 @@
 		A10000000000000000000102 /* ResidentHelperSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000102 /* ResidentHelperSessionTests.swift */; };
 		A10000000000000000000103 /* ResidentReadRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000103 /* ResidentReadRoutingTests.swift */; };
 		A10000000000000000000104 /* ResidentRefreshIntentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000104 /* ResidentRefreshIntentTests.swift */; };
+		A10000000000000000000110 /* ResidentScanDrainTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000110 /* ResidentScanDrainTests.swift */; };
 		A10000000000000000000105 /* ResidentRefreshActionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000105 /* ResidentRefreshActionTests.swift */; };
 		A10000000000000000000106 /* ResidentQuotaProjectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000106 /* ResidentQuotaProjectionTests.swift */; };
 		A10000000000000000000007 /* DesktopLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* DesktopLog.swift */; };
@@ -141,6 +142,7 @@
 		A20000000000000000000102 /* ResidentHelperSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentHelperSessionTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000103 /* ResidentReadRoutingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentReadRoutingTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000104 /* ResidentRefreshIntentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentRefreshIntentTests.swift; sourceTree = "<group>"; };
+		A20000000000000000000110 /* ResidentScanDrainTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentScanDrainTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000105 /* ResidentRefreshActionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentRefreshActionTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000106 /* ResidentQuotaProjectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentQuotaProjectionTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000006 /* DesktopLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLog.swift; sourceTree = "<group>"; };
@@ -384,6 +386,7 @@
 				A20000000000000000000102 /* ResidentHelperSessionTests.swift */,
 				A20000000000000000000103 /* ResidentReadRoutingTests.swift */,
 				A20000000000000000000104 /* ResidentRefreshIntentTests.swift */,
+				A20000000000000000000110 /* ResidentScanDrainTests.swift */,
 				A20000000000000000000057 /* SessionOriginTransportTests.swift */,
 				A2000000000000000000000D /* AppGroupSnapshotStoreTests.swift */,
 				A2000000000000000000000E /* DesktopLogPolicyTests.swift */,
@@ -778,6 +781,7 @@
 				A10000000000000000000102 /* ResidentHelperSessionTests.swift in Sources */,
 				A10000000000000000000103 /* ResidentReadRoutingTests.swift in Sources */,
 				A10000000000000000000104 /* ResidentRefreshIntentTests.swift in Sources */,
+				A10000000000000000000110 /* ResidentScanDrainTests.swift in Sources */,
 				A10000000000000000000057 /* SessionOriginTransportTests.swift in Sources */,
 				A1000000000000000000000B /* AppGroupSnapshotStoreTests.swift in Sources */,
 				A1000000000000000000000C /* DesktopLogPolicyTests.swift in Sources */,
