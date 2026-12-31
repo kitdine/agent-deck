@@ -145,7 +145,7 @@ Completion gate: NOT_VERIFIED
 
 Verdict: PASS
 
-Completion gate: NOT_VERIFIED
+Completion gate: VERIFIED
 
 ### 发现关闭判定
 
@@ -160,3 +160,9 @@ Completion gate: NOT_VERIFIED
 ### 未验证事项
 
 未在 Linux 上独立复跑，未执行托管 CI、产品全量 Go 测试或全量 race。Linux 上的结果由修复 PR 的 `documentation` 作业证实。
+
+### 证据收口
+
+复评通过后，候选原样提交为 `2f64efd6514580ce9f2fbebad217cce5d389f031`，`scripts/ci/docs_tools_test.py` 与复评时逐字节一致，其余三个代码文件自 `8ba8e2cc` 起未变，该提交另含第 3、4 轮评审记录。第 2 轮“证据收口”一节记录的是 `8ba8e2cc` 上的状态，本节取代它作为当前状态。
+
+完成证据仍记在 CEv1 工作单元 `fix:make-test-timeout` 下，新增内容状态为提交 `2f64efd6` 上四个代码文件与本记录的树哈希，评审与 L2 两项判据在该状态上各有一条通过证据，门禁查询结果为 VERIFIED。
