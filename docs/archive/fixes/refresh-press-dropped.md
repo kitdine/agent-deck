@@ -1,6 +1,7 @@
 ---
-status: active
+status: historical
 created: 2026-12-31
+retired: 2026-12-31
 ---
 
 # 缺陷：菜单栏刷新显示结果后，收尾期间再次激活被丢弃
@@ -21,8 +22,8 @@ created: 2026-12-31
 实际窗口长度待测。
 
 指针和 VoiceOver 的有效按钮动作各应发送一次 `--manual`。⌘R 和通用按钮
-动作仍走已有的 `--legacy-manual` 路径。见 [CLI 设计](../specs/cli-design.md)
-和 [CLI 手册](../specs/cli-manual.md)。
+动作仍走已有的 `--legacy-manual` 路径。见 [CLI 设计](../../specs/cli-design.md)
+和 [CLI 手册](../../specs/cli-manual.md)。
 
 ## 根因
 
@@ -102,7 +103,7 @@ Completion gate: NOT_VERIFIED
 
 Verdict: PASS
 
-Completion gate: NOT_VERIFIED
+Completion gate: VERIFIED
 
 ### 发现关闭判定
 
@@ -116,4 +117,13 @@ Completion gate: NOT_VERIFIED
 
 ### 未验证事项
 
-未编译、未运行 XCTest。门禁未通过的原因是两项原生证据尚未取得：两条新用例在托管 macOS CI 上的通过结果，以及旧判断下首条用例的原生失败结果。
+复评时未编译、未运行 XCTest，两项原生证据在复评后取得，见下节。实际丢弃窗口的长度未测量。本机没有构建或运行 Swift。
+
+### 证据收口
+
+复评通过后，候选原样提交为 `5805c7424c3b31f874c86985c765ac7bbcf63b2e`，三个代码文件与复评时逐字节一致；两轮评审记录提交为 `7ee1f1c88b6e07276e351af3776fbc85ed98cf08`。「验证」一节里写作待取得的两项原生证据由托管 macOS CI 给出：
+
+- 修复分支在 `7ee1f1c8` 上的运行 52943696723 全部作业通过，含 `desktop`、`go_checks`、`verify` 与 Linux race 的 8 个分片。`MenuBarChromeTests` 的 `testRefreshButtonDispatchesAgainWhileWidgetPublicationIsPending` 与 `testRefreshButtonStillRejectsRepeatPressesBeforeStartAndWhileRunning` 均通过。
+- 旧判断对照：在 `7ee1f1c8` 之上只把 `MenuBarViewModel.swift` 还原为基线 `314c1cbd` 的内容，得到不合并的对照提交 `13302fe049491365a56ddd7c3b063b4577619d56`。它的运行 52943701562 中 `desktop` 失败：App 测试执行 534 项、跳过 4 项、失败 4 处，4 处断言失败全部在 `testRefreshButtonDispatchesAgainWhileWidgetPublicationIsPending` 内，该用例等待约 5 秒后失败；第二条新用例通过，其余作业全部通过。
+
+完成证据记在 CEv1 工作单元 `fix:refresh-press-dropped` 下，内容状态为基线 `314c1cbd` 上差异指纹 `54ed567cbf2e24e884122ab3ad930ba215bf3c27` 的候选，评审与 L2 两项判据各有一条通过证据，门禁查询结果为 VERIFIED。本记录随修复在同一 PR 中归档。
