@@ -823,7 +823,15 @@ final class MenuBarViewModel {
 	// MARK: Filters
 
 	var clientTabs: [FilterOption] {
-		DesktopSessionScopeSelectionV1.clients.map { client in
+		clientOptions(DesktopSessionScopeSelectionV1.clients)
+	}
+
+	var usageClientTabs: [FilterOption] {
+		clientOptions(DesktopUsageClientV1.clients)
+	}
+
+	private func clientOptions(_ clients: [String]) -> [FilterOption] {
+		clients.map { client in
 			FilterOption(id: client, label: clientLabel(client), value: money(client: client, period: selectedPeriod).text(compact: true))
 		}
 	}
@@ -1136,6 +1144,7 @@ final class MenuBarViewModel {
 		let id: String
 		let model: String
 		let client: String?
+		let provider: String?
 		let tokens: Int64
 		let calls: Int64?
 		let money: PanelMoney
@@ -1157,27 +1166,32 @@ final class MenuBarViewModel {
 	private func modelUsage(scope: DesktopUsageScopeV1, period: DesktopUsagePeriodV1) -> [ModelUsage] {
 		if let pricing = requestPricingPeriod {
 			return pricing.models.map { row in
-				ModelUsage(id: "\(row.client ?? "")/\(row.key)", model: row.key, client: row.client ?? scope.client, tokens: row.tokens,
+				let identity = row.openCodeIdentity
+				return ModelUsage(id: identity?.id ?? "\(row.client ?? "")/\(row.key)", model: identity?.model ?? row.key,
+					client: row.client ?? scope.client, provider: identity?.provider, tokens: row.tokens,
 					calls: row.calls, money: PanelMoney(row.pricing.apiEquivalent), reasons: row.unpricedReasons ?? row.pricing.reasons,
 					mappings: row.mappings ?? [], unmappedReasons: row.unmappedReasons ?? [])
 			}
 		}
 		var seen = [String: Int]()
 		return period.models.map { model in
-			let display = model.display(inScope: scope.client)
-			let occurrence = seen[model.id, default: 0]
-			seen[model.id] = occurrence + 1
-			return ModelUsage(id: occurrence == 0 ? model.id : "\(model.id)#\(occurrence)", model: display.model, client: model.client ?? scope.client,
-				tokens: model.value.tokens, calls: model.value.events, money: PanelMoney(model.value), reasons: [],
+			let identity = model.openCodeIdentity
+			let id = identity?.id ?? model.id
+			let occurrence = seen[id, default: 0]
+			seen[id] = occurrence + 1
+			return ModelUsage(id: occurrence == 0 ? id : "\(id)#\(occurrence)", model: identity?.model ?? model.model,
+				client: model.client ?? scope.client, provider: identity?.provider, tokens: model.value.tokens, calls: model.value.events, money: PanelMoney(model.value), reasons: [],
 				mappings: [], unmappedReasons: [])
 		}
 	}
 
 	private func modelRow(_ item: ModelUsage, index: Int, scope: String, value: String, share: Double?, hint: [String]) -> PanelRowModel {
-		let name = item.model.isEmpty || item.model == "unknown" ? t(DesktopCopy.modelUnknown) : item.model
+		let unknownModel = item.model.isEmpty || (item.provider == nil && item.model == "unknown")
+		let name = unknownModel ? t(DesktopCopy.modelUnknown) : item.model
 		let client = item.client.flatMap { $0 == "all" ? nil : clientLabel($0) }
-		return PanelRowModel(id: item.id, name: name, client: scope == "all" ? client : nil, tone: .series(index), value: value, share: share,
-			hint: [[name, client].compactMap { $0 }.joined(separator: " · ")] + hint)
+		let subtitle = [item.provider, scope == "all" ? client : nil].compactMap { $0 }.joined(separator: " · ")
+		return PanelRowModel(id: item.id, name: name, client: subtitle.isEmpty ? nil : subtitle, tone: .series(index), value: value, share: share,
+			hint: [[name, item.provider, client].compactMap { $0 }.joined(separator: " · ")] + hint)
 	}
 
 	private func tokenHint(_ tokens: Int64, share: Double?) -> String {
@@ -1737,7 +1751,13 @@ final class MenuBarViewModel {
 				failure: ageCopy?.failure
 			)
 		}
-		return HealthDetailModel(rows: rows.filter { $0.severity != nil } + rows.filter { $0.severity == nil }, notes: healthNotes, source: t(DesktopCopy.healthSource))
+		var notes = healthNotes
+		if selectedClient == "all" || selectedClient == "opencode",
+			let reconciliation = activeScope?.reconciliation,
+			let note = DesktopCopy.openCodeReconciliationNote(reconciliation) {
+			notes.append(note)
+		}
+		return HealthDetailModel(rows: rows.filter { $0.severity != nil } + rows.filter { $0.severity == nil }, notes: notes, source: t(DesktopCopy.healthSource))
 	}
 
 	private func healthSourceLocation(_ check: DesktopHealthCheckV1) -> String? {

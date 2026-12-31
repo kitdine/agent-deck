@@ -377,7 +377,7 @@ public struct AppGroupUsageSnapshotV1: Codable, Equatable, Sendable {
 		pricingComplete = snapshot.pricingComplete
 		unpricedComponents = snapshot.unpricedComponents
 		issueCodes = AppGroupPresentationCode.filter(snapshot.warnings)
-		presentation = snapshot.presentation
+		presentation = Self.widgetPresentation(snapshot.presentation)
 	}
 
 	public init(from decoder: Decoder) throws {
@@ -392,7 +392,20 @@ public struct AppGroupUsageSnapshotV1: Codable, Equatable, Sendable {
 		pricingComplete = try container.decode(Bool.self, forKey: .pricingComplete)
 		unpricedComponents = try container.decode(Int.self, forKey: .unpricedComponents)
 		issueCodes = try container.decode([String].self, forKey: .issueCodes)
-		presentation = try container.decodeIfPresent(DesktopUsagePresentationV1.self, forKey: .presentation) ?? .unavailable
+		presentation = Self.widgetPresentation(
+			try container.decodeIfPresent(DesktopUsagePresentationV1.self, forKey: .presentation) ?? .unavailable
+		)
+	}
+
+	private static func widgetPresentation(_ presentation: DesktopUsagePresentationV1) -> DesktopUsagePresentationV1 {
+		var projection = presentation
+		for scope in projection.scopes.indices {
+			for period in projection.scopes[scope].periods.items.indices
+			where projection.scopes[scope].periods.items[period].usageProjects != nil {
+				projection.scopes[scope].periods.items[period].usageProjects = nil
+			}
+		}
+		return projection
 	}
 
 	enum CodingKeys: String, CodingKey {

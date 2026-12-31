@@ -250,6 +250,9 @@ public struct DesktopPricingRowV1: Codable, Equatable, Sendable {
 	public let key: String
 	public let client: String?
 	public let provider: String?
+	public let model: String?
+	public let providerID: String?
+	public let modelID: String?
 	public let tokens: Int64
 	public let share: String?
 	/// Absent from older helpers, as are the reasons.
@@ -261,11 +264,18 @@ public struct DesktopPricingRowV1: Codable, Equatable, Sendable {
 	public let pricing: DesktopPricingReportV1
 
 	enum CodingKeys: String, CodingKey {
-		case key, client, provider, tokens, share, calls, pricing
+		case key, client, provider, model, tokens, share, calls, pricing
+		case providerID = "provider_id"
+		case modelID = "model_id"
 		case unpricedReasons = "unpriced_reasons"
 		case mappings
 		case unmappedUnpricedCalls = "unmapped_unpriced_calls"
 		case unmappedReasons = "unmapped_reasons"
+	}
+
+	public var openCodeIdentity: DesktopOpenCodeModelIdentity? {
+		guard let model, model.utf8.elementsEqual(key.utf8) else { return nil }
+		return DesktopOpenCodeModelIdentity(client: client, provider: providerID, model: modelID, legacyKey: key)
 	}
 }
 
@@ -605,6 +615,11 @@ public struct DesktopUsageSnapshotV1: Codable, Equatable, Sendable {
 	}
 }
 
+/// Usage scopes are independent of the fixed session-origin batch and quota clients.
+public enum DesktopUsageClientV1 {
+	public static let clients = ["all", "codex", "claude", "antigravity", "opencode"]
+}
+
 public struct DesktopUsagePresentationV1: Codable, Equatable, Sendable {
 	public static let unavailable = DesktopUsagePresentationV1(
 		available: false,
@@ -613,7 +628,7 @@ public struct DesktopUsagePresentationV1: Codable, Equatable, Sendable {
 	)
 
 	public let available: Bool
-	public let scopes: [DesktopUsageScopeV1]
+	public internal(set) var scopes: [DesktopUsageScopeV1]
 	public let clientSubtotals: DesktopClientSubtotalsV1
 
 	public init(available: Bool, scopes: [DesktopUsageScopeV1], clientSubtotals: DesktopClientSubtotalsV1) {
@@ -632,15 +647,18 @@ public struct DesktopUsagePresentationV1: Codable, Equatable, Sendable {
 public struct DesktopUsageScopeV1: Codable, Equatable, Sendable, Identifiable {
 	public var id: String { client }
 	public let client: String
-	public let periods: DesktopUsagePeriodsV1
+	public internal(set) var periods: DesktopUsagePeriodsV1
 	public let daily: DesktopUsageDailyV1
 	public let hourly: DesktopUsageHourlyV1?
 	public let quality: DesktopUsageQualityV1
 	public let pricing: DesktopUsagePricingV1
 	public let rhythm: DesktopUsageRhythmV1
+	public let historyCoverage: DesktopUsageHistoryCoverageV1?
+	public let reconciliation: DesktopUsageReconciliationV1?
 
 	enum CodingKeys: String, CodingKey {
-		case client, periods, daily, hourly, quality, pricing, rhythm
+		case client, periods, daily, hourly, quality, pricing, rhythm, reconciliation
+		case historyCoverage = "history_coverage"
 	}
 
 	public init(from decoder: Decoder) throws {
@@ -659,12 +677,53 @@ public struct DesktopUsageScopeV1: Codable, Equatable, Sendable, Identifiable {
 		quality = try container.decode(DesktopUsageQualityV1.self, forKey: .quality)
 		pricing = try container.decode(DesktopUsagePricingV1.self, forKey: .pricing)
 		rhythm = try container.decode(DesktopUsageRhythmV1.self, forKey: .rhythm)
+		historyCoverage = try container.decodeIfPresent(DesktopUsageHistoryCoverageV1.self, forKey: .historyCoverage)
+		reconciliation = try container.decodeIfPresent(DesktopUsageReconciliationV1.self, forKey: .reconciliation)
 	}
+}
+
+public struct DesktopUsageHistoryCoverageV1: Codable, Equatable, Sendable {
+	public let state: String
+	public let asOf: String?
+
+	enum CodingKeys: String, CodingKey {
+		case state
+		case asOf = "as_of"
+	}
+}
+
+public struct DesktopUsageReconciliationV1: Codable, Equatable, Sendable {
+	public let state: String
+	public let reason: String?
+	public let asOf: String?
+	public let pendingCount: Int64?
+	public let unavailableCount: Int64?
+
+	enum CodingKeys: String, CodingKey {
+		case state, reason
+		case asOf = "as_of"
+		case pendingCount = "pending_count"
+		case unavailableCount = "unavailable_count"
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: CodingKeys.self)
+		try container.encode(state, forKey: .state)
+		try container.encode(reason, forKey: .reason)
+		try container.encode(asOf, forKey: .asOf)
+		try container.encode(pendingCount, forKey: .pendingCount)
+		try container.encode(unavailableCount, forKey: .unavailableCount)
+	}
+}
+
+public struct DesktopUsageProjectsV1: Codable, Equatable, Sendable {
+	public let count: Int64?
+	public let labels: [String]
 }
 
 public struct DesktopUsagePeriodsV1: Codable, Equatable, Sendable {
 	public let available: Bool
-	public let items: [DesktopUsagePeriodV1]
+	public internal(set) var items: [DesktopUsagePeriodV1]
 }
 
 public struct DesktopUsagePeriodV1: Codable, Equatable, Sendable, Identifiable {
@@ -675,6 +734,7 @@ public struct DesktopUsagePeriodV1: Codable, Equatable, Sendable, Identifiable {
 	public let peak: DesktopPresentationPeakV1
 	public let cacheHitShare: String?
 	public let models: [DesktopPresentationModelV1]
+	public internal(set) var usageProjects: DesktopUsageProjectsV1?
 
 	enum CodingKeys: String, CodingKey {
 		case period
@@ -683,6 +743,7 @@ public struct DesktopUsagePeriodV1: Codable, Equatable, Sendable, Identifiable {
 		case peak
 		case cacheHitShare = "cache_hit_share"
 		case models
+		case usageProjects = "usage_projects"
 	}
 }
 
@@ -816,12 +877,51 @@ public struct DesktopPresentationModelDisplay: Equatable, Sendable {
 	}
 }
 
+/// The wire's qualified label is injective over the UTF-8 bytes of each part.
+public struct DesktopOpenCodeModelIdentity: Sendable {
+	public let provider: String
+	public let model: String
+	public let id: String
+
+	init?(client: String?, provider: String?, model: String?, legacyKey: String) {
+		guard client == "opencode", let provider, let model,
+			let providerKey = Self.escape(provider), let modelKey = Self.escape(model),
+			legacyKey.utf8.elementsEqual("\(providerKey)/\(modelKey)".utf8)
+		else { return nil }
+		self.provider = provider
+		self.model = model
+		id = ["opencode", providerKey, modelKey].joined(separator: "\u{0}")
+	}
+
+	private static func escape(_ value: String) -> String? {
+		guard !value.isEmpty, !value.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+			return nil
+		}
+		let hex = Array("0123456789ABCDEF".utf8)
+		var result: [UInt8] = []
+		for byte in value.utf8 {
+			if byte == 0x25 || byte == 0x2F || byte >= 0x7F {
+				result.append(contentsOf: [0x25, hex[Int(byte >> 4)], hex[Int(byte & 0x0F)]])
+			} else {
+				result.append(byte)
+			}
+		}
+		return String(decoding: result, as: UTF8.self)
+	}
+}
+
 public struct DesktopPresentationModelV1: Codable, Equatable, Sendable, Identifiable {
-	public var id: String { [client ?? "", model].joined(separator: "\u{0}") }
+	public var id: String { openCodeIdentity?.id ?? [client ?? "", model].joined(separator: "\u{0}") }
 	public let client: String?
 	public let model: String
+	public let providerID: String?
+	public let modelID: String?
 	public let value: DesktopPresentationValueV1
 	public let share: String?
+
+	public var openCodeIdentity: DesktopOpenCodeModelIdentity? {
+		DesktopOpenCodeModelIdentity(client: client, provider: providerID, model: modelID, legacyKey: model)
+	}
 
 	public func display(inScope scopeClient: String) -> DesktopPresentationModelDisplay {
 		let suffix: String?
@@ -844,18 +944,23 @@ public struct DesktopPresentationModelV1: Codable, Equatable, Sendable, Identifi
 		case "codex": "Codex"
 		case "claude": "Claude"
 		case "antigravity": "Antigravity"
+		case "opencode": "OpenCode"
 		default: raw
 		}
 	}
 
 	enum CodingKeys: String, CodingKey {
 		case client, model, value, totals, share
+		case providerID = "provider_id"
+		case modelID = "model_id"
 	}
 
 	public init(from decoder: Decoder) throws {
 		let container = try decoder.container(keyedBy: CodingKeys.self)
 		client = try container.decodeIfPresent(String.self, forKey: .client)
 		model = try container.decode(String.self, forKey: .model)
+		providerID = try container.decodeIfPresent(String.self, forKey: .providerID)
+		modelID = try container.decodeIfPresent(String.self, forKey: .modelID)
 		share = try container.decodeIfPresent(String.self, forKey: .share)
 		value = try container.decodeIfPresent(DesktopPresentationValueV1.self, forKey: .value)
 			?? DesktopPresentationValueV1(legacy: container.decode(DesktopPresentationTotalsV1.self, forKey: .totals))
@@ -865,6 +970,8 @@ public struct DesktopPresentationModelV1: Codable, Equatable, Sendable, Identifi
 		var container = encoder.container(keyedBy: CodingKeys.self)
 		try container.encodeIfPresent(client, forKey: .client)
 		try container.encode(model, forKey: .model)
+		try container.encodeIfPresent(providerID, forKey: .providerID)
+		try container.encodeIfPresent(modelID, forKey: .modelID)
 		try container.encode(value, forKey: .value)
 		try container.encodeIfPresent(share, forKey: .share)
 	}

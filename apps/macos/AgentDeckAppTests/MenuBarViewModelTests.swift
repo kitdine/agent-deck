@@ -1766,6 +1766,115 @@ final class MenuBarViewModelTests: XCTestCase {
 		XCTAssertEqual(model.notices.last?.text, t(DesktopCopy.healthNotice, Int64(2)))
 	}
 
+	func testOpenCodeReconciliationNoteDoesNotRaiseHealthAttention() async throws {
+		let repository = URL(fileURLWithPath: #filePath)
+			.deletingLastPathComponent().deletingLastPathComponent()
+			.deletingLastPathComponent().deletingLastPathComponent()
+		let fixture = try Data(contentsOf: repository.appendingPathComponent(
+			"desktop/fixtures/v1/snapshot-opencode-reconciliation-mixed.json"))
+		typealias Object = [String: Any]
+		let original = try XCTUnwrap(JSONSerialization.jsonObject(with: fixture) as? Object)
+		let historyWarning = "source_coverage_partial"
+
+		func publication(warnings: [String] = [], reconciliation: Bool = true, failing: Bool = false,
+			pricing: Bool = true
+		) throws -> DesktopWireEnvelopeV1 {
+			var root = original
+			var data = try XCTUnwrap(root["data"] as? Object)
+			// The supplied payload has an installation warning independent of OpenCode.
+			data["health"] = [
+				"available": true, "status": failing ? "error" : "healthy", "healthy": !failing,
+				"problems": failing ? 1 : 0, "warnings": 0, "errors": failing ? 1 : 0,
+				"checks": [["name": "state_permissions", "status": failing ? "error" : "ok"]],
+			] as Object
+			if !pricing { data.removeValue(forKey: "pricing") }
+			if !reconciliation {
+				var usage = try XCTUnwrap(data["usage"] as? Object)
+				var presentation = try XCTUnwrap(usage["presentation"] as? Object)
+				let scopes = try XCTUnwrap(presentation["scopes"] as? [Object])
+				presentation["scopes"] = scopes.map { $0.filter { $0.key != "reconciliation" } }
+				usage["presentation"] = presentation
+				data["usage"] = usage
+			}
+			root["data"] = data
+			root["warnings"] = warnings
+			root["partial"] = !warnings.isEmpty
+			return try decodeDesktopWireEnvelopeV1(JSONSerialization.data(withJSONObject: root))
+		}
+
+		let quiet = await readyModel(envelope: try publication())
+		let unpriced = await readyModel(envelope: try publication(pricing: false))
+		let prior = await readyModel(envelope: try publication(warnings: [historyWarning], reconciliation: false))
+		let both = await readyModel(envelope: try publication(warnings: [historyWarning]))
+		let error = await readyModel(envelope: try publication(warnings: [historyWarning], failing: true))
+		XCTAssertEqual(quiet.usageClientTabs.map(\.id), ["all", "codex", "claude", "antigravity", "opencode"])
+		XCTAssertEqual(quiet.usageClientTabs.last?.label, "OpenCode")
+		XCTAssertEqual(quiet.activePeriod?.totals.tokens, 230)
+		XCTAssertEqual(quiet.presentation.snapshot?.warnings, [])
+		XCTAssertEqual(both.presentation.snapshot?.warnings, [historyWarning])
+
+		let priorLocale = ProcessInfo.processInfo.environment["AGENTDECK_TEST_LOCALE"]
+		defer {
+			if let priorLocale { setenv("AGENTDECK_TEST_LOCALE", priorLocale, 1) }
+			else { unsetenv("AGENTDECK_TEST_LOCALE") }
+		}
+		let cases = [
+			("en", "OpenCode: 1 session cannot be reconciled · 1 session awaiting reconciliation. A session exceeds the current reconciliation read budget.",
+				"OpenCode: 2 sessions cannot be reconciled · 1 session awaiting reconciliation."),
+			("zh-Hans", "OpenCode：1 个会话无法对账 · 1 个会话待对账。有会话超出当前对账读取预算。",
+				"OpenCode：2 个会话无法对账 · 1 个会话待对账。"),
+		]
+		for (language, mixedNote, pluralNote) in cases {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			for client in ["all", "opencode"] {
+				quiet.selectedClient = client
+				XCTAssertEqual(quiet.healthDetail.notes, [mixedNote], language)
+				XCTAssertNil(quiet.healthAttention)
+				XCTAssertFalse(quiet.healthDetail.hasProblem)
+				XCTAssertEqual(quiet.activePeriod?.totals.tokens, 230)
+			}
+			for client in ["codex", "claude", "antigravity"] {
+				quiet.selectedClient = client
+				XCTAssertTrue(quiet.healthDetail.notes.isEmpty)
+			}
+			let priorNote = t(DesktopCopy.sourceCoveragePartial)
+			XCTAssertEqual(prior.healthDetail.notes, [priorNote], language)
+			XCTAssertEqual(prior.healthAttention, .warning)
+			XCTAssertFalse(prior.healthDetail.hasProblem)
+			XCTAssertEqual(both.healthDetail.notes, [priorNote, mixedNote], language)
+			XCTAssertEqual(both.healthAttention, .warning)
+			XCTAssertFalse(both.healthDetail.hasProblem)
+			XCTAssertEqual(error.healthDetail.notes, [priorNote, mixedNote], language)
+			XCTAssertEqual(error.healthAttention, .error)
+			XCTAssertTrue(error.healthDetail.hasProblem)
+
+			func note(_ counts: Object) throws -> String? {
+				let object = counts.merging(["state": "unavailable"]) { first, _ in first }
+				let data = try JSONSerialization.data(withJSONObject: object)
+				return DesktopCopy.openCodeReconciliationNote(try JSONDecoder().decode(DesktopUsageReconciliationV1.self, from: data))
+			}
+			XCTAssertEqual(try note(["unavailable_count": 2, "pending_count": 1]), pluralNote)
+			XCTAssertEqual(try note(["pending_count": 1]),
+				language == "en" ? "OpenCode: 1 session awaiting reconciliation." : "OpenCode：1 个会话待对账。")
+			XCTAssertEqual(try note(["unavailable_count": 1]),
+				language == "en" ? "OpenCode: 1 session cannot be reconciled." : "OpenCode：1 个会话无法对账。")
+			XCTAssertEqual(try note(["unavailable_count": 1, "reason": "session_view_limit"]),
+				language == "en"
+					? "OpenCode: 1 session cannot be reconciled. A session exceeds the current reconciliation read budget."
+					: "OpenCode：1 个会话无法对账。有会话超出当前对账读取预算。")
+			XCTAssertNil(try note(["unavailable_count": 0, "pending_count": 0]))
+			XCTAssertNil(try note(["unavailable_count": NSNull(), "pending_count": NSNull()]))
+		}
+
+		quiet.selectedClient = "opencode"
+		unpriced.selectedClient = "opencode"
+		let pricedRows = quiet.breakdownPanel.models.filter { $0.name == "model-x" }
+		let usageRows = unpriced.breakdownPanel.models.filter { $0.name == "model-x" }
+		XCTAssertEqual(Set(pricedRows.compactMap(\.client)), ["provider-a", "provider-b"])
+		XCTAssertEqual(Set(usageRows.map(\.id)), Set(pricedRows.map(\.id)))
+		XCTAssertEqual(quiet.activePeriod?.usageProjects?.labels, ["Project Alpha"])
+	}
+
 	func testUnrecognizedWarningShowsLocalizedGuidanceWithoutTheWireCode() async {
 		let code = "something_nobody_mapped"
 		let model = await readyModel(envelope: WireFixture.envelope(warnings: [code]))

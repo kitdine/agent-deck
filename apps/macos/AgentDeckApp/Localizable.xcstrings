@@ -1,6 +1,241 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "opencode.reconciliation.note_mixed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode: %#@unavailable@ · %#@pending@."
+          },
+          "substitutions": {
+            "unavailable": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld session cannot be reconciled"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld sessions cannot be reconciled"
+                    }
+                  }
+                }
+              }
+            },
+            "pending": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld session awaiting reconciliation"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld sessions awaiting reconciliation"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode：%1$lld 个会话无法对账 · %2$lld 个会话待对账。"
+          }
+        }
+      }
+    },
+    "opencode.reconciliation.note_mixed_limit": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode: %#@unavailable@ · %#@pending@. A session exceeds the current reconciliation read budget."
+          },
+          "substitutions": {
+            "unavailable": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld session cannot be reconciled"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld sessions cannot be reconciled"
+                    }
+                  }
+                }
+              }
+            },
+            "pending": {
+              "argNum": 2,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld session awaiting reconciliation"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld sessions awaiting reconciliation"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode：%1$lld 个会话无法对账 · %2$lld 个会话待对账。有会话超出当前对账读取预算。"
+          }
+        }
+      }
+    },
+    "opencode.reconciliation.note_pending": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode: %#@pending@."
+          },
+          "substitutions": {
+            "pending": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld session awaiting reconciliation"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld sessions awaiting reconciliation"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode：%lld 个会话待对账。"
+          }
+        }
+      }
+    },
+    "opencode.reconciliation.note_unavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode: %#@unavailable@."
+          },
+          "substitutions": {
+            "unavailable": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld session cannot be reconciled"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld sessions cannot be reconciled"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode：%lld 个会话无法对账。"
+          }
+        }
+      }
+    },
+    "opencode.reconciliation.note_unavailable_limit": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode: %#@unavailable@. A session exceeds the current reconciliation read budget."
+          },
+          "substitutions": {
+            "unavailable": {
+              "argNum": 1,
+              "formatSpecifier": "lld",
+              "variations": {
+                "plural": {
+                  "one": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld session cannot be reconciled"
+                    }
+                  },
+                  "other": {
+                    "stringUnit": {
+                      "state": "translated",
+                      "value": "%lld sessions cannot be reconciled"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OpenCode：%lld 个会话无法对账。有会话超出当前对账读取预算。"
+          }
+        }
+      }
+    },
     "%@ – %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%@ – %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$@–%2$@"}}}},
     "%lld call confirmed as %@, which has no catalog price": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld call confirmed as %@, which has no catalog price"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$lld 次确认为 %2$@，目录中没有它的价格"}}}},
     "%lld call confirmed as %@: %@": {"localizations":{"en":{"stringUnit":{"state":"translated","value":"%lld call confirmed as %@: %@"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"%1$lld 次确认为 %2$@：%3$@"}}}},

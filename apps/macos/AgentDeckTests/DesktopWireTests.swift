@@ -3,6 +3,184 @@ import XCTest
 @testable import AgentDeckShared
 
 final class DesktopWireTests: XCTestCase {
+	func testOpenCodeUsageAndSessionBatchScopes() async throws {
+		let sessionClients = ["all", "codex", "claude", "antigravity"]
+		let usageClients = sessionClients + ["opencode"]
+		let periods = ["today", "7d", "30d"]
+		XCTAssertEqual(DesktopUsageClientV1.clients, usageClients)
+		XCTAssertEqual(WidgetClientComparison.clients, Array(usageClients.dropFirst()))
+		XCTAssertEqual(DesktopSessionScopeSelectionV1.clients, sessionClients)
+		XCTAssertEqual(WidgetSessionScopeBatchCollector.selections.map { "\($0.client)/\($0.period)" },
+			sessionClients.flatMap { client in periods.map { "\(client)/\($0)" } })
+
+		func snapshot(_ name: String) throws -> DesktopWireEnvelopeV1 {
+			try decodeDesktopWireEnvelopeV1(desktopFixtureData(name + ".json"))
+		}
+		func scope(_ client: String, in envelope: DesktopWireEnvelopeV1) throws -> DesktopUsageScopeV1 {
+			try XCTUnwrap(envelope.data.usage.presentation.scopes.first { $0.client == client })
+		}
+		func subtotals(_ client: String, in envelope: DesktopWireEnvelopeV1) -> [DesktopClientSubtotalV1] {
+			envelope.data.usage.presentation.clientSubtotals.items.filter { $0.client == client }
+		}
+		let old = try snapshot("snapshot-complete")
+		let zero = try snapshot("snapshot-opencode-zero")
+		let missing = try snapshot("snapshot-opencode-missing")
+		let mixed = try snapshot("snapshot-opencode-reconciliation-mixed")
+		XCTAssertEqual(zero.data.usage.to, missing.data.usage.to)
+		XCTAssertFalse(zero.partial)
+		XCTAssertTrue(missing.partial)
+		XCTAssertEqual(missing.warnings, ["source_coverage_partial"])
+
+		let oldCodex = try scope("codex", in: old)
+		XCTAssertNil(oldCodex.historyCoverage)
+		XCTAssertNil(oldCodex.reconciliation)
+		XCTAssertNil(oldCodex.periods.items.first?.usageProjects)
+		let oldRow = try XCTUnwrap(oldCodex.periods.items.first?.models.first)
+		XCTAssertNil(oldRow.openCodeIdentity)
+		XCTAssertEqual(oldRow.id, [oldRow.client ?? "", oldRow.model].joined(separator: "\u{0}"))
+
+		let zeroScope = try scope("opencode", in: zero)
+		let missingScope = try scope("opencode", in: missing)
+		XCTAssertEqual(zeroScope.historyCoverage?.state, "complete")
+		XCTAssertEqual(missingScope.historyCoverage?.state, "unavailable")
+		XCTAssertEqual(zeroScope.reconciliation?.unavailableCount, 0)
+		XCTAssertEqual(zeroScope.reconciliation?.pendingCount, 0)
+		XCTAssertNil(missingScope.reconciliation?.unavailableCount)
+		XCTAssertNil(missingScope.reconciliation?.pendingCount)
+		XCTAssertTrue(zeroScope.periods.available)
+		XCTAssertEqual(zeroScope.periods.items.map(\.period), periods)
+		XCTAssertEqual(zeroScope.periods.items.map(\.totals.tokens), [0, 0, 0])
+		XCTAssertEqual(zeroScope.periods.items.map(\.totals.sessions), [0, 0, 0])
+		XCTAssertEqual(subtotals("opencode", in: zero).map(\.period), periods)
+		XCTAssertEqual(subtotals("opencode", in: zero).map(\.value.tokens), [0, 0, 0])
+		XCTAssertFalse(missingScope.periods.available)
+		XCTAssertTrue(missingScope.periods.items.isEmpty)
+		XCTAssertTrue(subtotals("opencode", in: missing).isEmpty)
+		for client in ["all", "codex"] {
+			for envelope in [zero, missing] {
+				let items = try scope(client, in: envelope).periods.items
+				XCTAssertEqual(items.map(\.period), periods)
+				XCTAssertEqual(items.map(\.totals.tokens), [28, 28, 28])
+			}
+		}
+		XCTAssertEqual(subtotals("codex", in: missing), subtotals("codex", in: zero))
+		XCTAssertEqual(subtotals("codex", in: missing).map(\.value.tokens), [28, 28, 28])
+
+		for client in ["all", "opencode"] {
+			let mixedScope = try scope(client, in: mixed)
+			XCTAssertEqual(mixedScope.historyCoverage?.state, "complete")
+			XCTAssertEqual(mixedScope.reconciliation?.state, "unavailable")
+			XCTAssertEqual(mixedScope.reconciliation?.reason, "session_view_limit")
+			XCTAssertEqual(mixedScope.reconciliation?.pendingCount, 1)
+			XCTAssertEqual(mixedScope.reconciliation?.unavailableCount, 1)
+		}
+		let mixedAll = try scope("all", in: mixed)
+		let actualPeriod = try XCTUnwrap(mixedAll.periods.items.first)
+		let priced = try XCTUnwrap(mixed.data.pricing?.scope("all")?.period("today"))
+		try assertOpenCodeModelIdentity(models: actualPeriod.models, priced: priced.models)
+		let mixedOpenCode = try scope("opencode", in: mixed)
+		XCTAssertEqual(mixedOpenCode.periods.items.first?.totals.sessions, 3)
+		XCTAssertEqual(mixedOpenCode.periods.items.first?.usageProjects?.count, 1)
+		XCTAssertEqual(mixedOpenCode.periods.items.first?.usageProjects?.labels, ["Project Alpha"])
+
+		let fixture = try WidgetBatchFixture.load()
+		let views = try XCTUnwrap(fixture.batches["all"])
+		let first = try XCTUnwrap(views.first)
+		for (name, envelope, openCodeTokens) in [
+			("old", old, nil), ("zero", zero, 0), ("missing", missing, nil), ("mixed", mixed, 230),
+		] as [(String, DesktopWireEnvelopeV1, Int64?)] {
+			let reader = ScriptedWidgetBatchReader([.success(views)])
+			let collector = WidgetSessionScopeBatchCollector(reader: reader, now: widgetBatchNow)
+			let result = await collector.collectWithViews(default: first.default)
+			guard case let .accepted(batch) = result.outcome else {
+				return XCTFail("Expected a complete legacy session batch with \(name) usage")
+			}
+			XCTAssertEqual(result.views, views)
+			XCTAssertEqual(batch.items.count, 12)
+			XCTAssertEqual(Set(batch.items.map(\.publicationID)), Set([try XCTUnwrap(first.generationID)]))
+			XCTAssertEqual(Set(batch.items.map(\.generatedAt)), Set([fixture.asOf]))
+
+			let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+			defer { try? FileManager.default.removeItem(at: directory) }
+			let store = AppGroupSnapshotStore(directoryURL: directory)
+			try store.write(AppGroupDesktopSnapshotV1(envelope: envelope, sessionScopeSummary: batch))
+			let saved = try store.read()
+			XCTAssertEqual(saved.sessionScopeSummary, batch)
+			XCTAssertEqual(saved.usage.presentation.clientSubtotals, envelope.data.usage.presentation.clientSubtotals)
+			let usage = saved.usage
+			let comparison = WidgetClientComparison(available: usage.available, presentation: usage.presentation,
+				from: usage.from, to: usage.to, period: .today, includingOpenCode: true)
+			XCTAssertEqual(comparison.rows.map(\.client), Array(usageClients.dropFirst()))
+			let readout = try XCTUnwrap(comparison.rows.last)
+			XCTAssertEqual(readout.usage?.tokens, openCodeTokens, name)
+			if name == "old" {
+				XCTAssertEqual(readout.readout, .unavailable(.missingClient))
+				XCTAssertEqual(comparison.rows.first?.usage?.tokens, oldCodex.periods.items.first?.totals.tokens)
+				XCTAssertNotNil(comparison.rows.first { $0.client == "claude" }?.usage)
+			} else if name == "zero" {
+				XCTAssertEqual(readout.usage?.hasNoActivity, true)
+			} else if name == "missing" {
+				XCTAssertEqual(comparison.rows.first?.usage?.tokens, 28)
+			} else {
+				let storedScope = try XCTUnwrap(usage.presentation.scopes.first { $0.client == "opencode" })
+				XCTAssertEqual(storedScope.reconciliation, mixedOpenCode.reconciliation)
+				XCTAssertEqual(storedScope.historyCoverage, mixedOpenCode.historyCoverage)
+				XCTAssertEqual(storedScope.periods.items.first?.models, mixedOpenCode.periods.items.first?.models)
+				XCTAssertTrue(storedScope.periods.items.allSatisfy { $0.usageProjects == nil })
+				XCTAssertFalse(String(decoding: try Data(contentsOf: store.snapshotURL), as: UTF8.self).contains("Project Alpha"))
+			}
+		}
+
+		var wrongGeneration = views
+		wrongGeneration[5] = try editedView(views[5]) { $0["generation_id"] = "other-generation" }
+		var wrongTime = views
+		wrongTime[5] = try editedView(views[5]) { $0["generated_at"] = "2026-08-13T10:00:01Z" }
+		for invalid in [Array(views.dropLast()), views + Array(views.prefix(3)), wrongGeneration, wrongTime] {
+			let collector = WidgetSessionScopeBatchCollector(reader: ScriptedWidgetBatchReader([.success(invalid)]), now: widgetBatchNow)
+			let result = await collector.collect(default: first.default)
+			XCTAssertEqual(result, .rejected(reason: AppGroupSessionScopeSummaryReason.batchInconsistent))
+		}
+	}
+
+	private func assertOpenCodeModelIdentity(models: [DesktopPresentationModelV1], priced: [DesktopPricingRowV1]) throws {
+		let sameName = models.filter { $0.modelID == "model-x" }
+		let sameNamePrices = priced.filter { $0.modelID == "model-x" }
+		XCTAssertEqual(sameName.count, 2)
+		XCTAssertEqual(sameNamePrices.count, 2)
+		XCTAssertEqual(Set(sameName.compactMap(\.providerID)), ["provider-a", "provider-b"])
+		let ids = Set(sameName.map(\.id))
+		XCTAssertEqual(ids.count, 2)
+		XCTAssertEqual(Set(sameNamePrices.compactMap { $0.openCodeIdentity?.id }), ids)
+		XCTAssertEqual(sameName.reduce(0) { $0 + $1.value.tokens }, 230)
+
+		let original = try XCTUnwrap(sameName.first)
+		let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+		let changes: [[String: String?]] = [["provider_id": nil], ["model_id": nil], ["provider_id": "different"]]
+		for change in changes {
+			var fallback = raw
+			for (key, value) in change {
+				if let value { fallback[key] = value }
+				else { fallback.removeValue(forKey: key) }
+			}
+			let row = try JSONDecoder().decode(DesktopPresentationModelV1.self, from: JSONSerialization.data(withJSONObject: fallback))
+			XCTAssertNil(row.openCodeIdentity)
+			XCTAssertEqual(row.model, original.model)
+			XCTAssertEqual(row.id, "opencode\u{0}\(original.model)")
+		}
+		let price = try XCTUnwrap(sameNamePrices.first)
+		var fallbackPrice = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(price)) as? [String: Any])
+		fallbackPrice["model"] = "different"
+		let priceRow = try JSONDecoder().decode(DesktopPricingRowV1.self, from: JSONSerialization.data(withJSONObject: fallbackPrice))
+		XCTAssertNil(priceRow.openCodeIdentity)
+		XCTAssertEqual(priceRow.key, price.key)
+
+		let composed = DesktopOpenCodeModelIdentity(client: "opencode", provider: "a/b", model: "é%", legacyKey: "a%2Fb/%C3%A9%25")
+		let decomposed = DesktopOpenCodeModelIdentity(client: "opencode", provider: "a/b", model: "e\u{301}%", legacyKey: "a%2Fb/e%CC%81%25")
+		XCTAssertNotNil(composed)
+		XCTAssertNotNil(decomposed)
+		XCTAssertNotEqual(composed?.id, decomposed?.id)
+	}
+
 	func testServingSchemaCompatibilityMatrix() {
 		// The same stored/current cells as TestServingCoreSchemaCompatibility.
 		let predecessors: [Int: Set<Int>] = [
@@ -1182,10 +1360,11 @@ final class DesktopWireTests: XCTestCase {
 		]
 		"""#.utf8)
 		let models = try JSONDecoder().decode([DesktopPresentationModelV1].self, from: json)
-		XCTAssertEqual(models.map { $0.display(inScope: "all").text }, ["x · opencode", "x · gemini-cli"])
+		XCTAssertEqual(models.map { $0.display(inScope: "all").text }, ["x · OpenCode", "x · gemini-cli"])
 		XCTAssertEqual(DesktopPresentationModelV1.clientDisplayLabel("codex"), "Codex")
 		XCTAssertEqual(DesktopPresentationModelV1.clientDisplayLabel("claude"), "Claude")
-		XCTAssertEqual(DesktopPresentationModelV1.clientDisplayLabel("opencode"), "opencode")
+		XCTAssertEqual(DesktopPresentationModelV1.clientDisplayLabel("opencode"), "OpenCode")
+		XCTAssertEqual(DesktopPresentationModelV1.clientDisplayLabel("gemini-cli"), "gemini-cli")
 	}
 
     // MARK: DesktopTokenMix

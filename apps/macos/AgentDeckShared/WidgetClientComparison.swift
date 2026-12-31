@@ -29,7 +29,7 @@ enum WidgetUsageAge: Equatable, Sendable {
 /// Shared by the read-only Widget and the host's semantic reload projection.
 /// These values are derived from an existing publication and never stored in it.
 struct WidgetClientComparison: Encodable, Equatable, Sendable {
-	static let clients = ["codex", "claude", "antigravity"]
+	static let clients = DesktopUsageClientV1.clients.filter { $0 != "all" }
 
 	enum Period: String, CaseIterable, Encodable, Sendable {
 		case today, sevenDays = "7d", thirtyDays = "30d"
@@ -128,8 +128,12 @@ struct WidgetClientComparison: Encodable, Equatable, Sendable {
 
 	var maximumTokens: Int64 { rows.compactMap { $0.usage?.tokens }.max() ?? 0 }
 
-	init(available: Bool, presentation: DesktopUsagePresentationV1, from: String?, to: String?, period: Period) {
-		rows = Self.clients.map { client in
+	init(available: Bool, presentation: DesktopUsagePresentationV1, from: String?, to: String?, period: Period,
+		includingOpenCode: Bool = false
+	) {
+		// The current Widget and its reload comparison adopt the fourth row together.
+		let clients = includingOpenCode ? Self.clients : Self.clients.filter { $0 != "opencode" }
+		rows = clients.map { client in
 			guard available, presentation.available else { return Row(client: client, readout: .unavailable(.usageUnavailable)) }
 			let matches = presentation.scopes.filter { $0.client == client }
 			guard let scope = matches.first else { return Row(client: client, readout: .unavailable(.missingClient)) }

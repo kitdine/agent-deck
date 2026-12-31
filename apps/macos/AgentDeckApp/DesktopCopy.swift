@@ -159,6 +159,29 @@ enum DesktopCopy {
 	static let healthFailedOne = "%@ needs attention"
 	static let healthFailedMany = "%1$@ and %3$lld more need attention"
 	static let healthAttention = "items to review"
+	static let openCodeReconciliationPending = "opencode.reconciliation.note_pending"
+	static let openCodeReconciliationUnavailable = "opencode.reconciliation.note_unavailable"
+	static let openCodeReconciliationUnavailableLimit = "opencode.reconciliation.note_unavailable_limit"
+	static let openCodeReconciliationMixed = "opencode.reconciliation.note_mixed"
+	static let openCodeReconciliationMixedLimit = "opencode.reconciliation.note_mixed_limit"
+
+	static func openCodeReconciliationNote(_ reconciliation: DesktopUsageReconciliationV1) -> String? {
+		let unavailable = reconciliation.unavailableCount ?? 0
+		let pending = reconciliation.pendingCount ?? 0
+		let exceedsBudget = reconciliation.reason == "session_view_limit"
+		if unavailable > 0, pending > 0 {
+			let key = exceedsBudget ? openCodeReconciliationMixedLimit : openCodeReconciliationMixed
+			return t(key, unavailable, pending)
+		}
+		if unavailable > 0 {
+			let key = exceedsBudget ? openCodeReconciliationUnavailableLimit : openCodeReconciliationUnavailable
+			return t(key, unavailable)
+		}
+		if pending > 0 {
+			return t(openCodeReconciliationPending, pending)
+		}
+		return nil
+	}
 	static let notCapturedYet = "Not captured yet"
 	static let sessionsCount = "Sessions counted"
 	static let sessionsRecent = "Recent"
@@ -912,6 +935,8 @@ enum DesktopCopy {
 		sessionsCount,
 		notCapturedYet,
 		healthAttention,
+		openCodeReconciliationPending, openCodeReconciliationUnavailable, openCodeReconciliationUnavailableLimit,
+		openCodeReconciliationMixed, openCodeReconciliationMixedLimit,
 		healthFailedMany,
 		healthFailedOne,
 		calendarTitle,
