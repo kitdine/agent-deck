@@ -1991,6 +1991,18 @@ class CIWorkflowPathTest(unittest.TestCase):
             with self.subTest(missing=marker), mock.patch.dict(markers, {marker: ''}):
                 self.assertNotEqual(gate(), 0)
 
+    def test_make_test_sets_overridable_package_timeout(self):
+        env = os.environ.copy()
+        env.pop('GO_TEST_TIMEOUT', None)
+        for args, expected in [([], '20m'), (['GO_TEST_TIMEOUT=25m'], '25m')]:
+            with self.subTest(args=args):
+                command = subprocess.check_output(
+                    ['make', '-n', 'test', *args], cwd=ROOT, env=env, text=True,
+                )
+                self.assertEqual(shlex.split(command)[-3:], [
+                    'scripts/run-go-test.sh', f'-timeout={expected}', './...',
+                ])
+
     def test_local_release_and_verify_aggregates_differ_from_ci_only_by_race(self):
         def commands(target):
             return subprocess.check_output(

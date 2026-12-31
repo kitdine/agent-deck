@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 
 if [ "${AGENTDECK_FAKE_GO:-0}" = 1 ]; then
+  if [ -n "${AGENTDECK_FAKE_GO_ARGV:-}" ]; then
+    printf '%s\0' "$@" >>"$AGENTDECK_FAKE_GO_ARGV"
+  fi
   printf 'FAKE_INVOCATION\n'
   printf 'ARGS:%s\n' "$*"
   printf 'GOCACHE:%s\n' "${GOCACHE:-}"
@@ -59,6 +62,29 @@ grep -Fq "go test passed; full log: $success_log" "$success_output" ||
 if grep -Fq 'ok fake/package 1.000s' "$success_output"; then
   fail 'normal wrapper output unexpectedly includes package timings'
 fi
+
+for packages in '' './...'; do
+  AGENTDECK_FAKE_GO=1 GO_TEST_BIN="$fake_go" AGENTDECK_GO_TEST_LOG="$temporary/full.log" \
+    "$runner" ${packages:+"$packages"} >"$temporary/full-output.log" 2>&1 ||
+    fail 'full suite invocation failed'
+  grep -Fxq 'ARGS:test -mod=vendor -count=1 -v -timeout=20m ./...' "$temporary/full.log" ||
+    fail 'full suite did not receive the default package timeout'
+done
+
+check_forwarded_args() {
+  printf '%s\0' test -mod=vendor -count=1 -v "$@" >"$temporary/expected"
+  : >"$temporary/actual"
+  AGENTDECK_FAKE_GO=1 AGENTDECK_FAKE_GO_ARGV="$temporary/actual" \
+    GO_TEST_BIN="$fake_go" AGENTDECK_GO_TEST_LOG="$temporary/forward.log" \
+    "$runner" "$@" >"$temporary/forward-output.log" 2>&1 ||
+    fail "runner failed for $*"
+  cmp -s "$temporary/expected" "$temporary/actual" ||
+    fail "runner changed arguments for $*"
+}
+
+check_forwarded_args -timeout=25m ./...
+check_forwarded_args -race -p 1 -timeout=75m ./...
+check_forwarded_args -run '^TestExample/sub case$' ./fake/package
 
 automatic_output="$temporary/automatic-output.log"
 if ! AGENTDECK_FAKE_GO=1 \
