@@ -11,6 +11,7 @@ import os
 import plistlib
 import random
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -372,6 +373,35 @@ class SelectorTests(unittest.TestCase):
                 with self.subTest(args=args):
                     run = subprocess.run(["/bin/bash", str(root / "scripts/selector.sh"), *args], capture_output=True)
                     self.assertEqual(run.returncode, status, run.stderr)
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").exists(), "requires Darwin sandbox")
+    def test_shell_gives_only_the_result_reader_no_bootstrap(self):
+        # The real end of the script, with inert tools that tell what they get.
+        text = (self.repo / "scripts/test-resident-xcode.sh").read_text()
+        parts = [text[text.index(start):text.index(end)] for start, end in (
+            ("isolated=(", "goroot="), ("run_stage() {", '"$python" -I -S -B "$guard" canaries'), ("runner_env=(", "\"$python\" -I -S -B \"$guard\" test-before"))]
+        with tempfile.TemporaryDirectory(prefix="agentdeck-macos-xctest.", dir="/private/tmp") as tmp:
+            root = Path(tmp)
+            (root / "tmp").mkdir()
+            (root / "test-run.sb").write_text("(version 1)(allow default)")
+            for name in ("xcodebuild", "xcresulttool"):
+                tool = root / name
+                tool.write_text(f"#!{sys.executable} -ISB\nimport json, os, sys\n"
+                                f"json.dump([sys.argv[1:], dict(os.environ), os.confstr(65537)], open({str(tool) + '.json'!r}, 'w'))\nprint('read')\n")
+                tool.chmod(0o700)
+            names = dict(root=root, home=root / "home", developer="/D", helper_sha="sha", root_id="1:2", arch="arch", test_plan="plan", evidence=root,
+                         selector=self.routing, xcodebuild=root / "xcodebuild", xcresulttool=root / "xcresulttool",
+                         python="/usr/bin/true", guard="guard", repo_root="repo", private_source="source")
+            script = "set -euo pipefail\n" + "".join(f"{name}={shlex.quote(str(value))}\n" for name, value in names.items())
+            script += (self.repo / "scripts/macos-build-lock.sh").read_text() + "".join(parts) + text[text.index("test_started=1"):]
+            ran = subprocess.run(["/bin/bash", "-c", script], capture_output=True, stdin=subprocess.DEVNULL)
+            self.assertEqual((ran.returncode, ran.stderr), (0, b""))
+            self.assertEqual((root / "test-results.json").read_text(), "read\n")
+            seen = {name: json.loads((root / (name + ".json")).read_text()) for name in ("xcodebuild", "xcresulttool")}
+            self.assertEqual({name: env.get("XPC_NULL_BOOTSTRAP") for name, (_, env, _) in seen.items()}, dict(xcodebuild=None, xcresulttool="1"))
+            self.assertEqual({name: folder == tmp + "/tmp/" for name, (_, _, folder) in seen.items()}, dict(xcodebuild=False, xcresulttool=True))
+            self.assertEqual(seen["xcresulttool"][0], ["get", "test-results", "tests", "--path", tmp + "/Resident.xcresult"])
+            self.assertEqual(seen["xcodebuild"][0][-1], "test-without-building")
 
     def test_explicit_class_and_exact_method_only(self):
         for selected in (self.routing, self.routing + "/" + self.method):
@@ -827,6 +857,9 @@ class SelectorTests(unittest.TestCase):
                 g.sandbox_probe(path)
             self.assertEqual(str(caught.exception), "probe-failed")
 
+    log_gaps = {"log-query": "the kernel log cannot be queried here",
+                "log-silent": "the kernel log answers, but does not show the refusals of our probes"}
+
     def test_sandbox_denials_bind_real_events_to_the_stage(self):
         # Inert tools under a synthetic profile. The kernel charges a refused
         # spawn to the caller, which is how a test runner fails to start.
@@ -835,14 +868,35 @@ class SelectorTests(unittest.TestCase):
         inner = ("import os\nfor path, actions in (('/bin/date', []), ('/usr/bin/true', [(os.POSIX_SPAWN_OPEN, 1, '/dev/null', 1, 0)])):\n"
                  "    try: os.posix_spawn(path, [path], {}, file_actions=actions)\n    except PermissionError: pass\n")
         command = ["/usr/bin/sandbox-exec", "-p", profile]
+        run, probe, own, logged = subprocess.run, g.sandbox_probe, [], []
+
+        def probed(path):
+            found = probe(path)
+            own.append(found[0])
+            return found
+
+        def asked(argv, **options):
+            # Ask the log only about processes that this test has started.
+            if argv[0] == "/usr/bin/log":
+                spans = json.loads((evidence / "resident-processes.json").read_text())["spans"]
+                own.extend(span[0] for span in spans)
+                ours = " OR ".join(f'eventMessage CONTAINS "({pid}) deny"' for pid in own)
+                argv = [*argv[:-1], f"{argv[-1]} AND ({ours})"]
+                answer = run(argv, **options)
+                logged.append(answer.stdout)
+                return answer
+            return run(argv, **options)
+
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp)
             # A stranger with the same refusals at the same time.
             stranger = subprocess.Popen([*command, sys.executable, "-I", "-S", "-c", "import time\nwhile True:\n    " +
                                          inner.replace("\n", "\n    ") + "time.sleep(.05)"], stdin=subprocess.DEVNULL)
+            own.append(stranger.pid)
             try:
                 time.sleep(.3)
-                with self.assertRaises(SystemExit) as caught:
+                with patch.object(g, "sandbox_probe", probed), patch.object(subprocess, "run", asked), \
+                        self.assertRaises(SystemExit) as caught:
                     g.hosted_stage(evidence, "resident", [*command, sys.executable, "-I", "-S", "-c",
                                                           inner + "import time; time.sleep(.2)\nraise SystemExit(65)"], None)
             finally:
@@ -850,12 +904,23 @@ class SelectorTests(unittest.TestCase):
                 stranger.wait()
             self.assertEqual(caught.exception.code, 65)
             found = g.hosted_diagnostics(evidence)["phase_denials"]["resident"]
-            if found.get("unavailable") in ("log-query", "log-silent"):
-                self.skipTest("this account cannot read the kernel log")
+            if found.get("unavailable") in self.log_gaps:
+                self.skipTest(self.log_gaps[found["unavailable"]])
+            self.assertLessEqual({int(pid) for pid in re.findall(rb"\((\d+)\) deny", b"".join(logged))}, set(own))
             self.assertEqual([(row["process"], row["operation"], row["kind"], row["target"], row["count"]) for row in found.get("rows", ())
                               if row["operation"] != "file-read-data"],
                              [("unlisted", "process-exec", "exec", "/bin/*", 1), ("unlisted", "file-write-data", "device", "/dev/null", 1)])
             self.assertGreater(found["unbound_events"], 0)
+
+    def test_the_case_with_the_real_log_tells_why_it_is_skipped(self):
+        for gap, skipped in (("log-query", ["the kernel log cannot be queried here"]),
+                             ("log-silent", ["the kernel log answers, but does not show the refusals of our probes"]),
+                             ("log-incomplete", []), ("probe-failed", [])):
+            with self.subTest(gap=gap), patch.object(g, "sandbox_denials", return_value=dict(unavailable=gap)):
+                outcome = unittest.TestResult()
+                type(self)("test_sandbox_denials_bind_real_events_to_the_stage").run(outcome)
+                self.assertEqual([reason for _, reason in outcome.skipped], skipped)
+                self.assertEqual((len(outcome.failures), outcome.errors), (0 if skipped else 1, []))
 
 
 class HostedTests(unittest.TestCase):
@@ -1578,7 +1643,7 @@ class HostedTests(unittest.TestCase):
         denied, late = subprocess.CalledProcessError(64, "log"), subprocess.TimeoutExpired("log", 90)
         # Refusals that look like the one of our probe.
         others = [functools.partial(receipt, **changes) for changes in (
-            dict(pid=6), dict(operation="file-read-metadata"), dict(after=9.9), dict(after=11.1), dict(path="0"), dict(path="/x"),
+            dict(pid=6), dict(operation="file-read-metadata"), dict(after=8.9), dict(after=12.1), dict(path="0"), dict(path="/x"),
             dict(repeats="2 duplicate reports for "), dict(processID=5), dict(subsystem="x"), dict(category="x"))]
         both = "observer-start", "observer-stopped", "observer-late", "observer-empty"
         for gap, answer, writer, denials, lines, *probe in (
@@ -1587,6 +1652,8 @@ class HostedTests(unittest.TestCase):
             *((None, log(probe=functools.partial(receipt, pid=6)), dump, "probe-failed", 1, code) for code in (0, 71, -9)),
             *((None, log(seen), dump, "probe-failed", 1, code) for code in (0, 71, OSError(), subprocess.TimeoutExpired("cat", 10))),
             (None, log(seen, probe=lambda tries: receipt(1), attempt=2), dump, found, 1),
+            # The clock of the log is behind or ahead of the time of day.
+            *((None, log(seen, probe=functools.partial(receipt, after=after)), dump, found, 1) for after in (9.1, 11.9)),
             (None, log(seen), dump, found, 1), (None, log(seen, attempt=3), dump, found, 1), (None, log(), dump, self.result(), 1),
             *((gap, log(seen), dump, gap, gap) for gap in both),
             (None, broken(denied), dump, "log-query", 1), (None, broken(late), dump, "log-query", 1),

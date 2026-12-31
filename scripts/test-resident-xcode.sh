@@ -165,7 +165,9 @@ if [[ $code != 0 ]]; then
   exit "$code"
 fi
 [[ $integrity == 0 ]] || exit "$integrity"
-macos_child "${isolated[@]}" /usr/bin/sandbox-exec -f "$root/test-run.sb" "$xcresulttool" \
+# The first reader of a result bundle needs a temporary folder. Without a
+# bootstrap it takes TMPDIR, in the root, and not the one of the system.
+macos_child "${isolated[@]}" XPC_NULL_BOOTSTRAP=1 /usr/bin/sandbox-exec -f "$root/test-run.sb" "$xcresulttool" \
   get test-results tests --path "$root/Resident.xcresult" > "$evidence/test-results.json"
 "$python" -I -S -B "$guard" results "$private_source" "$selector" "$evidence/test-results.json" \
   | tee "$evidence/test-results.summary"

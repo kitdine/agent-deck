@@ -3061,6 +3061,7 @@ PHASE_PATH_BASES = tuple((label, re.compile(pattern)) for label, pattern in (
 PHASE_FOLDER_NAMES = ("T", "C")
 PHASE_ROW_LIMIT = 24
 SANDBOX_ROW_LIMIT = 40
+LOG_CLOCK_DRIFT = 1
 PHASE_FIELD_LIMIT = 8
 
 
@@ -3298,9 +3299,11 @@ def sandbox_probe(path):
 
 def probe_logged(event, probes):
     # The receipt is the report of that one refusal, not of one that looks like it.
+    # The log has a clock of its own. It drifts from the time of day by more than
+    # the few milliseconds between the birth of a probe and its refusal.
     report, moment = denial_report(event)
     return bool(report) and not report[1] and report[4] == "file-read-data" and any(
-        int(report[3]) == pid and born <= moment <= ended and report[5] == path for pid, born, ended, path in probes)
+        int(report[3]) == pid and born - LOG_CLOCK_DRIFT <= moment <= ended + LOG_CLOCK_DRIFT and report[5] == path for pid, born, ended, path in probes)
 
 
 def sandbox_denials(evidence, name, started, ended, record):
