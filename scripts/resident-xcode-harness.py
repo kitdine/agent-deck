@@ -3194,19 +3194,23 @@ def denial_rows(rows):
     return sorted(kept, key=lambda row: row["first_ms"]), len(rows) - len(kept)
 
 
+def denial_report(event):
+    # Only the kernel sends these with this subsystem and this sender.
+    report = SANDBOX_REPORT.fullmatch(event["eventMessage"]) if (
+        event["processID"] == 0 and event["subsystem"] == "com.apple.sandbox.reporting"
+        and event["category"] == "violation") else None
+    return report, log_moment(event["timestamp"][:-5], event["timestamp"][-5:])
+
+
 def public_denials(events, started, ended, spans, root=None):
-    # The kernel sends these with the sandbox subsystem, which no process can
-    # do. One is ours if its process was known alive then, or if it comes from a
-    # thread of that process, even just before the end.
+    # A report is ours if its process was known alive then, or if it comes from
+    # a thread of that process, even just before the end.
     # The kernel folds repeats of one refusal and reports their number later, when
     # another refusal follows. That tells neither their time nor their thread, and
     # by then the process number may be reused. So repeats are only unconfirmed.
     rows, unconfirmed, unbound, listed = {}, {}, 0, 0
     for event in events:
-        report = SANDBOX_REPORT.fullmatch(event["eventMessage"]) if (
-            event["processID"] == 0 and event["subsystem"] == "com.apple.sandbox.reporting"
-            and event["category"] == "violation") else None
-        moment = log_moment(event["timestamp"][:-5], event["timestamp"][-5:])
+        report, moment = denial_report(event)
         repeats = int(report[1] or 0) if report else 0
         if moment < started or moment > ended and not repeats:
             continue
@@ -3249,6 +3253,32 @@ def sandbox_events(started, ended):
     return events
 
 
+def sandbox_probe(path):
+    # Have one read of an empty file refused, and tell who was refused and when.
+    # The number is still that of our child while its birth is read, because
+    # nobody has reaped it. cat ends with 1 only if it ran and could not read.
+    with diagnostic_step("probe-failed"):
+        path.touch()
+        observer = StageProcesses()
+        process = subprocess.Popen(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-read-data (literal "
+                                    f"{quote(path)}))", "/bin/cat", str(path)], env=SAFE_ENV, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            born = observer.identity(process.pid)[1]
+            require(process.wait(10) == 1, "the read was not refused")
+            return process.pid, born, time.time(), str(path)
+        finally:
+            process.kill()
+            process.wait()
+
+
+def probe_logged(event, probes):
+    # The receipt is the report of that one refusal, not of one that looks like it.
+    report, moment = denial_report(event)
+    return bool(report) and not report[1] and report[4] == "file-read-data" and any(
+        int(report[3]) == pid and born <= moment <= ended and report[5] == path for pid, born, ended, path in probes)
+
+
 def sandbox_denials(evidence, name, started, ended, record):
     # Make refusals of our own once the stage is over. They push out the repeats
     # that the kernel still holds, and as soon as the log shows one, the log is
@@ -3256,19 +3286,14 @@ def sandbox_denials(evidence, name, started, ended, record):
     try:
         if record["gap"]:
             raise DiagnosticGap(record["gap"])
-        with diagnostic_step("log-query"):
-            folder = canonical(evidence)
+        probes = []
         for attempt in range(1, 4):
-            probe = folder / f"{name}.probe{attempt}"
-            with diagnostic_step("log-query"):
-                probe.touch()
-                subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-read-data (literal "
-                                f"{quote(probe)}))", "/bin/cat", str(probe)], env=SAFE_ENV, stdin=subprocess.DEVNULL,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=10)
-                time.sleep(attempt)
+            with diagnostic_step("probe-failed"):
+                probes.append(sandbox_probe(canonical(evidence) / f"{name}.probe{attempt}"))
+            time.sleep(attempt)
             events = sandbox_events(started, time.time())
             with diagnostic_step("log-parse"):
-                if any(str(folder / name) + ".probe" in event["eventMessage"] for event in events):
+                if any(probe_logged(event, probes) for event in events):
                     return public_denials(events, started, ended, record["spans"], phase_root(evidence, name))
         raise DiagnosticGap("log-silent")
     except DiagnosticGap as error:

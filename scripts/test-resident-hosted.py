@@ -2,6 +2,7 @@
 import contextlib
 import copy
 from datetime import datetime, timedelta, timezone
+import functools
 import importlib.util
 import io
 import json
@@ -704,6 +705,19 @@ class SelectorTests(unittest.TestCase):
         self.assertIn(threading.get_native_id(), watch.threads(os.getpid()))
         self.assertEqual(watch.threads(0x7ffffff0), [])
 
+    def test_a_probe_tells_who_was_refused_and_when(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, started = Path(tmp).resolve() / "resident.probe1", time.time()
+            pid, born, ended, target = g.sandbox_probe(path)
+            self.assertTrue(started - .001 <= born < ended <= time.time())
+            self.assertEqual(target, str(path))
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            # Without the rule the same command reads the file.
+            with patch.object(g, "quote", return_value='"/x"'), self.assertRaises(g.DiagnosticGap) as caught:
+                g.sandbox_probe(path)
+            self.assertEqual(str(caught.exception), "probe-failed")
+
     def test_sandbox_denials_bind_real_events_to_the_stage(self):
         # Inert tools under a synthetic profile. The kernel charges a refused
         # spawn to the caller, which is how a test runner fails to start.
@@ -727,9 +741,9 @@ class SelectorTests(unittest.TestCase):
                 stranger.wait()
             self.assertEqual(caught.exception.code, 65)
             found = g.hosted_diagnostics(evidence)["phase_denials"]["resident"]
-            if found.get("unavailable"):
+            if found.get("unavailable") in ("log-query", "log-silent"):
                 self.skipTest("this account cannot read the kernel log")
-            self.assertEqual([(row["process"], row["operation"], row["kind"], row["target"], row["count"]) for row in found["rows"]
+            self.assertEqual([(row["process"], row["operation"], row["kind"], row["target"], row["count"]) for row in found.get("rows", ())
                               if row["operation"] != "file-read-data"],
                              [("unlisted", "process-exec", "exec", "/bin/*", 1), ("unlisted", "file-write-data", "device", "/dev/null", 1)])
             self.assertGreater(found["unbound_events"], 0)
@@ -1390,14 +1404,18 @@ class HostedTests(unittest.TestCase):
         seen = self.violation("xctest(12) deny(1) file-write-data /dev/null")
         found = self.result(dict(process="xctest", operation="file-write-data", kind="device", target="/dev/null", count=1,
                                  first_ms=1000))
-        dump = g.dump
+        dump, test = g.dump, self
 
-        def log(*events, finished=1, missing=0, probe=1, attempt=1):
+        def receipt(tries, pid=5, operation="file-read-data", after=10.5, path="", repeats="", **changes):
+            text = f"{repeats}Sandbox: cat({pid}) deny(1) {operation} {self.e.resolve()}/{self.stage}.probe{tries}{path}"
+            return self.violation("", after, eventMessage=text, **changes)
+
+        def log(*events, finished=1, missing=0, attempt=1, probe=receipt):
             def answer(argv, tries):
                 if tries < attempt:
                     return json.dumps(dict(count=0, finished=1)).encode()
-                stage = [self.violation(f"cat(5) deny(1) file-read-data {self.e.resolve()}/{self.stage}.probe{tries}", 10)] * probe
-                lines = [*events, *stage, dict(count=len(events) + probe + missing, finished=finished)]
+                stage = [probe(tries)] if probe else []
+                lines = [*events, *stage, dict(count=len(events) + len(stage) + missing, finished=finished)]
                 return "\n".join(line if isinstance(line, str) else json.dumps(line) for line in lines).encode()
             return answer
 
@@ -1415,24 +1433,50 @@ class HostedTests(unittest.TestCase):
             return write
 
         denied, late = subprocess.CalledProcessError(64, "log"), subprocess.TimeoutExpired("log", 90)
+        # Refusals that look like the one of our probe.
+        others = [functools.partial(receipt, **changes) for changes in (
+            dict(pid=6), dict(operation="file-read-metadata"), dict(after=9.9), dict(after=11.1), dict(path="0"), dict(path="/x"),
+            dict(repeats="2 duplicate reports for "), dict(processID=5), dict(subsystem="x"), dict(category="x"))]
         both = "observer-start", "observer-stopped", "observer-late", "observer-empty"
-        for gap, answer, writer, denials, lines in (
+        for gap, answer, writer, denials, lines, *probe in (
+            *((None, log(seen, probe=other), dump, "log-silent", 1) for other in others),
+            # The probe was not refused, and somebody else was at a similar path.
+            *((None, log(probe=functools.partial(receipt, pid=6)), dump, "probe-failed", 1, code) for code in (0, 71, -9)),
+            *((None, log(seen), dump, "probe-failed", 1, code) for code in (0, 71, OSError(), subprocess.TimeoutExpired("cat", 10))),
+            (None, log(seen, probe=lambda tries: receipt(1), attempt=2), dump, found, 1),
             (None, log(seen), dump, found, 1), (None, log(seen, attempt=3), dump, found, 1), (None, log(), dump, self.result(), 1),
             *((gap, log(seen), dump, gap, gap) for gap in both),
             (None, broken(denied), dump, "log-query", 1), (None, broken(late), dump, "log-query", 1),
             (None, broken(OSError()), dump, "log-query", 1), (None, lambda *_: b"not json\n", dump, "log-parse", 1),
             (None, lambda *_: b"", dump, "log-parse", 1), (None, log("[1]"), dump, "log-parse", 1),
             (None, log(dict(eventMessage="x")), dump, "log-parse", 1), (None, log(seen, finished=0), dump, "log-incomplete", 1),
-            (None, log(seen, missing=1), dump, "log-incomplete", 1), (None, log(seen, probe=0), dump, "log-silent", 1),
+            (None, log(seen, missing=1), dump, "log-incomplete", 1), (None, log(seen, probe=None), dump, "log-silent", 1),
             (None, log(seen, attempt=4), dump, "log-silent", 1),
             (None, log(seen), full("-denials.json"), "evidence-missing", 1),
             (None, log(seen), full("-processes.json"), found, "evidence-missing"),
         ):
             self.stage = "resident-parse" if denials == "log-parse" else "resident"
-            with self.subTest(gap=gap, denials=denials, lines=lines):
+            with self.subTest(gap=gap, denials=denials, lines=lines, probe=probe):
                 for path in self.e.glob(self.stage + "[.-]*"):
                     path.unlink()
-                queries, probes = [], []
+                queries, probes, killed, limits = [], [], [], []
+
+                class Probe:
+                    pid = 5
+
+                    def __init__(self, argv, **options):
+                        test.assertEqual((argv[0], argv[3], argv[-1] in argv[2]), ("/usr/bin/sandbox-exec", "/bin/cat", True))
+                        test.assertTrue(Path(argv[-1]).is_file())
+                        probes.append(argv)
+
+                    def wait(self, timeout=None):
+                        limits.append(timeout)
+                        if probe and timeout and isinstance(probe[0], Exception):
+                            raise probe[0]
+                        return probe[0] if probe else 1
+
+                    def kill(self):
+                        killed.append(self.pid)
 
                 @contextlib.contextmanager
                 def processes(record):
@@ -1443,15 +1487,13 @@ class HostedTests(unittest.TestCase):
                     if argv[0] == "/usr/bin/log":
                         queries.append(argv)
                         return subprocess.CompletedProcess(argv, 0, answer(argv, len(queries)))
-                    if argv[0] == "/usr/bin/sandbox-exec":
-                        self.assertIn(json.dumps(argv[-1]), argv[2])
-                        probes.append(argv)
-                        return subprocess.CompletedProcess(argv, 1)
                     options["stderr"].write((self.native + "/dev/null\n").encode())
                     return subprocess.CompletedProcess(argv, 65)
 
                 clock = iter([self.moment, self.moment + 9])
                 with patch.object(g.subprocess, "run", run), patch.object(g.time, "sleep"), \
+                        patch.object(g.subprocess, "Popen", Probe), \
+                        patch.object(g.StageProcesses, "identity", lambda _, pid: (os.getpid(), self.moment + 10)), \
                         patch.object(g, "dump", writer), patch.object(g, "stage_processes", processes), \
                         patch.object(g.time, "time", lambda: next(clock, self.moment + 11)):
                     try:
@@ -1469,7 +1511,8 @@ class HostedTests(unittest.TestCase):
                 info = diagnostics["phase_exit"][self.stage]
                 self.assertEqual(info, dict(exit_code=65, lines=1, unavailable=lines) if isinstance(lines, str) else dict(
                     exit_code=65, lines=1, unconfirmed_lines=1, unknown_lines=0, rows=1, omitted_rows=0))
-                self.assertEqual(len(queries), 0 if gap else 3 if denials == "log-silent" else len(probes))
+                self.assertEqual(len(queries), 0 if gap or denials == "probe-failed" else 3 if denials == "log-silent" else len(probes))
+                self.assertEqual((len(killed), limits), (len(probes), [10, None] * len(probes)))
                 for query in queries:
                     self.assertEqual([query[query.index(option) + 1] for option in ("--start", "--end")],
                                      [f"@{int(self.moment)}", f"@{int(self.moment + 11) + 1}"])
