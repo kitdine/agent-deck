@@ -2930,6 +2930,8 @@ public final class DesktopRefreshCoordinator {
 	private var observedUsageRound: DesktopUsageRoundObservation?
 	@_spi(DesktopApp) public var usageRoundObservation: DesktopUsageRoundObservation? { observedUsageRound }
 	public private(set) var fullAttempt: DesktopFullAttemptState = .idle
+	/// Changes when a button-authorized round enters the running state.
+	@_spi(DesktopApp) @ObservationIgnored public private(set) var explicitManualRefreshGeneration = 0
 	public private(set) var widgetPublication: DesktopWidgetPublicationState = .neverPublished
 	/// The complete default-scope views of the last accepted Widget batch and
 	/// the publication they were read for. They are the same Go answers the
@@ -3404,6 +3406,7 @@ public final class DesktopRefreshCoordinator {
 		fullQuotaPhaseCompleted = false
 		successResetToken &+= 1
 		update(\.fullAttempt, .running(generation: currentGeneration))
+		if explicitQuota { explicitManualRefreshGeneration = currentGeneration }
 		update(\.state, .refreshing(previous: latestSnapshot))
 		update(\.scanProgress, .waiting)
 

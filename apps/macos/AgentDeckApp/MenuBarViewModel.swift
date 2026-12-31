@@ -377,7 +377,7 @@ final class MenuBarViewModel {
 	let sessionScope: SessionScopeController
 
 	var selectedClient = "all"
-	@ObservationIgnored private var explicitRefreshPending = false
+	@ObservationIgnored private var pendingExplicitRefreshGeneration: Int?
 	var selectedPeriod = "today"
 	var selectedPanel: MenuBarPanel = .quota
 
@@ -1926,11 +1926,16 @@ final class MenuBarViewModel {
 	}
 
 	func refreshFromButton() {
-		guard !switchPresentation.blocksSurface, !isRefreshing, !explicitRefreshPending else { return }
-		explicitRefreshPending = true
+		let generation = coordinator.explicitManualRefreshGeneration
+		guard !switchPresentation.blocksSurface, !isRefreshing, pendingExplicitRefreshGeneration != generation else { return }
+		// The pending press covers the gap before its round starts. Once running,
+		// the attempt state gates the button and can report success before Widget publication ends.
+		pendingExplicitRefreshGeneration = generation
 		Task {
-			defer { explicitRefreshPending = false }
 			await coordinator.requestExplicitManualRefresh()
+			if pendingExplicitRefreshGeneration == generation {
+				pendingExplicitRefreshGeneration = nil
+			}
 		}
 	}
 
