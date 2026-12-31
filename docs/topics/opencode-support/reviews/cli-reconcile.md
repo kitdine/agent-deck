@@ -312,7 +312,7 @@ Completion gate: NOT_VERIFIED
 📊 综合评分 97/100
 
 ✅ Verdict: PASS
-Completion gate: NOT_VERIFIED
+Completion gate: VERIFIED
 
 #### 评审元数据与范围
 
@@ -341,4 +341,11 @@ Completion gate: NOT_VERIFIED
 
 #### 提交与后续验证
 
-第 4 轮通过的候选提交为 `c5a2e9d74a48ad2180793ac226db88e1e1fc96a6`，在其上的托管 CI 失败引出第 5、6 轮。第 6 轮通过的候选由主控原样提交为 `bc445781f8ac25ba5c981de1a11e09513006fb04`，提交内容与该轮评审指纹一致。评审后的本机整包与 `-race` 验证、托管 Linux race 与原生测试在该提交上进行，完成门禁待其结果。
+第 4 轮通过的候选提交为 `c5a2e9d74a48ad2180793ac226db88e1e1fc96a6`，在其上的托管 CI 失败引出第 5、6 轮。第 6 轮通过的候选由主控原样提交为 `bc445781f8ac25ba5c981de1a11e09513006fb04`，提交内容与该轮评审指纹一致。评审后的本机整包与 `-race` 验证、托管 Linux race 与原生测试在该提交上进行。
+
+#### 证据收口
+
+- **本机任务级验证通过。** 在 `bc445781` 上逐条串行（`-p 1 -timeout 60m`）：`cmd/agentdeck` 整包 705 通过、5 条件跳过，`internal/scanruntime` 整包 367 通过、3 条件跳过，`internal/usage` 整包 726 通过、2 条件跳过；`internal/ingest`、`internal/ingest/adaptertest`、`internal/doctor`、`internal/sessionorigin`、`internal/store`、`internal/extension`、`internal/sourceid` 整包普通与 `-race` 均通过，无 `DATA RACE`，此前 `internal/store` 的一次 panic 未复现。`internal/scanruntime` 的定向 `-race` 首次在 60 分钟上限处中断（80 通过、25 项无结束记录、无失败），这 25 项 `TestSweep*` 在合入 main 后的 `49f35b6e` 上分两条命令补跑，14 项与 11 项全部通过。验收标签的所有权清单用例、`go vet` 与 Linux 交叉构建通过。
+- **托管 CI 通过。** `49f35b6e8f253d74b07de3e01aa0ffd3bcfaa868`（`bc445781` 加记录提交并合入 main，任务范围 64 个文件与 `bc445781` 逐字节相同）上手动触发的 CI 运行 52904342298 全部 16 项成功，含 `desktop` 原生测试、`go_checks` 与 Linux race 分片 0–7。第 4 轮候选上失败的 `TestSnapshotPerformanceContractSyntheticCorpus`、两个整包超时与 Linux race 分片 4、5 的用例在该运行中通过。
+- **完成门禁 `VERIFIED`。** 完成证据记录的内容状态为该 head 上任务范围的 `git ls-tree` 指纹 `a0af02bc3ed608639a002c9e9e6d05b0b0fc9e7b`，评审与 L3 两项判据各有一条通过证据。
+- **未验证。** 真实来源数据、本机 App 构建与登记未执行；`gofmt -l` 列出的 `cmd/agentdeck/usage_stats_viewer_test.go` 本任务未改动，主线上同样未格式化。
