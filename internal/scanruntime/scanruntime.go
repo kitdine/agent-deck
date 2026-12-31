@@ -135,6 +135,9 @@ type Result struct {
 	Usage       UsageResult   `json:"usage"`
 	Session     SessionResult `json:"session"`
 	Stages      StageProfile  `json:"stages"`
+	// FinalPublication is present only on whole-round App outcomes. Older
+	// workers and receipts did not carry a publication outcome.
+	FinalPublication *FinalPublicationResult `json:"final_publication,omitempty"`
 }
 
 // DomainError reports the domain selected by a legacy adapter or a scoped
@@ -751,7 +754,7 @@ func (s *server) await(ctx context.Context, r *round, request wireRequest, send 
 		next := s.handedOver(r, request.Request)
 		switch {
 		case next == nil || ctx.Err() != nil:
-			return r, r.receiptResult(request.Request, result), err
+			return r, r.receiptResult(request.Request, request.Scope, request.AppOwned, result), err
 		case next.uncertain:
 			return r, Result{}, errHandOverUncertain
 		}
@@ -1218,7 +1221,9 @@ func (s *server) completeRound(round *round, result Result) error {
 	var journalErr error
 	if s.journal != nil {
 		if journalErr = platform.RevalidateOwnership(s.stateRoot); journalErr == nil {
-			journalErr = s.journal.terminalResults(round.id, func(id string) Result { return round.receiptResult(id, result) })
+			journalErr = s.journal.terminalResults(round.id, func(receipt scanReceipt) Result {
+				return round.receiptResult(receipt.ID, receipt.Scope, receipt.AppOwned, result)
+			})
 		}
 	}
 	delete(s.rounds, round.id)
@@ -1276,7 +1281,16 @@ func (s *server) recoverReceipts() error {
 			return errors.New("scan receipt journal belongs to another state root")
 		}
 		if !cliRounds[receipt.RoundID] {
-			if err := s.journal.terminal(receipt.RoundID, Result{RoundID: receipt.RoundID, Usage: failedUsage(context.Canceled, 0), Session: failedSession(context.Canceled, 0)}); err != nil {
+			err := s.journal.terminalResults(receipt.RoundID, func(receipt scanReceipt) Result {
+				// The original worker could have installed a snapshot before
+				// losing the terminal receipt. Its publication outcome is unknown.
+				return Result{
+					RoundID: receipt.RoundID,
+					Usage:   failedUsage(context.Canceled, 0),
+					Session: failedSession(context.Canceled, 0),
+				}
+			})
+			if err != nil {
 				return err
 			}
 			continue
@@ -1437,7 +1451,8 @@ type round struct {
 	beforeImport       func()
 	beforeServingBatch func(int)
 	afterTerminal      func()
-	publishFullServing func(context.Context, string) (desktop.ServingSnapshot, error)
+	publishFullServing func(context.Context, string) (desktop.ServingSnapshot, bool, error)
+	finalPublication   FinalPublicationResult
 	inventoryObserved  chan struct{}
 	inventoryOnce      sync.Once
 	serving            bool
@@ -1873,7 +1888,7 @@ func (r *round) executeDiscovered(ctx context.Context, stateRoot string, started
 				}
 				if len(plan.bodies())+len(plan.usage.Inventory.Removed) > 0 {
 					// The files' results are not held back by a time slice.
-					r.publishFinalServing(ctx, stateRoot)
+					_, _ = r.publishServing(ctx, stateRoot, false)
 				}
 				if err := databases.scan(ctx, core, planSessions, false); err != nil {
 					finishFailedInventory(ctx, core, r.inventoryID, err)

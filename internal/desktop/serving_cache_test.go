@@ -129,7 +129,10 @@ func TestServingSnapshotDoesNotReplaceFullPublicationWithPartial(t *testing.T) {
 	if !full.Header.SessionPrepared {
 		t.Fatal("fixture did not prepare sessions")
 	}
-	partial, err := s.PublishServingSnapshot(ctx, Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}, true)
+	partial, committed, err := s.PublishObservedSnapshotWithCommit(ctx, Request{WireVersion: 1, RecentLimit: DefaultRecentLimit}, true, nil)
+	if committed {
+		t.Fatal("a candidate that retained the full publication reported a commit")
+	}
 	if err != nil || partial.Header.SessionPrepared {
 		t.Fatalf("partial publication failed: %v", err)
 	}

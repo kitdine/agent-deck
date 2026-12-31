@@ -169,11 +169,7 @@ func (j *receiptJournal) accept(receipt scanReceipt) error {
 	return nil
 }
 
-func (j *receiptJournal) terminal(roundID string, result Result) error {
-	return j.terminalResults(roundID, func(string) Result { return result })
-}
-
-func (j *receiptJournal) terminalResults(roundID string, result func(string) Result) error {
+func (j *receiptJournal) terminalResults(roundID string, result func(scanReceipt) Result) error {
 	before := cloneReceiptEntries(j.entries)
 	changed := false
 	now := time.Now().UTC()
@@ -182,7 +178,7 @@ func (j *receiptJournal) terminalResults(roundID string, result func(string) Res
 			continue
 		}
 		if receipt.State == receiptAccepted {
-			copy := result(id)
+			copy := result(receipt)
 			receipt.State = receiptTerminal
 			receipt.TerminalAt = &now
 			receipt.Result = &copy

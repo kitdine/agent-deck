@@ -1014,10 +1014,13 @@ func TestDatabaseSliceFollowsTheFiles(t *testing.T) {
 						t.Error("the database was read before the files committed")
 					}
 					r.mu.RLock()
-					published := r.publication
+					published, final := r.publication, r.finalPublication
 					r.mu.RUnlock()
 					if published == nil {
 						t.Error("the database was read before the files were published")
+					}
+					if final.State != "" {
+						t.Error("intermediate file publication settled the final publication")
 					}
 					checked = true
 				}

@@ -121,6 +121,10 @@ func TestDesktopBootstrapUsesSeparateVersionedStream(t *testing.T) {
 	decoder := json.NewDecoder(&stdout)
 	publication, terminal := false, false
 	lastPublication, order := "", []string{}
+	var finalPublication struct {
+		State         string `json:"state"`
+		PublicationID string `json:"publication_id"`
+	}
 	var batch struct {
 		PublicationID string `json:"publication_id"`
 		AsOf          string `json:"as_of"`
@@ -161,6 +165,16 @@ func TestDesktopBootstrapUsesSeparateVersionedStream(t *testing.T) {
 				t.Fatal(err)
 			}
 			lastPublication = value.Header.PublicationID
+		case "terminal":
+			var value struct {
+				FinalPublication json.RawMessage `json:"final_publication"`
+			}
+			if err := json.Unmarshal(event.Data, &value); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(value.FinalPublication, &finalPublication); err != nil {
+				t.Fatal(err)
+			}
 		case "session_scope_batch":
 			if err := json.Unmarshal(event.Data, &batch); err != nil {
 				t.Fatal(err)
@@ -172,6 +186,9 @@ func TestDesktopBootstrapUsesSeparateVersionedStream(t *testing.T) {
 	}
 	if !publication || !terminal {
 		t.Fatal("bootstrap returned without publication and terminal")
+	}
+	if finalPublication.State != "succeeded" || finalPublication.PublicationID != lastPublication {
+		t.Fatalf("bootstrap terminal publication = %+v, last publication %q", finalPublication, lastPublication)
 	}
 	// The default scope's Widget batch follows the terminal line, once, for
 	// the last publication: publishing it starts no second helper.

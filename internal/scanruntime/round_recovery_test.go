@@ -26,6 +26,11 @@ import (
 
 const recoveryMode = "AGENTDECK_TEST_RECOVERY_MODE"
 
+// Seed a whole-round terminal using the same write path the worker uses.
+func (j *receiptJournal) terminal(roundID string, result Result) error {
+	return j.terminalResults(roundID, func(scanReceipt) Result { return result })
+}
+
 func TestRecoveryWorkerProcess(t *testing.T) {
 	mode, root, ok := strings.Cut(os.Getenv(recoveryMode), "|")
 	if !ok {

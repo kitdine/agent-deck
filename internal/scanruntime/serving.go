@@ -939,7 +939,8 @@ func (r *round) executeServingDiscovered(ctx context.Context, stateRoot string, 
 	publishToday := func() error {
 		finish := perftrace.Span(perftrace.ScanDerive)
 		defer finish()
-		return r.publishServing(ctx, stateRoot, true)
+		_, err := r.publishServing(ctx, stateRoot, true)
+		return err
 	}
 	// due holds while something that today shows is not published yet, also
 	// because an attempt failed.
@@ -1119,38 +1120,74 @@ func (r *round) projectAndClassify(ctx context.Context, stateRoot string, core, 
 	return r.settlement.withError(err)
 }
 
-// publishFinalServing may be the round's only publication, and the App treats
-// a bootstrap without one as a failed refresh.
+// FinalPublicationState describes the round's final publication attempt for
+// the App's private terminal. The two scan domains have independent results.
+type FinalPublicationState string
+
+const (
+	FinalPublicationSucceeded    FinalPublicationState = "succeeded"
+	FinalPublicationFailed       FinalPublicationState = "failed"
+	FinalPublicationNotAttempted FinalPublicationState = "not_attempted"
+)
+
+type FinalPublicationResult struct {
+	State         FinalPublicationState `json:"state"`
+	PublicationID string                `json:"publication_id,omitempty"`
+}
+
+func (p FinalPublicationResult) forRequest(scope Scope, appOwned bool) *FinalPublicationResult {
+	if !appOwned || scope != ScopeBoth {
+		return nil
+	}
+	if p.State == "" {
+		p.State = FinalPublicationNotAttempted
+	}
+	return &p
+}
+
 func (r *round) publishFinalServing(ctx context.Context, stateRoot string) {
-	_ = r.publishServing(ctx, stateRoot, false)
+	if ctx.Err() != nil {
+		return
+	}
+	id, _ := r.publishServing(ctx, stateRoot, false)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.finalPublication = FinalPublicationResult{State: FinalPublicationFailed}
+	if id != "" {
+		r.finalPublication = FinalPublicationResult{State: FinalPublicationSucceeded, PublicationID: id}
+	}
 }
 
 // publishServing retries a publication raced by an unrelated commit, such as
 // the App's parallel quota probe. A failure leaves the last valid publication
 // and what the round committed.
-func (r *round) publishServing(ctx context.Context, stateRoot string, todayOnly bool) error {
+func (r *round) publishServing(ctx context.Context, stateRoot string, todayOnly bool) (string, error) {
 	publish := r.publishFullServing
 	if publish == nil || todayOnly {
-		publish = func(ctx context.Context, stateRoot string) (desktop.ServingSnapshot, error) {
-			return r.desktopService(stateRoot).PublishObservedSnapshot(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: desktop.DefaultRecentLimit}, todayOnly, r.evidence)
+		publish = func(ctx context.Context, stateRoot string) (desktop.ServingSnapshot, bool, error) {
+			return r.desktopService(stateRoot).PublishObservedSnapshotWithCommit(ctx, desktop.Request{WireVersion: desktop.WireVersion, RecentLimit: desktop.DefaultRecentLimit}, todayOnly, r.evidence)
 		}
 	}
-	err := error(nil)
+	var err error
 	for range servingPublishAttempts {
 		if err := ctx.Err(); err != nil {
-			return err
+			return "", err
 		}
 		var publication desktop.ServingSnapshot
-		publication, err = publish(ctx, stateRoot)
+		var committed bool
+		publication, committed, err = publish(ctx, stateRoot)
 		if errors.Is(err, desktop.ErrServingChanged) {
 			continue
 		}
 		if err == nil {
 			r.setServingPublication(publication)
+			if committed {
+				return publication.Header.PublicationID, nil
+			}
 		}
 		break
 	}
-	return err
+	return "", err
 }
 
 // handOver freezes the per-request outcome before waking usage waiters.
@@ -1183,10 +1220,12 @@ func (r *round) handOver(databases *roundDatabases) {
 
 // receiptResult is shared by domain waiters and whole-round journal writes.
 // Keep the round's slices immutable for concurrent readers and replays.
-func (r *round) receiptResult(id string, result Result) Result {
+func (r *round) receiptResult(id string, scope Scope, appOwned bool, result Result) Result {
 	r.mu.RLock()
 	issues := r.unmetIssues[id]
+	publication := r.finalPublication
 	r.mu.RUnlock()
+	result.FinalPublication = publication.forRequest(scope, appOwned)
 	for _, issue := range issues {
 		if !slices.Contains(result.Usage.Issues, issue) {
 			result.Usage.Issues = slices.Concat(result.Usage.Issues, []ingest.SourceIssue{issue})
@@ -1261,7 +1300,7 @@ func localServingRequest(ctx context.Context, stateRoot, home string, scope Scop
 	localRounds.Unlock()
 	defer func() { localRounds.Lock(); defer localRounds.Unlock(); r.releaseAppOwner(id) }()
 	last := ""
-	return r.waitWithProgress(ctx, scope, func(value Progress) error {
+	result, err := r.waitWithProgress(ctx, scope, func(value Progress) error {
 		r.mu.RLock()
 		latest := r.publication
 		r.mu.RUnlock()
@@ -1274,6 +1313,10 @@ func localServingRequest(ctx context.Context, stateRoot, home string, scope Scop
 		}
 		return nil
 	})
+	if err != nil {
+		return result, err
+	}
+	return r.receiptResult(id, scope, app, result), nil
 }
 
 // databaseSource is one container slot of a database client. It outlives a

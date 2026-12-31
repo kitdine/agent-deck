@@ -185,6 +185,13 @@ func (*WithdrawnObservation) Error() string { return "the observation of a conta
 // WithdrawnObservation the publication is not current either, and claims no
 // later observation than that one. Nil has none to prove.
 func (s Service) PublishObservedSnapshot(ctx context.Context, request Request, todayOnly bool, evidence func(context.Context) error) (ServingSnapshot, error) {
+	snapshot, _, err := s.PublishObservedSnapshotWithCommit(ctx, request, todayOnly, evidence)
+	return snapshot, err
+}
+
+// PublishObservedSnapshotWithCommit also reports whether this snapshot replaced
+// the serving file. A usable in-memory snapshot may leave the file as it was.
+func (s Service) PublishObservedSnapshotWithCommit(ctx context.Context, request Request, todayOnly bool, evidence func(context.Context) error) (ServingSnapshot, bool, error) {
 	today := int64(0)
 	if todayOnly {
 		today = 1
@@ -232,31 +239,32 @@ func (s Service) ReadOrBootstrapServingSnapshot(ctx context.Context, request Req
 }
 
 func (s Service) prepareServingSnapshot(ctx context.Context, request Request, todayOnly, persist bool) (ServingSnapshot, error) {
-	return s.prepareObservedSnapshot(ctx, request, todayOnly, persist, nil)
+	snapshot, _, err := s.prepareObservedSnapshot(ctx, request, todayOnly, persist, nil)
+	return snapshot, err
 }
 
-func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, todayOnly, persist bool, evidence func(context.Context) error) (ServingSnapshot, error) {
+func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, todayOnly, persist bool, evidence func(context.Context) error) (ServingSnapshot, bool, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	s.StateRoot = root
 	if err := request.Validate(); err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	if persist {
 		lock, err := store.AcquireServingSnapshotLock(ctx, s.StateRoot, time.Second)
 		if err != nil {
-			return ServingSnapshot{}, err
+			return ServingSnapshot{}, false, err
 		}
 		defer lock.Release()
 	}
 	before, err := store.ReadServingGeneration(ctx, s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	if before.SessionSchema != store.ServingStorageVersion {
-		return ServingSnapshot{}, store.ErrMigrationRequired
+		return ServingSnapshot{}, false, store.ErrMigrationRequired
 	}
 	var result Result
 	if todayOnly {
@@ -265,14 +273,14 @@ func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, t
 		result, err = s.Build(ctx, request)
 	}
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	if result.usageErr != nil {
-		return ServingSnapshot{}, fmt.Errorf("prepare desktop usage and pricing: %w", result.usageErr)
+		return ServingSnapshot{}, false, fmt.Errorf("prepare desktop usage and pricing: %w", result.usageErr)
 	}
 	core, err := store.OpenReadOnly(ctx, s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	usageCoverage, err := core.ReadSourceCoverage(ctx)
 	containers := containerEvidence{state: "complete"}
@@ -281,16 +289,16 @@ func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, t
 	}
 	core.Close()
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	sessions, err := store.OpenSessionsReadOnly(ctx, s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	sessionCoverage, err := sessions.ReadSourceCoverage(ctx)
 	sessions.Close()
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	freshness, observedThrough := "current", usageCoverage.ObservedAt
 	if evidence != nil {
@@ -320,28 +328,28 @@ func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, t
 	}
 	after, err := store.ReadServingGeneration(ctx, s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	if before != after {
-		return ServingSnapshot{}, ErrServingChanged
+		return ServingSnapshot{}, false, ErrServingChanged
 	}
 	var id [16]byte
 	if _, err = rand.Read(id[:]); err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	now := s.now()
 	if valid, err := result.Snapshot.Pricing.ValidAt(now); err != nil || !valid {
-		return ServingSnapshot{}, ErrServingChanged
+		return ServingSnapshot{}, false, ErrServingChanged
 	}
 	start, end := localDay(now, s.location())
 	if result.Snapshot.GeneratedAt != now.UTC().Format(time.RFC3339Nano) {
 		generated, parseErr := time.Parse(time.RFC3339Nano, result.Snapshot.GeneratedAt)
 		if parseErr != nil {
-			return ServingSnapshot{}, ErrServingInvalid
+			return ServingSnapshot{}, false, ErrServingInvalid
 		}
 		oldStart, oldEnd := localDay(generated, s.location())
 		if !start.Equal(oldStart) || !end.Equal(oldEnd) {
-			return ServingSnapshot{}, ErrServingChanged
+			return ServingSnapshot{}, false, ErrServingChanged
 		}
 	}
 	sort.Strings(result.Warnings)
@@ -359,7 +367,7 @@ func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, t
 	}
 	contents, err := encodeServingSnapshot(prepared)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, false, err
 	}
 	if persist {
 		if !prepared.Header.SessionPrepared {
@@ -369,10 +377,10 @@ func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, t
 			// Today's bootstrap retains any valid full view.
 			previous, state, readErr := s.readServingSnapshot(ctx, &after)
 			if err := ctx.Err(); err != nil {
-				return ServingSnapshot{}, err
+				return ServingSnapshot{}, false, err
 			}
 			if errors.Is(readErr, store.ErrSchemaAhead) {
-				return ServingSnapshot{}, readErr
+				return ServingSnapshot{}, false, readErr
 			}
 			switch state {
 			case servingMissing, servingRejected:
@@ -380,15 +388,15 @@ func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, t
 			case servingVerified:
 				upgrade := previous.Header.Generation.CoreSchema != after.CoreSchema
 				if previous.Header.SessionPrepared && (todayOnly || upgrade) {
-					return prepared, nil
+					return prepared, false, nil
 				}
 			default:
 				// An inconclusive read grants neither reuse nor replacement.
-				return prepared, nil
+				return prepared, false, nil
 			}
 		}
 		if err = writeServingSnapshot(s.StateRoot, contents); err != nil {
-			return ServingSnapshot{}, err
+			return ServingSnapshot{}, false, err
 		}
 		complete := int64(0)
 		if usageCoverage.State == "complete" {
@@ -396,8 +404,9 @@ func (s Service) prepareObservedSnapshot(ctx context.Context, request Request, t
 		}
 		perftrace.Mark(perftrace.PublicationCommit, perftrace.Count{Key: "committed", Value: int64(usageCoverage.Committed)},
 			perftrace.Count{Key: "sources", Value: int64(usageCoverage.Sources)}, perftrace.Count{Key: "coverage_complete", Value: complete})
+		return prepared, true, nil
 	}
-	return prepared, nil
+	return prepared, false, nil
 }
 
 func encodeServingSnapshot(snapshot ServingSnapshot) ([]byte, error) {

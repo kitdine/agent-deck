@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/kitdine/agent-deck/internal/desktop"
 	"github.com/kitdine/agent-deck/internal/ingest"
@@ -347,6 +348,35 @@ func TestDesktopSessionScopeCommand(t *testing.T) {
 			t.Fatalf("%v: exit %d stderr %s", args, exit, stderr)
 		}
 	}
+}
+
+func TestScanV1OutputIgnoresAppFinalPublication(t *testing.T) {
+	// Hold the clock still so the JSON timestamps are included in the byte comparison.
+	synctest.Test(t, func(t *testing.T) {
+		result := scanruntime.Result{
+			RoundID: "fixture",
+			Usage:   scanruntime.UsageResult{State: "completed", Changes: map[string]int{"imported": 7}},
+			Session: scanruntime.SessionResult{State: "completed"},
+		}
+		withPublication := result
+		withPublication.FinalPublication = &scanruntime.FinalPublicationResult{
+			State: scanruntime.FinalPublicationSucceeded, PublicationID: "private-id",
+		}
+		for _, format := range []string{"text", "json", "ndjson"} {
+			for _, scope := range []scanruntime.Scope{scanruntime.ScopeBoth, scanruntime.ScopeUsage, scanruntime.ScopeSession} {
+				var before, after bytes.Buffer
+				if err := writeScanResult(&before, format, scope, result, false, nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeScanResult(&after, format, scope, withPublication, false, nil); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(before.Bytes(), after.Bytes()) {
+					t.Errorf("%s %s: App publication metadata changed CLI v1 bytes", format, scope)
+				}
+			}
+		}
+	})
 }
 
 func TestUsageRoundStreamsBootstrap(t *testing.T) {
