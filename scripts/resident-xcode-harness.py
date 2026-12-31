@@ -517,9 +517,12 @@ def prepare_sparkle(root, evidence):
 
 def hosted_writes(developer, temp):
     # What a hosted run showed that xcodebuild itself cannot do without: start the
-    # test runner on /dev/null and on a terminal that this process opened, and save
-    # its own files atomically, which goes through a scratch folder of its own. The
-    # rule names the program, so the tests and every other tool stay refused.
+    # test runner on /dev/null and on a terminal, and save its own files atomically,
+    # which goes through a scratch folder of its own. The rule names the program, so
+    # the tests and every other tool stay refused.
+    # The kernel grants the pty extension for one terminal to the process that opens
+    # it. A forked child of the same program inherits the grant and may open that
+    # slave again. Another program, or an unrelated terminal of this user, may not.
     slot = f"^{temp}/TemporaryItems/NSIRD_xcodebuild_" + "[A-Za-z0-9]" * 6 + "(/|$)"
     return (f'(require-all (process-path {quote(developer / "usr/bin/xcodebuild")}) (require-any '
             '(literal "/dev/null") (literal "/dev/ptmx") '
@@ -2648,6 +2651,11 @@ def hosted_run(root, evidence, fixture, phase):
                               r"ProcessInfoPlistFile |LinkAssetCatalog|ComputeTargetDependencyGraph)", log, re.M),
                 "unexpected product work during test")
         path = evidence / (phase + "-results.json")
+        if phase in HOSTED_SUITES:
+            # The first reader of a result bundle imports it into a database in the
+            # temporary folder, and asks the system for that folder, not TMPDIR.
+            # Without a bootstrap there is no answer, so TMPDIR in the root serves.
+            env = dict(env, XPC_NULL_BOOTSTRAP="1")
         with path.open("xb") as output:
             hosted_stage(evidence, phase + "-parse", prefix + [str(developer / "usr/bin/xcresulttool"),
                          "get", "test-results", "tests", "--path", str(bundle)], env, output)

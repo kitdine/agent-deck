@@ -80,8 +80,10 @@ resident 与 routing 两组测试在 `scripts/resident-xcode-harness.py` 生成�
 - **本机**：没有例外。各阶段规则由 `test_local_rules_are_pinned` 按摘要钉住，改动须另行决定。
 - **仅托管放行**：只加在这两组测试的规则上，并且只对所选 Xcode 的 `usr/bin/xcodebuild` 这一个可执行文件生效，测试进程和其他工具仍被拒绝。放行三项写入，依据是托管运行的内核拒绝记录：
   - `/dev/null`：启动测试运行器时用作标准输入输出。
-  - `/dev/ptmx` 与本进程自己打开的伪终端：同样用于启动测试运行器，不含其他终端。
+  - `/dev/ptmx` 与已获内核授权的伪终端从端：同样用于启动测试运行器。授权随打开该终端的进程产生，只针对那一个终端；同一可执行文件的 fork 子进程会继承，可以重新打开其从端。换成其他可执行文件，或访问同一用户的无关伪终端，仍被拒绝。
   - 系统临时目录下 `TemporaryItems/NSIRD_xcodebuild_` 加六位字母数字的暂存目录：`xcodebuild` 原子保存自己的文件时必经，写入目标仍须在构建根内。
+
+结果解析不需要放行。结果包第一次被读取时，`xcresulttool` 会在系统临时目录新建一个随机名目录，在里面生成结果数据库，再存回结果包；它不理会 `TMPDIR`。托管入口解析这两组结果时，只给 `xcresulttool` 设 `XPC_NULL_BOOTSTRAP=1`，系统临时目录便改用 `TMPDIR`，即构建根内的 `tmp`。这个变量没有公开文档，若系统改变其行为，解析会像从前一样被拒绝，不会扩大可写范围；`test_a_process_without_a_bootstrap_takes_its_temporary_folder_from_tmpdir` 核对该行为。`xcodebuild` 需要与系统测试服务通信，不设此变量。
 
 托管身份由 `hosted_context` 判定：须同时满足工作流变量、runner 账户、检出路径与提交，且进程祖先中有 runner 的 `Runner.Worker`。只设置环境变量不能获得放行。
 

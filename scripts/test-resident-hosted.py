@@ -607,6 +607,18 @@ class SelectorTests(unittest.TestCase):
                 os.close(terminal)
                 os.close(other)
 
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").exists(), "requires Darwin sandbox")
+    def test_a_process_without_a_bootstrap_takes_its_temporary_folder_from_tmpdir(self):
+        # The result reader depends on this. NSTemporaryDirectory asks confstr too.
+        with tempfile.TemporaryDirectory(prefix="agentdeck-macos-xctest.", dir="/private/tmp") as tmp:
+            Path(tmp, "tmp").mkdir()
+            env = g.hosted_env(Path(tmp), Path("/Applications/Xcode.app/Contents/Developer"))
+            for extra, inside in (({}, False), (dict(XPC_NULL_BOOTSTRAP="1"), True)):
+                found = subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", sys.executable, "-I", "-S", "-c",
+                                        "import os; print(os.confstr(65537))"], env=dict(env, **extra), check=True,
+                                       capture_output=True, text=True).stdout.strip()
+                self.assertEqual(found == tmp + "/tmp/", inside, found)
+
     def test_stage_processes_follow_only_the_descendants_of_the_stage(self):
         stranger = subprocess.Popen(["/bin/sleep", "20"], start_new_session=True)
         orphan = None
@@ -1918,7 +1930,11 @@ class HostedTests(unittest.TestCase):
                    runner=runner, original_sha=g.sha(original), projected_sha=g.sha(projected)))
 
         def stage(evidence, name, argv, env, output=None):
+            # Only the reader of a sandboxed bundle goes without a bootstrap: a test
+            # run needs one, and the other bundles are read without these limits.
+            self.assertEqual(env.get("XPC_NULL_BOOTSTRAP"), "1" if name in ("resident-parse", "routing-parse") else None, name)
             if output:
+                self.assertEqual(name in ("resident-parse", "routing-parse"), env["TMPDIR"] == str(self.r / "tmp") + "/")
                 output.write(json.dumps({"testNodes": self.cases[name.removesuffix("-parse")]}).encode())
                 return
             self.calls.append(name)
