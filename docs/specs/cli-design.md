@@ -1,7 +1,7 @@
 ---
 status: active
-version: 57
-updated: 2026-12-29
+version: 58
+updated: 2026-12-30
 created: 2026-07-14
 ---
 
@@ -2608,6 +2608,13 @@ events:
   number of waiting candidates as `usage_evidence_conflict`, without keys,
   paths or content; this is not a source issue reason. An unchanged scan does
   not read the source again for it.
+
+**Codex log truncation.** When one scan detects both a truncation and an
+append, it holds any unexplained increase in cumulative usage for review.
+If another program truncates the log in place while Codex is running and
+AgentDeck scans it before the next append, Codex may still use the original
+counter. In that case the next scan counts the missing usage again without
+warning. Later scans and `usage rebuild` do not correct the overcount.
 
 The Codex native response ledger follows the same rules: a response that
 loses its representation keeps its measured usage and attribution unless an
@@ -5357,7 +5364,9 @@ import the legacy `providers.json`, usage database, or real client settings.
    logs, or process arguments; SQLite stores only machine-bound authenticated
    ciphertext.
 5. Usage import is incremental and idempotent across append, rewrite,
-   truncate, replacement, and archive move.
+   truncate, replacement, and archive move, except for the
+   [Codex log truncation case](#source-identity-formats-and-retention)
+   when a scan falls between truncation and append.
 6. Multipliers change only final money, never tokens or catalog base cost.
 7. Claude five-minute and one-hour cache writes are independently priced.
 8. Wrapper resume creates a new exact run; unwrapped fallback remains visibly
@@ -5535,6 +5544,7 @@ here changes; do not create a dated copy of this file.
 
 | Version | Date | Contract change |
 | --- | --- | --- |
+| 58 | 2026-12-29 | Holds unexplained cumulative usage for review when one scan detects both Codex log truncation and an append. If another program truncates the live log and a scan precedes the next append, an unchanged Codex counter can cause a silent overcount that later scans and rebuilds do not correct. |
 | 57 | 2026-12-29 | Admits `usage hook event` by the marks of its caller: events with a Cursor mark are ignored for both clients, and a Claude event requires `CLAUDECODE=1`. An ignored event exits `0` without output, state access, or a refusal record, and establishes no Hook boundary, so attribution uses its existing fallbacks. The installed Hook command is unchanged. |
 | 56 | 2026-12-25 | Counts independently verified Claude compact calls once per session and request, preserves previously counted usage through source removal and compact record rewrites, and defines the first-scan history replay and existing JSON counts. The Claude request index migration preserves prior usage and requires a binary that supports the upgraded database. |
 | 55 | 2026-12-24 | Reconciles versioned-client-adapters (core schema 42): usage sources record client, kind and recognized format; formats carry their own revisions per domain; structurally unrecognized sources report `source_format_unrecognized` without losing counted facts; counted usage is never withdrawn and rewritten-away records are detached; attribution is scoped by client; per-observation JSONL/OTel replacement supersedes whole-thread retraction: per-observation settlement distinguishes independent admission, equivalent replacement, terminal suppression, and unresolved overlap, and a thread keeps its OTel marker while other OTel contributions remain; `usage rebuild` reports unrecognized sources with both the rebuild failure and the source warning; the schema 42 upgrade backfills source client from database evidence without rereading sources. |

@@ -47,6 +47,23 @@ actor RefreshEntryProcess: EmbeddedHelperProcess {
 		}
 	}
 
+	/// What one button press sends, as `namedCommands` shows it.
+	static let buttonCommands: [[String]] = [["--format", "json", "desktop", "quota-refresh", "--manual"], RefreshEntryProcess.read + ["fresh"]]
+	var namedCommands: [[String]] { Self.namingFreshRequests(commands) }
+
+	/// The native harness supplies a separately built agentdeck_acceptance
+	/// peer. Never launch the app's product helper against an account home.
+	/// The hosted route of scripts/test-macos-app.sh makes a longer suffix.
+	static func nativeFixtureRoot() throws -> URL {
+		let root = try XCTUnwrap(ProcessInfo.processInfo.environment["AGENTDECK_NATIVE_FIXTURE_ROOT"],
+			"Supply the isolated acceptance helper built by scripts/test-macos-app.sh")
+		let base = URL(fileURLWithPath: root, isDirectory: true)
+		guard root.wholeMatch(of: #//private/tmp/agentdeck-macos-xctest\.[A-Za-z0-9]{6,8}/#) != nil,
+			try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
+		else { throw HelperExecutionError.launchFailed }
+		return base
+	}
+
 	func check(_ expected: [Request], file: StaticString = #filePath, line: UInt = #line) async throws {
 		let observed = commands
 		let refresh = ["--format", "json", "desktop", "quota-refresh"]
@@ -56,14 +73,7 @@ actor RefreshEntryProcess: EmbeddedHelperProcess {
 		defer { XCTAssertEqual(Self.namingFreshRequests(commands), expectedCommands, file: file, line: line) }
 		guard Self.namingFreshRequests(observed) == expectedCommands, !observed.isEmpty else { return }
 
-		// The native harness supplies a separately built agentdeck_acceptance
-		// peer. Never launch the app's product helper against an account home.
-		let root = try XCTUnwrap(ProcessInfo.processInfo.environment["AGENTDECK_NATIVE_FIXTURE_ROOT"],
-			"Supply the isolated acceptance helper built by scripts/test-macos-app.sh")
-		let base = URL(fileURLWithPath: root, isDirectory: true)
-		guard root.wholeMatch(of: #//private/tmp/agentdeck-macos-xctest\.[A-Za-z0-9]{6}/#) != nil,
-			try base.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false
-		else { throw HelperExecutionError.launchFailed }
+		let base = try Self.nativeFixtureRoot()
 		let helper = base.appendingPathComponent("AgentDeck.app/Contents/Helpers/agentdeck")
 		let home = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
 		let fm = FileManager.default
@@ -160,6 +170,28 @@ private actor ChromeQuotaModeRecorder: DesktopQuotaRefreshing {
 
 	func acknowledgeQuotaAlerts(ids: [String]) async {}
 	func fetchSubscription() async -> DesktopSubscriptionSnapshotV1? { nil }
+}
+
+private actor RefreshWidgetPublicationGate: WidgetSessionScopeReading {
+	let entered: XCTestExpectation
+	let release: AsyncStream<Void>
+	private var didEnter = false
+
+	init(entered: XCTestExpectation, release: AsyncStream<Void>) {
+		self.entered = entered
+		self.release = release
+	}
+
+	func widgetSessionScopeView(
+		_ selection: DesktopSessionScopeSelectionV1, generationID: String?, asOf: String
+	) async throws -> DesktopSessionScopeViewV1 {
+		if !didEnter {
+			didEnter = true
+			entered.fulfill()
+			for await _ in release { break }
+		}
+		throw HelperExecutionError.malformedOutput
+	}
 }
 
 private final class ClientFilterBoundsCapture: @unchecked Sendable {
@@ -615,7 +647,8 @@ final class MenuBarChromeTests: XCTestCase {
 		XCTAssertEqual(checks, [.seconds(30), .seconds(60)])
 		await driver.waitForQuotaIdle()
 		XCTAssertEqual(host.refreshCount, 2, "the 30-second quota check must not scan")
-		try await process.check([.periodic, .legacy, .periodic])
+		// The queued round asks once for each of its two sources.
+		try await process.check([.periodic, .legacy, .periodic, .periodic])
 	}
 
 	func testKeyboardAndNativeRefreshActionsKeepTheirQuotaAuthorityOnRetry() async throws {
@@ -698,6 +731,89 @@ final class MenuBarChromeTests: XCTestCase {
 		_ = button.accessibilityPerformPress()
 		let afterPress = await waitForModes(3)
 		XCTAssertEqual(afterPress, ["periodic", "legacy", "explicit"])
+	}
+
+	func testRefreshButtonDispatchesAgainWhileWidgetPublicationIsPending() async throws {
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+		addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+		let publicationEntered = expectation(description: "the first Widget publication is waiting for its session summary")
+		let (release, releasePublication) = AsyncStream<Void>.makeStream()
+		let reader = RefreshWidgetPublicationGate(entered: publicationEntered, release: release)
+		let host = StubDesktopHost(behavior: .envelope(WireFixture.envelope()))
+		let process = RefreshEntryProcess()
+		let runner = EmbeddedHelperRunner(appBundleURL: Bundle.main.bundleURL, process: process,
+			environment: ["HOME": directory.path], ownershipSession: NativeOwnershipSession(accountHome: { directory }))
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		let coordinator = DesktopRefreshCoordinator(host: host, quotaRefresher: runner, snapshotStore: store,
+			widgetSessionScopeCollector: WidgetSessionScopeBatchCollector(reader: reader))
+		let model = MenuBarViewModel(coordinator: coordinator,
+			switchController: SwitchController(transport: StubSwitchTransport(), refreshCoordinator: coordinator),
+			preferences: DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()))
+		defer {
+			coordinator.stopAppWork()
+			releasePublication.finish()
+		}
+		let finished = expectation(description: "both button refreshes finished publishing")
+		coordinator.setFullAttemptTerminalHandler {
+			if host.refreshCount >= 2 { finished.fulfill() }
+		}
+		let commandsPerPress = RefreshEntryProcess.buttonCommands
+
+		model.refreshFromButton()
+		await fulfillment(of: [publicationEntered], timeout: 5)
+		XCTAssertEqual(model.refreshActionState, .succeeded)
+		XCTAssertFalse(model.isRefreshing)
+		XCTAssertEqual(coordinator.widgetPublication, .neverPublished)
+		let firstCommands = await process.namedCommands
+		XCTAssertEqual(firstCommands, commandsPerPress)
+
+		let secondDate = "2026-08-13T10:01:00Z"
+		host.behavior = .envelope(WireFixture.envelope(generatedAt: secondDate))
+		model.refreshFromButton()
+		// The second quota request must go out while the first publication is still held.
+		let manualCommand = commandsPerPress[0]
+		let deadline = ContinuousClock.now + .seconds(5)
+		while await process.commands.filter({ $0 == manualCommand }).count < 2, ContinuousClock.now < deadline { await Task.yield() }
+		let commandsBeforeRelease = await process.commands
+		XCTAssertEqual(commandsBeforeRelease.filter { $0 == manualCommand }.count, 2)
+		releasePublication.finish()
+		await fulfillment(of: [finished], timeout: 5)
+
+		let commands = await process.namedCommands
+		XCTAssertEqual(commands, commandsPerPress + commandsPerPress)
+		XCTAssertEqual(host.refreshCount, 2)
+		XCTAssertEqual(try store.read().generatedAt, secondDate)
+	}
+
+	func testRefreshButtonStillRejectsRepeatPressesBeforeStartAndWhileRunning() async {
+		let quota = ChromeQuotaModeRecorder()
+		let envelope = WireFixture.envelope()
+		let host = StubDesktopHost(behavior: .suspendedEnvelope(envelope))
+		let model = await makeModel(host: host, quotaRefresher: quota)
+		defer {
+			host.resume()
+			model.coordinator.stopAppWork()
+		}
+		let finished = expectation(description: "the refresh loop drained")
+		model.coordinator.setFullAttemptTerminalHandler { finished.fulfill() }
+
+		model.refreshFromButton()
+		model.refreshFromButton()
+		let deadline = ContinuousClock.now + .seconds(5)
+		while host.refreshCount == 0, ContinuousClock.now < deadline { await Task.yield() }
+		guard host.refreshCount == 1 else { return XCTFail("the first refresh did not reach the suspended host") }
+		XCTAssertTrue(model.isRefreshing)
+		model.refreshFromButton()
+		await Task.yield()
+		XCTAssertTrue(model.isRefreshing)
+		host.behavior = .envelope(envelope)
+		host.resume()
+		await fulfillment(of: [finished], timeout: 5)
+
+		let modes = await quota.modes
+		XCTAssertEqual(modes, ["explicit"])
+		XCTAssertEqual(host.refreshCount, 1)
 	}
 
 	func testFixedHeightPopoverPinsHeaderToTheTopEdge() async throws {

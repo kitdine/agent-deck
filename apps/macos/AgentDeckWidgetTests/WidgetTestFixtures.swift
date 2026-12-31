@@ -406,8 +406,8 @@ struct QuotaClientSpecimen {
 }
 
 /// The producer's section with these clients. The others are withdrawn as not
-/// selected, so a test shows exactly what it names.
-func quotaSection(_ clients: [String: QuotaClientSpecimen], signedUntil: Double = 10, reading: Bool = true,
+/// selected, so a test shows exactly what it names. `revision` is the core's.
+func quotaSection(_ clients: [String: QuotaClientSpecimen], signedUntil: Double = 10, reading: Bool = true, revision: Int64 = 19,
 	identity edit: (inout [String: Any]) -> Void = { _ in },
 	client editClient: (String, inout [String: Any]) -> Void = { _, _ in }) throws -> DesktopSubscriptionSnapshotV1 {
 	let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -416,6 +416,9 @@ func quotaSection(_ clients: [String: QuotaClientSpecimen], signedUntil: Double 
 	var object = try XCTUnwrap(sections["readings"])
 	var presentation = try XCTUnwrap(object["presentation"] as? [String: Any])
 	presentation["reading"] = reading
+	var transaction = try XCTUnwrap(presentation["transaction"] as? [String: Any])
+	transaction["revision"] = revision
+	presentation["transaction"] = transaction
 	presentation["selected_clients"] = QuotaWidgetClient.allCases.map(\.rawValue).filter { clients[$0] != nil }
 	presentation["clients"] = try XCTUnwrap(presentation["clients"] as? [[String: Any]]).map { source in
 		var client = source

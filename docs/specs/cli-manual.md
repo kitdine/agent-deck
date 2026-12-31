@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-07-16
-updated: 2026-12-25
+updated: 2026-12-29
 ---
 
 # AgentDeck CLI 目标命令手册
@@ -914,6 +914,10 @@ resume 的主要归属机制；并发 managed runs 不阻止 client，而将受�
   计入，读取进度照常推进。此时用量覆盖为部分，报表警告 `source_coverage_partial`，
   `usage diagnose --format json` 以 `usage_evidence_conflict` 给出暂缓的候选数，不列出键、
   路径或内容。来源没有再变化时不会为此重读。
+- 如果同一次扫描发现 Codex 日志被截短后又有追加，无法核实的累计差额会暂缓计入。
+  但如果其他程序在 Codex 运行时原地截短日志，AgentDeck 恰好在下次追加前扫描了日志，
+  而 Codex 仍沿用原来的累计值，下一次扫描就会重复计入被截去的用量，且不会提示。
+  这部分多计的用量会一直保留，重新扫描或执行 `usage rebuild` 都不会纠正。
 - 归属按客户端区分。不同客户端的会话号相同时互不去重、互不接管，也不会互相撤销用量。
 - Claude compact 伴随文件因
   截断、删行或改写而少了调用时，也保留已计用量。

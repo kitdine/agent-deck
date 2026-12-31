@@ -23,7 +23,12 @@ let package = Package(
         .testTarget(
             name: "AgentDeckSharedTests",
             dependencies: ["AgentDeckShared"],
-            path: "AgentDeckTests"
+            path: "AgentDeckTests",
+            // The resident Xcode harness builds the peer and supplies the private test fixture.
+            exclude: [
+                "Fixtures/ResidentPipePeer.swift",
+                "ResidentHelperSessionTests.swift",
+            ]
         ),
     ]
 )

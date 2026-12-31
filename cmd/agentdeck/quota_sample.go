@@ -40,6 +40,8 @@ func newLocalQuotaSampleCommand(opts *commandOptions) *cobra.Command {
 		if stateRoot, err = opts.upgradedStateRoot(ctx); err != nil {
 			return quota.SampleResult{}, err
 		}
+		ctx, stop := quotaQuerySignals(ctx)
+		defer stop()
 		var core *store.Store
 		if client != quota.ClientAntigravity {
 			core, err = store.Open(ctx, stateRoot)

@@ -59,6 +59,20 @@ func hasRefreshBudget(ctx context.Context, work time.Duration) bool {
 	return ok && ctx.Err() == nil && time.Until(d) >= work+RefreshReportBudget
 }
 
+func refreshQueryDeadline(ctx context.Context, work time.Duration) time.Time {
+	d, _ := ctx.Deadline()
+	return d.Add(-work - RefreshReportBudget)
+}
+
+// queryStartError keeps a query already in flight and a marker that could not
+// be used. A budget that ran out first leaves the client unprobed.
+func queryStartError(err error) error {
+	if errors.Is(err, errQuotaQueryInFlight) || errors.Is(err, errQuotaQueryMarker) {
+		return err
+	}
+	return nil
+}
+
 // RunRefresh retains the Claude-only guard interface for older callers.
 func (s Scheduler) RunRefresh(ctx context.Context, root *RefreshCore, lock *store.Lock, trigger Trigger, gates map[Client]Reason) (RefreshCycle, *QuotaDeliveryGuard, error) {
 	if trigger == TriggerManual {
@@ -85,12 +99,19 @@ func (o RefreshOutcome) AllowsAlerts(client Client) bool {
 // caller retains the same refresh lock and open core through alert evaluation.
 func (s Scheduler) RunRefreshWithGuards(ctx context.Context, root *RefreshCore, lock *store.Lock, trigger Trigger, gates map[Client]Reason) (RefreshCycle, RefreshDeliveryGuards, RefreshOutcome, error) {
 	outcome := RefreshOutcome{GateReasons: gates}
+	admission := admittedQueries(ctx)
+	for client, reason := range admission.excluded {
+		if gate, present := gates[client]; present && (gate == "" || client == ClientAntigravity) {
+			gates[client] = reason
+		}
+	}
 	allowed := func(c Client) bool {
 		r, ok := gates[c]
 		return ok && r == "" && (trigger != TriggerLocalOnly || c == ClientClaude)
 	}
 	runCodex, runClaude := allowed(ClientCodex), allowed(ClientClaude)
 	_, runAntigravity := gates[ClientAntigravity]
+	runAntigravity = runAntigravity && !admission.skips(ClientAntigravity)
 	if !runClaude && !runCodex && !runAntigravity {
 		return RefreshCycle{}, nil, outcome, nil
 	}
@@ -113,15 +134,16 @@ func (s Scheduler) RunRefreshWithGuards(ctx context.Context, root *RefreshCore, 
 	go func() {
 		defer close(antigravityDone)
 		if runAntigravity {
-			antigravityGuard, antigravityReason, outcome.antigravityQuotaCommitted, antigravityErr = s.runScheduledAntigravity(ctx, cycle, root, trigger)
+			antigravityGuard, antigravityReason, outcome.antigravityQuotaCommitted, antigravityErr = s.runScheduledAntigravity(ctx, cycle, root, trigger, admission.refused[ClientAntigravity])
 		}
 	}()
 	previousManualPolicy := trigger.legacyProbeTrigger()
 	done := make(chan struct{})
+	var codexErr error
 	go func() {
 		defer close(done)
 		if runCodex {
-			s.runScheduledCodex(ctx, cycle, previousManualPolicy)
+			codexErr = s.runScheduledCodex(ctx, cycle, root, previousManualPolicy)
 		}
 	}()
 	var claudeGuard *QuotaDeliveryGuard
@@ -138,14 +160,9 @@ func (s Scheduler) RunRefreshWithGuards(ctx context.Context, root *RefreshCore, 
 		}
 	}
 	if claudeGuard != nil {
-		if _, busy := quotaProbeInFlight.LoadOrStore(ClientClaude, struct{}{}); !busy {
-			defer quotaProbeInFlight.Delete(ClientClaude)
-			var available bool
-			available, guardErr = s.runGuardedClaude(ctx, cycle, claudeGuard, previousManualPolicy)
-			if !available {
-				claudeGuard = nil
-			}
-		} else {
+		var available bool
+		available, guardErr = s.runGuardedClaude(ctx, cycle, claudeGuard, previousManualPolicy)
+		if !available {
 			claudeGuard = nil
 		}
 	}
@@ -154,7 +171,16 @@ func (s Scheduler) RunRefreshWithGuards(ctx context.Context, root *RefreshCore, 
 	if runAntigravity {
 		gates[ClientAntigravity] = antigravityReason
 	}
-	return cycle, RefreshDeliveryGuards{ClientClaude: claudeGuard, ClientAntigravity: antigravityGuard}, outcome, errors.Join(guardErr, antigravityErr)
+	// A query that could not be ended leaves its client in flight.
+	settle := func(client Client, err error) error {
+		if !errors.Is(err, errQuotaQueryInFlight) {
+			return err
+		}
+		gates[client] = queryInFlightReason(trigger)
+		return nil
+	}
+	codexErr, guardErr = settle(ClientCodex, codexErr), settle(ClientClaude, guardErr)
+	return cycle, RefreshDeliveryGuards{ClientClaude: claudeGuard, ClientAntigravity: antigravityGuard}, outcome, errors.Join(guardErr, antigravityErr, codexErr)
 }
 
 // reconcileDelivery reconciles client's delivery guard. A guard whose files no
@@ -177,7 +203,8 @@ func (s Scheduler) reconcileDelivery(ctx context.Context, cycle RefreshCycle, ro
 	return s.Store.reconcileClientQuotaDelivery(ctx, cycle, root, client)
 }
 
-func (s Scheduler) runScheduledAntigravity(ctx context.Context, cycle RefreshCycle, root *RefreshCore, trigger Trigger) (*QuotaDeliveryGuard, Reason, bool, error) {
+// refused is why the refresh may not query, whatever the state is by now.
+func (s Scheduler) runScheduledAntigravity(ctx context.Context, cycle RefreshCycle, root *RefreshCore, trigger Trigger, refused Reason) (*QuotaDeliveryGuard, Reason, bool, error) {
 	if !hasRefreshBudget(ctx, refreshReconcileBudget+refreshGuardWait+refreshWriteAndCleanup) {
 		return nil, ReasonProbeFailed, false, ErrQuotaDeliveryBusy
 	}
@@ -189,19 +216,37 @@ func (s Scheduler) runScheduledAntigravity(ctx context.Context, cycle RefreshCyc
 	if err != nil {
 		return nil, ReasonProbeFailed, false, errors.Join(ErrQuotaDeliveryUnavailable, err)
 	}
+	if refused != "" {
+		if reason == "" {
+			reason = refused
+		}
+		return guard, reason, false, nil
+	}
 	manual := trigger == TriggerManual
 	periodic := trigger == TriggerBackground
 	if !(manual && (reason == "" || reason == ReasonSignedOut) || periodic && reason == "") {
 		return guard, reason, false, nil
 	}
-	if _, busy := quotaProbeInFlight.LoadOrStore(ClientAntigravity, struct{}{}); busy {
-		if periodic {
-			return guard, reason, false, nil
-		}
-		return nil, ReasonProbeFailed, false, ErrQuotaDeliveryBusy
+	// A query that this refresh may not end keeps it from doing anything else.
+	// The write lock keeps new queries out, so a running one shows here.
+	quotaCommitted := false
+	_, inFlight, err := root.queryStatus(ClientAntigravity)
+	switch {
+	case err != nil:
+		err = errors.Join(errQuotaQueryMarker, err)
+	case inFlight:
+		err = errQuotaQueryInFlight
+	default:
+		reason, quotaCommitted, err = s.runAntigravityProbe(ctx, guard, trigger)
 	}
-	defer quotaProbeInFlight.Delete(ClientAntigravity)
-	reason, quotaCommitted, err := s.runAntigravityProbe(ctx, guard, trigger)
+	switch {
+	case errors.Is(err, errQuotaQueryInFlight) && periodic:
+		return guard, "", false, nil
+	case errors.Is(err, errQuotaQueryInFlight):
+		return nil, RefreshQueryBusy, false, ErrQuotaDeliveryBusy
+	case errors.Is(err, errQuotaQueryMarker):
+		return nil, ReasonProbeFailed, false, err
+	}
 	if errors.Is(err, errAntigravityRefreshInputsChanged) ||
 		reason == ReasonNonSubscription || reason == ReasonRouteConflict || reason == ReasonRouteUnknown {
 		// Publish a verified route or identity transition independently of the
@@ -225,14 +270,10 @@ func (s Scheduler) runScheduledAntigravity(ctx context.Context, cycle RefreshCyc
 // Codex's two sides share a transport, never a cadence. Read their inputs
 // together, then commit the adapter result (including its private proof)
 // once, even when only one side succeeded.
-func (s Scheduler) runScheduledCodex(ctx context.Context, c RefreshCycle, trigger Trigger) {
-	if _, busy := quotaProbeInFlight.LoadOrStore(ClientCodex, struct{}{}); busy {
-		return
-	}
-	defer quotaProbeInFlight.Delete(ClientCodex)
+func (s Scheduler) runScheduledCodex(ctx context.Context, c RefreshCycle, root *RefreshCore, trigger Trigger) error {
 	state, err := s.scheduleState(ctx, ClientCodex)
 	if err != nil {
-		return
+		return nil
 	}
 	i := state.identity
 	idDue := !c.at.Before(i.BackoffUntil) && (trigger == TriggerManual || i.AttemptedAt.IsZero() || !c.at.Before(i.AttemptedAt.Add(s.Interval)))
@@ -243,20 +284,30 @@ func (s Scheduler) runScheduledCodex(ctx context.Context, c RefreshCycle, trigge
 		idDue = false
 	}
 	if !idDue && !usageDue {
-		return
+		return nil
 	}
 	work := DefaultCodexTimeout + refreshProcessExit + refreshWriteAndCleanup
 	if idDue && usageDue {
 		work += codexIdentityTimeout
 	}
 	if !hasRefreshBudget(ctx, work) {
-		return
+		return nil
 	}
+	queryCtx, cancel := context.WithDeadline(ctx, refreshQueryDeadline(ctx, work))
+	defer cancel()
+	query, err := beginQuotaQuery(queryCtx, root.dir, ClientCodex)
+	if err != nil {
+		return queryStartError(err)
+	}
+	defer query.release()
 	var result CodexCycleResult
 	if s.ProbeCodexCycle != nil {
 		result = s.ProbeCodexCycle(ctx, c.at, idDue, usageDue)
 	} else if s.ProbeCodex == nil {
-		result = ProbeCodexCycle(ctx, c.at, idDue, usageDue)
+		result = ProbeCodexCycle(query.running(ctx), c.at, idDue, usageDue)
+		if query.failure != nil {
+			return query.failure
+		}
 	} else {
 		usage, e := s.probeCodex(ctx, c.at)
 		if e != nil {
@@ -265,8 +316,9 @@ func (s Scheduler) runScheduledCodex(ctx context.Context, c RefreshCycle, trigge
 			result.Usage = &usage
 		}
 	}
+	query.release()
 	if !hasRefreshBudget(ctx, refreshWriteAndCleanup) {
-		return
+		return nil
 	}
 	at := s.now()
 	var base, until time.Time
@@ -283,6 +335,7 @@ func (s Scheduler) runScheduledCodex(ctx context.Context, c RefreshCycle, trigge
 		}
 	}
 	_, _ = s.Store.CommitCodexCycle(ctx, c, result, base, until)
+	return nil
 }
 
 type clientScheduleState struct {
@@ -371,18 +424,44 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	// when a caller has installed an isolated usage fixture.
 	var probe *ClaudeProbe
 	useRealProbe := s.ProbeClaudeProse == nil && s.ProbeClaudeIdentity == nil && s.runClaudeUsage == nil
+	var query *quotaQuery
+	defer func() {
+		if query != nil {
+			query.release()
+		}
+	}()
+	startQuery := func(work time.Duration) error {
+		if query != nil {
+			return nil
+		}
+		queryCtx, cancel := context.WithDeadline(ctx, refreshQueryDeadline(ctx, work))
+		defer cancel()
+		var err error
+		query, err = beginCycleQuotaQuery(queryCtx, c, g.root, g.id, ClientClaude)
+		return err
+	}
 	if fallbackDue {
-		if !hasRefreshBudget(ctx, DefaultClaudeAuthTimeout+refreshProcessExit+refreshGuardWait+refreshWriteAndCleanup) {
+		const authBudget = DefaultClaudeAuthTimeout + refreshProcessExit + refreshGuardWait + refreshWriteAndCleanup
+		if !hasRefreshBudget(ctx, authBudget) {
 			return false, nil
 		}
 		obs = IdentityObservation{Failure: IdentityProbeFailed}
 		switch {
 		case s.ProbeClaudeIdentity != nil:
+			if err := startQuery(authBudget); err != nil {
+				return false, queryStartError(err)
+			}
 			obs = s.ProbeClaudeIdentity(ctx, g.root)
 		case useRealProbe:
 			probe, _ = NewClaudeProbe()
 			if probe != nil {
-				obs = probe.ProbeIdentity(ctx, g.root)
+				if err := startQuery(authBudget); err != nil {
+					return false, queryStartError(err)
+				}
+				obs = probe.ProbeIdentity(query.running(ctx), g.root)
+				if query.failure != nil {
+					return false, query.failure
+				}
 			}
 		}
 	}
@@ -488,6 +567,11 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	if useRealProbe && !fallbackDue {
 		probe, _ = NewClaudeProbe()
 	}
+	if s.runClaudeUsage != nil || s.ProbeClaudeProse != nil || probe != nil {
+		if err := startQuery(usageBudget); err != nil {
+			return false, queryStartError(err)
+		}
+	}
 	var usage ClaudeProseResult
 	var output string
 	attemptedAt := s.now()
@@ -497,9 +581,15 @@ func (s Scheduler) runGuardedClaude(ctx context.Context, c RefreshCycle, g *Quot
 	case s.ProbeClaudeProse != nil:
 		usage, err = s.probeClaudeProse(ctx, now)
 	case probe != nil:
-		output, err = probe.runUsage(ctx, DefaultClaudeProseTimeout)
+		output, err = probe.runUsage(query.running(ctx), DefaultClaudeProseTimeout)
+		if query.failure != nil {
+			return false, query.failure
+		}
 	default:
 		err = &ClaudeFailureError{Kind: ClaudeFailureSpawn}
+	}
+	if query != nil {
+		query.release()
 	}
 	// Pair the failure clocks before a local reread, schedule update or
 	// blocked writer can let a later StatusLine result enter the baseline.

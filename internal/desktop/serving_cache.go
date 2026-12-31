@@ -203,39 +203,73 @@ func (s Service) PublishObservedSnapshot(ctx context.Context, request Request, t
 // ReadOrBootstrapServingSnapshot never starts ingestion or creates state. A
 // damaged/missing serving file falls back only to committed today's facts.
 func (s Service) ReadOrBootstrapServingSnapshot(ctx context.Context, request Request) (ServingSnapshot, error) {
+	snapshot, fallback, err := s.readServingHit(ctx, request)
+	if err != nil || fallback == servingNoFallback {
+		return snapshot, err
+	}
+	return s.prepareServingSnapshot(ctx, request, fallback == servingBootstrapToday, false)
+}
+
+// ReadResidentServingSnapshot returns a verified publication projected for this
+// request. A false hit with no error asks the caller to use the finite command
+// once. The resident read never builds a snapshot or fills in missing rows.
+func (s Service) ReadResidentServingSnapshot(ctx context.Context, request Request) (snapshot ServingSnapshot, hit bool, err error) {
+	snapshot, fallback, err := s.readServingHit(ctx, request)
+	return snapshot, err == nil && fallback == servingNoFallback, err
+}
+
+type servingFallback uint8
+
+const (
+	servingNoFallback servingFallback = iota
+	servingBootstrapToday
+	servingFillSessions
+)
+
+// readServingHit sets the physical root on the request's service copy so the
+// finite fallback, when needed, uses the same root.
+func (s *Service) readServingHit(ctx context.Context, request Request) (ServingSnapshot, servingFallback, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingNoFallback, err
 	}
 	s.StateRoot = root
 	if err := request.Validate(); err != nil {
-		return ServingSnapshot{}, err
+		return ServingSnapshot{}, servingNoFallback, err
 	}
-	if snapshot, _, err := s.readServingSnapshot(ctx, nil, request.RequestID); err == nil {
-		s.refreshLockHealth(&snapshot.Payload.Data.Health)
-		// A persisted publication may carry null or absent checks; native
-		// readers decode them as a required array. Serve [] without
-		// touching the summary or the persisted bytes.
-		if snapshot.Payload.Data.Health.Checks == nil {
-			snapshot.Payload.Data.Health.Checks = []HealthCheck{}
-		}
-		sessions := &snapshot.Payload.Data.Sessions
-		if view := snapshot.Payload.Data.SessionScopeView; view != nil && request.RecentLimit < len(view.Recent) {
-			view.Recent = view.Recent[:request.RecentLimit]
-		}
-		if request.RecentLimit < len(sessions.Items) {
-			sessions.Items = sessions.Items[:request.RecentLimit]
-		} else if len(sessions.Items) < min(request.RecentLimit, sessions.Total) {
-			// The publication holds fewer rows than this request can see, and
-			// only the session index has them. Serve them without persisting,
-			// so one caller's limit never narrows or widens the shared snapshot.
-			return s.prepareServingSnapshot(ctx, request, false, false)
-		}
-		return snapshot, nil
-	} else if errors.Is(err, store.ErrSchemaAhead) {
-		return ServingSnapshot{}, err
+	snapshot, _, err := s.readServingSnapshot(ctx, nil, request.RequestID)
+	if servingReadRefused(err) {
+		return ServingSnapshot{}, servingNoFallback, err
 	}
-	return s.prepareServingSnapshot(ctx, request, true, false)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ServingSnapshot{}, servingNoFallback, ctxErr
+	}
+	if err != nil {
+		return ServingSnapshot{}, servingBootstrapToday, nil
+	}
+	s.refreshLockHealth(&snapshot.Payload.Data.Health)
+	// Native readers require an array, including for older publications that
+	// omitted checks or stored null.
+	if snapshot.Payload.Data.Health.Checks == nil {
+		snapshot.Payload.Data.Health.Checks = []HealthCheck{}
+	}
+	sessions := &snapshot.Payload.Data.Sessions
+	if view := snapshot.Payload.Data.SessionScopeView; view != nil && request.RecentLimit < len(view.Recent) {
+		view.Recent = view.Recent[:request.RecentLimit]
+	}
+	if request.RecentLimit < len(sessions.Items) {
+		sessions.Items = sessions.Items[:request.RecentLimit]
+	} else if len(sessions.Items) < min(request.RecentLimit, sessions.Total) {
+		// Only the session index has the missing rows. The finite path can
+		// fill them in without widening the shared publication.
+		return ServingSnapshot{}, servingFillSessions, nil
+	}
+	return snapshot, servingNoFallback, nil
+}
+
+func servingReadRefused(err error) bool {
+	var refused *platform.ErrStateOwnershipRefused
+	return errors.Is(err, store.ErrSchemaAhead) || errors.As(err, &refused)
 }
 
 func (s Service) prepareServingSnapshot(ctx context.Context, request Request, todayOnly, persist bool) (ServingSnapshot, error) {
@@ -561,11 +595,17 @@ func (s Service) readServingSnapshot(ctx context.Context, expected *store.Servin
 	}
 	// The cached subscription can predate an identity invalidation even at
 	// the same schema. A failed subscription reprojection drops that section.
-	snapshot.Payload.Data.Subscription, _ = s.ServingSubscription(ctx, final.CoreEpoch, requestID)
+	sub, err := s.ServingSubscription(ctx, final.CoreEpoch, requestID)
+	if servingReadRefused(err) {
+		return ServingSnapshot{}, servingUnconfirmed, err
+	}
+	snapshot.Payload.Data.Subscription = sub
 	if old.UsageRevision != final.UsageRevision {
 		if core, err := store.OpenReadOnly(ctx, s.StateRoot); err == nil {
 			s.reprojectPriceFreshness(ctx, core.DB, &snapshot.Payload.Data.Health, now)
 			core.Close()
+		} else if servingReadRefused(err) {
+			return ServingSnapshot{}, servingUnconfirmed, err
 		}
 	}
 	// Revision differences retain readable, honestly dated data. Native consumers
@@ -577,6 +617,8 @@ func (s Service) readServingSnapshot(ctx context.Context, expected *store.Servin
 // publication built under coreEpoch. A stored or shared publication never
 // supplies its own figures or request id; the section answers requestID.
 // An unowned state root returns the refusal with a section that has no root.
+// A core database whose open is refused returns that refusal with the section
+// read without it.
 func (s Service) ServingSubscription(ctx context.Context, coreEpoch int64, requestID string) (SubscriptionSnapshot, error) {
 	root, err := platform.GuardStateRoot(s.StateRoot)
 	if err != nil {
@@ -586,9 +628,12 @@ func (s Service) ServingSubscription(ctx context.Context, coreEpoch int64, reque
 	s.StateRoot = root
 	quotaRoot, _ := quota.OpenReadRoot(s.StateRoot)
 	defer quotaRoot.Close()
-	core, err := store.OpenReadOnly(ctx, s.StateRoot)
-	if err != nil {
+	core, refusal := store.OpenReadOnly(ctx, s.StateRoot)
+	if refusal != nil {
 		core = nil
+		if !servingReadRefused(refusal) {
+			refusal = nil
+		}
 	} else {
 		defer core.Close()
 	}
@@ -596,7 +641,7 @@ func (s Service) ServingSubscription(ctx context.Context, coreEpoch int64, reque
 	if tx := section.Presentation.Transaction; core != nil && tx != nil && tx.CoreEpoch != coreEpoch {
 		section, _ = s.DesktopSubscription(ctx, quotaRoot, nil, requestID)
 	}
-	return section, nil
+	return section, refusal
 }
 
 // containerEvidence sums up what is committed about the registered container

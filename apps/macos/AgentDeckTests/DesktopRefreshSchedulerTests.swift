@@ -66,7 +66,7 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		XCTAssertEqual(requests, 1, "disabling clears a pending debounce")
 	}
 
-	func testQuotaLocalOnlyAndFullReuseInBothDirections() async {
+	func testQuotaLocalOnlyAndManualKeepTheirOwnAuthorityInBothDirections() async {
 		XCTAssertEqual(EmbeddedHelperRunner.quotaRefreshTimeout, .seconds(55))
 		for localFirst in [true, false] {
 			let firstRequest = expectation(description: "first quota transport entered")
@@ -94,15 +94,16 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 			}
 			let joined = await XCTWaiter.fulfillment(of: [secondRequest], timeout: 3)
 			XCTAssertEqual(joined, .completed)
-			XCTAssertEqual(quota.modes, [localFirst ? .local : .manual])
+			await waitForQuotaModes(quota, count: 2)
+			XCTAssertEqual(quota.modes, localFirst ? [.local, .manual] : [.manual, .local])
 			quota.releaseFirst()
 			await first.value
 			await second.value
-			XCTAssertEqual(quota.modes, localFirst ? [.local, .manual] : [.manual])
+			XCTAssertEqual(quota.modes, localFirst ? [.local, .manual] : [.manual, .local])
 		}
 	}
 
-	func testQueuedPeriodicQuotaRefreshUpgradesToManual() async {
+	func testPeriodicQuotaAndManualDoNotMergeWhileLocalRefreshIsRunning() async {
 		let firstRequest = expectation(description: "local quota transport entered")
 		let queued = expectation(description: "periodic refresh reached the coordinator")
 		let upgrade = expectation(description: "manual refresh reached the coordinator")
@@ -122,12 +123,13 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 			await coordinator.requestQuotaRefresh(manual: true)
 		}
 		await waitForQuotaRequest(upgrade)
-		XCTAssertEqual(quota.modes, [.local])
+		await waitForQuotaModes(quota, count: 3)
+		XCTAssertEqual(quota.modes, [.local, .periodic, .manual])
 		quota.releaseFirst()
 		await local.value
 		await periodic.value
 		await manual.value
-		XCTAssertEqual(quota.modes, [.local, .manual], "run one upgraded follow-up")
+		XCTAssertEqual(quota.modes, [.local, .periodic, .manual])
 	}
 
 	func testQueuedOrdinaryQuotaBurstCannotAcquireExplicitPermission() async {
@@ -145,14 +147,15 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 			})
 			await waitForQuotaRequest(joined)
 		}
-		XCTAssertEqual(quota.modes, [.local])
 		quota.releaseFirst()
 		await local.value
 		for request in requests { await request.value }
-		XCTAssertEqual(quota.modes, [.local, .manual])
+		XCTAssertEqual(quota.modes.filter { $0 == .manual }, [.manual, .manual])
+		XCTAssertTrue(quota.modes.contains(.periodic))
+		XCTAssertFalse(quota.modes.contains(.explicit))
 	}
 
-	func testButtonWaitsForOrdinaryQuotaAndConsumesOneExplicitCycle() async {
+	func testButtonReachesAdmissionWhileOrdinaryQuotaIsRunning() async {
 		let first = expectation(description: "periodic transport entered")
 		let quota = ModeRecordingQuotaRefresher(firstRequest: first)
 		let coordinator = DesktopRefreshCoordinator(host: UnusedQuotaScheduleHost(), quotaRefresher: quota, snapshotStore: nil)
@@ -161,8 +164,8 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		let button = Task { await coordinator.requestExplicitManualRefresh() }
 		let keyboard = Task { await coordinator.requestQuotaRefresh(manual: true) }
 		let local = Task { await coordinator.requestLocalQuotaRefresh() }
-		await Task.yield()
-		XCTAssertEqual(quota.modes, [.periodic])
+		await waitForQuotaModes(quota, count: 4)
+		XCTAssertEqual(quota.modes.filter { $0 == .explicit }, [.explicit])
 		quota.releaseFirst()
 		await periodic.value
 		await keyboard.value
@@ -510,31 +513,33 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		print("ACP_REAL_FSEVENT_REQUEST_COUNT=\(requestCount - baselineRequests) total=\(requestCount) quota=\(quotaCount)")
 	}
 
-	func testStopAppWorkCancelsQueuedQuotaRefresh() async {
+	func testStopAppWorkRejectsNewQuotaIntents() async {
 		let firstRequest = expectation(description: "local quota transport entered")
-		let queued = expectation(description: "manual refresh reached the coordinator")
 		let quota = ModeRecordingQuotaRefresher(firstRequest: firstRequest)
 		let coordinator = DesktopRefreshCoordinator(
 			host: UnusedQuotaScheduleHost(), quotaRefresher: quota, snapshotStore: nil
 		)
 		let local = Task { await coordinator.requestLocalQuotaRefresh() }
 		await waitForQuotaRequest(firstRequest)
-		let manual = Task {
-			queued.fulfill()
-			await coordinator.requestQuotaRefresh(manual: true)
-		}
-		await waitForQuotaRequest(queued)
 		XCTAssertEqual(quota.modes, [.local])
 		coordinator.stopAppWork()
+		await coordinator.requestQuotaRefresh(manual: true)
 		quota.releaseFirst()
 		await local.value
-		await manual.value
-		XCTAssertEqual(quota.modes, [.local], "stopping must cancel the queued transport call")
+		XCTAssertEqual(quota.modes, [.local])
 	}
 
 	private func waitForQuotaRequest(_ expectation: XCTestExpectation) async {
 		let result = await XCTWaiter.fulfillment(of: [expectation], timeout: 3)
 		XCTAssertEqual(result, .completed)
+	}
+
+	private func waitForQuotaModes(_ quota: ModeRecordingQuotaRefresher, count: Int) async {
+		let deadline = ContinuousClock.now + .seconds(3)
+		while quota.modes.count < count, ContinuousClock.now < deadline {
+			try? await Task.sleep(for: .milliseconds(5))
+		}
+		XCTAssertEqual(quota.modes.count, count)
 	}
 
 	func testContinuousClockFiresOnDeadlineAndCancelsScheduledWork() async {

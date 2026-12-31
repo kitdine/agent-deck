@@ -194,6 +194,8 @@ jobs:
           cache: true
 
       - name: Run Swift tests and the widget sandbox gate
+        env:
+          AGENTDECK_HOSTED_DESKTOP: ${{ runner.environment || 'unavailable' }}
         run: |
           make test-macos-app
           make check-widget-sandbox

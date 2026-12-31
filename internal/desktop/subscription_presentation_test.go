@@ -299,6 +299,14 @@ func TestDesktopQuotaRequestCorrelation(t *testing.T) {
 		t.Fatalf("a root that cannot be verified: %+v", missing.Presentation)
 	}
 	answers("unverified root", missing, "boot-3")
+	// A newer core database is refused; the section still names its root.
+	projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, store.CurrentSchemaVersion+1)
+	ahead, err := s.ServingSubscription(ctx, generation.CoreEpoch, "boot-4")
+	if !errors.Is(err, store.ErrSchemaAhead) || !withheld(t, ahead) || ahead.Presentation.Root == nil {
+		t.Fatalf("a newer core database: %+v %v", ahead.Presentation, err)
+	}
+	answers("newer core database", ahead, "boot-4")
+	projectionSQL(t, core, `UPDATE schema_metadata SET version=?`, store.CurrentSchemaVersion)
 
 	// A section that cannot be read still answers.
 	projectionSQL(t, core, `UPDATE settings SET value='broken' WHERE key='quota.probe'`)

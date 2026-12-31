@@ -1,7 +1,9 @@
+import AppKit
 import Darwin
 import ServiceManagement
 import XCTest
 @testable import AgentDeck
+import AgentDeckShared
 
 @MainActor
 final class DesktopPreferencesTests: XCTestCase {
@@ -55,6 +57,33 @@ final class DesktopPreferencesTests: XCTestCase {
 			]),
 			.isolated(isolatedHome)
 		)
+		// The HOME of the process stands in for neither a missing nor a given home.
+		for home in ["/Users/someone", "/private/tmp/agentdeck-macos-xctest.other/home"] {
+			var environment = ["XCTestConfigurationFilePath": "/private/tmp/test.xctestconfiguration",
+				"HOME": home, "CFFIXED_USER_HOME": home]
+			XCTAssertEqual(resolveDebugHome(environment: environment), .missingForHostedTest, home)
+			environment["AGENTDECK_TEST_HOME"] = isolatedHome.path
+			XCTAssertEqual(resolveDebugHome(environment: environment), .isolated(isolatedHome), home)
+		}
+	}
+
+	/// The App that runs these tests was started by the real delegate: its
+	/// sources, its helper's state and its App Group stand-in are all in the
+	/// home that AGENTDECK_TEST_HOME names, whatever HOME the process has.
+	func testTheRunningTestHostKeepsItsStateAndItsAppGroupInTheTestHome() throws {
+		func stored<Value>(_ name: String, in owner: Any, as _: Value.Type) throws -> Value {
+			let field = try XCTUnwrap(Mirror(reflecting: owner).children.first { $0.label == name }, name)
+			return try XCTUnwrap(field.value as? Value, name)
+		}
+		let home = try XCTUnwrap(debugTestHome(environment: ProcessInfo.processInfo.environment))
+		let delegate = try XCTUnwrap(NSApp.delegate as? AgentDeckApplicationDelegate)
+		XCTAssertEqual(try stored("sourceHome", in: delegate, as: URL.self).path, home.path)
+		let runner = try stored("helperRunner", in: delegate, as: EmbeddedHelperRunner.self)
+		XCTAssertEqual(try stored("environment", in: runner, as: [String: String].self)["HOME"], home.path)
+		let coordinator = try stored("refreshCoordinator", in: delegate, as: DesktopRefreshCoordinator.self)
+		let publisher = try stored("snapshotPublisher", in: coordinator, as: WidgetSnapshotPublisher.self)
+		let store = try stored("baseStore", in: publisher, as: AppGroupSnapshotStore.self)
+		XCTAssertEqual(store.directoryURL.path, home.appendingPathComponent("app-group").path)
 	}
 
 	func testDebugRealStateRequiresExplicitOptIn() {

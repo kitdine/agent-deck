@@ -253,6 +253,8 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Build Swift targets and run Swift unit tests
+        env:
+          AGENTDECK_HOSTED_DESKTOP: ${{ runner.environment || 'unavailable' }}
         if: ${{ runner.os == 'macOS' }}
         # Also validates the Go/Swift wire fixtures: the standalone verifier and
         # the Swift test targets both decode the committed fixture set.

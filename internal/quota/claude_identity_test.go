@@ -9,9 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -234,12 +232,6 @@ func TestClaudeProbeWaitDelayBoundsInheritedStdout(t *testing.T) {
 	root := t.TempDir()
 	isolateClaudeAdapterTestEnv(t, root)
 	childFile := filepath.Join(root, "child.pid")
-	var child *os.Process
-	t.Cleanup(func() {
-		if child != nil {
-			_ = child.Kill()
-		}
-	})
 
 	const marker = "fixture parent completed"
 	script := filepath.Join(root, "claude")
@@ -259,14 +251,6 @@ func TestClaudeProbeWaitDelayBoundsInheritedStdout(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("fixture did not start the pipe holder: %v", readErr)
 	}
-	pid, parseErr := strconv.Atoi(strings.TrimSpace(string(data)))
-	if parseErr != nil || pid <= 0 {
-		t.Fatalf("fixture did not record a valid pipe holder PID: %q", data)
-	}
-	child, readErr = os.FindProcess(pid)
-	if readErr != nil {
-		t.Fatalf("resolve fixture pipe holder: %v", readErr)
-	}
 	var failure *ClaudeFailureError
 	if !errors.As(err, &failure) || failure.Kind != ClaudeFailureExit || ctx.Err() != nil {
 		t.Fatalf("want exit-class failure before the fixture context expired; got %v (context: %v)", err, ctx.Err())
@@ -274,9 +258,9 @@ func TestClaudeProbeWaitDelayBoundsInheritedStdout(t *testing.T) {
 	if stdout.String() != marker {
 		t.Fatalf("fixture did not complete its successful parent path: stdout=%q", stdout.String())
 	}
-	if err := child.Signal(syscall.Signal(0)); err != nil {
-		t.Fatalf("pipe holder was not still running when the runner returned: %v", err)
-	}
+	// The failure above shows that it still held the pipe when the client had
+	// ended. It belongs to the query and has ended with it.
+	requireDescendantEnded(t, string(data))
 }
 
 func TestClaudeIdentityTimeoutDoesNotSpendUsageDeadline(t *testing.T) {

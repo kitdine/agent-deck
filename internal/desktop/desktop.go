@@ -421,6 +421,15 @@ func (s Service) IdleQuotaRefresh(ctx context.Context, core *store.Store, home s
 	return outcome, !settings.ClientEnabled(quota.ClientAntigravity)
 }
 
+// QuotaRefreshGates reads what the recorded and observed provider refuse to
+// Codex and Claude, and the native route to Antigravity. A refresh reads all
+// of it again under the refresh lock.
+func QuotaRefreshGates(ctx context.Context, core *store.Store, home string, settings quota.Settings) map[quota.Client]quota.Reason {
+	gates := Service{}.refreshGates(ctx, core, home, settings.ProbeEnabled, settings.ProbeClients)
+	gates[quota.ClientAntigravity] = quota.AntigravityGate(home, settings)
+	return gates
+}
+
 func (s Service) refreshGates(ctx context.Context, core *store.Store, home string, probeEnabled bool, probeClients []quota.Client) map[quota.Client]quota.Reason {
 	// Codex PR #5 tenth review, P2: a provider.Service.Current read failure
 	// used to fall through as an empty selection set, which

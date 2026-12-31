@@ -56,6 +56,37 @@ if ruby "$checker" "$without_swift" "$release" >/dev/null 2>&1; then
   exit 1
 fi
 
+ruby -ryaml - "$preflight" "$temporary" <<'RUBY'
+  path, directory = ARGV
+  workflow = YAML.safe_load(File.read(path), aliases: true)
+  steps = workflow.fetch("jobs").fetch("desktop").fetch("steps")
+  swift_tests = steps.find { |step| step["name"] == "Run Swift tests and the widget sandbox gate" }
+  swift_env = swift_tests.fetch("env")
+  key = "AGENTDECK_HOSTED_DESKTOP"
+  binding = swift_env.fetch(key)
+
+  swift_env[key] = "github-hosted"
+  File.write(File.join(directory, "hosted-constant.yml"), YAML.dump(workflow))
+
+  swift_env.delete(key)
+  swift_tests.delete("env") if swift_env.empty?
+  File.write(File.join(directory, "hosted-missing.yml"), YAML.dump(workflow))
+
+  package = steps.find { |step| step["name"] == "Build and package the desktop candidate" }
+  package.fetch("env")[key] = binding
+  File.write(File.join(directory, "hosted-moved.yml"), YAML.dump(workflow))
+RUBY
+for mutation in missing constant moved; do
+  if checked=$(ruby "$checker" "$temporary/hosted-$mutation.yml" "$release" 2>&1); then
+    echo "preflight checker accepted the $mutation hosted desktop binding" >&2
+    exit 1
+  fi
+  if [[ "$checked" != *"Run Swift tests and the widget sandbox gate must bind step env AGENTDECK_HOSTED_DESKTOP"* ]]; then
+    printf 'Unexpected rejection of the %s hosted desktop binding\n%s\n' "$mutation" "$checked" >&2
+    exit 1
+  fi
+done
+
 without_artifacts="$temporary/without-artifacts.yml"
 sed 's/actions\/upload-artifact@v4/actions\/upload-artifact@v3/' "$preflight" >"$without_artifacts"
 if ruby "$checker" "$without_artifacts" "$release" >/dev/null 2>&1; then

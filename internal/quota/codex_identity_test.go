@@ -3,9 +3,12 @@ package quota
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -206,33 +209,43 @@ exec sleep 10`)
 }
 
 func TestCodexIdentityInheritedOutputDoesNotDelayWait(t *testing.T) {
-	// A descendant retains stdout and waits for explicit release from the
-	// fixture. Waiting for EOF before reaping the direct child would deadlock.
+	// A descendant retains stdout and would go on until the fixture releases
+	// it. Waiting for EOF before reaping the direct child would deadlock. The
+	// descendant belongs to the query and ends with it.
 	dir := t.TempDir()
 	t.Setenv("CODEX_FIXTURE", dir)
 	withFakeCodex(t, fakeInitialize+fakeUsageRequest+fakeLimits+`
-(while [ ! -e "$CODEX_FIXTURE/release" ]; do sleep .02; done
-touch "$CODEX_FIXTURE/done") &
+(n=0; while [ ! -e "$CODEX_FIXTURE/release" ] && [ $n -lt 250 ]; do n=$((n+1)); sleep .02; done) &
+echo $! > "$CODEX_FIXTURE/child"
 exit 0`)
 	defer func() {
 		if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
 			t.Fatal(err)
-		}
-		end := time.Now().Add(2 * time.Second)
-		for {
-			if _, err := os.Stat(filepath.Join(dir, "done")); err == nil {
-				return
-			}
-			if time.Now().After(end) {
-				t.Fatal("descendant did not settle")
-			}
-			time.Sleep(5 * time.Millisecond)
 		}
 	}()
 	start := time.Now()
 	value, err := ProbeCodex(context.Background(), start, 2*time.Second)
 	if err != nil || value.Plan != "prolite" || time.Since(start) >= time.Second {
 		t.Fatal("inherited stdout delayed probe", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "child"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireDescendantEnded(t, string(raw))
+}
+
+// requireDescendantEnded waits only for the system to collect a killed process.
+func requireDescendantEnded(t *testing.T, raw string) {
+	t.Helper()
+	pid, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || pid <= 0 {
+		t.Fatalf("no descendant process: %q", raw)
+	}
+	for until := time.Now().Add(2 * time.Second); !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(until) {
+			t.Fatalf("descendant %d outlived its query", pid)
+		}
 	}
 }
 

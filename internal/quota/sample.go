@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/kitdine/agent-deck/internal/platform"
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
@@ -154,10 +155,6 @@ func (s Sampler) Run(ctx context.Context, action SampleAction, client Client, se
 	if action == SampleFinish && !beforeUsage.lastCallAt.Before(started) {
 		return result, &SampleError{Code: SampleUnsettled}
 	}
-	if _, busy := quotaProbeInFlight.LoadOrStore(client, struct{}{}); busy {
-		return result, store.ErrStateBusy
-	}
-	defer quotaProbeInFlight.Delete(client)
 	cycle, err := writer.BeginRefreshCycle(ctx, lock, started)
 	if err != nil {
 		return result, err
@@ -178,7 +175,13 @@ func (s Sampler) Run(ctx context.Context, action SampleAction, client Client, se
 		}
 		generation = state.Generation
 	}
-	readings, err := s.probe(ctx, client, started, identityRoot)
+	readings, err := s.probe(ctx, cycle, client, started, identityRoot)
+	if errors.Is(err, errQuotaQueryInFlight) {
+		return result, store.ErrStateBusy
+	}
+	if errors.Is(err, errQuotaQueryMarker) {
+		return result, err
+	}
 	if err != nil {
 		if probeAuthenticationFailed(err) {
 			if invalidateErr := writer.invalidateSampleCycle(ctx, cycle, client, generation); invalidateErr != nil {
@@ -402,11 +405,32 @@ type sampleProbe struct {
 	modelKeys    []string
 }
 
-func (s Sampler) probe(ctx context.Context, client Client, started time.Time, identityRoot string) (sampleProbe, error) {
+func (s Sampler) beginQuery(ctx context.Context, cycle RefreshCycle, client Client) (*quotaQuery, error) {
+	root, err := platform.GuardStateRoot(s.StateRoot)
+	if err != nil {
+		return nil, errors.Join(errQuotaQueryMarker, err)
+	}
+	// A sampler may be called without a deadline. Keep marker admission
+	// bounded even when a separate checker stalls.
+	admission, cancel := context.WithTimeout(ctx, refreshGuardWait)
+	defer cancel()
+	return beginCycleQuotaQuery(admission, cycle, root, "", client)
+}
+
+func (s Sampler) probe(ctx context.Context, cycle RefreshCycle, client Client, started time.Time, identityRoot string) (sampleProbe, error) {
 	probe := sampleProbe{started: started, envelope: EnvelopeRecord{Client: client, Applicable: true, ObservedAt: started}}
 	switch client {
 	case ClientCodex:
-		result, err := s.Scheduler.probeCodex(ctx, started)
+		query, err := s.beginQuery(ctx, cycle, client)
+		if err != nil {
+			return sampleProbe{}, err
+		}
+		defer query.release()
+		result, err := s.Scheduler.probeCodex(query.running(ctx), started)
+		query.release()
+		if query.failure != nil {
+			return sampleProbe{}, query.failure
+		}
 		if err != nil {
 			return sampleProbe{}, err
 		}
@@ -417,7 +441,7 @@ func (s Sampler) probe(ctx context.Context, client Client, started time.Time, id
 		probe.planUnsafe = result.planUnsafe
 		probe.accountDigest = accountDigest(client, result.AccountID)
 	case ClientClaude:
-		if err := s.probeClaude(ctx, &probe, identityRoot); err != nil {
+		if err := s.probeClaude(ctx, cycle, &probe, identityRoot); err != nil {
 			return sampleProbe{}, err
 		}
 		for i := range probe.windows {
@@ -433,14 +457,23 @@ func (s Sampler) probe(ctx context.Context, client Client, started time.Time, id
 
 // probeClaude runs /usage once, then uses the cache that run refreshed. Only
 // a cache that advanced past the one read beforehand belongs to this probe.
-func (s Sampler) probeClaude(ctx context.Context, probe *sampleProbe, identityRoot string) error {
+func (s Sampler) probeClaude(ctx context.Context, cycle RefreshCycle, probe *sampleProbe, identityRoot string) error {
 	var before claudeLocalWindows
 	if config, err := readClaudeLocalConfig(s.Scheduler.ClaudeHome); err == nil {
 		probe.beforeLogin = classifySampleClaudeLogin(config, identityRoot)
 		before = config.localWindows(nil)
 	}
+	query, err := s.beginQuery(ctx, cycle, ClientClaude)
+	if err != nil {
+		return err
+	}
+	defer query.release()
 	attemptedAt := s.Scheduler.now()
-	prose, err := s.Scheduler.probeClaudeProse(ctx, probe.started)
+	prose, err := s.Scheduler.probeClaudeProse(query.running(ctx), probe.started)
+	query.release()
+	if query.failure != nil {
+		return query.failure
+	}
 	var failure *ClaudeFailureError
 	if err != nil && !(errors.As(err, &failure) && failure.Kind == ClaudeFailureParse) {
 		return err

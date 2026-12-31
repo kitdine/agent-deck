@@ -747,7 +747,7 @@ final class EmbeddedHelperRunnerTests: XCTestCase {
     }
 }
 
-private func snapshotChunkLines(_ payload: Data, chunkBytes: Int) throws -> [Data] {
+func snapshotChunkLines(_ payload: Data, chunkBytes: Int) throws -> [Data] {
 	let count = max(1, (payload.count + chunkBytes - 1) / chunkBytes)
 	let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
 	return try (0 ..< count).map { index in
@@ -778,7 +778,7 @@ private final class PublicationCounter: @unchecked Sendable {
 	func add() { lock.withLock { value += 1 } }
 }
 
-private func successfulScanStream() -> Data {
+func successfulScanStream() -> Data {
 	let domain = #"{"state":"pending","committed":0,"total":0,"skipped":0}"#
 	let completed = #"{"state":"completed","committed":0,"total":0,"skipped":0}"#
 	return Data(([

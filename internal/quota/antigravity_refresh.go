@@ -174,20 +174,29 @@ type antigravityProbePlan struct {
 	credits func(context.Context) Reason
 }
 
-func (s Scheduler) prepareAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuard, ticket antigravityRefreshInput, trigger Trigger) antigravityProbePlan {
+func (s Scheduler) prepareAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuard, ticket antigravityRefreshInput, trigger Trigger, admit func(context.Context) (context.Context, error)) antigravityProbePlan {
 	home := filepath.Dir(filepath.Dir(filepath.Dir(ticket.route.path)))
 	if s.NewAntigravityProbe != nil {
 		probe, err := s.NewAntigravityProbe(home)
 		if err != nil || probe == nil {
 			return antigravityProbePlan{}
 		}
+		query := probe.Quota
+		var credits func(context.Context) Reason
 		if trigger == TriggerManual {
-			return antigravityProbePlan{quota: probe.Quota, credits: probe.Credits}
+			credits = probe.Credits
+		} else if usage, ok := probe.(antigravityUsageProbe); ok {
+			query = usage.Usage
+		} else {
+			return antigravityProbePlan{}
 		}
-		if usage, ok := probe.(antigravityUsageProbe); ok {
-			return antigravityProbePlan{quota: usage.Usage}
-		}
-		return antigravityProbePlan{}
+		return antigravityProbePlan{quota: func(ctx context.Context, at time.Time) (AntigravityQuotaReading, Reason) {
+			ctx, err := admit(ctx)
+			if err != nil {
+				return AntigravityQuotaReading{}, ReasonProbeFailed
+			}
+			return query(ctx, at)
+		}, credits: credits}
 	}
 	registry := registeredAntigravityProfiles
 	if s.antigravityProfiles != nil {
@@ -204,6 +213,7 @@ func (s Scheduler) prepareAntigravityProbe(ctx context.Context, g *QuotaDelivery
 		return antigravityProbePlan{}
 	}
 	probe.cache = antigravityCapabilityCache{root: g.root, cycle: g.cycle}
+	probe.admit = admit
 	s.Interval = ticket.settings.ProbeInterval
 	probe.resolveCapability(ctx, s, registry)
 	switch probe.capability {
@@ -240,8 +250,16 @@ func (s Scheduler) runAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuar
 	var denied Reason
 	var err error
 	if trigger == TriggerBackground {
+		// A query that a leftover keeps from starting is no attempt, and only
+		// one that is due may end a leftover.
 		var due bool
-		ticket, due, denied, err = s.reserveAntigravityUsage(probeCtx, g)
+		_, due, denied, err = s.antigravityUsageDue(probeCtx, g, false)
+		if err == nil && due {
+			err = endCycleLeftover(probeCtx, g.cycle, g.root, g.id, ClientAntigravity)
+		}
+		if err == nil && due {
+			ticket, due, denied, err = s.antigravityUsageDue(probeCtx, g, true)
+		}
 		if err != nil || !due {
 			return denied, false, err
 		}
@@ -251,7 +269,32 @@ func (s Scheduler) runAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuar
 	if err != nil || denied != "" {
 		return denied, false, err
 	}
-	plan := s.prepareAntigravityProbe(probeCtx, g, ticket, trigger)
+	var query *quotaQuery
+	var admissionErr error
+	admit := func(ctx context.Context) (context.Context, error) {
+		if query == nil && admissionErr == nil {
+			query, admissionErr = beginCycleQuotaQuery(ctx, g.cycle, g.root, g.id, ClientAntigravity)
+		}
+		if admissionErr != nil {
+			return nil, admissionErr
+		}
+		return query.running(ctx), nil
+	}
+	refusal := func() error {
+		if admissionErr == nil && query != nil {
+			return query.failure
+		}
+		return admissionErr
+	}
+	defer func() {
+		if query != nil {
+			query.release()
+		}
+	}()
+	plan := s.prepareAntigravityProbe(probeCtx, g, ticket, trigger, admit)
+	if err := refusal(); err != nil {
+		return ReasonProbeFailed, false, err
+	}
 	if plan.quota == nil && trigger == TriggerBackground {
 		return "", false, nil
 	}
@@ -273,6 +316,9 @@ func (s Scheduler) runAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuar
 			start, startOK = captureMonotonic()
 		}
 		result.reading, result.reason = plan.quota(probeCtx, result.startedAt)
+		if err := refusal(); err != nil {
+			return ReasonProbeFailed, false, err
+		}
 		if startOK {
 			end, endOK := captureMonotonic()
 			if endOK && start > 0 && end >= start {
@@ -311,6 +357,9 @@ func (s Scheduler) runAntigravityProbe(ctx context.Context, g *QuotaDeliveryGuar
 				result.creditsReason = reason
 			}
 		}
+	}
+	if query != nil {
+		query.release()
 	}
 	if result.reason == "" && !hasAntigravityWindow(result.reading.Windows) {
 		result.reason = ReasonNotReported
