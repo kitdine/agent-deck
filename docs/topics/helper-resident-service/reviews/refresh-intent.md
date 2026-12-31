@@ -177,3 +177,53 @@ Completion gate: NOT_VERIFIED
 - `T4-T6-R5-F2` closed：由 `T4-T6-RR1-F2` 承接，再由 `T4-T6-RR2-F1` 与 `T4-T6-RR2-F2` 承接，二者在本轮关闭。
 - `T4-T6-RR1-F2` closed：剩余场景由 `T4-T6-RR2-F1` 与 `T4-T6-RR2-F2` 承接，二者在本轮关闭。
 - 第 3 轮复评最初派给 Codex 主账号，该次运行被服务商的内容过滤中断，没有结论；本轮由 Antigravity 冷会话从头完成。
+
+## Round 5 — 2026-12-31
+
+### 📋 合并 main 后的适配评审
+
+📊 综合评分 96/100
+
+✅ Verdict: PASS
+Completion gate: NOT_VERIFIED
+
+评审对象是合并提交 `11245b7cf13dff4b01096a717706ca67786c0f64`（合入 main `21fb5b33`，含刷新按钮修复）之上的未提交候选，指纹 `3ea5224646c8325e526167da93d38bab10d9b85f`。作者为 Claude，评审为 Codex 主账号的独立会话。
+
+#### 结论
+
+- 合并适配准确。main 用 `explicitQuota` 表示按钮授权轮，本专题把同一来源的额度任务放在请求的 `buttonQuota`，协调器改读该字段。按钮的独立派发与防重复保护都保留。
+- 上一次托管运行 52940545652 中失败的四个 `ResidentRefreshActionTests` 用例都在旧的通用等待处超时。新等待以本轮数据读取和随后完成的小组件发布为依据，时限、调用次数和回执断言不变。
+- `architecture.md` 关于「不跨代排队」与「按钮不折叠」的措辞与实现一致；`tasks.md` 的时钟记录与原始日志相符。
+
+#### 🟡 建议改进
+
+- `HRS-T6M-R1-F1`（P3）：`testRefreshButtonDispatchesAgainWhileWidgetPublicationIsPending` 能发现第二次按下被丢弃，但没有单独断言第二次 `--manual` 在首轮小组件发布放行之前发出。
+
+#### 验证与未验证
+
+167 项托管流程自测、152 项 CI 脚本测试和静态检查通过；两项依赖系统 `make` 的预演测试按约束排除。本机没有编译或运行 Swift。
+
+## Round 6 — 2026-12-31
+
+### 🔄 修复复评
+
+📊 综合评分 99/100
+
+✅ Verdict: PASS
+Completion gate: VERIFIED
+
+候选指纹 `16096e978dfdc986bbbd4e299308842a1550c196`，相对上一轮只在指定用例内增加六行。
+
+- `HRS-T6M-R1-F1` closed：用例在解除首轮发布之前先等到第二条 `quota-refresh --manual`，并断言此刻恰为两条。派发若被推迟到放行之后，断言在约 5 秒后失败，用例仍会解除闸门并收尾。原有四条命令顺序、两轮数据和第二份快照的断言都保留。
+- 没有新增发现。
+
+#### 证据收口
+
+候选原样提交为 `704dc3beb59a929bbf1cc419cdf11885f963b202`。
+
+- 托管 CI：运行 52964248264 全部作业通过，含 `go_checks`、`verify` 和 Linux race 的 8 个分片。`desktop` 作业 164006661271 各阶段退出码都是 0；普通阶段 1094 项通过、4 项跳过，跳过数与本任务之前相同；两个重启阶段通过。上一次失败的四个用例通过。
+- 本机 race：`scripts/run-go-test.sh -p 1 -race -timeout 60m ./cmd/agentdeck ./internal/quota -run '^TestResidentQuota'` 在干净的 `704dc3be` 上退出码 0，顶层 31 项、含子项 90 项通过，没有失败、跳过或数据竞争报告。
+
+没有验证的：真实客户端探测、真实睡眠与系统时钟变化，以及装配候选上的联合验收。
+
+证据门禁查询结果为 `VERIFIED`，评审与 L3 两项各有一条通过记录，内容状态摘要 `e8122a89d47cfc6bfa56c0552c6ef4c9468340f340d263b5eab0016b8a7928b0`。

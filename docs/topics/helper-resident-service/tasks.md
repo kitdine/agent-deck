@@ -22,8 +22,8 @@ updated: 2026-12-20
 | 1. `load-control` | [ ] | [ ] |
 | 2. `read-contract` | [x] | [x] |
 | 3. `pipe-server` | [x] | [x] |
-| 4. `pipe-client` | [ ] | [ ] |
-| 5. `read-routing` | [ ] | [ ] |
+| 4. `pipe-client` | [x] | [x] |
+| 5. `read-routing` | [x] | [x] |
 | 6. `refresh-intent` | [x] | [x] |
 | 7. `scan-drain` | [ ] | [ ] |
 | 8. `app-handoff` | [ ] | [ ] |

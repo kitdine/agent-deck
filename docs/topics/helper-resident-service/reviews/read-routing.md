@@ -147,7 +147,7 @@ Completion gate: NOT_VERIFIED
 📊 综合评分 97/100
 
 Verdict: PASS
-Completion gate: NOT_VERIFIED
+Completion gate: VERIFIED
 
 对象为 HEAD `2417e6661cbe4b30aebb1a3f53c9960673b7ecde` 之上五个路径的未提交改动，全量差异 SHA-256 `5d1cd5310c67a297bc0d9df2014e019bf663705007ca9c110ed6f65c15f8e485`，起止一致；其后分两次提交为 `c8c776b4`（死锁修复，作者 Codex Sol）与 `c5a43b75`（合入评审发现修复，作者 Claude Opus），两次提交相对 `2417e666` 的合并差异与评审对象的 SHA-256 相同。评审者为 Antigravity Gemini 4 Neon。方法是 Go 定向与整包、SwiftPM 定向、8 个变异、一个独立的 `waitid` 机理探针，以及三项回归用例顺序复跑 60 轮。本机不构建 App。
 
@@ -166,3 +166,11 @@ Go 侧 `internal/desktop` 整包 184 项通过，race 定向 30 项通过且无�
 #### 未验证
 
 原生 `xcodebuild` 构建与托管 CI、被 `Package.swift` 排除的 `ResidentHelperSessionTests`、`testNativeHelperAndGoReceiptDriverShareOwnershipLock`、真实内嵌 Helper 联调。
+
+### 证据收口
+
+「未验证」里的原生构建与托管 CI 由托管 macOS CI 给出。分支在提交 `704dc3beb59a929bbf1cc419cdf11885f963b202` 上的运行 52964248264 全部作业通过。`desktop` 作业 164006661271 的 `routing` 阶段及其解析阶段退出码为 0，`ResidentReadRoutingTests` 由该阶段逐方法核对；`resident`、`ordinary`、`restart1` 和 `restart2` 阶段同样通过。
+
+该提交在本轮复评之后还包含任务 6 的改动和对 main 的合并，由 [refresh-intent](refresh-intent.md) 的评审覆盖。真实内嵌 Helper 在隔离流程之外的联调没有验证，留给装配候选上的联合验收。
+
+证据门禁查询结果为 `VERIFIED`，评审与 L3 两项各有一条通过记录，内容状态摘要 `e8122a89d47cfc6bfa56c0552c6ef4c9468340f340d263b5eab0016b8a7928b0`。

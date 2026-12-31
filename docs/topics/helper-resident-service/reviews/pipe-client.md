@@ -217,7 +217,7 @@ Completion gate: NOT_VERIFIED
 📊 综合评分 97/100
 
 ✅ Verdict: PASS
-Completion gate: NOT_VERIFIED
+Completion gate: VERIFIED
 
 对象为 HEAD `a6c2a0255113fe2e75f51fc63764977dd90c9f3d` 加 `scripts` 与 `.github` 下五个文件的未提交改动，范围指纹 `e172732fd4c5d1aae597fabe03a456bb12ae113c`，起止一致。评审者为 Claude Opus 5.6，与上一轮是同一评审会话，作者为 Codex Astra。方法是用真实 `sandbox-exec` 在两种真实命名的构建根上重放，并把真实的路由测试编成测试包放进候选原样的沙箱规则里运行；本机不构建 App。
 
@@ -228,3 +228,11 @@ Completion gate: NOT_VERIFIED
 #### 未验证
 
 Xcode 真实构建产物下的托管流程与托管 CI、arm64。任务 4 的脚本必须与任务 5 的路由测试和工程登记一起交付，单独交付时守卫测试有 3 项不通过。
+
+### 证据收口
+
+「未验证」里的托管流程由托管 macOS CI 给出。分支在提交 `704dc3beb59a929bbf1cc419cdf11885f963b202` 上的运行 52964248264 全部作业通过。`desktop` 作业 164006661271 的各阶段退出码都是 0，包括 `app-build`、`resident`、`routing`、`ordinary`、`restart1` 和 `restart2`。`ResidentHelperSessionTests` 在 `resident` 阶段执行。这是本专题第一次所有原生阶段都通过的托管运行。
+
+该提交在本轮复评之后还包含任务 5、任务 6 的改动、托管流程的后续修复以及对 main 的合并，这些改动各自经过独立评审，记录在 [read-routing](read-routing.md) 与 [refresh-intent](refresh-intent.md)。arm64 之外的架构没有另行验证。
+
+证据门禁查询结果为 `VERIFIED`，评审与 L3 两项各有一条通过记录，内容状态摘要 `e8122a89d47cfc6bfa56c0552c6ef4c9468340f340d263b5eab0016b8a7928b0`。
