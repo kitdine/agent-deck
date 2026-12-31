@@ -2638,7 +2638,11 @@ def hosted_run(root, evidence, fixture, phase):
             args = ["-only-testing:" + APP_TESTS + "/SettingsRestartAcceptanceTests/testRestartPhase" + phase[-1]]
             values.update(AGENTDECK_SETTINGS_RESTART_PHASE=phase[-1])
     env.update(values)
-    env.update({"TEST_RUNNER_" + name: value for name, value in values.items()})
+    # Only xcodebuild itself gets the isolated HOME of the plain tests, as in the
+    # plain route of test-macos-app.sh. The App is isolated by AGENTDECK_TEST_HOME,
+    # and one of its tests proves that the HOME of its account is refused as such.
+    env.update({"TEST_RUNNER_" + name: value for name, value in values.items()
+                if phase in HOSTED_SUITES or name not in ("HOME", "CFFIXED_USER_HOME")})
     bundle = root / (phase + ".xcresult")
     require(not bundle.exists(), "stale result bundle")
     command = prefix + [str(developer / "usr/bin/xcodebuild"), "-jobs", "4", "-xctestrun", plan[key],
@@ -3015,6 +3019,81 @@ PHASE_IDENTIFIERS = tuple(sorted((
     "com.apple.security.syspolicy.exec", "com.apple.security.syspolicy.kext", "com.apple.securityd.xpc",
     "com.apple.securityd.general",
 ), key=len, reverse=True))
+def public_digest(text):
+    # Names stay out of the public log. Whoever has the source can hash all of
+    # them and look a digest up: see case_names.
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+# How XCTest starts the message of a failure. What follows is never published,
+# except for one fixed word of our own error type.
+FAILURE_KINDS = (
+    ("crash", r"Crash: |(?:Test|The test runner) crashed|Restarting after unexpected exit"),
+    ("timeout", r"Test exceeded execution time allowance|Asynchronous wait failed"),
+    ("thrown-timeout", r'failed: caught error: "timedOut"'),
+    ("thrown-error", r"failed: caught error: "),
+    ("unwrap", r"XCTUnwrap failed"),
+    ("assertion", r"XCTAssert[A-Za-z]* failed"),
+    ("explicit", r"failed\b"),
+)
+FAILURE_PLACE = re.compile(r"(?:([A-Za-z0-9_+-]+\.swift):([1-9][0-9]{0,6})|<unknown>:0): ")
+FAILURE_CASE_LIMIT, FAILURE_ROW_LIMIT = 40, 8
+
+
+def public_failure(message):
+    place = FAILURE_PLACE.match(message)
+    text = message[place.end():] if place else message
+    kind = next((kind for kind, start in FAILURE_KINDS if re.match(start, text)), "other")
+    return dict(kind=kind, **(dict(at=public_digest(f"{place[1]}:{place[2]}")) if place and place[1] else {}))
+
+
+def public_phase_failures(path):
+    # For each failed case: its target, a digest of target/class/method, and for
+    # each different failure its kind and a digest of file:line.
+    rows = []
+
+    def messages(node):
+        for child in node.get("children", ()):
+            if child.get("nodeType") == "Failure Message":
+                yield str(child.get("name", ""))
+            yield from messages(child)
+
+    def visit(node, parents):
+        name = str(node.get("name", ""))
+        if node.get("nodeType") == "Test Case" and node.get("result") == "Failed":
+            target = next((p for p in parents if p in HOSTED_TARGETS), "unlisted")
+            found = Counter(json.dumps(public_failure(text), sort_keys=True) for text in messages(node))
+            failures = [dict(json.loads(row), count=count) for row, count in found.items()]
+            rows.append(dict(target=target, case=public_digest("/".join((target, *parents[-1:], name.removesuffix("()")))),
+                             failures=failures[:FAILURE_ROW_LIMIT], omitted=max(0, len(failures) - FAILURE_ROW_LIMIT)))
+        for child in node.get("children", ()):
+            visit(child, (*parents, name))
+
+    try:
+        for node in load(path)["testNodes"]:
+            visit(node, ())
+    except (OSError, ValueError, TypeError, LookupError, AttributeError):
+        return dict(unavailable="unreadable-results")
+    return dict(cases=rows[:FAILURE_CASE_LIMIT], omitted=max(0, len(rows) - FAILURE_CASE_LIMIT))
+
+
+def case_names(repo, wanted=()):
+    # Turns the digests of public_phase_failures back into names, offline, from
+    # the source of the same commit. Without digests, lists every test case.
+    for target, directory in zip(HOSTED_TARGETS, ("AgentDeckTests", "AgentDeckAppTests", "AgentDeckWidgetTests")):
+        for source in sorted((repo / MAC / directory).rglob("*.swift")):
+            suite = None
+            for number, line in enumerate(source.read_text().splitlines(), 1):
+                owner = re.match(r"(?:@\w+ |\w+ )*(?:class|extension|struct|enum|actor) (\w+)", line)
+                suite = owner[1] if owner else suite
+                case = re.match(r"\s+(?:@\w+ |\w+ )*func (test\w*)\(\)", line)
+                found = [f"{target}/{suite}/{case[1]}"] if case else []
+                found += [f"{source.name}:{number}"] if wanted else []
+                for name in found:
+                    if not wanted or public_digest(name) in wanted:
+                        print(public_digest(name), name)
+
+
 PHASE_TOOLS = ("xcodebuild", "xcresulttool", "xctest", "sandbox-exec", "testmanagerd", "xcrun", "codesign", "spctl",
                "lsregister", "launchd", "dyld", "debugserver", "agentdeck", "resident-pipe-peer")
 # NSLog and os_log put this before a line. It is text all the same: a process of
@@ -3444,6 +3523,7 @@ def hosted_diagnostics(evidence):
             result["policy_skips"] = text.count(POLICY_SKIPPED)
     phase_results = {}
     phase_targets = {}
+    phase_failures = {}
     phase_facts = {}
     phase_exit = {}
     phase_denials = {}
@@ -3462,6 +3542,7 @@ def hosted_diagnostics(evidence):
                     if phase in phase_results:
                         # A host that never ran its tests shows as one failure.
                         phase_targets[phase] = {name: public_phase_results(res_path, name) for name in HOSTED_TARGETS}
+                        phase_failures[phase] = public_phase_failures(res_path)
                     phase_facts[log_name], phase_exit[log_name] = \
                         public_phase_log_diagnostics(evidence, log_name, exit_text)
                     phase_denials[log_name] = optional_json(evidence / (log_name + "-denials.json"),
@@ -3470,6 +3551,9 @@ def hosted_diagnostics(evidence):
         result["phase_results"] = phase_results
     if phase_targets:
         result["phase_targets"] = phase_targets
+        result["phase_failures"] = phase_failures
+    # Every stage records its command before it starts.
+    result["phases_not_run"] = [phase for phase in PHASES if not (evidence / (phase + ".argv.json")).is_file()]
     if phase_facts:
         result["phase_facts"] = phase_facts
     if phase_exit:
@@ -3588,6 +3672,8 @@ def main(args):
         results(Path(raw[0]), raw[1], Path(raw[2]))
     elif action == "cleanup":
         cleanup(Path(raw[0]), raw[1])
+    elif action == "case-names":
+        case_names(Path(raw[0]), raw[1:])
     else:
         steps = dict(copy_go=copy_go, nested_ready=nested_ready, pin_helper=pin_helper, authorize_retry=authorize_retry,
                      confirm_registration=confirm_registration, test_plan=test_plan, test_before=test_before, finish=finish)

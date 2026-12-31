@@ -897,8 +897,9 @@ class SelectorTests(unittest.TestCase):
                 time.sleep(.3)
                 with patch.object(g, "sandbox_probe", probed), patch.object(subprocess, "run", asked), \
                         self.assertRaises(SystemExit) as caught:
-                    g.hosted_stage(evidence, "resident", [*command, sys.executable, "-I", "-S", "-c",
-                                                          inner + "import time; time.sleep(.2)\nraise SystemExit(65)"], None)
+                    # The clock of the log may be behind: refusals from the very beginning would be missing.
+                    g.hosted_stage(evidence, "resident", [*command, sys.executable, "-I", "-S", "-c", "import time; time.sleep(.5)\n" +
+                                                          inner + "time.sleep(.2)\nraise SystemExit(65)"], None)
             finally:
                 stranger.kill()
                 stranger.wait()
@@ -1102,6 +1103,38 @@ class HostedTests(unittest.TestCase):
                 g.hosted_prepare(workspace, self.r, self.e, self.dev, self.f)
         worker.assert_called_once()
         prepare.assert_not_called()
+
+    def test_no_hosted_phase_starts_outside_the_runner(self):
+        # The hosted phases run without a sandbox and hand the App no HOME. A
+        # prepared root does not carry that to another machine.
+        (self.r / "configuration.json").write_text(json.dumps(dict(
+            opt_in=False, selector=g.SUITE, bundle=g.DEBUG_ID, evidence=str(g.canonical(self.e)), repo=str(self.base),
+            developer=str(self.dev), hosted={})))
+        (self.e / "binding.json").write_text(json.dumps(dict(root="r", fixture="r", config=g.sha(self.r / "configuration.json"))))
+        with patch.dict(os.environ, {"AGENTDECK_HOSTED_DESKTOP": "github-hosted", "CI": "true"}, clear=True), \
+                patch.object(g, "root_identity", return_value="r"), patch.object(g, "record_helper_pair"), \
+                patch.object(g, "hosted_stage") as stage:
+            for phase in g.PHASES:
+                with self.subTest(phase=phase):
+                    refusal = "none"
+                    try:
+                        g.hosted_run(self.r, self.e, self.f, phase)
+                    except Exception as error:
+                        refusal = str(error)
+                    self.assertEqual(refusal, "not a hosted AgentDeck desktop job")
+        stage.assert_not_called()
+
+    def test_local_routes_hand_the_same_homes_to_the_tests_as_before(self):
+        def handed(name, start, end):
+            script = Path(__file__).with_name(name).read_text()
+            return [dict(re.findall(r'TEST_RUNNER_(\w*HOME)="?(?:\w+=)?(\$\w+)', block.split(end, 1)[0]))
+                    for block in script.split(start)[1:]]
+        # The plain route: the App learns only its test home, for the tests and for both restarts.
+        self.assertEqual(handed("test-macos-app.sh", "\tmacos_child env \\\n", "\t\txcodebuild \\\n"),
+                         [dict(AGENTDECK_TEST_HOME="$test_home"), dict(AGENTDECK_TEST_HOME="$restart_home")])
+        # The resident route has no App: its bundle runs in the sandbox with an isolated HOME.
+        self.assertEqual(handed("test-resident-xcode.sh", "\nrunner_env=(", "\n\"$python\""),
+                         [dict(HOME="$home", CFFIXED_USER_HOME="$home", AGENTDECK_TEST_HOME="$home")])
 
     def test_routing_profile_digest_changes_with_policy(self):
         root = self.prepared_profiles(g.SUITE, hosted=True)
@@ -1358,6 +1391,92 @@ class HostedTests(unittest.TestCase):
         # The log words themselves say nothing reliable, so they are only counted.
         self.assertNotIn("phase_logs", diag)
         self.assertEqual(diag["phase_exit"]["resident"]["lines"], 3)
+
+    def test_failed_cases_are_public_only_as_digests(self):
+        def failed(method, *messages, result="Failed", kind="Test Case", nested=False):
+            notes = [dict(name=text, nodeType="Failure Message") for text in messages]
+            return dict(name=method + "()", nodeType=kind, result=result,
+                        children=[dict(name="Run 1", nodeType="Test Case Run", children=notes)] if nested else notes)
+        kinds = {
+            'PrivateTests.swift:12: XCTAssertEqual failed: ("private-a") is not equal to ("private-b") - Crash: private': "assertion",
+            "PrivateTests.swift:13: XCTUnwrap failed: expected non-nil value of type \"Private\"": "unwrap",
+            "PrivateTests.swift:14: failed - private explanation": "explicit",
+            'PrivateTests.swift:15: failed: caught error: "timedOut"': "thrown-timeout",
+            '<unknown>:0: failed: caught error: "private timedOut"': "thrown-error",
+            "PrivateTests.swift:16: Asynchronous wait failed: Exceeded timeout of 5 seconds": "timeout",
+            "Test exceeded execution time allowance of 1 minute": "timeout",
+            "Crash: AgentDeck (4321): private frame": "crash",
+            "/private/tmp/secret: XCTAssertEqual failed": "other",
+        }
+        digest = lambda text: hashlib.sha256(text.encode()).hexdigest()[:12]
+        cases = [failed("testKind" + str(i), text) for i, text in enumerate(kinds)]
+        cases += [failed("testPassed", "private", result="Passed"), failed("testMany", *["Crash: a", "Crash: b"] + ["P.swift:%d: failed" % i for i in range(1, 11)]),
+                  failed("testNested", "P.swift:1: failed", nested=True), failed("testSilent")]
+        def publish(nodes, phase="ordinary"):
+            (self.e / "invocation.exit").write_text("65")
+            (self.e / (phase + ".exit")).write_text("65")
+            (self.e / (phase + ".log")).write_text("")
+            (self.e / (phase + "-results.json")).write_text(nodes if isinstance(nodes, str) else json.dumps(dict(testNodes=nodes)))
+            (self.e / (phase + ".argv.json")).write_text("[]")
+            public = io.StringIO()
+            with contextlib.redirect_stdout(public):
+                g.hosted_summary(self.e)
+            return public.getvalue(), json.loads(public.getvalue())["diagnostics"]
+        text, diag = publish([dict(name="Plan", children=[dict(name=g.APP_TESTS, children=[dict(name="PrivateTests", children=cases)]),
+                                                          dict(name="ForeignTests", children=[dict(name="PrivateTests", children=[failed("testForeign")])])])])
+        for word in ("rivate", "secret", "testKind", "testMany", "testForeign", "Foreign", ".swift", "4321"):
+            self.assertNotIn(word, text)
+        found = diag.get("phase_failures", {}).get("ordinary", {})
+        rows = {row["case"]: row for row in found.get("cases", ())}
+        name = g.APP_TESTS + "/PrivateTests/"
+        self.assertEqual(len(rows), len(kinds) + 4)
+        for i, (message, kind) in enumerate(kinds.items()):
+            place = re.match(r"PrivateTests\.swift:\d+", message)
+            self.assertEqual(rows.get(digest(name + "testKind" + str(i))), dict(target=g.APP_TESTS, case=digest(name + "testKind" + str(i)), omitted=0,
+                failures=[dict(kind=kind, count=1, **(dict(at=digest(place[0])) if place else {}))]), message)
+        many = rows[digest(name + "testMany")]
+        self.assertEqual((many["failures"][0], len(many["failures"]), many["omitted"]), (dict(kind="crash", count=2), 8, 3))
+        self.assertEqual(rows[digest(name + "testNested")]["failures"], [dict(kind="explicit", at=digest("P.swift:1"), count=1)])
+        self.assertEqual(rows[digest(name + "testSilent")]["failures"], [])
+        self.assertEqual(rows[digest("unlisted/PrivateTests/testForeign")]["target"], "unlisted")
+        # What did not run is said, not left to be concluded from a missing key.
+        self.assertEqual(diag.get("phases_not_run"), ["resident", "routing", "restart1", "restart2"])
+        _, diag = publish([dict(name=g.APP_TESTS, children=[failed("test" + str(i)) for i in range(45)])])
+        self.assertEqual((len(diag["phase_failures"]["ordinary"]["cases"]), diag["phase_failures"]["ordinary"]["omitted"]), (40, 5))
+        for i, bad in enumerate(([dict(name=g.APP_TESTS, children=[dict(failed("testBad"), children=[3])])], [dict(name="x", children=7)])):
+            (self.e / "bad.json").write_text(json.dumps(dict(testNodes=bad)))
+            try:
+                found = g.public_phase_failures(self.e / "bad.json")
+            except (TypeError, AttributeError) as error:
+                self.fail(f"damaged results aborted the summary: {error}")
+            self.assertEqual(found, dict(unavailable="unreadable-results"), i)
+
+    def test_digests_lead_back_to_the_names_in_the_source(self):
+        def names(repo, *wanted):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                g.main(["case-names", str(repo), *wanted])
+            return [line.split(" ", 1) for line in out.getvalue().splitlines()]
+        repo = self.base / "names"
+        for directory in ("AgentDeckTests", "AgentDeckAppTests", "AgentDeckWidgetTests"):
+            (repo / g.MAC / directory).mkdir(parents=True)
+        (repo / g.MAC / "AgentDeckAppTests/A.swift").write_text(
+            "@MainActor\nfinal class ATests: XCTestCase {\n\tfunc testOne() async throws {}\n\t@MainActor func testTwo() {}\n\tfunc testHelper(_ x: Int) {}\n}\n"
+            "extension BTests {\n\tfunc testThree() {}\n}\n")
+        self.assertEqual([name for _, name in names(repo)], [g.APP_TESTS + "/" + name for name in ("ATests/testOne", "ATests/testTwo", "BTests/testThree")])
+        # One algorithm on both sides, for a case and for a place.
+        result = dict(testNodes=[dict(name=g.APP_TESTS, children=[dict(name="ATests", children=[dict(name="testTwo()", nodeType="Test Case", result="Failed",
+            children=[dict(name="A.swift:4: XCTAssertTrue failed", nodeType="Failure Message")])])])])
+        g.dump(self.e / "names.json", result)
+        row, = g.public_phase_failures(self.e / "names.json")["cases"]
+        self.assertEqual(names(repo, row["case"], row["failures"][0]["at"]), [[row["case"], g.APP_TESTS + "/ATests/testTwo"], [row["failures"][0]["at"], "A.swift:4"]])
+        # Lines count from one to the last.
+        self.assertEqual([name for line in (0, 1, 9, 10) for _, name in names(repo, g.public_digest(f"A.swift:{line}"))], ["A.swift:1", "A.swift:9"])
+        # In the real source every case has its own digest, and the suites have the known sizes.
+        real = names(Path(__file__).resolve().parent.parent)
+        self.assertEqual(len({digest for digest, _ in real}), len(real))
+        for suite in (g.SUITE, g.ROUTING_SUITE):
+            self.assertEqual({name.rsplit("/", 1)[1] for _, name in real if name.startswith(suite + "/")}, g.test_names(Path(__file__).resolve().parent.parent, suite))
 
     def test_parse_stage_failure_exports_redacted_markers(self):
         (self.e / "invocation.exit").write_text("65")
@@ -2025,7 +2144,9 @@ class HostedTests(unittest.TestCase):
                 home = str(self.f / ("home" if name.startswith("ordinary") else "restart"))
                 for key, value in dict(HOME=home, CFFIXED_USER_HOME=home, AGENTDECK_TEST_HOME=home,
                                        TMPDIR=str(self.f / "tmp") + "/").items():
-                    self.assertEqual((env.get(key), env.get("TEST_RUNNER_" + key)), (value, value), name)
+                    # The App must see the HOME of its account: a test refuses that one.
+                    host = None if "HOME" in key and not key.startswith("AGENTDECK") else value
+                    self.assertEqual((env.get(key), env.get("TEST_RUNNER_" + key)), (value, host), name)
                 self.assertNotIn("AGENTDECK_ALLOW_DEBUG_REAL_STATE", env)
             if output:
                 self.assertEqual(name in ("resident-parse", "routing-parse"), env["TMPDIR"] == str(self.r / "tmp") + "/")
@@ -2042,6 +2163,8 @@ class HostedTests(unittest.TestCase):
                 if self.prove and name == "resident":
                     (self.r / g.HANDSHAKE).write_text(g.inheritance_identity(self.r) + "\n" + g.sha(self.inner) + "\n")
                 self.assertEqual(env.get("TEST_RUNNER_AGENTDECK_RESIDENT_XCTEST_ROOT"), str(self.r))
+                for key in ("HOME", "CFFIXED_USER_HOME"):
+                    self.assertEqual(env.get("TEST_RUNNER_" + key), str(self.r / "home"), name)
                 self.assertNotIn("AGENTDECK_NATIVE_FIXTURE_ROOT", env)
             elif name == "ordinary":
                 self.assertIn("-skip-testing:" + g.SUITE, argv)

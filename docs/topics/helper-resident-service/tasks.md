@@ -39,7 +39,15 @@ updated: 2026-12-20
 
 ## 验证约定
 
-Swift 路径相对 apps/macos，Shared 指 AgentDeckShared。AgentDeck scheme 的 AgentDeckSharedTests（目录 AgentDeckTests）、AgentDeckAppTests、AgentDeckWidgetTests 各收对应测试。下列 Resident 测试类、脚本为对应任务新增，零用例失败。所有运行使用临时 HOME、隔离状态、Debug 身份与隔离 App Group，禁止真实客户端、真实安装、生产状态和按名清理。只从封存语料克隆。原始数据放在操作者的 agentdeck-controller/v0.11.0/helper-resident-service 状态目录，正式记录保留候选、样本摘要和必要数据。
+Swift 路径相对 apps/macos，Shared 指 AgentDeckShared。AgentDeck scheme 的 AgentDeckSharedTests（目录 AgentDeckTests）、AgentDeckAppTests、AgentDeckWidgetTests 各收对应测试。下列 Resident 测试类、脚本为对应任务新增，零用例失败。所有运行的工具进程使用临时 HOME，App 使用隔离的数据根、Debug 身份与隔离 App Group；测试宿主的 HOME 另有约定，三者的区别见下。禁止真实客户端、真实安装、生产状态和按名清理。只从封存语料克隆。原始数据放在操作者的 agentdeck-controller/v0.11.0/helper-resident-service 状态目录，正式记录保留候选、样本摘要和必要数据。
+
+隔离涉及三个不同的目录，不能互相代替：
+
+- **工具进程的 HOME**：`xcodebuild`、`xcresulttool` 等工具自己的 `HOME` 与 `CFFIXED_USER_HOME`，始终指向本次运行的临时目录。
+- **测试宿主的 HOME**：实际执行测试的进程所见的主目录，只有经 `TEST_RUNNER_` 前缀转交才会改变。resident 与 routing 转交隔离目录。普通测试（App、Shared、Widget 三个目标）与两次重启不转交，本机和托管都是如此，因此宿主看到的是账户主目录。
+- **App 数据根**：只取自 `AGENTDECK_TEST_HOME`，经 `TEST_RUNNER_AGENTDECK_TEST_HOME` 交给宿主。App 的来源目录、内嵌 helper 的 `HOME` 和 App Group 替身目录都由它得出，与宿主的 HOME 无关。
+
+本文所说的隔离状态指 App 数据根，不含系统偏好：普通测试宿主使用固定的测试偏好套件 `com.kitdine.agentdeck.acceptance`，个别用例还会读取 `UserDefaults.standard`，两者都不在 App 数据根内。
 
 任务 4 在 scripts/test-resident-xcode.sh 提供下列定向入口，沿用 scripts/test-macos-app.sh 的宿主隔离、构建产物清理与退出码传播。先核实 Debug 身份和隔离配置，关闭真实状态入口，缺 Xcode 或不符合隔离条件即停止。Xcode 的 Embed AgentDeck Helper 固定读取 apps/macos/build/agentdeck（project.pbxproj:610）。外层脚本持有工作树和产物锁直到测试及核验结束，直接调用 build-macos-app.sh 继承 FD 8/9，不能用 macos_child 包裹该嵌套构建。每次从含任务 3 的当前源码重新构建 Debug helper，隔离验收 helper 仅作夹具。按 test-macos-app.sh:60–72 在 sandbox 下准备需要的 native-driver、quota peers 与注册，Go 测试编译及注册经 scripts/run-go-test.sh，所需夹具路径按该脚本传入测试宿主。
 
@@ -89,7 +97,8 @@ resident 与 routing 两组测试在 `scripts/resident-xcode-harness.py` 生成�
 
 不套沙箱不放宽隔离要求：
 
-- 主目录、临时目录与 `AGENTDECK_TEST_HOME` 仍指向本次运行的夹具目录，App 使用 Debug 身份，App Group 改用该主目录下的替身目录；缺少隔离主目录时，宿主 App 拒绝启动。
+- 工具进程的主目录与临时目录、测试宿主的临时目录，以及 App 数据根 `AGENTDECK_TEST_HOME`，都指向本次运行的夹具目录。App 使用 Debug 身份；缺少 `AGENTDECK_TEST_HOME` 时，宿主 App 拒绝启动。
+- 测试宿主的 `HOME` 与 `CFFIXED_USER_HOME` 不改写，与本机流程一致。`DesktopPreferencesTests` 有一项要求账户主目录不被当作隔离主目录接受，改写后这项必然失败。
 - 这三个阶段运行期间，没有规则阻止测试进程改写封存产物、源码与证据目录。每个阶段前后核对封存产物、源码和工具链，留下的改动会使运行失败；改后又复原的写入，以及对证据目录的写入，不在核对范围内。
 
 托管身份由 `hosted_context` 判定：须同时满足工作流变量、runner 账户、检出路径与提交，且进程祖先中有 runner 的 `Runner.Worker`。只设置环境变量不能获得放行。
@@ -109,6 +118,20 @@ resident 与 routing 两组测试在 `scripts/resident-xcode-harness.py` 生成�
 - 内核日志会漏记：本机 6 个进程各被拒绝一次，只查到 2 条记录，原因未定位。阶段结束后的探针回执只证明日志可读且该回执可见，不证明此前的拒绝都已记录。
 
 同一摘要的 `phase_targets` 给出失败阶段内各测试目标的计数。某个目标没有任何通过、只有 1 项失败时，先查它的宿主是否启动并加载了测试包，再查具体用例。`phase_targets` 与是否套沙箱无关，各阶段都适用。
+
+`phase_failures` 逐个列出失败用例，不含用例名、断言文本和路径：
+
+- `target`：测试目标，`case`：`目标/类/方法` 的 SHA-256 前 12 位。
+- `failures`：该用例的不同失败及次数。`kind` 为 `crash`、`timeout`、`thrown-timeout`（抛出本项目的 `timedOut`）、`thrown-error`、`unwrap`、`assertion`、`explicit`（直接标记失败）或 `other`；`at` 为 `文件名:行号` 的 SHA-256 前 12 位，没有源码位置时省略。
+- `omitted`：超出上限未列出的数量。`unavailable` 表示结果无法读取。
+
+在同一提交的检出中运行 `python3 scripts/resident-xcode-harness.py case-names . <摘要>...`，即可由源码查回用例名与行号；不带摘要时列出全部用例。源码是公开的，摘要只避免日志直接出现名称，不是保密手段。
+
+`phases_not_run` 列出没有留下命令记录的阶段。每个阶段先记录命令，再启动子进程，结束后写入退出码，因此按证据分三种情况：
+
+- **没有命令记录**：列在 `phases_not_run` 中，该阶段的子进程没有启动。常见原因是前一阶段失败，后面的阶段都不再运行。
+- **有命令记录，没有退出码**：不在 `phases_not_run` 中，也不在 `stages` 中。可能在启动前或启动时失败，也可能在运行中被中断；仅凭该摘要不能确认子进程是否启动过。
+- **有退出码**：列在 `stages` 中，命令已执行并结束。
 
 成功摘要不含上述诊断，字段和格式不因这三个阶段不套沙箱而改变。其中 `digests` 是各 JSON 证据文件的内容摘要，随各阶段的命令、规则文本和每次运行的临时路径变化，因此两次成功运行的摘要字节不会相同，不能逐字节比对。
 
