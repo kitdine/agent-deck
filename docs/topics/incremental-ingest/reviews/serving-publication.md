@@ -179,3 +179,51 @@ Completion gate: NOT_VERIFIED
 `internal/desktop` 整包 302 项通过、2 项跳过；`cmd/agentdeck` 相关选择器 28 项通过；`internal/scanruntime` 相关选择器 309 项通过。静态检查通过。4 项变异击杀 3 项，存活的 1 项由后续的第二次持久化检查兜住，外部行为不变。
 
 完成门禁保持 `NOT_VERIFIED`：评审通过后的本机 race 尚未运行，Swift 一侧的解码与结算属于 helper-resident-service 任务 7。
+
+## Round 7 — 2026-12-31
+
+### 🔄 修复复评
+
+📊 综合评分 97/100
+
+✅ Verdict: PASS
+Completion gate: NOT_VERIFIED
+
+定点复评一处只改测试的修复，候选指纹 `eb678cd0d5b325a86794aa612fd23cb782e8d05e`。作者为 Codex 主账号，评审为 Claude 的独立冷会话。
+
+评审通过后的本机 race 中，`TestAppFinalPublicationUnknownWhenReceiptWriteFailsAfterPublishing` 在回读快照时超时，独占机器仍然失败。
+
+- 根因成立：回读之前 worker 进程已正常退出，没有残留的锁或连接；回读没有重试，超时前的各次查询都已成功。race 检测下冷连接、首次定价版本计算和快照解码的耗时超过产品默认的 200 ms 身份读取预算。
+- 修法恰当：该次回读改用既有测试接缝 `store.WithServingIdentityBudget`，`internal/desktop` 已有同样用法；断言没有改动。评审另做一项变异，让产品声称已提交却不替换快照文件，用例因发布 ID 不符而失败。
+- 不构成产品缺陷：不带 race 的冷读为 38–51 ms；预算耗尽时按既有约定降级，不会写错数据，也不会误报刷新成功。
+- 同包另有四处走默认预算的回读使用同进程热连接，不需要修改。
+- 没有新增发现。
+
+## Round 8 — 2026-12-31
+
+### 🔄 修复复评
+
+📊 综合评分 95/100
+
+✅ Verdict: PASS
+Completion gate: VERIFIED
+
+定点复评第二处只改测试的修复，候选指纹 `94a129735bb3eb581b32993880b334c7e4721968`。
+
+race 重测中 `TestFinalServingPublicationSurvivesAGenerationConflict` 的四个子用例在约 15 秒处失败。
+
+- 根因成立：这 15 秒是测试自己的上下文时限，由夹具初始化和被测轮共用。第三轮 race 的四处失败里，第一个子用例在被测轮中超时，另外三个在夹具初始化阶段；第一轮的四处都在夹具初始化阶段。评审用两项对照分别复现了两种位置，没有发现产品卡住或产品时限到期。
+- 修法恰当：测试等待改为 45 秒并改用 `t.Context()`。重试上限仍为 5，次数断言未变；把重试放开后该子用例失败，保护仍在。修复后最慢的子用例为 14.56 秒。
+- 提交 `7912ed1b` 改动的其它用例没有同类遗漏。同文件另有几个既有用例也用 15 秒约束整轮扫描，不属于该提交的改动，本机高负载跑整包 race 时可能出现同类超时，这一点没有复现。
+- 没有新增发现。
+
+#### 证据收口
+
+两处测试修复原样提交为 `07f981bbe0d1afa785ba5a818ad3528b0193d0fb`，产品代码相对 `7912ed1b` 没有变化。
+
+- 本机 race：`internal/scanruntime` 的 7 个指定用例在该内容上退出码 0，顶层 7 项、含子项 17 项通过，没有数据竞争报告。`internal/desktop` 整包退出码 0，153 项通过、2 项跳过；这次运行所在的内容与提交只差 `internal/scanruntime` 的两个测试文件。`cmd/agentdeck` 的两个选择器在 `8512aec7` 上退出码 0。
+- 作者另有三轮 race 全部通过。这些运行开始时的负载低于最初失败时的负载。
+
+没有验证的：Linux 整包 race 由托管 CI 覆盖；Swift 一侧的解码与结算属于 helper-resident-service 任务 7；装配候选上的联合验收。
+
+证据门禁查询结果为 `VERIFIED`，评审与 L3 两项各有一条通过记录，内容状态摘要 `94533c5ad98456ebb87cd430acd4e9ddbf75c71ee21ee82a3869cbae68e1d72f`。
