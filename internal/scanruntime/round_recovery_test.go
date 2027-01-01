@@ -187,6 +187,57 @@ func (p *recoveryProcess) waitUntil(t *testing.T, ready func() bool) {
 	}
 }
 
+// waitListening returns once a dial can succeed. The socket's path alone is
+// too early: bind creates it, and until listen every dial is refused. Tests
+// dial once, so that a worker that wrongly refuses a client still fails them.
+func (p *recoveryProcess) waitListening(t *testing.T, endpoint string) {
+	t.Helper()
+	p.waitUntil(t, func() bool { return socketListening(endpoint) })
+}
+
+// Serve restricts the socket to its owner only after listen has returned, and
+// bind creates it with execute permission.
+func socketListening(endpoint string) bool {
+	info, err := os.Stat(endpoint)
+	return err == nil && info.Mode().Perm() == 0o600
+}
+
+func TestSocketIsReadyOnlyOnceItListens(t *testing.T) {
+	t.Chdir(t.TempDir()) // a socket path must be short
+	const endpoint = "w"
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: endpoint}); err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := dial(endpoint); !errors.Is(err, unix.ECONNREFUSED) {
+		if conn != nil {
+			conn.Close()
+		}
+		t.Fatalf("dial of a bound socket: %v", err)
+	}
+	if socketListening(endpoint) {
+		t.Fatal("a socket that refuses every dial counts as ready")
+	}
+	if err := unix.Listen(fd, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(endpoint, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !socketListening(endpoint) {
+		t.Fatal("a listening worker socket does not count as ready")
+	}
+	conn, err := dial(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+}
+
 func (p *recoveryProcess) finish(t *testing.T) {
 	t.Helper()
 	select {
@@ -231,7 +282,7 @@ func TestPhysicalMaintenanceDrainsWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := startRecoveryProcess(t, root, "growth")
-	p.waitUntil(t, func() bool { _, err := os.Stat(endpoint); return err == nil })
+	p.waitListening(t, endpoint)
 	req := wireRequest{Protocol: ProtocolVersion, Request: "first", StateID: id, Home: home, Scope: ScopeBoth}
 	first, firstRead := recoveryWire(t, endpoint, req)
 	if first.Type != "accepted" {
@@ -430,7 +481,7 @@ func TestFiniteWorkerIdleAndProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := startRecoveryProcess(t, root, "idle")
-	p.waitUntil(t, func() bool { _, err := os.Stat(endpoint); return err == nil })
+	p.waitListening(t, endpoint)
 	start := time.Now()
 	for _, version := range []int{3, ProtocolVersion + 1} {
 		req := wireRequest{Protocol: version, Request: "foreign", StateID: id, Home: home, Scope: ScopeBoth}
@@ -470,7 +521,7 @@ func TestWorkerCancelToRelease(t *testing.T) {
 				t.Fatal(err)
 			}
 			p := startRecoveryProcess(t, root, mode)
-			p.waitUntil(t, func() bool { _, err := os.Stat(endpoint); return err == nil })
+			p.waitListening(t, endpoint)
 			c, err := net.Dial("unix", endpoint)
 			if err != nil {
 				t.Fatal(err)
@@ -618,7 +669,7 @@ func TestWorkerScopePublicationOrder(t *testing.T) {
 					mode = "refuse"
 				}
 				p := startRecoveryProcess(t, root, mode)
-				p.waitUntil(t, func() bool { _, err := os.Stat(endpoint); return err == nil })
+				p.waitListening(t, endpoint)
 				req := wireRequest{Protocol: ProtocolVersion, Request: "scope", StateID: id, Home: home, Scope: scope}
 				ack, decoder := recoveryWire(t, endpoint, req)
 				if ack.Type != "accepted" {
@@ -697,7 +748,7 @@ func TestWorkerRestartsOnlyCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := startRecoveryProcess(t, root, "restart")
-	p.waitUntil(t, func() bool { _, err := os.Stat(endpoint); return err == nil })
+	p.waitListening(t, endpoint)
 	req := wireRequest{Protocol: ProtocolVersion, Request: "replay", StateID: id, Home: home, Scope: ScopeUsage}
 	for _, field := range []string{"StateID", "Home", "Scope", "AppOwned"} {
 		conflict := req

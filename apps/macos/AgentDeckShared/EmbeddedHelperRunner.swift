@@ -514,24 +514,29 @@ private final class NativeOwnershipDescriptor: @unchecked Sendable {
     private let mutex = NSLock()
     private var descriptor: Int32 = -1
     private var stopped = false
+    private var draining = false
 
     var isHeld: Bool { mutex.withLock { descriptor >= 0 } }
     func checkOpen() throws {
-        try mutex.withLock { if stopped { throw HelperExecutionError.cancelled } }
+        try mutex.withLock { if stopped || draining { throw HelperExecutionError.cancelled } }
     }
     func install(_ fd: Int32) throws {
         try mutex.withLock {
-            guard !stopped else { Darwin.close(fd); throw HelperExecutionError.cancelled }
+            guard !stopped, !draining else { Darwin.close(fd); throw HelperExecutionError.cancelled }
             descriptor = fd
         }
     }
+    /// From here on a failed or withdrawn resolution gives nothing up. Only
+    /// the end of the drain does, through `release(stop: true)`.
+    func beginDraining() { mutex.withLock { draining = true } }
     func release(stop: Bool = false) {
         mutex.withLock {
             if stop { stopped = true }
+            guard stopped || !draining else { return }
             if descriptor >= 0 { Darwin.close(descriptor); descriptor = -1 }
         }
     }
-    deinit { release() }
+    deinit { release(stop: true) }
 }
 
 actor NativeOwnershipSession {
@@ -553,6 +558,9 @@ actor NativeOwnershipSession {
     }
 
     nonisolated func checkOpen() throws { try descriptor.checkOpen() }
+
+    /// App exit: no resolution starts or goes on, and the lock stays held.
+    nonisolated func beginDraining() { descriptor.beginDraining() }
 
     nonisolated func close() { descriptor.release(stop: true) }
 
@@ -756,6 +764,137 @@ extension NativeOwnershipSession {
     }
 }
 
+/// What App exit may do with a helper call.
+enum HelperCallRight: Sendable {
+    /// A read, scan, upgrade or probe. Exit withdraws it: the helper is asked to
+    /// end, and work the state has accepted goes on without the App.
+    case withdrawable
+    /// A change the user asked for. Once started it runs to its end.
+    case write
+    /// Records what the user has already been shown. Exit still lets it start.
+    case acknowledgement
+}
+
+/// Every finite helper process of one runner and its copies. A call counts
+/// until its child is reaped, also when nobody waits for its result any more,
+/// so App exit can keep the shared lock until the last one is gone. It never
+/// forces a child to end: the finite helpers write shared state.
+private final class HelperCallLedger: EmbeddedHelperProcess, @unchecked Sendable {
+    private enum Phase { case open, draining, closed }
+
+    private let base: any EmbeddedHelperProcess
+    private let lock = NSLock()
+    private var phase = Phase.open
+    private var lastID: UInt64 = 0
+    private var running: [UInt64: (@Sendable () -> Void)?] = [:]
+    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(_ base: any EmbeddedHelperProcess) { self.base = base }
+
+    var isDraining: Bool { lock.withLock { phase == .draining } }
+
+    func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration)
+        async throws -> HelperProcessOutput {
+        try await run(executableURL: executableURL, arguments: arguments, environment: environment, timeout: timeout,
+                      right: .withdrawable)
+    }
+
+    func run(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration,
+             right: HelperCallRight) async throws -> HelperProcessOutput {
+        let base = self.base
+        return try await track(right) {
+            try await base.run(executableURL: executableURL, arguments: arguments, environment: environment, timeout: timeout)
+        }
+    }
+
+    func runLines(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration,
+                  maximumLineBytes: Int, maximumLines: Int) async throws -> HelperProcessLinesOutput {
+        let base = self.base
+        return try await track(.withdrawable) {
+            try await base.runLines(executableURL: executableURL, arguments: arguments, environment: environment,
+                                    timeout: timeout, maximumLineBytes: maximumLineBytes, maximumLines: maximumLines)
+        }
+    }
+
+    func runLines(executableURL: URL, arguments: [String], environment: [String: String], timeout: Duration,
+                  maximumLineBytes: Int, maximumLines: Int,
+                  onLine: @escaping @Sendable (Data) -> Void) async throws -> HelperProcessLinesOutput {
+        let base = self.base
+        return try await track(.withdrawable) {
+            try await base.runLines(executableURL: executableURL, arguments: arguments, environment: environment,
+                                    timeout: timeout, maximumLineBytes: maximumLineBytes, maximumLines: maximumLines,
+                                    onLine: onLine)
+        }
+    }
+
+    /// Refuses new calls and withdraws the running ones that allow it.
+    func beginDraining() {
+        let withdrawals: [@Sendable () -> Void] = lock.withLock {
+            guard phase == .open else { return [] }
+            phase = .draining
+            return running.values.compactMap { $0 }
+        }
+        for withdraw in withdrawals { withdraw() }
+    }
+
+    /// Returns once no child of this runner is left.
+    func waitUntilIdle() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let idle = lock.withLock {
+                if !running.isEmpty { idleWaiters.append(continuation) }
+                return running.isEmpty
+            }
+            if idle { continuation.resume() }
+        }
+    }
+
+    /// The end of a drain. A runner that never drained is not affected.
+    func close() { lock.withLock { if phase == .draining { phase = .closed } } }
+
+    private func track<Output: Sendable>(_ right: HelperCallRight, _ body: @escaping @Sendable () async throws -> Output)
+        async throws -> Output {
+        let id = try admit(right)
+        defer { settle(id) }
+        // A cancelled caller has nothing left to withdraw.
+        guard right == .withdrawable, !Task.isCancelled else { return try await body() }
+        let call = Task { try await body() }
+        allowWithdrawal(id) { call.cancel() }
+        return try await withTaskCancellationHandler { try await call.value } onCancel: { call.cancel() }
+    }
+
+    private func admit(_ right: HelperCallRight) throws -> UInt64 {
+        try lock.withLock {
+            switch phase {
+            case .open: break
+            case .draining: guard right == .acknowledgement else { throw HelperExecutionError.cancelled }
+            case .closed: throw HelperExecutionError.cancelled
+            }
+            lastID += 1
+            running.updateValue(nil, forKey: lastID)
+            return lastID
+        }
+    }
+
+    private func allowWithdrawal(_ id: UInt64, _ withdraw: @escaping @Sendable () -> Void) {
+        let late = lock.withLock {
+            running.updateValue(withdraw, forKey: id)
+            return phase != .open
+        }
+        // The drain began while this call was being started.
+        if late { withdraw() }
+    }
+
+    private func settle(_ id: UInt64) {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            running.removeValue(forKey: id)
+            guard running.isEmpty else { return [] }
+            defer { idleWaiters = [] }
+            return idleWaiters
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+}
+
 // The App's existing isolated launch selects HOME. An opt-in can only use
 // that same physical temporary home and the uninstalled helper's dev root.
 private struct IsolatedResidentReads: Sendable {
@@ -827,7 +966,7 @@ public struct EmbeddedHelperRunner: Sendable {
 	public static let maximumSnapshotBytes = 64 * 1024 * 1024
 
     private let appBundleURL: URL
-    private let process: any EmbeddedHelperProcess
+    private let process: HelperCallLedger
     private let environment: [String: String]
     private let ownershipSession: NativeOwnershipSession
     private let residentReads: IsolatedResidentReads?
@@ -905,7 +1044,7 @@ public struct EmbeddedHelperRunner: Sendable {
          residentNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
         self.pairedUsageHelper = pairedUsageHelper
         self.appBundleURL = appBundleURL
-        self.process = process
+        self.process = HelperCallLedger(process)
         self.environment = environment
         self.timeout = timeout
         self.ownershipSession = ownershipSession
@@ -947,6 +1086,21 @@ public struct EmbeddedHelperRunner: Sendable {
         }
     }
 
+    /// App exit has begun. No further resolution, read or change starts, and the
+    /// running reads, scans and probes are withdrawn. The shared lock stays
+    /// with the App until `closeOwnershipSession()`.
+    @_spi(DesktopApp) public func beginDraining() {
+        ownershipSession.beginDraining()
+        residentReads?.seal()
+        process.beginDraining()
+    }
+
+    /// Returns once every finite helper this runner started has been reaped,
+    /// including one whose result was already delivered.
+    @_spi(DesktopApp) public func finishHelperCalls() async {
+        await process.waitUntilIdle()
+    }
+
     /// The shutdown coordinator can await child reaping before closing ownership.
     public func stopResidentReads() async {
         guard let residentReads else { return }
@@ -955,6 +1109,7 @@ public struct EmbeddedHelperRunner: Sendable {
     }
 
     public func closeOwnershipSession() {
+        process.close()
         ownershipSession.close()
         if let residentReads {
             residentReads.seal()
@@ -1399,7 +1554,7 @@ public struct EmbeddedHelperRunner: Sendable {
 	/// classifies how far it got. Only a missing helper proves that a write did
 	/// not happen: `launchFailed` is also raised after the process started, and
 	/// a timeout or an unreadable failure may follow a commit.
-	func runSessionOriginCommand(_ arguments: [String]) async -> DesktopOriginHelperRun {
+	func runSessionOriginCommand(_ arguments: [String], right: HelperCallRight = .withdrawable) async -> DesktopOriginHelperRun {
 		let executableURL: URL
 		do {
 			executableURL = try embeddedHelperURL()
@@ -1413,7 +1568,8 @@ public struct EmbeddedHelperRunner: Sendable {
 				executableURL: executableURL,
 				arguments: helperArguments(arguments),
 				environment: environment,
-				timeout: timeout
+				timeout: timeout,
+				right: right
 			)
 		} catch {
 			return .indeterminate
@@ -1684,7 +1840,8 @@ public struct EmbeddedHelperRunner: Sendable {
 				executableURL: executableURL,
 				arguments: helperArguments(arguments),
 				environment: environment,
-				timeout: timeout
+				timeout: timeout,
+				right: .write
 			)
 			guard !output.stdoutTruncated, !output.stderrTruncated else {
 				return .opaque
@@ -2696,7 +2853,7 @@ extension EmbeddedHelperRunner: DesktopQuotaRefreshing {
 	public func acknowledgeQuotaAlerts(ids: [String]) async {
 		guard !ids.isEmpty else { return }
 		let arguments = ["desktop", "quota-alerts", "ack"] + ids.flatMap { ["--id", $0] }
-		let _: DesktopQuotaTransportOutcome<DesktopQuotaAlertsAckResultV1> = await runQuotaCommand(arguments)
+		let _: DesktopQuotaTransportOutcome<DesktopQuotaAlertsAckResultV1> = await runQuotaCommand(arguments, right: .acknowledgement)
 	}
 
 	public func fetchSubscription() async -> DesktopSubscriptionSnapshotV1? {
@@ -2826,30 +2983,33 @@ extension EmbeddedHelperRunner: QuotaSettingsTransport {
 	}
 
 	private func runQuotaSettings(arguments: [String]) async -> DesktopQuotaTransportOutcome<DesktopQuotaSettingsResultV1> {
-		await runQuotaCommand(["desktop", "quota-settings"] + arguments)
+		await runQuotaCommand(["desktop", "quota-settings"] + arguments, right: arguments.isEmpty ? .withdrawable : .write)
 	}
 
 	public func setQuotaStatusLine(enabled: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1> {
-		await runQuotaCommand(["desktop", "quota-statusline", enabled ? "enable" : "disable"])
+		await runQuotaCommand(["desktop", "quota-statusline", enabled ? "enable" : "disable"], right: .write)
 	}
 
 	public func setQuotaStatusLine(client: String, enabled: Bool) async -> DesktopQuotaTransportOutcome<DesktopQuotaStatusLineResultV1> {
 		guard client == "claude" || client == "antigravity" else { return .undecodable }
-		return await runQuotaCommand(["desktop", "quota-statusline", enabled ? "enable" : "disable", "--client", client])
+		return await runQuotaCommand(["desktop", "quota-statusline", enabled ? "enable" : "disable", "--client", client], right: .write)
 	}
 
 	func runQuotaCommand<Value: Codable & Equatable & Sendable>(
 		_ subcommand: [String],
 		requestTimeout: Duration? = nil,
 		allowStateMigration: Bool = true,
-		intent: DesktopQuotaRefreshIntent? = nil
+		intent: DesktopQuotaRefreshIntent? = nil,
+		right: HelperCallRight = .withdrawable
 	) async -> DesktopQuotaTransportOutcome<Value> {
-		let executableURL: URL
+		guard let executableURL = try? embeddedHelperURL() else { return .undecodable }
 		do {
-			executableURL = try embeddedHelperURL()
-            _ = try await resolveStateRoot(allowStateMigration: allowStateMigration, endingAt: intent?.deadline)
+			_ = try await resolveStateRoot(allowStateMigration: allowStateMigration, endingAt: intent?.deadline)
 		} catch {
-			return .undecodable
+			// A draining App resolves no more roots but still holds the one it
+			// resolved. What the user was shown is recorded all the same, or
+			// the next launch shows it again.
+			guard right == .acknowledgement, process.isDraining else { return .undecodable }
 		}
 		var requestEnvironment = environment
 		var limit = requestTimeout ?? timeout
@@ -2871,7 +3031,8 @@ extension EmbeddedHelperRunner: QuotaSettingsTransport {
 				executableURL: executableURL,
 				arguments: ["--format", "json"] + subcommand,
 				environment: requestEnvironment,
-				timeout: limit
+				timeout: limit,
+				right: right
 			)
 		} catch {
 			return .undecodable
@@ -2981,11 +3142,11 @@ extension EmbeddedHelperRunner: TelemetryTransport {
 	}
 
 	public func enableTelemetryReceiver(writeCodexConfig: Bool) async -> DesktopQuotaTransportOutcome<DesktopTelemetryReceiverResultV1> {
-		await runQuotaCommand(["telemetry", "enable"] + (writeCodexConfig ? ["--write-codex-config"] : []))
+		await runQuotaCommand(["telemetry", "enable"] + (writeCodexConfig ? ["--write-codex-config"] : []), right: .write)
 	}
 
 	public func disableTelemetryReceiver() async -> DesktopQuotaTransportOutcome<DesktopTelemetryReceiverResultV1> {
-		await runQuotaCommand(["telemetry", "disable"])
+		await runQuotaCommand(["telemetry", "disable"], right: .write)
 	}
 
 	public func loadTelemetryPreview() async -> DesktopQuotaTransportOutcome<DesktopTelemetryPreviewV1> {
@@ -3546,6 +3707,9 @@ public final class DesktopRefreshCoordinator {
 
 	public func stopAppWork() {
 		appWorkStopped = true
+		snapshotPublisher?.stopWriting()
+		// What is still running belongs to no round the App will show.
+		generation &+= 1
 		observedUsageRound = nil
 		observedBootstrapRoundIDs.removeAll()
 		activeRestore?.cancel()
@@ -3557,6 +3721,18 @@ public final class DesktopRefreshCoordinator {
 		let waiters = fullRefreshWaiters
 		fullRefreshWaiters.removeAll()
 		waiters.values.forEach { $0.resume() }
+	}
+
+	/// Returns once nothing of the App's work is left: the withdrawn restore,
+	/// round and quota actions have unwound with their callbacks, and a Widget
+	/// write that had begun is complete. None starts again.
+	@_spi(DesktopApp) public func finishAppWork() async {
+		stopAppWork()
+		let work = [activeRestore, activeRefresh].compactMap { $0 }
+		let operations = Array(quotaOperations.values)
+		for task in work { await task.value }
+		for operation in operations { _ = await operation.value }
+		await snapshotPublisher?.finishWriting()
 	}
 
 	/// The App has bound a publication; the first binding makes the model usable.
@@ -4181,6 +4357,7 @@ public final class DesktopRefreshCoordinator {
 	}
 
 	private func publishWidgetSnapshot(_ envelope: DesktopWireEnvelopeV1, collectsSessionScope: Bool = true) async {
+		guard !appWorkStopped else { return }
 		guard let snapshotPublisher else {
 			widgetPublicationGeneration &+= 1
 			widgetPublication = .failedBeforeCommit(generation: widgetPublicationGeneration, issue: .storageUnavailable)
@@ -4192,7 +4369,7 @@ public final class DesktopRefreshCoordinator {
 		// A completed batch can finish the same source publication after
 		// an independent quota update. Use that newer quota section. An
 		// older standalone write or older source publication has no claim.
-		guard let current = latestSnapshot,
+		guard !appWorkStopped, let current = latestSnapshot,
 			current == (collectsSessionScope ? envelope.replacingSubscription(current.data.subscription) : envelope)
 		else { return }
 		widgetPublicationGeneration &+= 1

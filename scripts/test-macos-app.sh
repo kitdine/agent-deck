@@ -2,6 +2,15 @@
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# One suite or method, already admitted by test-resident-xcode.sh.
+only=
+if [[ $# != 0 ]]; then
+  if [[ $# != 2 || $1 != --only-testing || -z $2 || -n ${AGENTDECK_HOSTED_DESKTOP:-} ]]; then
+    echo "Usage: scripts/test-macos-app.sh [--only-testing target/suite[/testMethod]], never on the hosted route" >&2
+    exit 2
+  fi
+  only=$2
+fi
 scratch_root=${AGENTDECK_MACOS_SWIFT_SCRATCH:-/private/tmp/agentdeck-macos-swift-build}
 module_cache=${AGENTDECK_MACOS_SWIFT_MODULE_CACHE:-/private/tmp/agentdeck-swift-module-cache}
 
@@ -186,6 +195,11 @@ if xcodebuild -version >/dev/null 2>&1; then
   AGENTDECK_MACOS_LOCKED_HELPER_ROOT="$macos_locked_helper" \
     AGENTDECK_MACOS_LOCKED_PRODUCT_ROOT="$macos_locked_products" \
     AGENTDECK_APP_CONFIGURATION=Debug bash "$repo_root/scripts/build-macos-app.sh"
+  # Everything except the suite that has its own route, or the one selected.
+  selection=(
+    -skip-testing:AgentDeckSharedTests/ResidentHelperSessionTests
+  )
+  [[ -z $only ]] || selection=("-only-testing:$only" -resultBundlePath "$test_root/Only.xcresult")
   products="$derived_data/Build/Products/Debug"
   produced=("$products/AgentDeck.app" "$products/AgentDeckWidget.appex")
 	set +e
@@ -207,9 +221,16 @@ if xcodebuild -version >/dev/null 2>&1; then
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY= \
-    -skip-testing:AgentDeckSharedTests/ResidentHelperSessionTests \
+    "${selection[@]}" \
     test
 	test_status=$?
+	if [[ -n $only && $test_status -eq 0 ]]; then
+		# A selection that ran nothing also ends with 0. Name every case.
+		macos_child env TMPDIR="$test_root/" XPC_NULL_BOOTSTRAP=1 xcrun xcresulttool \
+			get test-results tests --path "$test_root/Only.xcresult" > "$test_root/only.json" &&
+			python3 -I -S -B "$repo_root/scripts/resident-xcode-harness.py" results "$repo_root" "$only" "$test_root/only.json"
+		test_status=$?
+	fi
 
 	# Settings restart acceptance (task 6): two separate test-host launches over
 	# one fresh temporary home, so the second phase reads back through the App's
@@ -217,7 +238,7 @@ if xcodebuild -version >/dev/null 2>&1; then
 	restart_home="$test_root/settings-restart-home"
 	mkdir -p "$restart_home"
 	for phase in 1 2; do
-		[[ $test_status -eq 0 ]] || break
+		[[ $test_status -eq 0 && -z $only ]] || break
 		macos_child env \
 			HOME="$restart_home" \
 			CFFIXED_USER_HOME="$restart_home" \
@@ -248,6 +269,11 @@ if xcodebuild -version >/dev/null 2>&1; then
 		test_status=1
 	fi
 	exit "$test_status"
+fi
+
+if [[ -n $only ]]; then
+  echo "A selected App suite requires a full Xcode installation." >&2
+  exit 1
 fi
 
 # Command Line Tools do not ship XCTest. The verifier executes the same

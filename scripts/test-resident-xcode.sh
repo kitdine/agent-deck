@@ -6,19 +6,26 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$repo_root"
 suite=AgentDeckSharedTests/ResidentHelperSessionTests
 routing=AgentDeckSharedTests/ResidentReadRoutingTests
+drain=AgentDeckAppTests/ResidentAppDrainTests
 opt_in=0
 if [[ ${1:-} == --allow-xcode-registration ]]; then
   opt_in=1
   shift
 fi
 if [[ $# != 1 || ( $opt_in == 1 && $1 != "$suite" ) ]]; then
-  echo "Usage: scripts/test-resident-xcode.sh {$suite|$routing}[/testMethod]" >&2
+  echo "Usage: scripts/test-resident-xcode.sh {$suite|$routing|$drain}[/testMethod]" >&2
   echo "Only the full $suite can opt in with --allow-xcode-registration." >&2
   exit 2
 fi
 selector=$1
 python=$(command -v python3)
 guard="$repo_root/scripts/resident-xcode-harness.py"
+# An App suite needs the App as its host, which the private route below never
+# builds or launches. It runs in the isolated App of the plain route instead.
+if [[ $selector == AgentDeckAppTests/* ]]; then
+  "$python" -I -S -B "$guard" app-selector "$repo_root" "$selector" || exit 2
+  exec bash "$repo_root/scripts/test-macos-app.sh" --only-testing "$selector"
+fi
 # The guard owns the closed class and method list. Reject before creating any workspace.
 "$python" -I -S -B "$guard" selector "$repo_root" "$selector" "$opt_in" || exit 2
 

@@ -31,6 +31,9 @@ SUITE = "AgentDeckSharedTests/ResidentHelperSessionTests"
 TEST_SOURCE = Path("apps/macos/AgentDeckTests/ResidentHelperSessionTests.swift")
 ROUTING_SUITE = "AgentDeckSharedTests/ResidentReadRoutingTests"
 SUITE_SOURCES = {SUITE: TEST_SOURCE, ROUTING_SUITE: TEST_SOURCE.with_name("ResidentReadRoutingTests.swift")}
+# Suites that need the App as their host. The private route builds no test host
+# and never admits them; test-macos-app.sh runs them in its isolated App.
+APP_SUITES = {"AgentDeckAppTests/ResidentAppDrainTests": Path("apps/macos/AgentDeckAppTests/ResidentAppDrainTests.swift")}
 HOSTED_SUITES = {"resident": SUITE, "routing": ROUTING_SUITE}
 MAC = Path("apps/macos")
 PROJECT = MAC / "AgentDeck.xcodeproj"
@@ -110,13 +113,14 @@ def root_identity(root):
 
 
 def test_names(repo, suite=SUITE):
-    require(suite in SUITE_SOURCES, "unsupported resident XCTest class")
-    source = repo / SUITE_SOURCES[suite]
+    sources = SUITE_SOURCES | APP_SUITES
+    require(suite in sources, "unsupported resident XCTest class")
+    source = repo / sources[suite]
     require(source.is_file() and not source.is_symlink(), "missing resident XCTest source")
     name = suite.split("/")[1]
     bodies = re.findall(r"^final class " + name + r": XCTestCase[^{]*\{(.*?)^\}", source.read_text(), re.M | re.S)
     require(len(bodies) == 1, "missing or ambiguous resident XCTest class")
-    names = re.findall(r"^    func (test[A-Za-z0-9_]+)\(\)", bodies[0], re.M)
+    names = re.findall(r"^(?:    |\t)func (test[A-Za-z0-9_]+)\(\)", bodies[0], re.M)
     require(names and len(names) == len(set(names)), "empty or duplicate resident XCTest methods")
     if suite == SUITE:
         require(len(names) == 16 and "testEmbeddedHelperHandshakeAndMiss" in names,
@@ -124,11 +128,11 @@ def test_names(repo, suite=SUITE):
     return set(names)
 
 
-def selector(repo, selected, opted_in):
+def selector(repo, selected, opted_in, suites=SUITE_SOURCES):
     require(opted_in in ("0", "1"), "invalid registration mode")
     parts = selected.split("/")
     suite = "/".join(parts[:2])
-    require(len(parts) in (2, 3) and suite in SUITE_SOURCES, "unsupported resident XCTest selector")
+    require(len(parts) in (2, 3) and suite in suites, "unsupported resident XCTest selector")
     names = test_names(repo, suite)
     require(len(parts) == 2 or parts[2] in names, "unsupported resident XCTest method")
     require(opted_in == "0" or selected == SUITE, "registration requires the exact full resident suite")
@@ -1682,7 +1686,7 @@ def finish(repo, root, evidence):
 
 
 def results(repo, selected, path):
-    selected_suite, expected = selector(repo, selected, "0")
+    selected_suite, expected = selector(repo, selected, "0", SUITE_SOURCES | APP_SUITES)
     target, suite = selected_suite.split("/")
     cases = {}
 
@@ -3662,6 +3666,8 @@ def main(args):
         hosted_action(action, *map(Path, raw))
     elif action == "selector":
         selector(Path(raw[0]), raw[1], raw[2])
+    elif action == "app-selector":
+        selector(Path(raw[0]), raw[1], "0", APP_SUITES)
     elif action == "prepare":
         prepare(*map(Path, raw[:4]), *raw[4:])
     elif action == "canaries":

@@ -1,16 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 
-case "${1:-}" in
-  control) shift ;;
-  lifecycle|handoff|compare) printf '%s: 尚未实现\n' "$1" >&2; exit 2 ;;
+mode=${1:-}
+case "$mode" in
+  control|lifecycle) shift ;;
+  handoff|compare) printf '%s: 尚未实现\n' "$1" >&2; exit 2 ;;
   *) printf 'usage: %s {control|lifecycle|handoff|compare} [options]\n' "$0" >&2; exit 2 ;;
 esac
 
 # Keep the shell entry portable to the system Bash. Python owns child
 # lifetimes, monotonic timing, the Darwin resource sampler and JSON output.
 python=${AGENTDECK_RESIDENT_PYTHON:-$(command -v python3 || true)}
-case "$python" in /*) ;; *) printf '%s\n' 'control requires an absolute Python 3.11+ path' >&2; exit 2 ;; esac
+case "$python" in /*) ;; *) printf '%s\n' 'an absolute Python 3.11+ path is required' >&2; exit 2 ;; esac
 links=0
 while :; do
   directory=$(cd -P -- "${python%/*}/" && pwd -P)
@@ -26,11 +27,12 @@ while :; do
 done
 case "$python" in
   /usr/bin/*|/bin/*|/Library/Developer/*|*.app/Contents/Developer/*)
-    printf '%s\n' 'control requires a Python interpreter outside the Apple developer tool shims' >&2
+    printf '%s\n' 'a Python interpreter outside the Apple developer tool shims is required' >&2
     exit 2 ;;
 esac
-exec "$python" -I -B - "$0" "$@" <<'PY'
+exec "$python" -I -B - "$0" "$mode" "$@" <<'PY'
 import argparse
+import base64
 from contextlib import closing, contextmanager, ExitStack
 import ctypes
 from datetime import datetime, timezone
@@ -41,6 +43,7 @@ import json
 import math
 import os
 from pathlib import Path
+import plistlib
 import pwd
 import re
 import shutil
@@ -49,11 +52,13 @@ import signal
 import sqlite3
 import stat
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 
 
 if sys.version_info < (3, 11):
@@ -123,6 +128,36 @@ def sha256(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def entry_id(path):
+    """Which entry this is, whatever its name: (volume, inode)."""
+    info = os.lstat(path)
+    return info.st_dev & 0xffffffff, info.st_ino
+
+
+def rename_new(source, target):
+    """A rename that never replaces what is at the target, not even an empty
+    directory (renamex_np, RENAME_EXCL)."""
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    if libc.renamex_np(os.fsencode(source), os.fsencode(target), ctypes.c_uint(4)) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(target))
+
+
+def remove_made(path, identity):
+    """Removes a tree this run made, and nothing that took its place. It is
+    moved aside first: what is then looked at is what is removed."""
+    if not os.path.lexists(path):
+        return
+    aside = path.with_name(f"{path.name}.removing")
+    if entry_id(path) == identity:
+        rename_new(path, aside)
+        if entry_id(aside) == identity:
+            shutil.rmtree(aside)
+            return
+        rename_new(aside, path)
+    raise Refusal(f"{path} is not what this run made; it was left alone")
 
 
 def protected(path):
@@ -291,13 +326,26 @@ def candidate(path, want_commit, want_sha, build, target, require_clean):
     digest = sha256(target)
     if digest != want_sha:
         raise Refusal("candidate digest differs from the pinned SHA-256")
-    data = target.read_bytes()
+    version, settings, lines = go_build(target.read_bytes(), "candidate")
+    if (settings.get("vcs.revision") != want_commit or settings.get("GOOS") != "darwin"
+            or "agentdeck_acceptance" not in re.split(r'[,\s"]+', settings.get("-tags", ""))):
+        raise Refusal("candidate requires a matching embedded commit and agentdeck_acceptance build tag")
+    if require_clean and settings.get("vcs.modified") != "false":
+        raise Refusal("formal scenarios require a clean VCS build")
+    return {"sha256": digest, "commit": want_commit, "build": build, "settings": settings,
+            "go_version": version,
+            "sqlite_module": next((line.split("\t")[2] for line in lines
+                                   if line.startswith("dep\tmodernc.org/sqlite\t")), None)}
+
+
+def go_build(data, label):
+    """(Go version, build settings, lines) a native AgentDeck CLI carries."""
     marker = b"path\tgithub.com/kitdine/agent-deck/cmd/agentdeck\n"
     start_marker = bytes.fromhex("3077af0c9274080241e1c107e6d618e6")
     end_marker = bytes.fromhex("f932433186182072008242104116d8f2")
     header = data.find(b"\xff Go buildinf:")
     if data[:4] != b"\xcf\xfa\xed\xfe" or header < 0 or header + 32 > len(data) or not data[header + 15] & 2:
-        raise Refusal("candidate is not a native AgentDeck Go CLI artifact")
+        raise Refusal(f"{label} is not a native AgentDeck Go CLI artifact")
     # Go's inline buildinfo header is followed by two varint-length strings.
     cursor = header + 32
 
@@ -321,18 +369,10 @@ def candidate(path, want_commit, want_sha, build, target, require_clean):
 
     version, module = encoded_string(), encoded_string()
     if not module.startswith(start_marker + marker) or not module.endswith(end_marker):
-        raise Refusal("candidate lacks AgentDeck CLI module build information")
+        raise Refusal(f"{label} lacks AgentDeck CLI module build information")
     lines = module[16:-16].decode("utf-8").splitlines()
     settings = dict(row[6:].split("=", 1) for row in lines if row.startswith("build\t"))
-    if (settings.get("vcs.revision") != want_commit or settings.get("GOOS") != "darwin"
-            or "agentdeck_acceptance" not in re.split(r'[,\s"]+', settings.get("-tags", ""))):
-        raise Refusal("candidate requires a matching embedded commit and agentdeck_acceptance build tag")
-    if require_clean and settings.get("vcs.modified") != "false":
-        raise Refusal("formal scenarios require a clean VCS build")
-    return {"sha256": digest, "commit": want_commit, "build": build, "settings": settings,
-            "go_version": version.decode("ascii"),
-            "sqlite_module": next((line.split("\t")[2] for line in lines
-                                   if line.startswith("dep\tmodernc.org/sqlite\t")), None)}
+    return version.decode("ascii"), settings, lines
 
 
 class Darwin:
@@ -341,6 +381,7 @@ class Darwin:
     def __init__(self):
         self.lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
         self.lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        self.lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
         self.lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
         self.lib.mach_host_self.restype = ctypes.c_uint
         self.host = self.lib.mach_host_self()
@@ -356,6 +397,8 @@ class Darwin:
             raise Refusal("Darwin sampler could not inspect its own CPU clock")
         self.cpu_unit = cpu_counter_unit(own[2] + own[3], time.process_time_ns(), self.timebase)
         self.lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        for clock in (self.lib.mach_absolute_time, self.lib.mach_continuous_time):
+            clock.restype = ctypes.c_uint64
 
     def raw_usage(self, pid):
         # Include the neural counters and all reserved words in the SDK's
@@ -392,6 +435,63 @@ class Darwin:
         raw = ctypes.create_string_buffer(4096)
         size = self.lib.proc_pidpath(pid, raw, len(raw))
         return os.fsdecode(raw.value) if size > 0 else None
+
+    def identity(self, pid):
+        """(number, parent's number, version, parent's version at the fork).
+        The kernel gives no number and no version twice. A version changes
+        with every exec. Both facts about the parent outlive it, but an exec
+        after its end replaces the number by launchd's, not the version
+        (PROC_PIDUNIQIDENTIFIERINFO)."""
+        raw = (ctypes.c_uint64 * 7)()
+        size = ctypes.sizeof(raw)
+        if self.lib.proc_pidinfo(pid, 17, 0, raw, size) != size:
+            return None
+        return raw[2], raw[3], raw[4] & 0xffffffff, raw[4] >> 32
+
+    def signal(self, pid, number, value):
+        """Signals the process with this number, or nobody. The kernel itself
+        compares PID and version while it holds the process, so a PID that
+        changed hands in between is not hit."""
+        for _ in range(10):
+            process = self.identity(pid)
+            if process is None or process[0] != number:
+                return False
+            token = (ctypes.c_uint32 * 8)()
+            token[5], token[7] = pid, process[2]
+            error = self.lib.proc_signal_with_audittoken(ctypes.byref(token), ctypes.c_int(value))
+            if error != errno.ESRCH:
+                return error == 0
+            # It ended or called exec since. Look again.
+        return False
+
+    def image(self, pid):
+        """(volume, inode) of the file mapped lowest: the main executable of a
+        process that has not run yet (PROC_PIDREGIONPATHINFO)."""
+        raw = ctypes.create_string_buffer(1272)
+        if self.lib.proc_pidinfo(pid, 8, 0, raw, len(raw)) != len(raw):
+            return None
+        return struct.unpack_from("<I4xQ", raw, 96)
+
+    def directory(self, pid):
+        """The working directory (PROC_PIDVNODEPATHINFO)."""
+        raw = ctypes.create_string_buffer(2352)
+        if self.lib.proc_pidinfo(pid, 9, 0, raw, len(raw)) != len(raw):
+            return None
+        return os.fsdecode(raw.raw[152:1176].split(b"\0", 1)[0])
+
+    def stopped(self, pid):
+        """pbi_status is SSTOP (PROC_PIDTBSDINFO)."""
+        raw = (ctypes.c_uint32 * 34)()
+        return self.lib.proc_pidinfo(pid, 3, 0, raw, ctypes.sizeof(raw)) == ctypes.sizeof(raw) and raw[1] == 4
+
+    def born(self, pid):
+        """When it was forked, on the clock of time.monotonic()."""
+        try:
+            raw = self.raw_usage(pid)
+        except OSError:
+            # Such as ps, which runs as root.
+            return None
+        return None if raw is None else mach_ns(raw[10], self.timebase) / 1e9
 
     def ticks(self):
         raw = (ctypes.c_uint32 * 4)()
@@ -435,7 +535,9 @@ def defer_interrupts():
         for value, handler in previous.items():
             signal.signal(value, handler)
         if received:
-            on_signal(received[0], None)
+            # An enclosing section keeps it until its own end.
+            handler = previous[received[0]]
+            (handler if callable(handler) else on_signal)(received[0], None)
 
 
 def note_exit(pid):
@@ -445,6 +547,42 @@ def note_exit(pid):
                               fflags=select.KQ_NOTE_EXIT)
         queue.control([event], 0)
         queue.control(None, 1)
+
+
+class Spawned:
+    """What ExitObservation needs of a subprocess.Popen."""
+    def __init__(self, argv, pid):
+        self.args, self.pid, self.returncode = argv, pid, None
+
+
+def spawn_suspended(argv, env, cwd, out, err):
+    """A child in a session of its own that has not run one instruction yet.
+    Nothing but its standard streams is handed down. SIGCONT lets it run."""
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+
+    def check(error):
+        if error != 0:
+            raise OSError(error, os.strerror(error), argv[0])
+
+    def strings(values):
+        return (ctypes.c_char_p * (len(values) + 1))(*map(os.fsencode, values), None)
+    attributes, actions, pid = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_int()
+    every, none = ctypes.c_uint32(0xffffffff), ctypes.c_uint32(0)
+    with ExitStack() as scope, open(os.devnull, "rb") as empty:
+        check(libc.posix_spawnattr_init(ctypes.byref(attributes)))
+        scope.callback(libc.posix_spawnattr_destroy, ctypes.byref(attributes))
+        check(libc.posix_spawn_file_actions_init(ctypes.byref(actions)))
+        scope.callback(libc.posix_spawn_file_actions_destroy, ctypes.byref(actions))
+        check(libc.posix_spawnattr_setsigdefault(ctypes.byref(attributes), ctypes.byref(every)))
+        check(libc.posix_spawnattr_setsigmask(ctypes.byref(attributes), ctypes.byref(none)))
+        # SETSIGDEF, SETSIGMASK, START_SUSPENDED, SETSID, CLOEXEC_DEFAULT
+        check(libc.posix_spawnattr_setflags(ctypes.byref(attributes), ctypes.c_short(0x04 | 0x08 | 0x80 | 0x400 | 0x4000)))
+        for target, stream in enumerate((empty, out, err)):
+            check(libc.posix_spawn_file_actions_adddup2(ctypes.byref(actions), stream.fileno(), target))
+        check(libc.posix_spawn_file_actions_addchdir_np(ctypes.byref(actions), os.fsencode(cwd)))
+        check(libc.posix_spawn(ctypes.byref(pid), os.fsencode(argv[0]), ctypes.byref(actions), ctypes.byref(attributes),
+                               strings(argv), strings([f"{key}={value}" for key, value in env.items()])))
+    return Spawned(argv, pid.value)
 
 
 class ExitObservation:
@@ -813,12 +951,12 @@ class Tree:
             self.sampler.join()
 
     def signal_owned(self, pid, value):
+        # The number first: if the PID changes hands after it was read, the
+        # birth differs or the kernel finds nobody with that number.
+        process = self.kernel.identity(pid)
         current = self.kernel.usage(pid)
-        if current is not None and current[0] == self.owned.get(pid):
-            try:
-                os.kill(pid, value)
-            except ProcessLookupError:
-                pass
+        if process is not None and current is not None and current[0] == self.owned.get(pid):
+            self.kernel.signal(pid, process[0], value)
 
     def discover_detached(self):
         for pid in self.kernel.pids():
@@ -1215,17 +1353,25 @@ def cancel_under_contention(tree, start_scan, home, args):
 @contextmanager
 def restored_inputs(args, home, original):
     state = home / ".agentdeck"
+    if os.path.lexists(state):
+        raise Refusal(f"isolation: {state} is not this run's; it was left alone")
+    identity = None
     try:
         if original.exists():
-            shutil.copytree(original, state, copy_function=shutil.copy2)
+            with defer_interrupts():
+                state.mkdir(mode=0o700)
+                identity = entry_id(state)
+            shutil.copytree(original, state, copy_function=shutil.copy2, dirs_exist_ok=True)
         if input_digest(home) != args.input_identity:
             raise Refusal("restored input differs from the frozen input")
         no_runtime(home)
         yield
     finally:
         with defer_interrupts():
-            if state.exists():
-                shutil.rmtree(state)
+            # Without an original the candidate itself made it, in a home that
+            # had none when this trial began.
+            if identity is not None or not original.exists() and os.path.lexists(state):
+                remove_made(state, identity or entry_id(state))
 
 
 @contextmanager
@@ -1660,6 +1806,7 @@ def summarize(samples):
 @contextmanager
 def private_work(root):
     work = Path(tempfile.mkdtemp(prefix="m.", dir=root))
+    identity = entry_id(work)
     try:
         yield work
     finally:
@@ -1667,7 +1814,7 @@ def private_work(root):
         # at its recovery path. Never remove that last copy automatically.
         with defer_interrupts():
             if not (work / "original-state").exists():
-                shutil.rmtree(work)
+                remove_made(work, identity)
 
 
 def on_signal(number, _frame):
@@ -1765,7 +1912,7 @@ def run(args, script):
             original = work / "original-state"
             try:
                 if state.exists():
-                    state.rename(original)
+                    rename_new(state, original)
                 env = isolated_env(root, home, work, args.tz)
                 kernel = Darwin()
                 power = power_state()
@@ -1796,14 +1943,1395 @@ def run(args, script):
                     if original.exists():
                         if state.exists():
                             raise Refusal(f"isolation: original state retained for recovery at {original}")
-                        original.rename(state)
+                        rename_new(original, state)
 
 
-def main(argv, script):
+# lifecycle: an isolated App on a real desktop, and the CLI beside it.
+#
+# It launches the App it is given, so it belongs to a machine where that is
+# allowed and an operator sits in front of the screen. What only eyes can tell
+# is asked on the terminal; what was not answered is missing, never passed.
+#
+# What a run takes for granted:
+# - One person runs it in one session and stays in front of the screen.
+# - Until it ends nobody changes the acceptance HOME, the run's own directory
+#   or the input fixture other than by the steps of this script, and no other
+#   process writes to any of them. One of those steps changes a source: the
+#   script adds two session files of its own below .codex/sessions in the HOME.
+#   They stay there.
+# - The App bundle and the separate CLI come from this build, and their digests
+#   were recorded when that build was complete.
+# The script does not defend against anything else. Two such cases are known and
+# left as they are: a library inside the bundle whose path leads out of it
+# through a link, and `control` taking over a state directory that somebody
+# else made during a trial that began without one.
+#
+# It never says "pass". It lists what failed and what is missing, and a person
+# decides. What cannot be told is missing: a drain within a second of its
+# budget, a publication that is not there or incomplete, and the setting turned
+# on again around a sleep. While the setting is off, all that it can show is that
+# no publication with the change was seen.
+#
+# Once the assembled candidate carries Sparkle, the load paths of its libraries
+# are read and checked once at assembly, as an item of the assembly checklist;
+# this script does not do that.
+ACCEPTANCE_HOME = re.compile(r"/private/tmp/agentdeck-menubar-acceptance\.[A-Za-z0-9]{6}/home")
+DRAIN_BUDGET_MS = 25_000
+# The App reads the duration, cuts it to whole milliseconds and then writes the
+# record; the end of a process is seen a moment after it. How much later either
+# is, nothing tells. Up to this much is allowed for, in both directions.
+DRAIN_SLACK_MS = 1_000
+# EOF: the reader ends its query and clears its pools by itself.
+ORPHAN_READER_MS = 10_000
+# A newly started worker meets the running one at the scan lock and leaves.
+WORKER_HANDOVER_MS = 2_000
+# Nothing may start again for this long after the last command beside the exit.
+QUIET_MS = 2_000
+# The App starts updates for source changes at least 30 seconds apart. Only
+# after that is a change that was not read one that it did not follow.
+AUTOMATIC_MS = 45_000
+PUBLICATION_BYTES = 8 << 20
+# A command that waits for nothing may meet a running round. Once the state is
+# quiet, the same command has to succeed.
+BUSY_RETRY_SECONDS = 60
+# The end of a command is seen a moment after it. One that ended this shortly
+# after the request is not proven to have been running then.
+REQUEST_SLACK = 0.05
+# The system log may show a record a moment after it was written.
+LOG_ATTEMPTS = 5
+# What a process that was asked to end gets before it is ended.
+STOP_SECONDS = 5
+ROUTES = ("user", "terminate", "sigterm")
+CLI_CALLS = {
+    "scan": ("--format", "ndjson", "scan"),
+    "read": ("--format", "json", "desktop", "snapshot", "--wire-version", "2"),
+    "maintain": ("--format", "json", "usage", "rebuild"),
+}
+DISPLAYS = {"menu_bar_display": "菜单栏面板显示的数据完整，并与 CLI 一致"}
+# The App this mode starts carries no extension, so no Widget on the screen can
+# be this run's. It is asked about nowhere and always reported as missing.
+NOT_OBSERVED_HERE = "widget_display:needs_separate_evidence_of_the_same_candidate"
+# Both literals are compiled only under DEBUG && !AGENTDECK_PERF, in the code
+# that leaves no way to the account's own state while AGENTDECK_TEST_HOME is
+# set. A Release or Perf App has neither (AgentDeckApp/AgentDeckApp.swift).
+ISOLATING_BUILD = (
+    b"AgentDeck Debug requires an isolated AGENTDECK_TEST_HOME or AGENTDECK_ALLOW_DEBUG_REAL_STATE=1.\n",
+    b"com.kitdine.agentdeck.acceptance-prefs.",
+)
+DEBUG_APP_GROUP = "N2FZ2FNRTU.group.com.kitdine.agentdeck.debug"
+APP_GROUP_ENTITLEMENT = b"com.apple.security.application-groups"
+OBSERVATIONS = {
+    "running": {
+        **DISPLAYS,
+        "panel_closed": "打开面板后关闭，App 继续运行，再打开时数据仍在",
+    },
+    "suspended": DISPLAYS,
+    "slept": DISPLAYS,
+    "upgraded": DISPLAYS,
+}
+
+
+def process_role(arguments):
+    words = arguments.split()
+    if "desktop-resident" in words:
+        return "reader"
+    if "scan-worker" in words:
+        return "worker"
+    if "telemetry" in words and "serve" in words:
+        return "listener"
+    return "call"
+
+
+def app_processes(rows, app_pid, paths, bundles):
+    """{pid: (ppid, role)} for the App, what it started, and any helper that
+    still runs from one of the bundles without it."""
+    found = {app_pid} & rows.keys()
+    while more := {pid for pid, (parent, _) in rows.items() if parent in found} - found:
+        found |= more
+    found |= {pid for pid in rows if (path := paths.get(pid)) and
+              any(path.startswith(bundle + "/Contents/Helpers/") for bundle in bundles)}
+    return {pid: (rows[pid][0], "app" if pid == app_pid else process_role(rows[pid][1])) for pid in sorted(found)}
+
+
+def intervals(samples, field):
+    """Collapse samples to [start_ms, end_ms, key, value] runs. A run ends with
+    the first sample that no longer shows it."""
+    start, runs, current = samples[0]["at"] if samples else 0, [], {}
+    for sample in samples:
+        now, seen = ms(sample["at"] - start), dict(sample[field])
+        for key in [key for key in current if key not in seen or current[key][1] != seen[key]]:
+            since, value = current.pop(key)
+            runs.append([since, now, key, value])
+        for key, value in seen.items():
+            current.setdefault(key, (now, value))
+    end = ms(samples[-1]["at"] - start) if samples else 0
+    return sorted([*runs, *([since, end, key, value] for key, (since, value) in current.items())],
+                  key=lambda run: (run[0], str(run[2])))
+
+
+def longest_ms(samples, test):
+    """The longest unbroken run of samples that show it."""
+    longest, since = 0, None
+    for sample in samples:
+        since = (sample["at"] if since is None else since) if test(sample) else None
+        longest = max(longest, ms(sample["at"] - since) if since is not None else 0)
+    return longest
+
+
+# What the CLI was asked while the phase's own event was going on.
+WINDOWS = {"quit": "calls_requested_during_exit", "crashed": "calls_requested_during_exit",
+           "suspended": "calls_while_suspended", "upgraded": "calls_without_a_bundle"}
+
+
+def judge_calls(calls):
+    """The CLI works in every phase. A busy answer counts only once the same
+    command has succeeded after it."""
+    failures = []
+    for name in CLI_CALLS:
+        attempts = calls.get(name) or []
+        if not attempts:
+            failures.append(f"{name}:not_run")
+        elif attempts[-1]["status"] != 0:
+            failures.append(f"{name}:{attempts[-1]['code'] or 'exit_%s' % attempts[-1]['status']}")
+        elif any(a["status"] != 0 and a["code"] != "state_busy" for a in attempts[:-1]):
+            failures.append(f"{name}:failed_before_success")
+    return failures
+
+
+def unseen_in_window(phase):
+    """The commands that were never under way during the phase's own event. An
+    App killed outright leaves no time to start one: the scan that was running
+    then is asked about instead."""
+    if phase["phase"] not in WINDOWS or phase["phase"] == "crashed":
+        return []
+    calls = phase.get(WINDOWS[phase["phase"]]) or {}
+    return [name for name in CLI_CALLS if not any(attempt.get("in_window") for attempt in calls.get(name) or [])]
+
+
+def drain_starts(records, asked_ms, ended_ms, slept_ms):
+    """When the App began to drain, by each of its records; nothing when the
+    clocks no longer tell. They go apart with a sleep, and a moment outside the
+    time in which it can have begun shows that they did."""
+    began = [each["began_ms"] for each in records]
+    return began if abs(slept_ms) <= 1 and all(asked_ms <= at <= ended_ms for at in began) else []
+
+
+def drain_budget(records, asked_ms, ended_ms, slept_ms, query_faults):
+    """("failed" | "met" | "missing", why) of the 25 seconds from the begin of
+    the drain to the end of the process, from all that was seen of one exit:
+    the App's records of any query, the earliest moment of the request, the end
+    of the process, the time asleep since the request, and the queries that
+    went wrong. The order in which they came does not matter.
+
+    None of these times is exact, so they only say that the drain took at least
+    and at most so long. At least: the duration in a record, which was written
+    before the process was gone. At most: the time from before anybody asked to
+    the end. The time from the begin that a record tells to the end says both,
+    with DRAIN_SLACK_MS either way. When 25 seconds lie in between, it is
+    missing."""
+    whole = [ended_ms - at for at in drain_starts(records, asked_ms, ended_ms, slept_ms)]
+    at_least = max([0, *(each["ms"] for each in records), *(took - DRAIN_SLACK_MS for took in whole)])
+    at_most = min([ended_ms - asked_ms + max(0, slept_ms), *(took + DRAIN_SLACK_MS for took in whole)])
+    if any(not each["within_budget"] for each in records):
+        return "failed", "the_app_said_so"
+    if at_least > DRAIN_BUDGET_MS:
+        return "failed", "took_longer"
+    if at_most <= DRAIN_BUDGET_MS:
+        return "met", "took_no_longer"
+    if whole:
+        return "missing", "too_close_to_the_budget"
+    if records:
+        return "missing", "only_a_lower_bound"
+    return "missing", "log_query_failed" if query_faults else "no_record"
+
+
+# on: the setting is on and a source changes. off: it is off and another one
+# changes. on_again: it is turned on, and nothing changes any more.
+AUTOMATIC_STEPS = ("on", "off", "on_again")
+
+
+def automatic_update(step, seen):
+    """("failed" | "met" | "missing", why) of one step. What counts is whether
+    a full publication lists the session that this script added: then a round
+    has read that change, both domains were complete, and the result was put in
+    place. That it is not listed says something only if the publication is
+    complete and the sessions of this client are not excluded. A worker process
+    tells none of that. It may serve several rounds or fail in one, and another
+    cause may have started it, so it never fails or passes a step."""
+    each = seen.get(step)
+    if seen.get("client_excluded"):
+        return "missing", "the_sessions_of_this_client_are_excluded"
+    if each is None:
+        return "missing", "not_taken"
+    if step == "on_again":
+        # Waking up asks for the same reconciliation as the setting.
+        if abs(each["slept_ms"]) > 1:
+            return "missing", "the_setting_and_a_wake_cannot_be_told_apart"
+        # Listed before the setting came back, it says nothing of what came then.
+        if (seen.get("off") or {}).get("listed") is not False:
+            return "missing", "the_change_was_not_known_to_be_outstanding"
+    if each["listed"]:
+        if step == "off":
+            return "failed", "a_source_change_was_followed_while_automatic_updates_were_off"
+        return ("met", "followed") if each["complete"] else ("missing", "publication_incomplete")
+    if each["listed"] is None:
+        return "missing", each["why"]
+    if seen.get("client_excluded") is None:
+        return "missing", "exclusions_not_readable"
+    if step == "off":
+        # Not that nothing was scanned: a short scan that published nothing may
+        # have come and gone between two samples.
+        return ("missing", "a_worker_of_unknown_cause") if each["workers"] else ("met", "no_publication_with_the_change_was_seen")
+    if each["still_working"]:
+        return "missing", "a_scan_was_still_running"
+    return "failed", ("a_source_change_was_not_followed" if step == "on" else
+                      "the_outstanding_change_was_not_followed_after_automatic_updates_came_back")
+
+
+def unproven(phase):
+    """What nothing tells either way. What is known to have failed is never
+    here: judge_phase has it."""
+    if phase["phase"] == "running":
+        verdicts = {step: automatic_update(step, phase.get("automatic_update") or {}) for step in AUTOMATIC_STEPS}
+        return [f"automatic_update:{step}:{why}" for step, (verdict, why) in verdicts.items() if verdict == "missing"]
+    if phase["phase"] not in ("quit", "crashed"):
+        return []
+    gaps = []
+    if phase.get("request") is None:
+        gaps.append("request_time")
+    if phase["phase"] == "quit" and phase.get("exit"):
+        verdict, why = drain_budget(**phase["exit"]["drain"])
+        if verdict == "missing":
+            gaps.append(f"drain_duration:{why}")
+    if not phase.get("scan_across_the_request"):
+        gaps.append("cli_running_across_the_exit")
+    return gaps
+
+
+def judge_phase(phase):
+    name = phase["phase"]
+    failures = judge_calls(phase.get("calls", {}))
+    if name in WINDOWS:
+        window = phase.get(WINDOWS[name]) or {}
+        failures += [f"{WINDOWS[name]}:{failure}" for failure in judge_calls(window) if not failure.endswith(":not_run")]
+    if phase.get("two_workers_ms", 0) > WORKER_HANDOVER_MS:
+        failures.append("more_than_one_scan_writer")
+    if phase.get("foreign_scan_owners"):
+        failures.append("scan_lock_held_by_a_dead_or_foreign_process")
+    if name in ("quit", "crashed"):
+        ended = phase.get("exit")
+        if ended is None:
+            failures.append("app_did_not_exit")
+        elif name == "quit":
+            if ended["status"] != 0:
+                failures.append("app_exit_status")
+            if drain_budget(**ended["drain"])[0] == "failed":
+                failures.append("drain_budget_missed")
+        elif ended["status"] != -signal.SIGKILL:
+            failures.append("app_exit_status")
+        # After a crash nobody waits for them; they have to end alone.
+        if name == "quit" and phase.get("children_at_exit"):
+            failures.append("children_outlived_the_app")
+        if phase.get("left"):
+            failures.append("processes_left_behind")
+        if phase.get("started_after_exit"):
+            failures.append("work_replayed_after_exit")
+        kept = phase.get("kept_cli")
+        if kept is None or kept["status"] != 0:
+            failures.append("cli_started_before_the_exit_did_not_finish")
+    else:
+        if name != "not_started" and not phase.get("app_alive"):
+            failures.append("app_not_running")
+        if name in ("running", "suspended", "slept", "upgraded") and not phase.get("reader_seen"):
+            failures.append("no_read_only_child")
+    if name == "running":
+        verdicts = [automatic_update(step, phase.get("automatic_update") or {}) for step in AUTOMATIC_STEPS]
+        failures += [why for verdict, why in verdicts if verdict == "failed"]
+    if name == "slept" and not phase.get("slept_ms", 0) > 0:
+        failures.append("no_real_sleep_observed")
+    if name == "upgraded" and not phase.get("new_bundle"):
+        failures.append("old_bundle_still_running")
+    return failures
+
+
+def judge_lifecycle(phases, real_sleep):
+    """Every phase has to be run and hold, and every question to be answered
+    yes. Simulated and real power events never stand in for each other. Without
+    a Widget of its own this mode alone never amounts to a pass."""
+    failures, missing = [], [NOT_OBSERVED_HERE]
+    wanted = ["not_started", "running", *(f"quit:{route}" for route in ROUTES), "crashed", "suspended", "upgraded", "slept"]
+    by_name = {}
+    for phase in phases:
+        key = phase["phase"] + (f":{phase['route']}" if phase["phase"] == "quit" else "")
+        by_name.setdefault(key, phase)
+        failures += [f"{key}:{failure}" for failure in judge_phase(phase)]
+        missing += [f"{key}:{WINDOWS[phase['phase']]}:{name}" for name in unseen_in_window(phase)]
+        missing += [f"{key}:{gap}" for gap in unproven(phase)]
+        for question in OBSERVATIONS.get(phase["phase"], {}):
+            answer = phase.get("observed", {}).get(question)
+            if answer is None:
+                missing.append(f"{key}:{question}")
+            elif not answer:
+                failures.append(f"{key}:{question}")
+    missing += [name for name in wanted if name not in by_name]
+    if real_sleep and "slept" in missing:
+        failures.append("slept:not_run")
+    return {"verdict": "fail" if failures else "incomplete",
+            "failures": failures, "missing": missing}
+
+
+def acceptance_home(path):
+    if not ACCEPTANCE_HOME.fullmatch(str(path)):
+        raise Refusal("isolation: --home must be /private/tmp/agentdeck-menubar-acceptance.XXXXXX/home")
+    check_directory(path.parent, "acceptance root")
+    check_directory(path, "acceptance HOME", path.parent)
+    if stat.S_IMODE(path.stat().st_mode) != 0o700:
+        raise Refusal("isolation: acceptance HOME must have mode 0700")
+    for _ in inventory(path, writable=True):
+        pass
+    return path
+
+
+def app_slices(data):
+    """The images of a thin or universal 64-bit Mach-O executable."""
+    if data[:4] == b"\xca\xfe\xba\xbe":
+        count = int.from_bytes(data[4:8], "big")
+        if not 0 < count <= 8:
+            raise Refusal("isolation: --app has a malformed executable")
+        rows = [[int.from_bytes(data[start + at:start + at + 4], "big") for at in (8, 12)]
+                for start in range(8, 8 + 20 * count, 20)]
+        images = [data[offset:offset + size] for offset, size in rows]
+    else:
+        images = [data]
+    if any(image[:4] != b"\xcf\xfa\xed\xfe" for image in images):
+        raise Refusal("isolation: --app has no native executable")
+    return images
+
+
+def outside_code(image, file, bundle):
+    """A library or search path of this image that leads out of the bundle and
+    the system: dyld would load it without any digest noticing."""
+    bases = {"@loader_path": file.parent, "@executable_path": bundle / "Contents/MacOS"}
+    if image[12:16] == b"\2\0\0\0":
+        bases["@executable_path"] = file.parent
+    at = 32
+    for _ in range(int.from_bytes(image[16:20], "little")):
+        kind, size = struct.unpack_from("<2I", image, at)
+        if size < 8 or at + size > len(image):
+            raise Refusal("isolation: --app has a malformed executable")
+        # LC_LOAD_DYLIB, WEAK, REEXPORT, LAZY, UPWARD and LC_RPATH
+        if kind & 0x7fffffff in (0x0c, 0x18, 0x1f, 0x20, 0x23, 0x1c):
+            start = at + struct.unpack_from("<I", image, at + 8)[0]
+            name = os.fsdecode(image[start:at + size].split(b"\0", 1)[0])
+            base, _, rest = name.partition("/")
+            if ".." in rest.split("/") and base not in bases:
+                return name
+            inside = base == "@rpath" or base in bases and Path(os.path.normpath(bases[base] / rest)).is_relative_to(bundle)
+            if not inside and not (name + "/").startswith(("/usr/lib/", "/System/Library/")):
+                return name
+        at += size
+    return None
+
+
+def bundle_digest(path):
+    """One digest of every name, mode, link and byte below a bundle."""
+    def onerror(error):
+        raise error
+
+    digest = hashlib.sha256()
+    for directory, folders, files in os.walk(path, onerror=onerror):
+        folders.sort()
+        for name in sorted(files + folders):
+            entry = Path(directory, name)
+            info = entry.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                if not entry.resolve().is_relative_to(path):
+                    raise Refusal("isolation: --app links outside itself")
+                content = "link " + os.readlink(entry)
+            elif stat.S_ISDIR(info.st_mode):
+                content = f"folder {stat.S_IMODE(info.st_mode):o}"
+            elif stat.S_ISREG(info.st_mode):
+                # A second name could lie outside and change the file there.
+                if info.st_nlink != 1:
+                    raise Refusal("isolation: --app shares a file with another name")
+                content = f"{stat.S_IMODE(info.st_mode):o} {sha256(entry)}"
+            else:
+                raise Refusal("isolation: --app holds something that is no file")
+            digest.update(f"{entry.relative_to(path)}\0{content}\n".encode("utf-8", "surrogateescape"))
+    return digest.hexdigest()
+
+
+def admit_app(path, commit, pinned):
+    """Proves from the bytes alone, before anything of it runs, that this App
+    can only use the home it is given, and that it is the one its build
+    recorded. The helper names its commit itself; the Swift part does not, so
+    only the recorded digest of the whole bundle ties the two together."""
+    acceptance_app(path)
+    if bundle_digest(path) != pinned:
+        raise Refusal("isolation: --app is not the bundle that --app-sha256 pins")
+    executable, helper = acceptance_app(path)
+    with (path / "Contents/Info.plist").open("rb") as stream:
+        info = plistlib.load(stream)
+    if info.get("AgentDeckAppGroupIdentifier") != DEBUG_APP_GROUP:
+        raise Refusal("isolation: --app does not name the Debug App Group")
+    if "LSEnvironment" in info:
+        raise Refusal("isolation: --app brings an environment of its own")
+    for image in app_slices(executable.read_bytes()):
+        if not all(marker in image for marker in ISOLATING_BUILD):
+            raise Refusal("isolation: --app is no Debug build; it would use this account's own state")
+        # The acceptance copy is signed again without entitlements.
+        if APP_GROUP_ENTITLEMENT in image:
+            raise Refusal("isolation: --app is entitled to an App Group")
+    for file in sorted(path.rglob("*")):
+        if file.is_symlink() or not file.is_file():
+            continue
+        data = file.read_bytes()
+        if data[:4] not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            continue
+        for image in app_slices(data):
+            if (name := outside_code(image, file, path)) is not None:
+                raise Refusal(f"isolation: {file.relative_to(path)} loads code from outside: {name}")
+    settings = go_build(helper.read_bytes(), "--app helper")[1]
+    if settings.get("vcs.revision") != commit or settings.get("vcs.modified") != "false" or settings.get("GOOS") != "darwin":
+        raise Refusal("isolation: --app does not carry a helper of the pinned clean commit")
+    if bundle_digest(path) != pinned:
+        raise Refusal("isolation: --app changed while it was checked")
+
+
+def acceptance_app(path):
+    """Only a renamed acceptance copy: never the installed App or a build that
+    would answer for it."""
+    match = re.fullmatch(r"AgentDeckAcceptance-([a-z0-9]+)\.app", path.name)
+    if match is None or not path.is_absolute() or path.resolve(strict=True) != path:
+        raise Refusal("isolation: --app must be a physical AgentDeckAcceptance-<suffix>.app")
+    if any(part.casefold() in {"applications", "caskroom"} for part in path.parts):
+        raise Refusal("isolation: --app is in an installation directory")
+    with (path / "Contents/Info.plist").open("rb") as stream:
+        info = plistlib.load(stream)
+    if info.get("CFBundleIdentifier") != "com.kitdine.agentdeck.acceptance." + match[1]:
+        raise Refusal("isolation: --app has no acceptance identity")
+    # The name is fixed: joined to a path, an absolute one would replace it.
+    if info.get("CFBundleExecutable") != "AgentDeck":
+        raise Refusal("isolation: --app names another executable")
+    if (path / "Contents/PlugIns").exists():
+        raise Refusal("isolation: --app still carries its extensions")
+    executable, helper = path / "Contents/MacOS/AgentDeck", path / "Contents/Helpers/agentdeck"
+    for each in (executable, helper):
+        if each.resolve() != each or not stat.S_ISREG(each.lstat().st_mode) or not os.access(each, os.X_OK):
+            raise Refusal("isolation: --app lacks its executable or helper")
+    return executable, helper
+
+
+def image_identity(path):
+    """What Darwin.image shows of a process that runs this file."""
+    return entry_id(path)
+
+
+def spanning(attempts, request):
+    """The one scan that had been running before the earliest moment the
+    request can have been made and ended after the latest."""
+    if request is None:
+        return None
+    return next((each for each in attempts if each["began_ms"] < request[0] and
+                 each["ended_ms"] > request[1] + ms(REQUEST_SLACK)), None)
+
+
+DRAIN_RECORD = re.compile(r"app_drain finished=(true|false) within_budget=(true|false) duration_ms=([0-9]+)")
+
+
+def drain_records(text, pid, timebase):
+    """What this App logged of its drain (DesktopLogger.recordDrain): once when
+    the budget is over, and once at the end. Each tells when the drain began, on
+    the clock that runs through sleep. The App's main thread may have been busy,
+    so the request can be older by any time. Both are written before the process
+    is gone."""
+    records = []
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+            match = DRAIN_RECORD.fullmatch(entry["eventMessage"])
+            if match and entry["processID"] == pid and entry["subsystem"] == "com.kitdine.agentdeck":
+                records.append({"finished": match[1] == "true", "within_budget": match[2] == "true", "ms": int(match[3]),
+                                "began": mach_ns(entry["machTimestamp"], timebase) / 1e9 - int(match[3]) / 1_000})
+        except (ValueError, KeyError, TypeError):
+            continue
+    return records
+
+
+def publication(path):
+    """(id, complete, sessions, all) of the full publication the state holds: whether
+    both domains were complete, {session: last activity} of those it lists, and
+    whether these are all there are. None without one, as before the first.
+    What cannot be read, or has no sessions yet, is a ValueError."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise ValueError("the publication cannot be read") from error
+    with open(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("the publication is not a file")
+        contents = stream.read(PUBLICATION_BYTES + 1)
+    try:
+        document = json.loads(contents)
+        body = base64.b64decode(document["body"], validate=True)
+        if hashlib.sha256(body).hexdigest() != document["checksum"]:
+            raise ValueError("the publication is damaged")
+        value = json.loads(body)
+        header, sessions = value["header"], value["payload"]["data"]["sessions"]
+        # One of today only is made in the middle of a round.
+        if not header["session_prepared"] or not sessions["available"]:
+            raise ValueError("the publication is not a full one")
+        items = {each["session_id"]: each.get("last_at", "") for each in sessions["items"]}
+        return (header["publication_id"], all(header[each]["state"] == "complete" for each in ("usage_coverage", "session_coverage")),
+                items, sessions["total"] <= len(sessions["items"]))
+    except (KeyError, TypeError, AttributeError) as error:
+        raise ValueError("the publication is not understood") from error
+
+
+def codex_excluded(path):
+    """Whether the index leaves out every Codex session (`session exclude`).
+    None when it cannot be read. Nothing is written beside it."""
+    try:
+        # Without its log nobody has it open, and a read-only reader could not
+        # make one.
+        alone = not os.path.lexists(f"{path}-wal")
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro" + "&immutable=1" * alone, uri=True, timeout=1)) as index:
+            return index.execute("SELECT COUNT(*) FROM session_exclusions WHERE kind='client' AND value='codex'").fetchone()[0] > 0
+    except sqlite3.Error:
+        return None
+
+
+def process_arguments():
+    table = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True,
+                           errors="replace", check=True, timeout=10, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}).stdout
+    rows = {}
+    for line in table.splitlines():
+        pid, parent, *arguments = line.split(None, 2)
+        rows[int(pid)] = (int(parent), arguments[0] if arguments else "")
+    return rows
+
+
+def asleep_ms(before, after):
+    """Continuous time minus uptime, which stops while the Mac sleeps."""
+    return ms((after[0] - before[0]) - (after[1] - before[1]))
+
+
+def power_clock():
+    return time.clock_gettime(time.CLOCK_MONOTONIC_RAW), time.clock_gettime(time.CLOCK_UPTIME_RAW)
+
+
+class Operator:
+    """Asks on the terminal; standard input carries this program."""
+    def __init__(self):
+        try:
+            self.terminal = open("/dev/tty", "r+b", buffering=0)
+        except OSError:
+            self.terminal = None
+
+    def say(self, text):
+        if self.terminal is None:
+            return None
+        self.terminal.write((text + "\n").encode())
+        return self.terminal.readline().decode(errors="replace").strip().casefold()
+
+    def tell(self, text):
+        """Without waiting for an answer."""
+        if self.terminal is not None:
+            self.terminal.write((text + "\n").encode())
+
+    def observe(self, questions):
+        return {key: {"y": True, "n": False}.get(self.say(f"{text}？[y/n，其他表示未观察]"))
+                for key, text in questions.items()}
+
+
+class Lifecycle:
+    """What it may touch:
+    - it runs only its own copies of the App and the CLI, each proven while the
+      new process has not run an instruction yet, and tools of the system;
+    - it signals only processes it started and what the kernel proves to descend
+      from them, by number and never by PID or name;
+    - it moves and removes only paths it made, each checked to be still that."""
+    def __init__(self, args, work, cli, kernel, operator):
+        self.args, self.work, self.cli, self.kernel, self.operator = args, work, cli, kernel, operator
+        self.app = work / args.app.name
+        self.executable, self.helper = self.app / "Contents/MacOS/AgentDeck", self.app / "Contents/Helpers/agentdeck"
+        self.state = args.home / ".agentdeck-dev"
+        for name in ("account", "t"):
+            (work / name).mkdir(mode=0o700)
+        self.work_id, self.home_id, self.state_id = entry_id(work), entry_id(args.home), None
+        self.epoch = time.monotonic()
+        self.app_exit = None
+        self.samples, self.sampling_error = [], None
+        self.stop, self.sampler = threading.Event(), None
+        self.calls, self.phases, self.added, self.published = 0, [], {}, None
+        # The processes this run started, the numbers and versions of those and
+        # of all that descends from them, and {number: pid} of the descendants.
+        self.started, self.numbers, self.versions, self.owned = [], set(), set(), {}
+        self.first = None
+        # {path: identity} of the bundles this run made.
+        self.made = {}
+
+    # Files
+
+    def copy_bundle(self, source, target):
+        """A complete, checked copy, or a refusal and a path the cleanup knows."""
+        with defer_interrupts():
+            target.mkdir(mode=0o700)
+            self.made[target] = entry_id(target)
+        subprocess.run(["/bin/cp", "-Rpc", f"{source}/.", str(target)], check=True, timeout=self.args.timeout,
+                       env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+        if bundle_digest(target) != self.args.app_sha256:
+            raise Refusal("isolation: the copy of --app is not the pinned bundle")
+
+    def move(self, source, target):
+        """Moves a bundle of this run to a free path."""
+        with defer_interrupts():
+            if entry_id(source) != self.made[source]:
+                raise Refusal(f"{source} is not what this run made; it was left alone")
+            rename_new(source, target)
+            self.made[target] = self.made.pop(source)
+            if entry_id(target) != self.made[target]:
+                raise Refusal(f"{target} is not what this run made; it was left alone")
+
+    def install(self):
+        """Only this copy is ever run. The operator's bundle is done with."""
+        self.copy_bundle(self.args.app, self.app)
+        admit_app(self.app, self.args.commit, self.args.app_sha256)
+
+    def check_app(self):
+        if entry_id(self.app) != self.made.get(self.app) or bundle_digest(self.app) != self.args.app_sha256:
+            raise Refusal("isolation: the copy of --app is not the bundle that was admitted")
+
+    def remove_bundles(self):
+        with ExitStack() as scope:
+            for path, identity in self.made.items():
+                scope.callback(remove_made, path, identity)
+
+    # Processes
+
+    def start(self, argv, env, name, check):
+        """Runs argv once `check` has found the right bytes. They are looked at
+        while the new process is held before its first instruction, and it has
+        to be made of the very file that was looked at. An interrupt is held
+        back until the process is registered."""
+        file = Path(argv[0])
+        with defer_interrupts(), (self.work / (name + ".out")).open("wb") as out, \
+                (self.work / (name + ".err")).open("wb") as err:
+            process = spawn_suspended(argv, env, self.args.home, out, err)
+            try:
+                observation = ExitObservation(process)
+            except BaseException:
+                os.kill(process.pid, signal.SIGKILL)
+                os.waitpid(process.pid, 0)
+                raise
+            self.started.append(observation)
+            try:
+                own, child = self.kernel.identity(os.getpid()), self.kernel.identity(process.pid)
+                if own is None or child is None or (child[1], child[3]) != (own[0], own[2]):
+                    raise Refusal("this system does not tell what a process descends from")
+                self.numbers.add(child[0])
+                self.versions.add(child[2])
+                self.first = child[0] if self.first is None else self.first
+                check()
+                if self.kernel.image(process.pid) != image_identity(file):
+                    raise Refusal(f"isolation: {file} was replaced before it ran")
+            except BaseException:
+                observation.send_signal(signal.SIGKILL)
+                observation.wait(STOP_SECONDS)
+                raise
+            observation.send_signal(signal.SIGCONT)
+            observation.began = time.monotonic()
+        return observation
+
+    def check_cli(self):
+        self.check_home()
+        if not stat.S_ISREG(self.cli.lstat().st_mode) or sha256(self.cli) != self.args.sha256:
+            raise Refusal("isolation: the copy of --cli is not the pinned one")
+
+    def check_home(self):
+        check_directory(self.args.home, "acceptance HOME", self.args.home.parent)
+        if entry_id(self.args.home) != self.home_id:
+            raise Refusal("isolation: --home is not the directory that was admitted")
+        # The first command of the run may be what makes the state root.
+        if self.state_id is not None or os.path.lexists(self.state):
+            check_directory(self.state, "state root", self.args.home)
+            self.state_id = self.state_id or entry_id(self.state)
+            if entry_id(self.state) != self.state_id:
+                raise Refusal("isolation: the state root is not the one this run began with")
+
+    def system_tool(self, *argv, name):
+        def check():
+            info = os.lstat(argv[0])
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise Refusal(f"isolation: {argv[0]} is not the system's")
+        return self.start(list(argv), {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, name, check)
+
+    def follow(self, pids):
+        """Registers what descends from this run. Either the kernel names a
+        registered process as the parent, also when that is gone by now, or
+        the process runs an executable that exists only inside this run's own
+        directory. The second covers every AgentDeck worker whose parent came
+        and went between two samples. Returns the orphans that neither can
+        settle: launchd has them now, but did not start them."""
+        unsettled, direct = [], {each.process.pid for each in self.started if not each.done.is_set()}
+        rows = sorted((process, pid) for pid in pids if (process := self.kernel.identity(pid)) is not None)
+        alive, launchd = {process[0] for process, _ in rows}, self.kernel.identity(1)
+        for (number, parent, version, origin), pid in rows:
+            if number in self.numbers:
+                self.versions.add(version)
+                continue
+            if self.first is None or number <= self.first or pid in direct:
+                continue
+            path = self.kernel.path(pid)
+            own = (parent in self.numbers or origin in self.versions or
+                   path is not None and path.startswith(str(self.work) + "/"))
+            # Asked again: the path has to belong to the same process.
+            if (self.kernel.identity(pid) or (None,))[0] != number:
+                continue
+            if own:
+                self.numbers.add(number)
+                self.versions.add(version)
+                self.owned[number] = pid
+            elif (parent == 1 or parent not in alive) and (launchd is None or origin != launchd[2]):
+                unsettled.append((number, pid))
+        return unsettled
+
+    def strays(self, unsettled):
+        """Tools of the system that were left by a parent nobody saw. They work
+        in this run's HOME, which proves nothing certain: never signalled."""
+        places = (str(self.args.home), str(self.work))
+        return [pid for number, pid in unsettled if (place := self.kernel.directory(pid)) is not None and
+                any(place == each or place.startswith(each + "/") for each in places) and
+                (self.kernel.identity(pid) or (None,))[0] == number]
+
+    def living(self):
+        """({number: pid} of the descendants still there, strays)"""
+        unsettled = self.follow(self.kernel.pids())
+        return ({number: pid for number, pid in self.owned.items()
+                 if (self.kernel.identity(pid) or (None,))[0] == number}, self.strays(unsettled))
+
+    def end(self, observations):
+        """Asks processes this run started to end, and ends the ones that do
+        not. The App gets the time its own drain may take."""
+        for each in observations:
+            each.send_signal(signal.SIGCONT)
+            each.send_signal(signal.SIGTERM)
+        until = time.monotonic() + (DRAIN_BUDGET_MS / 1000 if self.app_exit in observations else 0) + STOP_SECONDS
+        for each in observations:
+            if not each.done.wait(max(0, until - time.monotonic())):
+                each.send_signal(signal.SIGKILL)
+        for each in observations:
+            each.wait(STOP_SECONDS)
+
+    def end_descendants(self):
+        """What the started processes left behind, such as the worker of an
+        accepted round. It may finish, is then asked, and is ended last. The
+        run is over only when none is left; what cannot be settled is said."""
+        for value, seconds in ((None, ORPHAN_READER_MS / 1000), (signal.SIGTERM, STOP_SECONDS), (signal.SIGKILL, STOP_SECONDS)):
+            until, asked = time.monotonic() + seconds, set()
+            while True:
+                left, strays = self.living()
+                if not left and not strays:
+                    return
+                for number, pid in left.items():
+                    if value is not None and number not in asked:
+                        self.kernel.signal(pid, number, value)
+                        asked.add(number)
+                if time.monotonic() >= until:
+                    break
+                time.sleep(0.05)
+        raise Refusal(f"cleanup is incomplete; still there: {sorted(left.values())}; "
+                      f"not provably of this run and not signalled: {sorted(strays)}")
+
+    def close(self):
+        """Every way out of a run ends here. Each step is taken even if the
+        one before it failed, except that the bundles stay while a process may
+        still run from them."""
+        with defer_interrupts(), ExitStack() as scope:
+            def processes_then_bundles():
+                self.end_descendants()
+                self.remove_bundles()
+            scope.callback(processes_then_bundles)
+            scope.callback(lambda: self.end([each for each in self.started if not each.done.is_set()]))
+            self.stop.set()
+            if self.sampler is not None:
+                self.sampler.join()
+
+    # Commands
+
+    def clock(self, at):
+        return ms(at - self.epoch)
+
+    def cli_call(self, name):
+        self.calls += 1
+        env = {"HOME": str(self.args.home), "CFFIXED_USER_HOME": str(self.args.home), "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+               "TMPDIR": str(self.work / "t"), "AGENTDECK_ACCEPTANCE_ACCOUNT_HOME": str(self.work / "account")}
+        label = f"cli{self.calls}"
+        return label, self.start([str(self.cli), "--state-dir", str(self.state), *CLI_CALLS[name]], env, label, self.check_cli)
+
+    def finish_call(self, label, observation):
+        status = observation.wait(self.args.timeout)
+        text = (self.work / (label + ".out")).read_bytes() + b"\n" + (self.work / (label + ".err")).read_bytes()
+        code = None
+        for line in text.splitlines():
+            try:
+                error = json.loads(line).get("error")
+            except (ValueError, AttributeError):
+                continue
+            code = error.get("code") if isinstance(error, dict) else code
+        return {"status": status, "code": code, "began_ms": self.clock(observation.began), "ended_ms": self.clock(observation.at),
+                "app_alive": self.alive()}
+
+    def run_calls(self):
+        """Every command in turn; a busy one again until it gets through."""
+        results = {}
+        for name in CLI_CALLS:
+            attempts = results[name] = []
+            until = time.monotonic() + BUSY_RETRY_SECONDS
+            while True:
+                attempts.append(self.finish_call(*self.cli_call(name)))
+                if attempts[-1]["code"] != "state_busy" or time.monotonic() >= until:
+                    break
+                time.sleep(1)
+        return results
+
+    def ask_until(self, over):
+        """Keeps every command under way until it is over, and then lets each
+        get to its end. A failure is that command's last word."""
+        results = {name: [] for name in CLI_CALLS}
+        running, due, busy, left = {}, {}, {}, set(CLI_CALLS)
+        while left:
+            for name in sorted(left):
+                now = time.monotonic()
+                if name not in running:
+                    if now >= due.get(name, now):
+                        running[name] = self.cli_call(name)
+                    continue
+                label, observation = running[name]
+                if not observation.done.is_set():
+                    if now - observation.began > self.args.timeout:
+                        raise subprocess.TimeoutExpired(observation.process.args, self.args.timeout)
+                    continue
+                del running[name]
+                results[name].append(self.finish_call(label, observation))
+                if results[name][-1]["code"] == "state_busy":
+                    due[name] = now + 1
+                    if now - busy.setdefault(name, observation.began) >= BUSY_RETRY_SECONDS:
+                        left.discard(name)
+                    continue
+                busy.pop(name, None)
+                if results[name][-1]["status"] != 0 or over():
+                    left.discard(name)
+            time.sleep(0.005)
+        return results
+
+    def within(self, calls, start, end):
+        """Says of each answer whether the command was under way in between."""
+        for attempt in (attempt for attempts in calls.values() for attempt in attempts):
+            attempt["in_window"] = attempt["began_ms"] < self.clock(end) and attempt["ended_ms"] > self.clock(start + REQUEST_SLACK)
+        return calls
+
+    # Observation
+
+    def alive(self):
+        return self.app_exit is not None and not self.app_exit.done.is_set()
+
+    def sample(self):
+        now, rows = time.monotonic(), process_arguments()
+        self.follow(rows)
+        paths = {pid: self.kernel.path(pid) for pid in rows}
+        found = app_processes(rows, self.app_exit.process.pid if self.alive() else None, paths, (str(self.app),))
+        helpers = {str(self.cli), str(self.helper)}
+        locks = {}
+        for name in STATE_LOCKS:
+            try:
+                owner = lock_owner(self.state / name)
+            except Polluted:
+                owner = -1
+            if owner is not None:
+                locks[name] = owner
+        self.samples.append({
+            "at": now, "processes": {pid: [parent, role] for pid, (parent, role) in found.items()}, "locks": locks,
+            "born": {pid: self.kernel.born(pid) for pid in found},
+            "workers": [pid for pid in rows if paths[pid] in helpers and process_role(rows[pid][1]) == "worker"],
+            "stale": [pid for pid in locks.values() if pid > 0 and pid not in rows]})
+
+    def watch(self):
+        def loop():
+            try:
+                while not self.stop.wait(0.1):
+                    self.sample()
+            except (OSError, ValueError, Refusal, subprocess.SubprocessError) as error:
+                self.sampling_error = error
+        self.sampler = threading.Thread(target=loop, daemon=True)
+        self.sampler.start()
+
+    def roles(self, role):
+        return [pid for pid, (_, each) in self.samples[-1]["processes"].items() if each == role] if self.samples else []
+
+    def wait_until(self, test, failure, timeout=None):
+        def checked():
+            if self.sampling_error is not None:
+                raise self.sampling_error
+            return test()
+        return wait_for(checked, None, self.args, failure, timeout)
+
+    def launch(self):
+        if self.alive():
+            raise Refusal("the App of the phase before is still running")
+        env = {"HOME": str(self.args.home), "CFFIXED_USER_HOME": str(self.args.home), "TMPDIR": str(self.work / "t"),
+               "USER": pwd.getpwuid(os.geteuid()).pw_name, "PATH": "/usr/bin:/bin", "LANG": "zh_CN.UTF-8",
+               "AGENTDECK_TEST_HOME": str(self.args.home), "AGENTDECK_RESIDENT_READS": "1"}
+
+        def check():
+            self.check_home()
+            self.check_app()
+        check()
+        # Assigned with interrupts held back: the cleanup has to know which of
+        # its processes is the App and is owed the time to drain.
+        with defer_interrupts():
+            self.app_exit = self.start([str(self.executable)], env, f"app{time.monotonic_ns()}", check)
+        self.wait_until(lambda: self.roles("reader") or not self.alive(), "the App started no read-only child")
+        if not self.alive():
+            raise Refusal(f"the App ended at launch (exit {self.app_exit.process.returncode})")
+
+    @contextmanager
+    def phase(self, name, **fields):
+        first = len(self.samples)
+        record = {"phase": name, **fields}
+        yield record
+        self.wait_until(lambda: len(self.samples) > first + 1, "the sampler stopped")
+        seen = self.samples[first:]
+        record.update(
+            app_alive=self.alive(), reader_seen=any(r == "reader" for s in seen for _, r in s["processes"].values()),
+            two_workers_ms=longest_ms(seen, lambda s: len(s["workers"]) > 1),
+            # One sample can fall between a worker's exit and its cleanup.
+            foreign_scan_owners=sorted({pid for a, b in zip(seen, seen[1:]) for pid in set(a["stale"]) & set(b["stale"])}),
+            samples_from_ms=self.clock(seen[0]["at"]),
+            process_intervals=intervals(seen, "processes"), lock_intervals=intervals(seen, "locks"))
+        emit("phase", **record)
+        self.phases.append(record)
+
+    # Exit
+
+    def ask_to_leave(self, route):
+        """(not before, not after, the process that asks) of the request. Only
+        a signal has both at once: it is there when the call returns."""
+        before = time.monotonic()
+        if route == "user":
+            self.operator.tell("现在从菜单栏面板选择「退出」")
+            return before, None, None
+        if route == "terminate":
+            # The object found by PID has to be this App before it is asked.
+            identity = "com.kitdine.agentdeck.acceptance." + self.app.stem.removeprefix("AgentDeckAcceptance-")
+            script = ("ObjC.import('AppKit'); const app = $.NSRunningApplication."
+                      f"runningApplicationWithProcessIdentifier({self.app_exit.process.pid}); "
+                      f"!app.isNil() && ObjC.unwrap(app.bundleIdentifier) === {json.dumps(identity)} && app.terminate")
+            return before, None, self.system_tool("/usr/bin/osascript", "-l", "JavaScript", "-e", script, name="terminate")
+        self.app_exit.send_signal(signal.SIGTERM if route == "sigterm" else signal.SIGKILL)
+        return before, time.monotonic(), None
+
+    def drain_log(self, began):
+        """(the App's own records of its drain from the system log, what went
+        wrong with the query or None). What it printed counts either way."""
+        query = (f'processIdentifier == {self.app_exit.process.pid} AND subsystem == "com.kitdine.agentdeck" '
+                 'AND category == "desktop" AND eventMessage BEGINSWITH "app_drain "')
+        since = time.time() - (time.monotonic() - began) - 5
+        tool = self.system_tool("/usr/bin/log", "show", "--start", f"@{int(since)}", "--info", "--style", "ndjson",
+                                "--predicate", query, name="drain")
+        try:
+            status = tool.wait(self.args.timeout)
+            fault = f"exit_{status}" if status else None
+        except subprocess.TimeoutExpired:
+            self.end([tool])
+            fault = "timeout"
+        return (self.work / "drain.out").read_text(errors="replace"), fault
+
+    def asleep(self):
+        """How far the clock that runs through sleep is ahead of the other."""
+        # Read one after the other: an interruption only makes it smaller.
+        return mach_ns(max(self.kernel.lib.mach_continuous_time() - self.kernel.lib.mach_absolute_time() for _ in range(5)),
+                       self.kernel.timebase) / 1e9
+
+    def drain_seen(self, before, ended, asleep):
+        """What is known of the drain, as drain_budget takes it. A record that
+        was read once stays, whatever a later query answers."""
+        records, faults = {}, []
+        for attempt in range(LOG_ATTEMPTS):
+            if attempt:
+                time.sleep(1)
+            # The log goes by the time of day, which went on through a sleep.
+            text, fault = self.drain_log(before - max(0, self.asleep() - asleep))
+            faults += [fault] if fault else []
+            records.update({(each["finished"], each["within_budget"], each["ms"], each["began"]): each
+                            for each in drain_records(text, self.app_exit.process.pid, self.kernel.timebase)})
+            if any(each["finished"] for each in records.values()):
+                break
+        return {"records": [{"finished": each["finished"], "within_budget": each["within_budget"], "ms": each["ms"],
+                             "began_ms": self.clock(each["began"] - asleep)} for each in records.values()],
+                "asked_ms": self.clock(before), "ended_ms": self.clock(ended),
+                "slept_ms": ms(self.asleep() - asleep), "query_faults": faults}
+
+    def accepted(self, asked):
+        """The tool has returned, and with it the request was sent."""
+        return asked.done.is_set() and (self.work / "terminate.out").read_text().strip() == "true"
+
+    def request_seen(self, before, after, asked, drain):
+        """(earliest, latest) moment of the request, or None when nothing tells
+        that it had been made. Nothing tells how long the App then took to
+        begin, so only what was done before asking bounds it from below."""
+        if after is not None:
+            return before, after
+        latest = [] if drain is None else [drain]
+        if asked is not None and self.accepted(asked):
+            latest.append(asked.at)
+        return (before, min(latest)) if latest else None
+
+    def leaving_by(self, known, before, ended):
+        """From when on the App is known to have been leaving. Without such a
+        moment: once the read-only child is seen to be gone."""
+        if known is not None:
+            return known
+        there = [sample["at"] for sample in self.samples if before <= sample["at"] < ended and
+                 any(role == "reader" for _, role in sample["processes"].values())]
+        return next((sample["at"] for sample in self.samples if there and there[-1] < sample["at"] < ended), ended)
+
+    def leave(self, name, route):
+        with self.phase(name, route=route) as record:
+            if route == "user":
+                self.operator.say("准备好从菜单栏面板退出后按回车，看到下一行提示再选择「退出」")
+            kept, asleep = self.cli_call("scan"), self.asleep()
+            before, after, asked = self.ask_to_leave(route)
+            until = time.monotonic() + self.args.timeout
+
+            def over():
+                if asked is not None and asked.done.is_set() and not self.accepted(asked):
+                    raise Refusal("NSRunningApplication.terminate() was not accepted")
+                return self.app_exit.done.is_set() or time.monotonic() >= until
+
+            during = self.ask_until(over)
+            # Past the budget the App may still be finishing safely, so it had
+            # the whole timeout. Now it is ended here: a later phase would
+            # start a second App beside it.
+            left_alone = not self.alive()
+            if not left_alone:
+                self.end([self.app_exit])
+            ended = self.app_exit.at
+            quiet = max(ended + ORPHAN_READER_MS / 1000, time.monotonic() + QUIET_MS / 1000)
+            self.wait_until(lambda: self.samples[-1]["at"] >= quiet, "the sampler stopped")
+            # A sample is taken after its time, so this one shows nothing that
+            # was still there only before the exit.
+            at = next(i for i, sample in enumerate(self.samples) if sample["at"] >= ended)
+            later = self.samples[at:]
+            # An accepted round belongs to the state, not to the App.
+            fresh = {pid for sample in later for pid in sample["processes"] if self.born_after(ended, pid, sample)}
+            record["children_at_exit"] = [pid for pid in self.own_children(later[0]) if pid not in fresh]
+            record["left"] = self.own_children(later[-1])
+            record["started_after_exit"] = sorted(fresh)
+            # Two moments, each with its own evidence: when somebody asked, and
+            # when the App began. The budget counts from the second.
+            seen, drain = self.drain_seen(before, ended, asleep) if left_alone and name == "quit" else None, None
+            if seen is not None:
+                record["drain_began_ms"] = max(drain_starts(*(seen[each] for each in (
+                    "records", "asked_ms", "ended_ms", "slept_ms"))), default=None)
+                drain = None if record["drain_began_ms"] is None else self.epoch + record["drain_began_ms"] / 1_000
+                record["drain_budget"] = drain_budget(**seen)
+            request = self.request_seen(before, after, asked, drain) if left_alone else None
+            record["request"] = None if request is None else [self.clock(each) for each in request]
+            # `ms` is never too short: from before the request, with any sleep.
+            record["exit"] = {"ms": ms(ended - before + max(0, self.asleep() - asleep)), "drain": seen,
+                              "status": self.app_exit.wait(0)} if left_alone else None
+            leaving = self.leaving_by(drain if drain is not None else request and request[1], before, ended)
+            record.update(leaving_by_ms=self.clock(leaving), ended_ms=self.clock(ended))
+            record["kept_cli"] = self.finish_call(*kept)
+            scans = (record["kept_cli"], *during["scan"])
+            record["scan_across_the_request"] = spanning(scans, record["request"])
+            # Says less: it may have begun after the request. Not judged.
+            record["scan_across_the_drain"] = spanning(
+                scans, None if drain is None else [self.clock(drain - REQUEST_SLACK), self.clock(drain)])
+            record[WINDOWS[name]] = self.within(during, leaving, ended)
+            record["calls"] = self.run_calls()
+            self.check_app()
+
+    def born_after(self, ended, pid, sample):
+        """Forked after the App's end. Without a birth it was too short-lived
+        to ask about; then a PID never seen before the end counts."""
+        born = sample["born"].get(pid)
+        return born > ended if born is not None else not any(
+            pid in each["processes"] for each in self.samples if each["at"] < ended)
+
+    @staticmethod
+    def own_children(sample):
+        return [pid for pid, (_, role) in sample["processes"].items() if role not in ("app", "worker")]
+
+    # Other phases
+
+    def observed(self, record):
+        record["observed"] = self.operator.observe(OBSERVATIONS[record["phase"]])
+
+    def change_source(self):
+        """The one kind of change of the input that belongs to a run: a new
+        session without any usage. Returns its id and the moment."""
+        self.check_home()
+        session = str(uuid.uuid4())
+        source = self.args.home / ".codex/sessions" / (session + ".jsonl")
+        source.parent.mkdir(parents=True, exist_ok=True)
+        now, at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), time.monotonic()
+        with source.open("x") as stream:
+            stream.write(json.dumps({"timestamp": now, "type": "session_meta", "payload": {"id": session, "timestamp": now}}) + "\n")
+        self.added[session] = now
+        return session, at
+
+    def workers_since(self, at):
+        """Distinct workers of the samples. One that lived between two samples
+        is not among them."""
+        return sorted({pid for sample in self.samples if sample["at"] >= at for pid in sample["workers"]})
+
+    def quiet(self, since):
+        return self.samples[-1]["at"] - max([since, *(sample["at"] for sample in self.samples if sample["workers"])]) >= QUIET_MS / 1000
+
+    def scans_over(self):
+        since = time.monotonic()
+        self.wait_until(lambda: self.samples and self.quiet(since), "a scan did not end")
+
+    def followed(self, session):
+        """What the publication in place says of a session of this run:
+        listed is None when it cannot tell, and then it says why."""
+        path = self.state / "desktop-serving-snapshot.json"
+        try:
+            info = path.lstat()
+            key = (info.st_ino, info.st_mtime_ns, info.st_size)
+        except FileNotFoundError:
+            key = ()
+        try:
+            if self.published is None or self.published[0] != key:
+                self.published = None
+                self.published = key, publication(path)
+            value = self.published[1]
+        except ValueError:
+            return {"listed": None, "complete": False, "publication": None, "why": "publication_not_readable"}
+        if value is None:
+            return {"listed": None, "complete": False, "publication": None, "why": "no_publication"}
+        name, complete, sessions, everything = value
+        listed, why = session in sessions, None
+        if not listed and not complete:
+            listed, why = None, "publication_incomplete"
+        # The newest come first, and only some of them fit.
+        elif not listed and not everything and min(sessions.values(), default="") >= self.added[session]:
+            listed, why = None, "the_list_is_too_short"
+        return {"listed": listed, "complete": complete, "publication": name, "why": why}
+
+    def observe_update(self, session, at, until):
+        """What became of a change: once it was followed or the time is up, and
+        no scan runs any more, or when one still does long after."""
+        def over():
+            now = time.monotonic()
+            found = self.followed(session)
+            # Listed once, it was followed, whatever is in place later.
+            if not seen.get("listed") or found["listed"] and found["complete"]:
+                seen.update(found)
+            return (seen["listed"] and seen["complete"] or now >= until) and self.quiet(at) or now >= until + self.args.timeout
+        seen = {"session": session}
+        # Every publication is a new file, so an unchanged one is not read again.
+        self.published = None
+        self.wait_until(over, "the sampler stopped", until - time.monotonic() + self.args.timeout + 5)
+        # Only said: what started them, and what came of it, is not known.
+        seen.update(waited_ms=ms(time.monotonic() - at), workers=self.workers_since(at), still_working=not self.quiet(at))
+        return seen
+
+    def automatic_update(self, record):
+        """Whether source changes are followed as the setting says. Neither a
+        command nor the operator asks for a scan meanwhile. That a change is
+        followed at all is seen first, or its absence would tell nothing."""
+        seen = record["automatic_update"] = dict.fromkeys(AUTOMATIC_STEPS)
+        patience = max(self.args.timeout, AUTOMATIC_MS / 1000)
+        self.scans_over()
+        seen["client_excluded"] = codex_excluded(self.state / "sessions.sqlite3")
+        if seen["client_excluded"]:
+            return
+        session, at = self.change_source()
+        seen["on"] = self.observe_update(session, at, at + patience)
+        if self.operator.say("在设置中关闭「自动更新本地数据」，不要手动刷新；完成后按回车，做不到则输入 n") != "":
+            return
+        self.scans_over()
+        asleep = self.asleep()
+        session, at = self.change_source()
+        seen["off"] = self.observe_update(session, at, at + AUTOMATIC_MS / 1000)
+        at = time.monotonic()
+        if self.operator.say("重新打开「自动更新本地数据」；完成后按回车，做不到则输入 n") != "":
+            return
+        seen["on_again"] = self.observe_update(session, at, time.monotonic() + patience)
+        seen["on_again"]["slept_ms"] = ms(self.asleep() - asleep)
+
+    def suspend(self):
+        with self.phase("suspended", power="simulated") as record:
+            pid = self.app_exit.process.pid
+            self.app_exit.send_signal(signal.SIGSTOP)
+            try:
+                self.wait_until(lambda: self.kernel.stopped(pid), "the App was not suspended", STOP_SECONDS)
+                stopped = time.monotonic()
+                calls = self.run_calls()
+                time.sleep(self.args.suspend_seconds)
+                resumed = time.monotonic()
+                if not self.kernel.stopped(pid):
+                    raise Refusal("the App did not stay suspended")
+            finally:
+                self.app_exit.send_signal(signal.SIGCONT)
+            record[WINDOWS["suspended"]] = self.within(calls, stopped, resumed)
+            record["calls"] = self.run_calls()
+            self.observed(record)
+
+    def sleep(self):
+        with self.phase("slept", power="real") as record:
+            before = power_clock()
+            self.operator.say("请让 Mac 真实睡眠至少 30 秒，唤醒并解锁后按回车")
+            record["slept_ms"] = asleep_ms(before, power_clock())
+            record["calls"] = self.run_calls()
+            self.observed(record)
+
+    def swap(self):
+        """Replaces the bundle while nothing of it runs, and returns what the
+        CLI answered while there was none. All of it happens to this run's own
+        copies; both moves are atomic and need a free path."""
+        following, previous = self.work / "next.bundle", self.work / "previous.bundle"
+        self.copy_bundle(self.app, following)
+        self.move(self.app, previous)
+        removed = time.monotonic()
+        gap = self.run_calls()
+        replaced = time.monotonic()
+        self.move(following, self.app)
+        return self.within(gap, removed, replaced)
+
+    def upgrade(self):
+        old = [entry_id(each) for each in (self.executable, self.helper)]
+        gap = self.swap()
+        self.launch()
+        with self.phase("upgraded", simulated=True) as record:
+            new = [entry_id(each) for each in (self.executable, self.helper)]
+            record["new_bundle"] = (not set(old) & set(new) and
+                                    self.kernel.path(self.app_exit.process.pid) == str(self.executable))
+            record[WINDOWS["upgraded"]] = gap
+            record["calls"] = self.run_calls()
+            self.observed(record)
+
+    def run(self):
+        self.watch()
+        with self.phase("not_started") as record:
+            record["calls"] = self.run_calls()
+        for route in ROUTES:
+            self.launch()
+            if route == "user":
+                with self.phase("running") as record:
+                    record["calls"] = self.run_calls()
+                    self.observed(record)
+                    self.automatic_update(record)
+                    record["automatic_update_verdicts"] = {
+                        step: automatic_update(step, record.get("automatic_update") or {}) for step in AUTOMATIC_STEPS}
+            self.leave("quit", route)
+        self.launch()
+        self.leave("crashed", "sigkill")
+        self.launch()
+        self.suspend()
+        if self.args.real_sleep:
+            self.sleep()
+        self.leave("quit", "terminate")
+        self.upgrade()
+        self.leave("quit", "sigterm")
+        result = judge_lifecycle(self.phases, self.args.real_sleep)
+        emit("result", mode="lifecycle", ownership_lock="not_observable_in_an_isolated_app", **result)
+        return {"fail": 1, "incomplete": 3}[result["verdict"]]
+
+
+def parse_lifecycle(argv):
+    parser = argparse.ArgumentParser(prog="test-resident.sh lifecycle")
+    parser.add_argument("--app", required=True, type=Path, help="AgentDeckAcceptance-<suffix>.app; read and copied, never run or moved")
+    parser.add_argument("--app-sha256", required=True,
+                        help="digest of --app that its build recorded with `lifecycle --digest <bundle>`")
+    parser.add_argument("--app-build", required=True, help="verbatim build invocation of --app")
+    parser.add_argument("--home", required=True, type=Path, help="/private/tmp/agentdeck-menubar-acceptance.XXXXXX/home")
+    parser.add_argument("--cli", required=True, type=Path, help="separate CLI of the same candidate, tag agentdeck_acceptance")
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--sha256", required=True, help="digest of --cli")
+    parser.add_argument("--build", required=True, help="verbatim candidate build invocation")
+    parser.add_argument("--suspend-seconds", type=float, default=40, help="length of the simulated power event")
+    parser.add_argument("--real-sleep", action="store_true", help="also ask the operator to put the Mac to sleep; evidence for the assembled candidate needs it")
+    parser.add_argument("--timeout", type=float, default=120)
+    args = parser.parse_args(argv)
+    if (not re.fullmatch(r"[a-f0-9]{40}", args.commit) or not args.build.strip() or not args.app_build.strip()
+            or any(not re.fullmatch(r"[a-f0-9]{64}", each) for each in (args.sha256, args.app_sha256))):
+        parser.error("commit, both builds and both digests must identify an exact candidate")
+    if not DRAIN_BUDGET_MS / 1000 < args.suspend_seconds <= 600 or not 30 <= args.timeout <= 3_600:
+        parser.error("the simulated power event must outlast the drain budget; timeout must be 30..3600")
+    return args
+
+
+def describe_app(argv):
+    """For the build that makes the acceptance copy: the digest to record
+    beside its commit. Reads only."""
+    if len(argv) != 1:
+        raise Refusal("usage: lifecycle --digest <AgentDeckAcceptance-suffix.app>")
+    path = Path(argv[0])
+    acceptance_app(path)
+    emit("app_digest", app=path.name, sha256=bundle_digest(path))
+    return 0
+
+
+def run_lifecycle(args, script):
+    if sys.platform != "darwin":
+        raise Refusal("macOS required")
+    acceptance_home(args.home)
+    admit_app(args.app, args.commit, args.app_sha256)
+    if args.app.stat().st_dev != args.home.stat().st_dev:
+        raise Refusal("--app and --home must be on one volume: the bundle is cloned")
+    operator = Operator()
+    if operator.terminal is None:
+        raise Refusal("lifecycle needs an operator at a terminal")
+    with exclusive():
+        kernel = Darwin()
+        # The identifier is one: two running copies would answer for each other.
+        if any((path := kernel.path(pid)) and f"/{args.app.name}/Contents/MacOS/" in path for pid in kernel.pids()):
+            raise Polluted("the acceptance App is already running")
+        work = None
+        try:
+            with defer_interrupts():
+                work = Path(tempfile.mkdtemp(prefix="l.", dir=args.home.parent))
+                identity = entry_id(work)
+            cli = candidate(args.cli, args.commit, args.sha256, args.build, work / "agentdeck", require_clean=True)
+            lifecycle = Lifecycle(args, work, work / "agentdeck", kernel, operator)
+            lifecycle.install()
+            emit("run", mode="lifecycle", candidate=cli, app_sha256=args.app_sha256, app_build=args.app_build,
+                 app_executable_sha256=sha256(lifecycle.executable), app_helper_sha256=sha256(lifecycle.helper),
+                 app_copy=str(lifecycle.app), script_sha256=sha256(script),
+                 os=command("/usr/bin/sw_vers", "-buildVersion"), architecture=os.uname().machine,
+                 drain_budget_ms=DRAIN_BUDGET_MS, suspend_seconds=args.suspend_seconds, real_sleep=args.real_sleep,
+                 start_utc=datetime.now(timezone.utc).isoformat())
+        except BaseException:
+            # Nothing was started yet, so nothing is evidence.
+            with defer_interrupts():
+                if work is not None:
+                    remove_made(work, identity)
+            raise
+        try:
+            return lifecycle.run()
+        finally:
+            try:
+                lifecycle.close()
+            finally:
+                # LaunchServices may still list the copy that ran.
+                emit("evidence", directory=str(work), registered_app_copy=str(lifecycle.app))
+
+
+def main(argv, script, mode="control"):
     for value in STOP_SIGNALS:
         signal.signal(value, on_signal)
     os.umask(0o077)
     try:
+        if mode == "lifecycle" and argv[:1] == ["--digest"]:
+            return describe_app(argv[1:])
+        if mode == "lifecycle":
+            return run_lifecycle(parse_lifecycle(argv), script)
         return run(parse(argv), script)
     except Polluted as error:
         emit("refused", reason="polluted", pollution=[str(error)])
@@ -1814,5 +3342,5 @@ def main(argv, script):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[2:], Path(sys.argv[1])))
+    sys.exit(main(sys.argv[3:], Path(sys.argv[1]), sys.argv[2]))
 PY

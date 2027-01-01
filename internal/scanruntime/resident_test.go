@@ -71,7 +71,7 @@ func residentDrainWorker(t *testing.T, root, mode string) (string, string, *reco
 		t.Fatal(err)
 	}
 	p := startRecoveryProcess(t, root, mode)
-	p.waitUntil(t, func() bool { _, err := os.Stat(endpoint); return err == nil })
+	p.waitListening(t, endpoint)
 	return endpoint, stateID, p
 }
 

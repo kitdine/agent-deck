@@ -210,6 +210,9 @@ protocol ResidentHelperTransport: Sendable {
 struct ResidentHelperTiming: Sendable {
     var terminateAfter: Duration = .seconds(2)
     var killAfter: Duration = .seconds(5)
+    /// Both limits run on while the Mac sleeps.
+    var now: @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+    var sleep: @Sendable (ContinuousClock.Instant) async throws -> Void = { try await ContinuousClock().sleep(until: $0) }
 }
 
 /// One actor owns one child and at most one waiting read. It never retries a
@@ -644,7 +647,10 @@ public actor ResidentHelperSession {
             if let id = active.id, let connection {
                 send(ResidentControl(type: "cancel", session: connection.session, id: id), on: connection.token)
             } else if stage == .handshaking {
-                retire(ResidentHelperFailure.transport)
+                // No request names this child yet, so there is nothing to
+                // cancel in it. App exit cancels the read first and stops the
+                // session next: the child gets its stop frame either way.
+                retire(ResidentHelperFailure.transport, graceful: true)
             } else {
                 pairingTask?.cancel()
                 pairingTask = nil
@@ -693,15 +699,14 @@ public actor ResidentHelperSession {
         } else {
             child.transport.closePipes()
         }
-        let started = clock.now
         let timing = self.timing
-        let clock = self.clock
+        let started = timing.now()
         let force = Task {
             do {
-                try await clock.sleep(until: started.advanced(by: timing.terminateAfter))
+                try await timing.sleep(started.advanced(by: timing.terminateAfter))
                 child.transport.closePipes()
                 child.transport.signal(SIGTERM)
-                try await clock.sleep(until: started.advanced(by: timing.killAfter))
+                try await timing.sleep(started.advanced(by: timing.killAfter))
                 child.transport.signal(SIGKILL)
             } catch {}
         }

@@ -474,7 +474,7 @@ extension EmbeddedHelperRunner: SessionOriginSettingsTransport {
 	}
 
 	public func saveDefaultScope(_ value: DesktopSessionScopeV1, expectedRevision: Int64, requestID: String) async -> DesktopOriginWriteOutcome {
-		let run = await runSessionOriginCommand(SessionOriginCommand.saveDefaultScope(value, expectedRevision: expectedRevision, requestID: requestID))
+		let run = await runSessionOriginCommand(SessionOriginCommand.saveDefaultScope(value, expectedRevision: expectedRevision, requestID: requestID), right: .write)
 		return SessionOriginDecoding.write(run, command: "session.scope.set", kind: .scopeSet, requestID: requestID, target: nil)
 	}
 
@@ -484,12 +484,12 @@ extension EmbeddedHelperRunner: SessionOriginSettingsTransport {
 	}
 
 	public func setOverride(_ target: DesktopOriginTargetV1, value: String, expectedRevision: Int64, requestID: String) async -> DesktopOriginWriteOutcome {
-		let run = await runSessionOriginCommand(SessionOriginCommand.setOverride(target, value: value, expectedRevision: expectedRevision, requestID: requestID))
+		let run = await runSessionOriginCommand(SessionOriginCommand.setOverride(target, value: value, expectedRevision: expectedRevision, requestID: requestID), right: .write)
 		return SessionOriginDecoding.write(run, command: "session.classify", kind: .overrideSet, requestID: requestID, target: target)
 	}
 
 	public func clearOverride(_ target: DesktopOriginTargetV1, expectedRevision: Int64, requestID: String) async -> DesktopOriginWriteOutcome {
-		let run = await runSessionOriginCommand(SessionOriginCommand.clearOverride(target, expectedRevision: expectedRevision, requestID: requestID))
+		let run = await runSessionOriginCommand(SessionOriginCommand.clearOverride(target, expectedRevision: expectedRevision, requestID: requestID), right: .write)
 		return SessionOriginDecoding.write(run, command: "session.classify", kind: .overrideClear, requestID: requestID, target: target)
 	}
 

@@ -161,8 +161,9 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 			widgetSessionScopeCollector: WidgetSessionScopeBatchCollector(reader: reader, now: widgetBatchNow), wallNow: widgetBatchNow)
 		let task = c.startInitialRefresh()
 		await host.waitUntilSuspended()
-		let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-		while (try? store.read()) == nil, ContinuousClock.now < deadline { await Task.yield() }
+		// The publisher writes the shared file first and authorizes the quota
+		// after it. Only its result says that both are there.
+		try await waitForWidgetPublication(1, of: c)
 		XCTAssertTrue(try store.read().subscription.available)
 		let prior = try WidgetQuotaBaseline(store)
 		c.holdPublications()
@@ -171,17 +172,25 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		await Task { @MainActor in }.value
 		XCTAssertEqual(c.servingHeader?.publicationID, "first")
 		c.releasePublications()
-		let written = ContinuousClock.now.advanced(by: .seconds(3))
-		while c.latestSnapshot?.data.subscription != newer || (disabled && (try? store.read().subscription.reading) != false) {
-			if ContinuousClock.now >= written { break }
-			await Task.yield()
-		}
+		try await waitForWidgetPublication(2, of: c)
 		XCTAssertEqual(c.latestSnapshot?.data.subscription, newer)
-		try prior.check(store, disabled: disabled)
+		// The held publication brings its other domains and, without a new
+		// batch, the session-scope summary that was there.
+		let written = AppGroupDesktopSnapshotV1(envelope: held.payload, sessionScopeSummary: prior.snapshot.sessionScopeSummary)
+		try prior.check(store, disabled: disabled, domains: written)
 		let asks = await reader.deliveryAsks
 		XCTAssertTrue(asks.isEmpty, "held release before full success must not recollect session scope")
 		host.resume()
 		await task.value
+	}
+
+	private func waitForWidgetPublication(_ expected: UInt64, of coordinator: DesktopRefreshCoordinator) async throws {
+		let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+		while ContinuousClock.now < deadline {
+			if case let .succeeded(generation, _) = coordinator.widgetPublication, generation == expected { return }
+			try await Task.sleep(for: .milliseconds(5))
+		}
+		XCTFail("Widget publication \(expected) did not succeed: \(coordinator.widgetPublication)")
 	}
 
 	func testHeldServingReleaseKeepsNewerStandaloneSubscription() async throws {
@@ -2014,7 +2023,9 @@ private struct WidgetQuotaBaseline {
 		}
 	}
 
-	func check(_ store: AppGroupSnapshotStore, disabled: Bool) throws {
+	/// `domains` is what was written beside the quota; nil when the snapshot
+	/// the baseline was taken from was written again.
+	func check(_ store: AppGroupSnapshotStore, disabled: Bool, domains: AppGroupDesktopSnapshotV1? = nil) throws {
 		let after = try store.read()
 		let current = try store.quotaState().receipts
 		let reader = AppGroupQuotaReader(directoryURL: store.directoryURL)
@@ -2022,7 +2033,7 @@ private struct WidgetQuotaBaseline {
 		let legacy = try Data(contentsOf: store.directoryURL.appendingPathComponent(AppGroupSnapshotStore.fileName))
 		let slot = try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: legacy)
 		XCTAssertEqual(slot.subscription.clients, [])
-		XCTAssertEqual(after.replacingSubscription(snapshot.subscription), snapshot)
+		XCTAssertEqual(after.replacingSubscription(snapshot.subscription), (domains ?? snapshot).replacingSubscription(snapshot.subscription))
 		if disabled {
 			XCTAssertFalse(current.reading)
 			XCTAssertFalse(after.subscription.reading)

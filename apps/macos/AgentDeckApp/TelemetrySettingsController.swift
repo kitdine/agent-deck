@@ -110,6 +110,12 @@ protocol TelemetryListenerSupervising: AnyObject {
 	var isRunning: Bool { get }
 	func start()
 	func stop()
+	/// Returns once every listener this App started has been reaped.
+	func waitForExit() async
+}
+
+extension TelemetryListenerSupervising {
+	func waitForExit() async {}
 }
 
 @MainActor
@@ -118,6 +124,9 @@ final class TelemetryListenerSupervisor: TelemetryListenerSupervising {
 	private let publicationNeeded: @MainActor () -> Void
 	private var process: Process?
 	private var stdin: Pipe?
+	/// Ends with the last listener started and the ones before it. A stopped
+	/// listener is dropped from `process` while it still closes its store.
+	private var reaped: Task<Void, Never>?
 	/// Failure exits (status 1, such as a state lock held past the
 	/// listener's own retries) restart with growing backoff, at most
 	/// `maximumRestarts` times until the next explicit start. Status 0
@@ -165,7 +174,9 @@ final class TelemetryListenerSupervisor: TelemetryListenerSupervising {
 				Task { @MainActor in notify() }
 			}
 		}
+		let (exit, exited) = AsyncStream<Void>.makeStream()
 		process.terminationHandler = { [weak self] ended in
+			exited.finish()
 			let status = ended.terminationStatus
 			let reason = ended.terminationReason
 			Task { @MainActor in
@@ -183,7 +194,14 @@ final class TelemetryListenerSupervisor: TelemetryListenerSupervising {
 		}
 		self.process = process
 		stdin = input
+		let earlier = reaped
+		reaped = Task {
+			await earlier?.value
+			for await _ in exit {}
+		}
 	}
+
+	func waitForExit() async { await reaped?.value }
 
 	private func restartAfterFailure(status: Int32, reason: Process.TerminationReason) {
 		guard reason == .exit, status == 1, restarts < maximumRestarts else { return }
@@ -366,6 +384,8 @@ final class TelemetrySettingsController {
 		configurationMonitors.forEach { $0.stop() }
 		supervisor.stop()
 	}
+
+	func waitForListenerExit() async { await supervisor.waitForExit() }
 
 	private func enable(writeCodexConfig: Bool, outcome: TelemetryChangeResult?) async {
 		isApplying = true

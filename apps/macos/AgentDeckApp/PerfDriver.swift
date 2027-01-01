@@ -154,7 +154,11 @@ final class PerfDriver {
 		}
 		PerfFrameProbe.shared.stop()
 		PerfTrace.flush()
-		fromRunLoop { NSApp.terminate(nil) }
+		// Quitting waits for the App's drain in a nested run loop. Started from
+		// a main-queue block, that loop could not serve the main queue the
+		// drain needs, so this runs as a run-loop block.
+		RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+		CFRunLoopWakeUp(CFRunLoopGetMain())
 	}
 
 	/// Runs AppKit work as a plain main-queue block instead of inside the

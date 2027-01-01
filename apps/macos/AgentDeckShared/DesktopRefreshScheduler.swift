@@ -532,3 +532,102 @@ public final class DesktopRefreshPeriodicDriver {
 		await quotaTask?.value
 	}
 }
+
+/// Leaves the App once, in order. Every way out (the user's, another App's or
+/// an updater's quit, SIGTERM) joins the same run: nothing new starts, the
+/// App's own work and its helpers unwind, a Widget write that had begun is
+/// completed, and only then is the shared ownership lock given up.
+///
+/// The budget is a target, not a limit. When it is missed the run is recorded
+/// and goes on: the lock is never given up, and the App never leaves, while a
+/// helper may still be using the state.
+@MainActor
+@_spi(DesktopApp) public final class DesktopAppDrain {
+	/// Counted from the first request to leave, including time asleep.
+	static let budget: Duration = .seconds(25)
+
+	public private(set) var hasBegun = false
+	public private(set) var isFinished = false
+	private(set) var missedBudget = false
+
+	private let clock: DesktopRefreshClock
+	private let runner: EmbeddedHelperRunner
+	private let coordinator: DesktopRefreshCoordinator
+	private let seal: @MainActor () -> Void
+	private let settle: @MainActor () async -> Void
+	private let finished: @MainActor () -> Void
+	private var started: ContinuousClock.Instant?
+	private var cancelDeadline: DesktopRefreshClock.Cancel?
+
+	/// `seal` stops what the App itself schedules and listens to, at once.
+	/// `settle` returns when the App's own children are reaped. `finished` runs
+	/// last, with the lock given up.
+	public convenience init(
+		runner: EmbeddedHelperRunner, coordinator: DesktopRefreshCoordinator,
+		seal: @escaping @MainActor () -> Void, settle: @escaping @MainActor () async -> Void,
+		finished: @escaping @MainActor () -> Void
+	) {
+		self.init(clock: .continuous, runner: runner, coordinator: coordinator, seal: seal, settle: settle, finished: finished)
+	}
+
+	init(
+		clock: DesktopRefreshClock, runner: EmbeddedHelperRunner, coordinator: DesktopRefreshCoordinator,
+		seal: @escaping @MainActor () -> Void, settle: @escaping @MainActor () async -> Void,
+		finished: @escaping @MainActor () -> Void
+	) {
+		self.clock = clock
+		self.runner = runner
+		self.coordinator = coordinator
+		self.seal = seal
+		self.settle = settle
+		self.finished = finished
+	}
+
+	/// Returns at once. A later request neither restarts the run nor extends
+	/// its budget.
+	public func begin() {
+		guard !hasBegun else { return }
+		hasBegun = true
+		let started = clock.now()
+		self.started = started
+		cancelDeadline = clock.schedule(started.advanced(by: Self.budget)) { [weak self] in
+			self?.checkBudget()
+			return nil
+		}
+		seal()
+		coordinator.stopAppWork()
+		runner.beginDraining()
+		Task { await self.run() }
+	}
+
+	private func run() async {
+		// The read-only child first: its own 2 s and 5 s limits start here. The
+		// rest is already unwinding meanwhile.
+		await runner.stopResidentReads()
+		await coordinator.finishAppWork()
+		await settle()
+		await runner.finishHelperCalls()
+		checkBudget()
+		cancelDeadline?()
+		cancelDeadline = nil
+		runner.closeOwnershipSession()
+		isFinished = true
+		record()
+		finished()
+	}
+
+	private func checkBudget() {
+		guard !missedBudget, let started, clock.now() >= started.advanced(by: Self.budget) else { return }
+		missedBudget = true
+		record()
+	}
+
+	private func record() {
+		guard let started else { return }
+		let elapsed = started.duration(to: clock.now()).components
+		DesktopLogger.recordDrain(
+			durationMilliseconds: elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000,
+			finished: isFinished, withinBudget: !missedBudget
+		)
+	}
+}

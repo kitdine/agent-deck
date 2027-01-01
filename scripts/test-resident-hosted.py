@@ -344,6 +344,7 @@ class ProjectTests(unittest.TestCase):
 class SelectorTests(unittest.TestCase):
     repo = Path(__file__).resolve().parents[1]
     routing = "AgentDeckSharedTests/ResidentReadRoutingTests"
+    drain = "AgentDeckAppTests/ResidentAppDrainTests"
     method = "testPairedReadsReuseOneChildAndSendTheOriginalSelectors"
 
     def test_shell_accepts_only_current_classes_and_methods(self):
@@ -360,9 +361,15 @@ class SelectorTests(unittest.TestCase):
             (root / "scripts/selector.sh").write_text(prefix)
             shutil.copyfile(self.repo / "scripts/resident-xcode-harness.py", root / "scripts/resident-xcode-harness.py")
             (root / g.TEST_SOURCE).parent.mkdir(parents=True)
-            for source in g.SUITE_SOURCES.values():
+            (root / "apps/macos/AgentDeckAppTests").mkdir(parents=True)
+            for source in (*g.SUITE_SOURCES.values(), *g.APP_SUITES.values()):
                 shutil.copyfile(self.repo / source, root / source)
-            for args, status in [([self.routing], 0), ([self.routing + "/" + self.method], 0),
+            # The route an App suite is handed to. It only records the request.
+            (root / "scripts/test-macos-app.sh").write_text(f'printf "%s\\n" "$@" > {root}/handed\n')
+            drained = self.drain + "/testTheRunningAppCatchesSIGTERM"
+            for args, status in [([self.drain], 0), ([drained], 0), ([self.drain + "/testMissing"], 2),
+                                 (["AgentDeckSharedTests/ResidentAppDrainTests"], 2), (["AgentDeckAppTests/AppUpdaterTests"], 2),
+                                 (["--allow-xcode-registration", self.drain], 2), ([self.routing], 0), ([self.routing + "/" + self.method], 0),
                                  ([g.SUITE], 0), ([g.SUITE + "/testEmbeddedHelperHandshakeAndMiss"], 0),
                                  (["--allow-xcode-registration", g.SUITE], 0),
                                  (["--allow-xcode-registration", self.routing], 2),
@@ -371,8 +378,20 @@ class SelectorTests(unittest.TestCase):
                                  (["AgentDeckSharedTests/ResidentScanDrainTests"], 2),
                                  (["AgentDeckAppTests/ResidentReadRoutingTests"], 2)]:
                 with self.subTest(args=args):
+                    handed = root / "handed"
+                    handed.unlink(missing_ok=True)
                     run = subprocess.run(["/bin/bash", str(root / "scripts/selector.sh"), *args], capture_output=True)
                     self.assertEqual(run.returncode, status, run.stderr)
+                    wanted = ["--only-testing", *args] if status == 0 and args[0].startswith("AgentDeckAppTests/") else None
+                    self.assertEqual(handed.read_text().splitlines() if handed.exists() else None, wanted)
+
+    def test_an_app_suite_never_enters_the_private_route(self):
+        # That route neither builds nor launches a test host.
+        with self.assertRaisesRegex(ValueError, "selector"):
+            g.main(["selector", str(self.repo), self.drain, "0"])
+        g.main(["app-selector", str(self.repo), self.drain])
+        with self.assertRaisesRegex(ValueError, "selector"):
+            g.main(["app-selector", str(self.repo), self.routing])
 
     @unittest.skipUnless(Path("/usr/bin/sandbox-exec").exists(), "requires Darwin sandbox")
     def test_shell_gives_only_the_result_reader_no_bootstrap(self):

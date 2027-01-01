@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import WidgetKit
+import os
 
 public struct WidgetTimelineReloader: Sendable {
 	private let reloadKinds: @Sendable (Set<AppGroupWidgetKind>) -> Void
@@ -41,18 +42,43 @@ public actor WidgetSnapshotPublisher {
 	private var activeWriter: AppGroupSnapshotStore?
 	private var store: AppGroupSnapshotStore { activeWriter ?? baseStore }
 	private var writerDepth = 0
+	/// Closed by App exit. It is read where a write gets its permission and can
+	/// be closed without waiting for this actor: a publication that is already
+	/// queued here when the App begins to leave finds it closed.
+	private let writingClosed = OSAllocatedUnfairLock(initialState: false)
+	private var writingWaiters: [CheckedContinuation<Void, Never>] = []
+	private struct WritingClosed: Error {}
 
 	/// Reentrant calls on this actor may withdraw while a publication awaits
 	/// preparation. Keep the lease until the last overlapping call returns.
-	private func beginWriting() throws {
+	/// A publication never joins: only a write that had begun is completed.
+	private func beginWriting(joining: Bool = true) throws {
+		guard (joining && writerDepth > 0) || !writingClosed.withLock({ $0 }) else { throw WritingClosed() }
 		if activeWriter == nil { activeWriter = try baseStore.acquiringWriter() }
 		writerDepth += 1
 	}
 
 	private func endWriting() {
 		writerDepth -= 1
-		if writerDepth == 0 { activeWriter = nil }
+		guard writerDepth == 0 else { return }
+		activeWriter = nil
+		let waiters = writingWaiters
+		writingWaiters = []
+		for waiter in waiters { waiter.resume() }
 	}
+
+	/// From here on no write begins, also none that is queued on this actor.
+	/// One that had its permission goes on.
+	nonisolated func stopWriting() { writingClosed.withLock { $0 = true } }
+
+	/// Returns once the writes that had begun are complete and the writer
+	/// lease is given back. Later publications are superseded.
+	func finishWriting() async {
+		stopWriting()
+		guard writerDepth > 0 else { return }
+		await withCheckedContinuation { writingWaiters.append($0) }
+	}
+
 	private let reloader: WidgetTimelineReloader
 	private let beforeCommit: @Sendable () async throws -> Void
 	private let now: @Sendable () -> Date
@@ -108,7 +134,8 @@ public actor WidgetSnapshotPublisher {
 		generation: UInt64
 	) async -> WidgetSnapshotPublicationResult {
 		guard generation > highestAcceptedGeneration else { return .superseded }
-		do { try beginWriting() }
+		do { try beginWriting(joining: false) }
+		catch is WritingClosed { return .superseded }
 		catch AppGroupSnapshotByteReadError.unreadable {
 			if let facts = snapshot.subscription.origin.facts {
 				withdrawQuota(requiredBy: facts)

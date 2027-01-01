@@ -78,6 +78,7 @@ mkdir -p "$built/Release/AgentDeck.app" "$built/Debug/AgentDeck.app" "$built/Deb
 cat >"$fixture/bin/xcodebuild" <<'SH'
 #!/bin/sh
 [ "$1" = -version ] && exit 0
+[ -n "${XCODE_ARGUMENTS:-}" ] && printf '%s\n' "$*" >>"$XCODE_ARGUMENTS"
 [ "$XCODEBUILD_FAILS" = 1 ] && exit 65
 mkdir -p "$BUILT/Debug/AgentDeck.app/Contents/Helpers" "$BUILT/Debug/AgentDeckWidget.appex"
 printf '#!/bin/sh\n' >"$BUILT/Debug/AgentDeck.app/Contents/Helpers/agentdeck"
@@ -161,6 +162,39 @@ env PATH="$fixture/bin:$PATH" BUILT="$built" XCODEBUILD_FAILS=0 \
   exit 1
 }
 grep -Fq -- "-u $built/Debug/AgentDeck.app" "$RECORD"
+
+# One selected App suite: a single test run of exactly that suite, which
+# passes only when the result names every selected case.
+cp "$root/scripts/resident-xcode-harness.py" "$fixture/scripts/"
+mkdir -p "$fixture/apps/macos/AgentDeckAppTests"
+cp "$root/apps/macos/AgentDeckAppTests/ResidentAppDrainTests.swift" "$fixture/apps/macos/AgentDeckAppTests/"
+selected=AgentDeckAppTests/ResidentAppDrainTests
+method=testTheRunningAppCatchesSIGTERM
+cat >"$fixture/bin/xcrun" <<'SH'
+#!/bin/sh
+printf '{"testNodes":[{"name":"AgentDeckAppTests","children":[{"name":"ResidentAppDrainTests","children":[%s]}]}]}' "$XCTEST_CASES"
+SH
+chmod 0755 "$fixture/bin/xcrun"
+select_only() {
+  : >"$temporary/arguments"
+  env PATH="$fixture/bin:$PATH" BUILT="$built" XCODEBUILD_FAILS=0 XCODE_ARGUMENTS="$temporary/arguments" XCTEST_CASES="$1" \
+    bash "$fixture/scripts/test-macos-app.sh" --only-testing "$selected/$method" >"$temporary/only" 2>&1
+}
+passed="{\"name\":\"$method()\",\"nodeType\":\"Test Case\",\"result\":\"Passed\"}"
+select_only "$passed" || { echo "--- FAIL: a selected App suite did not run" >&2; cat "$temporary/only" >&2; exit 1; }
+grep -Fxq "1 selected XCTest cases passed" "$temporary/only"
+if [[ $(grep -c -- ' test$' "$temporary/arguments") != 1 ]] || grep -Eq -- '-skip-testing|test-without-building' "$temporary/arguments" ||
+   ! grep -Fq -- "-only-testing:$selected/$method " "$temporary/arguments"; then
+  echo "--- FAIL: unexpected test runs for one selected App suite" >&2
+  cat "$temporary/arguments" >&2
+  exit 1
+fi
+for cases in "" "${passed/Passed/Failed}"; do
+  if select_only "$cases"; then
+    echo "--- FAIL: a selected App suite passed without its cases" >&2
+    exit 1
+  fi
+done
 
 # Give each build its own process group. Hold the EXIT cleanup open after
 # delivering the group signal, and assert both that it still owns the lock

@@ -326,6 +326,20 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	#if AGENTDECK_PERF
 	private var perfDriver: PerfDriver?
 	#endif
+	/// The running `pluginkit`, a child of this App like any other.
+	private var widgetRegistration: Task<Void, Never>?
+	private var exitSignal: ExitSignalRelay?
+	private(set) lazy var drain = DesktopAppDrain(
+		runner: helperRunner, coordinator: refreshCoordinator,
+		seal: { [weak self] in self?.sealAppWork() },
+		settle: { [weak self] in await self?.reapAppChildren() },
+		finished: { [weak self] in self?.leave() }
+	)
+	/// AppKit waits for an answer to `terminate:`.
+	private var owesTerminateReply = false
+	/// Tests replace both; a real answer would end the test host.
+	var replyToTerminate: @MainActor () -> Void = { NSApp.reply(toApplicationShouldTerminate: true) }
+	var terminate: @MainActor () -> Void = { NSApp.terminate(nil) }
 
 	override init() {
 		let runner: EmbeddedHelperRunner
@@ -484,6 +498,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	}
 
 	func applicationDidFinishLaunching(_ notification: Notification) {
+		exitSignal = ExitSignalRelay { [weak self] in self?.drain.begin() }
 		if PerfTrace.isEnabled {
 			PerfTrace.mark(.processStart, at: PerfTrace.processStartUptime())
 			PerfTrace.mark(.appReady)
@@ -493,7 +508,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		// this signed host's own nested extension, after normal App launch.
 		let extensionURL = Bundle.main.bundleURL.appendingPathComponent("Contents/PlugIns/AgentDeckWidget.appex")
 		if FileManager.default.fileExists(atPath: extensionURL.path) {
-			Task.detached(priority: .utility) {
+			widgetRegistration = Task.detached(priority: .utility) {
 				let process = Process()
 				process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
 				process.arguments = ["-a", extensionURL.path]
@@ -545,7 +560,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			// startup refresh (architecture, startup order).
 			Task { @MainActor [weak self] in
 				await self?.refreshCoordinator.waitForStartupSettled()
-				guard let self else { return }
+				guard let self, !self.drain.hasBegun else { return }
 				self.automaticUpdates?.start()
 				self.startBackgroundSchedules()
 				// An enabled receiver listens while the App runs; restore
@@ -564,13 +579,30 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		#endif
 	}
 
-		func applicationWillTerminate(_ notification: Notification) {
-			helperRunner.closeOwnershipSession()
-			preferences.automaticUpdateDidChange = nil
-			automaticUpdates?.stop()
-			refreshCoordinator.stopAppWork()
-			telemetrySettings.stop()
-			PerfTrace.flush()
+	/// The menu's quit, another App's `terminate()` and an updater all arrive
+	/// here. The main thread stays free; AppKit gets its answer once the drain
+	/// is over.
+	func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+		guard !drain.isFinished else { return .terminateNow }
+		owesTerminateReply = true
+		drain.begin()
+		return .terminateLater
+	}
+
+	/// The drain has done all of this by now; repeating it changes nothing.
+	/// The lock is not given up here: if this exit was never asked for, the
+	/// kernel releases it with the process.
+	func applicationWillTerminate(_ notification: Notification) {
+		sealAppWork()
+		refreshCoordinator.stopAppWork()
+		helperRunner.beginDraining()
+		PerfTrace.flush()
+	}
+
+	private func sealAppWork() {
+		preferences.automaticUpdateDidChange = nil
+		automaticUpdates?.stop()
+		telemetrySettings.stop()
 		quotaSchedule?.cancel()
 		periodicDriver.cancel()
 		claudeQuotaWatcher?.setEnabled(false)
@@ -578,6 +610,22 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		if let wakeObserver {
 			NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
 		}
+		wakeObserver = nil
+	}
+
+	private func reapAppChildren() async {
+		await telemetrySettings.waitForListenerExit()
+		await widgetRegistration?.value
+	}
+
+	/// The drain is over. AppKit is answered when it asked; a signal alone asks
+	/// AppKit now, and `applicationShouldTerminate` lets that pass at once.
+	private func leave() {
+		let end = owesTerminateReply ? replyToTerminate : terminate
+		owesTerminateReply = false
+		// Not from inside the drain's own job: ending the App runs AppKit code
+		// that expects to be called by the run loop.
+		DispatchQueue.main.async { MainActor.assumeIsolated(end) }
 	}
 
 	/// An accessory application still needs a main menu for `⌘,` and `⌘Q` to
@@ -663,4 +711,26 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		}
 	}
 	#endif
+}
+
+/// A file-level function, so that no actor check runs inside a signal handler.
+private func exitSignalCaught(_: Int32) {}
+
+/// Turns SIGTERM into an ordinary request to leave, on the main actor.
+///
+/// The signal is caught rather than ignored: a child started by this App gets
+/// the default action back for a caught signal, but would inherit an ignored
+/// one, and could then no longer be asked to end.
+@MainActor
+final class ExitSignalRelay {
+	private let source: any DispatchSourceSignal
+
+	init(signal number: Int32 = SIGTERM, received: @escaping @MainActor () -> Void) {
+		_ = signal(number, exitSignalCaught)
+		source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+		source.setEventHandler { MainActor.assumeIsolated(received) }
+		source.resume()
+	}
+
+	isolated deinit { source.cancel() }
 }

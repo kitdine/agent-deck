@@ -167,6 +167,33 @@ final class ResidentScanDrainTests: XCTestCase, @unchecked Sendable {
 		XCTAssertTrue(events.publicationIDs.isEmpty)
 	}
 
+	/// The App has its result at the terminal line, and nobody waits for the
+	/// helper any more. Leaving the App still has to.
+	@MainActor func testAppExitWaitsForTheHelperBehindAnEarlyResult() async throws {
+		let committed = try DrainFixture("committed")
+		let started = expectation(description: "the helper delivered its terminal line")
+		let cancelled = expectation(description: "the helper was asked to end")
+		let peer = DrainCancellationProcess(first: try committed.publication(), then: [committed.terminal], late: [],
+			started: started, cancelled: cancelled)
+		let runner = try usageRoundRunner(peer)
+		let verified = try await runner.bootstrapServingSnapshot(progress: { _ in }, publication: { _ in })
+		XCTAssertEqual(verified?.header, committed.snapshot?.header)
+		await fulfillment(of: [started], timeout: 5)
+		let ended = await peer.exited
+		XCTAssertFalse(ended, "the early result is not the helper's exit")
+
+		runner.beginDraining()
+		await fulfillment(of: [cancelled], timeout: 5)
+		let drained = Task {
+			await runner.finishHelperCalls()
+			return await peer.exited
+		}
+		for _ in 0 ..< 50 { await Task.yield() }
+		await peer.release()
+		let reaped = await drained.value
+		XCTAssertTrue(reaped, "the drain ended with the helper still running")
+	}
+
 	@MainActor private func makeCoordinator(_ peer: UsageRoundProcess, usingDayOf fixture: DrainFixture) throws -> DesktopRefreshCoordinator {
 		let snapshot = try XCTUnwrap(fixture.snapshot)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
@@ -235,6 +262,7 @@ private final class DrainEvents: @unchecked Sendable {
 
 private actor DrainCancellationProcess: EmbeddedHelperProcess {
 	private let first: Data
+	private let then: [Data]
 	private let late: [Data]
 	private let started: XCTestExpectation
 	private let cancelled: XCTestExpectation
@@ -242,8 +270,9 @@ private actor DrainCancellationProcess: EmbeddedHelperProcess {
 	private var released = false
 	private(set) var exited = false
 
-	init(first: Data, late: [Data], started: XCTestExpectation, cancelled: XCTestExpectation) {
+	init(first: Data, then: [Data] = [], late: [Data], started: XCTestExpectation, cancelled: XCTestExpectation) {
 		self.first = first
+		self.then = then
 		self.late = late
 		self.started = started
 		self.cancelled = cancelled
@@ -258,6 +287,7 @@ private actor DrainCancellationProcess: EmbeddedHelperProcess {
 		maximumLineBytes: Int, maximumLines: Int, onLine: @escaping @Sendable (Data) -> Void) async throws -> HelperProcessLinesOutput {
 		guard arguments.contains("bootstrap") else { throw HelperExecutionError.malformedOutput }
 		onLine(first)
+		then.forEach(onLine)
 		let cancellation = cancelled
 		await withTaskCancellationHandler {
 			started.fulfill()

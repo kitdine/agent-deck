@@ -40,6 +40,10 @@ public enum DesktopLogger {
 		logger.info("refresh_start id=\(id, privacy: .public) recent_limit=\(recentLimit, privacy: .public)")
 	}
 
+	static func recordDrain(durationMilliseconds: Int64, finished: Bool, withinBudget: Bool) {
+		logger.log(level: withinBudget ? .info : .error, "app_drain finished=\(finished, privacy: .public) within_budget=\(withinBudget, privacy: .public) duration_ms=\(durationMilliseconds, privacy: .public)")
+	}
+
 	public static func recordHelperRequest(
 		id: String,
 		stage: String,

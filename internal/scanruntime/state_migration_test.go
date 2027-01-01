@@ -494,7 +494,7 @@ func TestScanIntentAllowsTerminalReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := startRecoveryProcess(t, root, "growth")
-	p.waitUntil(t, func() bool { _, err := os.Stat(endpoint); return err == nil })
+	p.waitListening(t, endpoint)
 	ack, read := recoveryWire(t, endpoint, wireRequest{Protocol: ProtocolVersion, StateID: id, Home: home, Request: "drain", Scope: ScopeBoth})
 	if ack.Type != "accepted" {
 		t.Fatal(ack)
