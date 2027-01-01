@@ -8,24 +8,24 @@ enum WidgetCopy {
 	static let allKeys = [
 		"Magnitude", "Composition", "Trust", "Rhythm", "Quota",
 		"Usage", "Breakdown", "Attribution", "Activity", "Compact usage title", "Mix", "Compact rhythm title",
-		"All clients", "Client", "Period", "Today", "7 days", "30 days",
+		"All clients", "Client", "Period", "Today", "7 days", "30 days", "Card 7 days", "Card 30 days", "Column today",
 		"Some data unavailable", "Stale", "Usage data unavailable for this client", "Updated over 15 minutes ago", "Updated over 6 hours ago", "No activity",
 		"Data unavailable", "No spend in this period", "No model usage in this period",
 		"No attribution data", "No activity in the last 30 days", "Cost incomplete", "No estimate",
-		"Tokens", "Sessions", "Average per day", "Peak", "Cache hit", "Top model", "of", "Usage trend", "Date range",
-		"Trend", "Rising", "Falling", "Steady", "Cost (USD)", "%@ peak days",
-		"Input", "Output", "Cache read", "Cache write", "Cache write is billed", "Client subtotals",
-		"Models", "Token mix", "Determinable", "Inferred", "Unattributed", "Pricing coverage", "By provider",
+		"Tokens", "Sessions", "Average per day", "Avg / day", "Peak", "Cache hit", "Top model", "%@ of %@", "Usage trend", "Date range",
+		"Trend", "Rising", "Falling", "Steady", "Cost (USD)", "%@ tied",
+		"Input", "Output", "Cache read", "Cache write", "cache write is billed", "Client subtotals",
+		"Models", "Token mix", "Determinable", "Inferred", "Unattributed", "Pricing coverage", "By provider", "%lld more provider", "%lld more providers",
 		"Share unavailable", "Above zero, displayed as %@", "Tiny share", "Pricing unavailable", "Nothing to price",
 		"%@ unpriced event", "%@ unpriced events",
-		"Measurement quality", "Determinate cost", "Unpriced identifiers", "Usage without a model name", "Cost remains visibly incomplete",
-		"Pricing coverage · %lld mapped", "Pricing coverage · %lld mapped · %lld unpriced", "Pricing basis", "Pricing basis · dated mappings",
+		"Measurement quality", "determinate cost", "Unpriced identifiers", "Usage without a model name", "Cost remains visibly incomplete",
+		"Coverage · %lld mapped", "Coverage · %lld mapped · %lld unpriced", "Pricing basis", "Pricing basis · dated mappings",
 		"response record", "Pricing channel separator", "official %@", "personal subscription",
 		"%lld call", "%lld calls", "%@ confirmed, target has no price", "%lld without a target price", "%lld missing other prices",
 		"Other %@", ", ", "%@, %@", "%lld more mapping", "%lld more mappings", "%lld more unpriced", "Other %lld unpriced identifiers",
 		"Experimental model", "Model not confirmed", "Model without a price", "Some calls have no price",
-		"Active days", "Busiest", "Busiest at", "Quietest", "Activity by hour", "Hour of week",
-		"Low", "High", "90-day context", "Updated now", "Updated %@", "Last updated %@", "unpriced",
+		"Active days", "Active", "Busiest", "Busiest at", "Quietest", "Activity by hour", "Hour of week",
+		"Low", "High", "90-day activity", "Updated now", "Updated %@", "Last updated %@", "Badge unpriced items",
 		"Not read", "Not applicable", "No quota window to show", "Quota owner unclear", "Quota window", "Claude and GPT",
 		"Gemini", "5-hour", "7-day", QuotaWindowSpan.daysKey, QuotaWindowSpan.hoursKey,
 		"Reset not reported", "resets in %@", "resetting now", "now", "Usage percentage unavailable",
@@ -42,12 +42,19 @@ enum WidgetCopy {
 		"Widget data could not be read", "Will retry on the next refresh",
 		"Widget data is from a newer AgentDeck", "Upgrade AgentDeck to refresh",
 		"All usage", "Session scope", "Session scope unavailable", "Work", "Aux", "Auxiliary", "All", "sessions", "session", "Unknown",
-		"Client comparison", "Compare usage across Codex, Claude, and Antigravity.",
-		"Tokens · same scale", "Amount", "Token trend", "All priced", "No trend data", "No token peak", "Peak %@",
-		"All three from one snapshot", "Update time unknown", "Choose the extra large widget size",
+		"Short 30 days", "Short updated now", "Short some data unavailable", "Short session count", "Sessions unavailable",
+		"Short busiest hours", "Short top model", "Determinable tokens",
+		"Client comparison", "Comparison title", "Compare usage across Codex, Claude, and Antigravity.",
+		"Tokens · same scale", "Same scale", "Amount", "Trend and peak", "All priced", "No trend data", "Calls, no tokens", "Peak %@", "Peak hour",
+		"Comparison cost incomplete", "Comparison no estimate", "Comparison pricing unavailable", "Comparison unpriced calls",
+		"From the same snapshot", "Update time unknown", "Choose the extra large widget size", "OpenCode", "Source observed %@",
+		"opencode.reconciliation.compact_counts", "opencode.reconciliation.compact_unavailable", "opencode.reconciliation.compact_pending",
+		"opencode.reconciliation.accessibility_limit", "opencode.reconciliation.accessibility_mixed",
+		"opencode.reconciliation.accessibility_unavailable_limit", "opencode.reconciliation.accessibility_unavailable",
+		"opencode.reconciliation.accessibility_pending", "opencode.reconciliation.accessibility_some_over_budget",
 		"Usage unavailable for this client", "Data not read",
 		"Snapshot has no entry for this client", "Snapshot has conflicting client entries",
-		"Usage periods unavailable", "Selected period missing", "Selected period has conflicting entries",
+		"Usage periods unavailable", "No entry for this period", "Selected period has conflicting entries",
 	]
 
 	static func text(_ key: String, bundle: Bundle? = nil) -> String {
@@ -87,11 +94,13 @@ enum WidgetCopy {
 		return login.associationUnconfirmed ? label + ", " + text("Sign-in link unverified", bundle: bundle) : label
 	}
 
+	/// The period as a card writes it. The widget editor names its choices
+	/// with "7 days" and "30 days".
 	static func period(_ period: WidgetPeriod, bundle: Bundle? = nil) -> String {
 		switch period {
 		case .today: text("Today", bundle: bundle)
-		case .sevenDays: text("7 days", bundle: bundle)
-		case .thirtyDays: text("30 days", bundle: bundle)
+		case .sevenDays: text("Card 7 days", bundle: bundle)
+		case .thirtyDays: text("Card 30 days", bundle: bundle)
 		}
 	}
 }

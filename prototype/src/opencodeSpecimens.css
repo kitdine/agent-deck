@@ -7,6 +7,7 @@
 .oc-widget-item { min-width: 0; }
 .oc-capture .rd-c-row[data-client="opencode"] { --client-color: var(--model-d); }
 .oc-capture .rd-c-row .rd-c-client { overflow: visible; }
+.rd.oc-capture .rd-c-row > div { gap: 2px; }
 .oc-capture .rd-c-row .rd-c-bars { height: 14px; }
 .oc-capture .popover.embedded { margin: 0; }
 .oc-capture .segmented.clients { grid-template-columns: repeat(5, minmax(0, 1fr)); }
@@ -15,3 +16,24 @@
 .oc-capture .rd-calendar-peaks { display: flex; gap: 4px; }
 .oc-capture .oc-project { display: block; margin-top: 10px; overflow-wrap: anywhere; }
 .oc-capture .oc-session-note { color: var(--text); line-height: 1.5; }
+
+/* 本主题的标本画布：托管 CI 测量用的 155 / 338 画布，四周各 16，页头页脚各 14 + 3。
+   16 与原型对照板的 11 都不是 macOS 真机实测值；这里取较紧的一个，余量按它计算。 */
+.oc-native .widget { box-sizing: border-box; padding: 15px; }
+.oc-native .widget-small { width: 155px; height: 155px; }
+.oc-native .widget-medium { width: 338px; height: 155px; }
+.oc-native .widget-large { width: 338px; height: 354px; }
+.oc-native .widget-xl { width: 720px; height: 354px; }
+.oc-native .widget > header { margin-bottom: 3px; }
+.oc-native .widget > footer { margin-top: 3px; }
+.oc-native .rd-c-head, .oc-native .rd-c-row { grid-template-columns: 99px 130px 105px 130px minmax(0, 1fr); padding-right: 10px; }
+.oc-native .rd-c-row { padding-left: 7px; }
+.oc-native .rd-c-head { padding-left: 10px; }
+.oc-native .rd-c[data-rd-counts] :is(.rd-c-head, .rd-c-row) { grid-template-columns: 99px 130px 105px 196px minmax(0, 1fr); }
+.oc-native .rd-c[data-rd-counts] { grid-template-rows: 16px repeat(3, minmax(0, 1fr)) auto !important; }
+.oc-capture .rd-c-client small { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; font-weight: 400; line-height: 14px; white-space: normal; }
+
+.oc-cards { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 14px; width: 1500px; }
+.oc-card { display: flex; flex-direction: column; gap: 6px; width: max-content; margin: 0; padding: 10px; background: var(--bg); }
+.oc-card figcaption { max-width: 0; min-width: 100%; color: var(--muted); font-size: 10px; line-height: 13px; }
+.oc-card figcaption b { display: block; color: var(--text); }

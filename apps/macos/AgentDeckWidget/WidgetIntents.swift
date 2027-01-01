@@ -5,6 +5,7 @@ enum WidgetClient: String, AppEnum, CaseIterable, Codable, Sendable {
 	case codex
 	case claude
 	case antigravity
+	case opencode
 
 	static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "Client")
 	static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
@@ -12,6 +13,7 @@ enum WidgetClient: String, AppEnum, CaseIterable, Codable, Sendable {
 		.codex: "Codex",
 		.claude: "Claude",
 		.antigravity: "Antigravity",
+		.opencode: "OpenCode",
 	]
 }
 

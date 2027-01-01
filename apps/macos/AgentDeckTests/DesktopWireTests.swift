@@ -109,7 +109,7 @@ final class DesktopWireTests: XCTestCase {
 			XCTAssertEqual(saved.usage.presentation.clientSubtotals, envelope.data.usage.presentation.clientSubtotals)
 			let usage = saved.usage
 			let comparison = WidgetClientComparison(available: usage.available, presentation: usage.presentation,
-				from: usage.from, to: usage.to, period: .today, includingOpenCode: true)
+				from: usage.from, to: usage.to, period: .today)
 			XCTAssertEqual(comparison.rows.map(\.client), Array(usageClients.dropFirst()))
 			let readout = try XCTUnwrap(comparison.rows.last)
 			XCTAssertEqual(readout.usage?.tokens, openCodeTokens, name)

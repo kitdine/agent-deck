@@ -5,8 +5,9 @@
 import { useEffect, useState } from "react";
 import { ChartBar, ChartPieSlice, ClockCounterClockwise, Gauge, Scales, ShieldCheck } from "@phosphor-icons/react";
 import { vendorLabel, quotaMeta } from "./data.js";
-import { catalogs, formatCost, formatDate, formatTokens, spokenMaskedEmail } from "./i18n.js";
+import { catalogs, formatDate, formatTokens, spokenMaskedEmail } from "./i18n.js";
 import { quotaPercent } from "./quotaPercent.js";
+import { coveragePercent, widgetCost } from "./widgetUsageCopy.js";
 import {
   DEFAULT_QUOTA_CONFIG, METRICS, REAL_CLIENTS, barReading, comparisonCoverageTitle, comparisonRow, comparisonScale, editorOptions, groupWindows, pairable, planBlocks, planColumn, planMedium,
   resolveExtraLargeClients, resolveLargeClients, resolveSingleClient, variantBelowTarget,
@@ -455,17 +456,18 @@ function compareLabel(item, kind, lang) {
   return kind === "hour" ? copy.hour(item.hour) : formatDate(item.date, lang);
 }
 
-export function CompareCard({ sampleKey, lang, specimen, clientOrder = REAL_CLIENTS }) {
+// 每个客户端可带对账计数与来源观测时间（只有 OpenCode 有）：计数在计价覆盖副标下占一行，观测时间在端名下。
+export function CompareCard({ sampleKey, lang, specimen, notes = {}, clientOrder = REAL_CLIENTS }) {
   const dict = catalogs[lang];
   const ordinary = COPY[lang].compare;
   const copy = specimen ? {
     ...ordinary,
     ...(lang === "zh" ? {
       scale: "共用刻度", sameSnapshot: "取自同一份快照", unavailable: "该端用量数据不可用",
-      reasons: { ...ordinary.reasons, noScope: "快照缺少该客户端" },
+      reasons: { ...ordinary.reasons, noScope: "快照缺少该客户端", ...(!specimen.usageUnread && { familyUnavailable: "用量时段不可用" }) },
     } : {
       scale: "Same scale", sameSnapshot: "From the same snapshot", unavailable: "Usage unavailable for this client",
-      reasons: { ...ordinary.reasons, noScope: "Snapshot has no entry for this client" },
+      reasons: { ...ordinary.reasons, noScope: "Snapshot has no entry for this client", ...(!specimen.usageUnread && { familyUnavailable: "Usage periods unavailable" }) },
     }),
   } : ordinary;
   const sample = specimen ?? compareSample(sampleKey);
@@ -476,9 +478,9 @@ export function CompareCard({ sampleKey, lang, specimen, clientOrder = REAL_CLIE
   const footer = sample.refresh === "old" ? `${refresh.footer} · ${copy.stale}` : copy.updated(sample.generatedAgoMinutes);
   return (
     <RdFrame size="xl" Icon={Scales} title={copy.title} kind="compare" scope={period}
-      footer={refresh.failure?.footer ?? `${footer} · ${copy.sameSnapshot}`}
+      footer={refresh.failure?.footer ?? [footer, specimen?.partial && dict.widgets.usageState.partial, copy.sameSnapshot].filter(Boolean).join(" · ")}
       label={`${copy.title} · ${period} · ${refresh.failure?.title ?? footer}`}>
-      {refresh.failure ? <WidgetLoadFailure copy={refresh.failure} /> : <div className="rd-c" data-rd-compare={sampleKey} role="table"
+      {refresh.failure ? <WidgetLoadFailure copy={refresh.failure} /> : <div className="rd-c" data-rd-compare={sampleKey} data-rd-counts={Object.values(notes).some((note) => note.counts) ? "true" : undefined} role="table"
         style={specimen ? { gridTemplateRows: `16px repeat(${rows.length}, minmax(0, 1fr))` } : undefined}>
         <div className="rd-c-head" role="row">
           <span role="columnheader">{copy.client}</span>
@@ -489,11 +491,14 @@ export function CompareCard({ sampleKey, lang, specimen, clientOrder = REAL_CLIE
         </div>
         {rows.map(({ client, row }) => (
           <div className="rd-c-row" role="row" key={client} data-client={client} data-state={row.state}>
-            <strong className="rd-c-client" role="rowheader">{dict.clients[client]}</strong>
+            <strong className="rd-c-client" role="rowheader">{dict.clients[client]}
+              {notes[client]?.observation && <small data-rd-observation>{notes[client].observation}</small>}
+            </strong>
             {row.state !== "ok" ? (
               <div className="rd-c-unavailable" role="cell" data-reason={row.reason}>
                 <b>{copy.unavailable}</b>
                 <small>{copy.reasons[row.reason]}</small>
+                {notes[client]?.counts && <small data-rd-reconciliation>{notes[client].counts}</small>}
               </div>
             ) : (
               <>
@@ -502,14 +507,14 @@ export function CompareCard({ sampleKey, lang, specimen, clientOrder = REAL_CLIE
                   <ReadTrack value={scale > 0 ? (row.tokens / scale) * 100 : 0} tone="info" />
                 </div>
                 <div className="rd-c-amount" role="cell" data-amount={row.amount.kind}>
-                  {row.amount.kind === "complete" && <b>{formatCost(row.amount.value, lang)}</b>}
-                  {row.amount.kind === "partial" && <><b>≈{formatCost(row.amount.value, lang)}</b><small className="rd-warn">{copy.incomplete}</small></>}
+                  {row.amount.kind === "complete" && <b>{widgetCost(row.amount.value)}</b>}
+                  {row.amount.kind === "partial" && <><b>≈{widgetCost(row.amount.value)}</b><small className="rd-warn">{copy.incomplete}</small></>}
                   {row.amount.kind === "none" && <><b>—</b><small>{copy.noEstimate}</small></>}
                 </div>
                 <div className="rd-c-coverage" role="cell" data-coverage={row.coverage.kind}>
                   {row.coverage.kind === "percent" && (
                     <>
-                      <ReadPercent value={row.coverage.value} format={quotaPercent} lang={lang} as="b" />
+                      <ReadPercent value={row.coverage.value} format={(value) => coveragePercent(value, row.coverage.total - row.coverage.priced)} lang={lang} as="b" />
                       <ReadTrack value={row.coverage.value} tone="good" />
                       <small title={comparisonCoverageTitle(row.coverage.priced, row.coverage.total, lang)}>{copy.priced(row.coverage.priced, row.coverage.total)}</small>
                     </>
@@ -518,10 +523,11 @@ export function CompareCard({ sampleKey, lang, specimen, clientOrder = REAL_CLIE
                     <ReadPercent value={null} format={quotaPercent} lang={lang} as="b" unknown={row.coverage.kind === "none" ? copy.noDenominator : copy.pricingUnavailable} />
                     <ReadTrack value={null} /><small>{row.coverage.kind === "none" ? copy.noDenominator : copy.pricingUnavailable}</small>
                   </>}
+                  {notes[client]?.counts && <small data-rd-reconciliation>{notes[client].counts}</small>}
                 </div>
                 <div className="rd-c-trend" role="cell" data-peak={row.peak.kind}>
                   {row.peak.kind === "missing" && <small>{copy.noSeries}</small>}
-                  {row.peak.kind === "flat" && <><div className="rd-c-bars is-flat" /><small>{copy.noActivity}</small></>}
+                  {row.peak.kind === "flat" && <><div className="rd-c-bars is-flat" /><small>{specimen && row.events > 0 ? dict.widgets.usageState.callsWithoutTokens : copy.noActivity}</small></>}
                   {row.peak.kind === "peak" && (
                     <>
                       <div className="rd-c-bars" aria-hidden="true">

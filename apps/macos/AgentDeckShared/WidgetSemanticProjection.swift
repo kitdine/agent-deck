@@ -16,7 +16,6 @@ public enum AppGroupWidgetKind: String, CaseIterable, Codable, Hashable, Sendabl
 public struct WidgetSemanticProjection: Equatable, Sendable {
 	private let values: [AppGroupWidgetKind: Data]
 	private let generatedAt: Date?
-	private let showsUsage: Bool
 	/// Only deadlines for logins or identity plans a configured Large widget can show.
 	let shownSignInDeadlines: [String: Date]
 
@@ -33,7 +32,6 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 
 		let quota = Self.quotaSemantics(root["subscription"], access: snapshot.subscription)
 		generatedAt = DesktopTimestamp.date(from: snapshot.generatedAt)
-		showsUsage = snapshot.usage.available && snapshot.usage.presentation.available && !snapshot.usage.presentation.scopes.isEmpty
 		shownSignInDeadlines = Dictionary(uniqueKeysWithValues: DesktopSubscriptionClientV1.supportedClients.compactMap { client in
 			guard case let .record(record) = snapshot.subscription.quotaAccess(for: client),
 				let deadline = record.shownSignInDeadline else { return nil }
@@ -47,7 +45,8 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 				root: root,
 				subscription: quota,
 				usage: usage,
-				presentation: presentation
+				presentation: presentation,
+				snapshot: snapshot
 			)
 			projections[kind] = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
 		}
@@ -72,11 +71,11 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 	public func affectedKinds(comparedTo previous: WidgetSemanticProjection, at publicationTime: Date) -> Set<AppGroupWidgetKind> {
 		var kinds = Set(AppGroupWidgetKind.allCases.filter { values[$0] != previous.values[$0] })
 		// Compare the two publications at the same time. An unchanged heartbeat
-		// within one age band needs no reload.
+		// within one age band needs no reload. Every usage card states the age of
+		// its snapshot, with or without a reading of the usage.
 		if WidgetUsageAge(generatedAt: generatedAt, now: publicationTime)
 			!= WidgetUsageAge(generatedAt: previous.generatedAt, now: publicationTime) {
-			kinds.insert(.clientComparison)
-			if showsUsage || previous.showsUsage { kinds.formUnion([.magnitude, .composition, .trust, .rhythm]) }
+			kinds.formUnion([.magnitude, .composition, .trust, .rhythm, .clientComparison])
 		}
 		// A local read renews the deadline on every beat. A later deadline alone
 		// changes nothing on screen unless it brings an expired sign-in back.
@@ -128,7 +127,8 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		root: [String: Any],
 		subscription: Any,
 		usage: [String: Any],
-		presentation: [String: Any]
+		presentation: [String: Any],
+		snapshot: AppGroupDesktopSnapshotV1
 	) -> [String: Any] {
 		if kind == .quota {
 			return ["schema_version": root["schema_version"] ?? NSNull(), "subscription": subscription]
@@ -137,22 +137,81 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 			"schema_version": root["schema_version"] ?? NSNull(),
 			"partial": root["partial"] ?? NSNull(),
 		]
-		let usage = semanticUsage(kind: kind, usage: usage, presentation: presentation)
+		let usage = semanticUsage(
+			kind: kind, usage: usage, presentation: presentation, typedScopes: snapshot.usage.presentation.scopes
+		)
 		if kind == .magnitude {
 			// Magnitude alone shows session counts, so a new summary batch (or
-			// the same numbers turning stale) reloads only that kind.
+			// the same numbers turning stale) reloads only that kind. So does a
+			// newer snapshot beside the same batch, which then shows its own time.
+			let snapshotTime = DesktopTimestamp.date(from: snapshot.generatedAt)
+			let summary = snapshot.sessionScopeSummary
+			let retained: [Bool] = (summary?.items ?? []).map { item in
+				guard summary?.stale == false, let time = DesktopTimestamp.date(from: item.generatedAt) else { return true }
+				return WidgetSessionSummaryAge.isRetained(generatedAt: time, snapshotAt: snapshotTime)
+			}
 			return base.merging([
 				"usage": usage,
 				"session_scope_summary": root["session_scope_summary"] ?? NSNull(),
+				"session_scope_retained": retained,
 			]) { _, new in new }
 		}
 		return base.merging(["usage": usage]) { _, new in new }
 	}
 
+	/// What a card says about the source beside its figures: the time it was
+	/// observed and, on magnitude and composition, the sessions still to be
+	/// reconciled. These are the derived readings, as in the comparison. The raw
+	/// state behind them changes with scans that leave the card as it is.
+	private static func sourceDisclosure(kind: AppGroupWidgetKind, scope: DesktopUsageScopeV1) -> [String: Any] {
+		var result = [String: Any]()
+		if let observation = scope.widgetRetainedObservation { result["observed_at"] = observation }
+		if kind == .magnitude || kind == .composition, scope.client == "opencode",
+			let counts = WidgetReconciliationCounts(scope.reconciliation) {
+			result["reconciliation"] = [
+				"unavailable": counts.unavailable, "pending": counts.pending,
+				"over_budget": scope.reconciliation?.isOverReadBudget == true,
+			] as [String: Any]
+		}
+		return result
+	}
+
+	/// What a card says where it has no tokens to show: whether calls were made,
+	/// and why it has no reading at all. Trust and rhythm take these from a period
+	/// they do not show, so each is kept only while the card says it.
+	private static func idleDisclosure(kind: AppGroupWidgetKind, scope: DesktopUsageScopeV1) -> [String: Any] {
+		func totals(_ period: WidgetClientComparison.Period) -> DesktopPresentationTotalsV1? {
+			guard scope.periods.available else { return nil }
+			return scope.periods.items.first { $0.period == period.rawValue }?.totals
+		}
+		switch kind {
+		case .magnitude, .composition:
+			return ["calls": scope.periods.items.map { $0.totals.events > 0 }]
+		case .trust:
+			let today = totals(.today)
+			if let today, today.tokens == 0, today.events == 0 { return ["no_activity": true] }
+			guard scope.quality.available else { return ["has_periods": scope.periods.available] }
+			let tiers = scope.quality.items.filter { $0.period == WidgetClientComparison.Period.today.rawValue && $0.provider == nil }
+				.flatMap(\.tiers)
+			guard tiers.allSatisfy({ $0.value.tokens == 0 }) else { return [:] }
+			return ["calls": (today?.events ?? 0) > 0]
+		case .rhythm:
+			guard scope.rhythm.available else { return ["has_periods": scope.periods.available] }
+			var result: [String: Any] = ["daily_calls": scope.daily.items.contains { $0.value.events > 0 }]
+			if scope.rhythm.activeDays == 0 || scope.rhythm.intensities.allSatisfy({ $0 == 0 }) {
+				result["calls"] = (totals(.thirtyDays)?.events ?? 0) > 0
+			}
+			return result
+		case .quota, .clientComparison:
+			return [:]
+		}
+	}
+
 	private static func semanticUsage(
 		kind: AppGroupWidgetKind,
 		usage: [String: Any],
-		presentation: [String: Any]
+		presentation: [String: Any],
+		typedScopes: [DesktopUsageScopeV1]
 	) -> [String: Any] {
 		let scopes = presentation["scopes"] as? [[String: Any]] ?? []
 		let semanticScopes: [[String: Any]]
@@ -186,7 +245,7 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 						"tokens", "input_tokens", "output_tokens", "cached_read_tokens", "cache_write_tokens",
 					])
 					period["models"] = (item["models"] as? [[String: Any]] ?? []).map {
-						valueView($0, itemKeys: ["client", "model", "share"], valueKeys: ["tokens"])
+						valueView($0, itemKeys: ["client", "model", "provider_id", "model_id", "share"], valueKeys: ["tokens"])
 					}
 					return period
 				}
@@ -232,6 +291,8 @@ public struct WidgetSemanticProjection: Equatable, Sendable {
 		var semanticPresentation: [String: Any] = [
 			"available": presentation["available"] ?? NSNull(),
 			"scopes": semanticScopes,
+			"source": typedScopes.map { sourceDisclosure(kind: kind, scope: $0) },
+			"idle": typedScopes.map { idleDisclosure(kind: kind, scope: $0) },
 		]
 		if kind == .composition {
 			semanticPresentation["client_subtotals"] = familyView(presentation["client_subtotals"]) {

@@ -104,7 +104,7 @@ export function comparisonSpecimen(scenario) {
       series: { available: true, kind: "hour", items: view.chart.map((item) => ({ hour: item.hour, tokens: item.totals.tokens })) },
     }];
   }));
-  return { period: "today", refresh: "normal", generatedAgoMinutes: 0, clients };
+  return { period: "today", refresh: "normal", generatedAgoMinutes: 5, clients };
 }
 
 export const observationUTC = "2026-08-18T14:01:00Z";

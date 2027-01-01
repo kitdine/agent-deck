@@ -905,6 +905,96 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		}
 	}
 
+	/// The source lines are readings of the cards too. Each pair of fixtures
+	/// differs in nothing else that a card draws.
+	func testUsageCardsReloadForTheSourceLinesTheyShow() async throws {
+		typealias Object = [String: Any]
+		func published(_ name: String) throws -> AppGroupDesktopSnapshotV1 {
+			try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(
+				desktopFixtureData("snapshot-opencode-widget-\(name).json")
+			))
+		}
+		func editing(_ source: AppGroupDesktopSnapshotV1, _ family: String, _ values: Object) throws -> AppGroupDesktopSnapshotV1 {
+			try snapshot(from: source) { root in
+				var usage = try XCTUnwrap(root["usage"] as? Object)
+				var presentation = try XCTUnwrap(usage["presentation"] as? Object)
+				var scopes = try XCTUnwrap(presentation["scopes"] as? [Object])
+				let index = try XCTUnwrap(scopes.firstIndex { $0["client"] as? String == "opencode" })
+				scopes[index][family] = try XCTUnwrap(scopes[index][family] as? Object).merging(values) { _, new in new }
+				presentation["scopes"] = scopes
+				usage["presentation"] = presentation
+				root["usage"] = usage
+			}
+		}
+		let usual = try published("four-usage")
+		let counted = try published("mixed-geometry")
+		let observed = try published("observed-geometry")
+		let counts: Set<AppGroupWidgetKind> = [.magnitude, .composition, .clientComparison]
+		let all = counts.union([.trust, .rhythm])
+		let cases: [(String, AppGroupDesktopSnapshotV1, AppGroupDesktopSnapshotV1, Set<AppGroupWidgetKind>)] = [
+			("sessions wait", usual, counted, counts),
+			("no session waits", counted, usual, counts),
+			("the source failed", usual, observed, all),
+			("the source failed while sessions waited", counted, observed, all),
+			("the same counts again", counted, counted, []),
+			("the same observation again", observed, observed, []),
+			("another reason, which only the description names", counted,
+				try editing(counted, "reconciliation", ["reason": "source_changed"]), [.magnitude, .composition]),
+			("a later scan with the same counts", counted,
+				try editing(counted, "reconciliation", ["as_of": "2026-12-08T11:00:00Z"]), []),
+			("a later scan of a complete history", usual,
+				try editing(usual, "history_coverage", ["as_of": "2026-12-08T11:00:00Z"]), []),
+		]
+		for (context, original, changed, expected) in cases {
+			try await assertAffectedKinds(original: original, changed: changed, expected: expected, context: context)
+		}
+	}
+
+	/// Go published each pair: a scan found a call without tokens on an earlier
+	/// day. No card gains a token, and rhythm says another thing of its days.
+	func testRhythmReloadsForLateCallsWithoutTokens() async throws {
+		func published(_ name: String) throws -> AppGroupDesktopSnapshotV1 {
+			try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-opencode-\(name).json")))
+		}
+		let idle = try published("zero")
+		let quarter = try published("widget-late-call-quarter")
+		let month = try published("widget-late-call-month")
+		let days: Set<AppGroupWidgetKind> = [.magnitude, .rhythm]
+		let periods = days.union([.composition, .clientComparison])
+		let cases: [(String, AppGroupDesktopSnapshotV1, AppGroupDesktopSnapshotV1, Set<AppGroupWidgetKind>)] = [
+			("the first call of the 90 days", idle, quarter, days),
+			("no call of the 90 days", quarter, idle, days),
+			("the first call of the 30 days", quarter, month, periods),
+			("no call of the 30 days", month, quarter, periods),
+		]
+		for (context, original, changed, expected) in cases {
+			try await assertAffectedKinds(original: original, changed: changed, expected: expected, context: context)
+		}
+	}
+
+	/// The host may publish a newer snapshot beside the batch it last collected.
+	/// From a minute on, magnitude shows the time of that batch.
+	func testMagnitudeReloadsWhenItsSessionCountsBecomeOlderThanTheSnapshot() async throws {
+		let views = try XCTUnwrap(WidgetBatchFixture.load().batches["auxiliary"])
+		guard case let .accepted(batch) = await WidgetSessionScopeBatchCollector(
+			reader: ScriptedWidgetScopeReader(views: views), now: widgetBatchNow
+		).collect(default: views[0].default) else { return XCTFail("the producer's batch was rejected") }
+		let envelope = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		func published(_ time: String, _ summary: AppGroupSessionScopeSummarySetV1) throws -> AppGroupDesktopSnapshotV1 {
+			try snapshot(from: AppGroupDesktopSnapshotV1(envelope: envelope, sessionScopeSummary: summary)) { $0["generated_at"] = time }
+		}
+		let stale = batch.retained(reason: AppGroupSessionScopeSummaryReason.selectionUnavailable)
+		let cases: [(String, AppGroupDesktopSnapshotV1, AppGroupDesktopSnapshotV1, Set<AppGroupWidgetKind>)] = [
+			("within the minute", try published("2026-08-13T10:00:00Z", batch), try published("2026-08-13T10:00:59Z", batch), []),
+			("a minute later", try published("2026-08-13T10:00:59Z", batch), try published("2026-08-13T10:01:00Z", batch), [.magnitude]),
+			("later still", try published("2026-08-13T10:01:00Z", batch), try published("2026-08-13T10:10:00Z", batch), []),
+			("a kept batch", try published("2026-08-13T10:00:00Z", stale), try published("2026-08-13T10:10:00Z", stale), []),
+		]
+		for (context, original, changed, expected) in cases {
+			try await assertAffectedKinds(original: original, changed: changed, expected: expected, now: widgetBatchNow(), context: context)
+		}
+	}
+
 	func testClientComparisonReloadsAtUsageAgeBandsUsingOnePublicationClock() async throws {
 		let updated = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json")))
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: updated.generatedAt))
@@ -916,6 +1006,51 @@ final class AppGroupSnapshotStoreTests: XCTestCase {
 		] {
 			let previous = try snapshot(from: updated) { $0["generated_at"] = stamp }
 			try await assertAffectedKinds(original: previous, changed: updated, expected: expected, now: now, context: stamp)
+		}
+	}
+
+	/// Go published both: no usage could be read, and the cards state the age of
+	/// the snapshot alone.
+	func testUnreadUsageReloadsAtItsAgeBands() async throws {
+		let first = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-opencode-widget-unread.json")))
+		let later = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-opencode-widget-unread-later.json")))
+		XCTAssertFalse(first.usage.available || later.usage.available)
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: later.generatedAt))
+		let kinds: Set<AppGroupWidgetKind> = [.magnitude, .composition, .trust, .rhythm, .clientComparison]
+		let cases: [(String, AppGroupDesktopSnapshotV1, Set<AppGroupWidgetKind>)] = [
+			("seven hours before", first, kinds),
+			("a quarter of an hour before", try snapshot(from: first) { $0["generated_at"] = "2026-12-08T11:45:00Z" }, kinds),
+			("less than that before", try snapshot(from: first) { $0["generated_at"] = "2026-12-08T11:45:01Z" }, []),
+			("the same publication", later, []),
+		]
+		for (context, original, expected) in cases {
+			try await assertAffectedKinds(original: original, changed: later, expected: expected, now: now, context: context)
+		}
+	}
+
+	/// While the App publishes at its usual pace no card turns old, and no
+	/// publication reloads one for its time.
+	func testRegularPublicationsOfTheSameUsageReloadNothing() async throws {
+		for name in ["unread-later", "four-usage"] {
+			let source = try AppGroupDesktopSnapshotV1(envelope: decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-opencode-widget-\(name).json")))
+			let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+			defer { try? FileManager.default.removeItem(at: directory) }
+			let clock = PublicationTestClock(try XCTUnwrap(DesktopTimestamp.date(from: source.generatedAt)))
+			let recorder = TimelineReloadRecorder()
+			let publisher = WidgetSnapshotPublisher(
+				store: AppGroupSnapshotStore(directoryURL: directory),
+				reloader: WidgetTimelineReloader { recorder.record($0) }, now: { clock.date }
+			)
+			_ = await publisher.publish(source, generation: 1)
+			// Ten minutes apart for eight hours.
+			for generation in UInt64(2) ... 49 {
+				clock.date = clock.date.addingTimeInterval(10 * 60)
+				let stamp = ISO8601DateFormatter().string(from: clock.date)
+				let next = try snapshot(from: source) { $0["generated_at"] = stamp }
+				let result = await publisher.publish(next, generation: generation)
+				XCTAssertEqual(result, .published(affectedKinds: []), "\(name) \(stamp)")
+			}
+			XCTAssertEqual(recorder.calls, [Set(AppGroupWidgetKind.allCases)], name)
 		}
 	}
 

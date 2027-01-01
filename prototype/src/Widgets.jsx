@@ -11,6 +11,7 @@ import { StageControls, useStagePrefs } from "./Stage.jsx";
 import { ModelLabel, modelKey } from "./ModelLabel.jsx";
 import { ReadPercent, ReadTrack } from "./ReadabilityTrack.jsx";
 import { magnitudeTrend, rhythmCalendar } from "./readability.js";
+import { coveragePercent, drawsTrend, hiddenProviders, reconciliationSpoken, sessionRow, tierReading, usageFooter, widgetCost } from "./widgetUsageCopy.js";
 import { agyCopy, agyQuotaPayload, agyReadingClients, agyWidgetClients, agyWidgetWindows, QUOTA_CLIENT_ORDER, QUOTA_SECONDARY_CLIENTS } from "./antigravity.js";
 
 // 尺寸按真机比例：small 正方，medium 与 small 同高、约两倍宽，large 与 medium 同宽、约 2.2 倍高。
@@ -61,6 +62,10 @@ const WidgetRefreshContext = createContext("fresh");
 // 对照页用同一个用量标本绘制两侧；此上下文只选择候选画法。
 export const WidgetReadabilityContext = createContext(null);
 const AuxiliaryWidgetContext = createContext(null);
+// 用量卡的快照状态（opencode-support）：更新时间、缺失、来源观测时间、对账计数、会话行。
+// 只有候选画法读它。
+export const WidgetUsageStateContext = createContext(null);
+const FRESH_USAGE = {};
 
 function ScopedSessionCount({period,lang}) {
   const mode=useContext(AuxiliaryWidgetContext);
@@ -99,15 +104,33 @@ const READABILITY_USAGE_COPY = {
   en: { shortTitles: { magnitude: "Usage", composition: "Mix", trust: "Trust", rhythm: "Rhythm" }, noActivity: "No activity", noEstimate: "No estimate", peak: "Peak", tied: (count) => `${count} tied`, tokenTrend: "Token trend", costTrend: "Cost trend", tinyShare: "Tiny share" },
 };
 
-export function Frame({ kind, size, lang, scopeText, scopeClient, children, Icon, footText }) {
+// 观测时间：大号四种卡和中号构成各占一行，其余只进辅助功能说明。
+const drawsObservation = (kind, size) => size === "large" || (size === "medium" && kind === "composition");
+
+// 小、中号的量级和构成不画对账计数，只读出来：紧接在读数或读不到的原因后面，与原生同一位置。
+// 用隐藏文字而不是给读数另起名称，读数本身照常逐段读出。
+export function SpokenCounts({ kind, size, lang }) {
+  const candidate = useContext(WidgetReadabilityContext)?.exactFill;
+  const usageState = useContext(WidgetUsageStateContext) ?? FRESH_USAGE;
+  const spoken = candidate && size !== "large" && (kind === "magnitude" || kind === "composition")
+    ? reconciliationSpoken(usageState.reconciliation, lang) : null;
+  return spoken && <span className="visually-hidden" data-rd-spoken-counts>{spoken}</span>;
+}
+
+export function Frame({ kind, size, lang, scopeText, scopeClient, children, Icon, footText, pricing, headerLegend }) {
   const dict = catalogs[lang];
   const scenario = useContext(WidgetRefreshContext);
-  const shortHeader = useContext(WidgetReadabilityContext)?.exactFill && size === "small" && !!scopeClient;
+  const candidate = useContext(WidgetReadabilityContext)?.exactFill;
+  const usageState = useContext(WidgetUsageStateContext) ?? FRESH_USAGE;
+  const shortHeader = candidate && size === "small" && !!scopeClient;
   const title = dict.widgets.kinds[kind].title;
   const presentation = refreshPresentation(scenario, dict);
   const footer = presentation.failure?.footer ?? footText ?? presentation.footer;
-  const accessibilityStatus = presentation.failure?.title ?? footer;
-  const shortPeriod = kind === "rhythm" ? (lang === "zh" ? "30 天" : "30d") : scopeText;
+  const shortPeriod = scopeText === dict.periods["30d"] ? (lang === "zh" ? "30 天" : "30d") : scopeText;
+  const usageFoot = candidate && kind !== "quota" && scenario === "fresh" && !footText ? usageFooter(usageState, {
+    lang, size, period: shortHeader ? shortPeriod : null, pricing, drawsObservation: drawsObservation(kind, size),
+  }) : null;
+  const accessibilityStatus = presentation.failure?.title ?? usageFoot?.spoken ?? footer;
   return (
     <article className={`widget widget-${size}`} aria-label={[title, dict.widgets.sizes[size], scopeClient, scopeText, accessibilityStatus].filter(Boolean).join(" · ")}>
       <header className={scopeClient ? `w-header-scoped${shortHeader ? " rd-small-scope" : ""}` : undefined}>
@@ -115,11 +138,19 @@ export function Frame({ kind, size, lang, scopeText, scopeClient, children, Icon
           <Icon size={12} weight="fill" />
           {shortHeader ? READABILITY_USAGE_COPY[lang].shortTitles[kind] : title}
         </span>
+        {headerLegend}
         {!shortHeader && <small>{scopeText}</small>}
         {scopeClient && <small className="w-scope-client">{scopeClient}</small>}
       </header>
       <div className="widget-body">{presentation.failure ? <WidgetLoadFailure copy={presentation.failure} /> : children}</div>
-      {footer && <footer>{shortHeader ? `${shortPeriod} · ${footer}` : footer}</footer>}
+      {usageFoot ? <>
+        <footer className="rd-usage-foot" aria-label={usageFoot.spoken}>
+          <span className={usageFoot.old ? "rd-foot-old" : undefined} data-rd-foot-update>{usageFoot.update}</span>
+          {usageFoot.qualifier && <span data-rd-foot-qualifier>{usageFoot.qualifier}</span>}
+        </footer>
+        {usageFoot.observation && <small className="rd-foot-note" data-rd-observation>{usageFoot.observation}</small>}
+        {usageFoot.counts && <small className="rd-foot-note" data-rd-reconciliation>{usageFoot.counts}</small>}
+      </> : footer && <footer>{shortHeader ? `${shortPeriod} · ${footer}` : footer}</footer>}
     </article>
   );
 }
@@ -149,7 +180,8 @@ function AreaChart({ values, height = 62, unit, label }) {
   const step = 100 / Math.max(1, values.length - 1);
   const points = values.map((value, index) => [index * step, 100 - (value / max) * 100]);
   const line = points.map(([x, y], index) => `${index === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`).join(" ");
-  const area = `${line} L100,100 L0,100 Z`;
+  // 只有一个值时与原生相同，什么也画不出。
+  const area = `${line} L${values.length > 1 ? 100 : 0},100 L0,100 Z`;
   return (
     <svg className="area" viewBox="0 0 100 100" preserveAspectRatio="none" style={{ height }}
       data-rd-trend={label ? unit : undefined} role={label ? "img" : undefined} aria-label={label} aria-hidden={label ? undefined : "true"}>
@@ -160,12 +192,13 @@ function AreaChart({ values, height = 62, unit, label }) {
 }
 
 function UsageTrend({ buckets, lang, large, minHeight, named }) {
+  const candidate = useContext(WidgetReadabilityContext)?.exactFill;
   if (!buckets.length) return null;
   const copy = READABILITY_USAGE_COPY[lang];
   const { unit, values, peak, max } = magnitudeTrend(buckets);
   const usesTokens = unit === "tokens";
   const range = `${formatDate(buckets[0].date, lang)} – ${formatDate(buckets.at(-1).date, lang)}`;
-  const high = peak ? `${copy.peak} ${formatDate(peak.date, lang)}, ${usesTokens ? formatTokens(max) : formatCost(max, lang)}` : copy.noActivity;
+  const high = peak ? `${copy.peak} ${formatDate(peak.date, lang)}, ${usesTokens ? formatTokens(max) : usageCost(max, lang, candidate)}` : candidate ? widgetCost(0) : copy.noActivity;
   const label = named ? `${usesTokens ? copy.tokenTrend : copy.costTrend} · ${range} · ${high}` : undefined;
   return large ? <AreaChart values={values} height={58} unit={unit} label={label} />
     : <MiniBars values={values} unit={unit} label={label} style={minHeight ? { minHeight, marginTop: 4 } : undefined} />;
@@ -182,7 +215,7 @@ function TrendAxis({ buckets, lang, note }) {
   );
 }
 
-function WRow({ label, value, share, tone, lang, dot }) {
+function WRow({ label, value, share, tone, lang, dot, children }) {
   const exact = useContext(WidgetReadabilityContext)?.exactFill;
   if (exact) return (
     <div className="w-row">
@@ -192,9 +225,10 @@ function WRow({ label, value, share, tone, lang, dot }) {
           {label}
         </span>
         <b>{value}</b>
-        <ReadPercent value={share} format={(number) => formatShare(number, lang)} lang={lang} />
+        <ReadPercent value={share} format={quotaPercent} lang={lang} />
       </div>
       <ReadTrack value={share} tone={tone} />
+      {children}
     </div>
   );
   return (
@@ -268,25 +302,71 @@ function WLegend({ lang }) {
   );
 }
 
+// 页头行里的图例。页头放不下时只留色块，低与高两个字省去。
+function HeaderLegend({ lang }) {
+  const ref = useRef(null);
+  const [bare, setBare] = useState(false);
+  useLayoutEffect(() => {
+    const header = ref.current.closest("header");
+    if (!bare && header.scrollWidth > header.clientWidth) setBare(true);
+  });
+  return <div ref={ref} className={bare ? "rd-legend-bare" : undefined} aria-hidden="true"><WLegend lang={lang} /></div>;
+}
+
 /* ------------------------------------------------------------------ 四个族 */
 
-export function usageHeader(kind, size, dict, client) {
+// selected 是组件配置里选的时段。没有给出时，大号画 30 天，其他画今天。
+export function usageHeader(kind, size, dict, client, selected) {
   const periodFamily = kind === "magnitude" || kind === "composition";
-  const period = kind === "rhythm" || (periodFamily && size === "large") ? dict.periods["30d"] : dict.widgets.periodToday;
+  const fixed = kind === "rhythm" ? "30d" : !periodFamily || size === "medium" ? "today" : selected ?? (size === "large" ? "30d" : "today");
+  const period = fixed === "today" ? dict.widgets.periodToday : dict.periods[fixed];
   const label = client === "all" ? dict.widgets.allClients : dict.clients[client];
   if (periodFamily && size !== "small") return { scopeText: `${label} · ${period}` };
   return { scopeText: period, scopeClient: client === "all" ? undefined : label };
 }
 
-function scopedAmount(cost, view, lang, options) {
+// 没有 Token 时的一句话。候选画法把有调用与没有活动分开写。
+const idleText = (view, lang, candidate) => (candidate && view.totals.events > 0
+  ? catalogs[lang].widgets.usageState.callsWithoutTokens : READABILITY_USAGE_COPY[lang].noActivity);
+
+// 候选画法用小组件自己的金额写法，现行画法沿用共用的写法。
+const usageCost = (cost, lang, candidate, options) => (candidate ? widgetCost(cost, options) : formatCost(cost, lang, options));
+
+function scopedAmount(cost, view, lang, options, candidate = false) {
   if (view.hasCostEstimate === false) return "—";
-  const partial = view.client === "antigravity" && !view.pricingComplete && cost > 0;
-  return `${partial ? "≈" : ""}${formatCost(cost, lang, options)}`;
+  const partial = (candidate || view.client === "antigravity") && !view.pricingComplete && cost > 0;
+  return `${partial ? "≈" : ""}${usageCost(cost, lang, candidate, options)}`;
+}
+
+// 小号会话行：按顺序取第一个放得下的写法，完整说法由辅助功能读出。
+function SessionLine({ row }) {
+  const ref = useRef(null);
+  const [index, setIndex] = useState(0);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (index < row.texts.length - 1 && node.scrollWidth > node.clientWidth) setIndex(index + 1);
+  });
+  return <small className={`w-support rd-session-row${row.old ? " rd-foot-old" : ""}`} ref={ref} aria-label={row.spoken}>{row.texts[index]}</small>;
+}
+
+// 两档金额：一行放得下就用一行，放不下各占一行。
+function TierLines({ items }) {
+  const ref = useRef(null);
+  const [split, setSplit] = useState(false);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!split && node.scrollWidth > node.clientWidth) setSplit(true);
+  });
+  return (
+    <small className={`w-support rd-tiers${split ? " is-split" : ""}`} ref={ref} aria-label={items.map((item) => item.spoken).join(" · ")}>
+      {split ? items.map((item) => <span key={item.key}>{item.text}</span>) : <span>{items.map((item) => item.text).join(" · ")}</span>}
+    </small>
+  );
 }
 
 function WidgetShare({ value, lang, as: Tag = "strong", ...props }) {
   const candidate = useContext(WidgetReadabilityContext)?.exactFill;
-  if (candidate) return <ReadPercent value={value} format={(number) => formatShare(number, lang)} lang={lang} as={Tag} {...props} />;
+  if (candidate) return <ReadPercent value={value} format={quotaPercent} lang={lang} as={Tag} {...props} />;
   return <Tag {...props}>{value == null ? "—" : formatShare(value, lang)}</Tag>;
 }
 
@@ -299,9 +379,37 @@ export function Magnitude({ size, lang, usageClient = "all", specimen }) {
   const week = specimen?.views["7d"] ?? widgetScope(usageClient, "7d");
   const month = specimen?.views["30d"] ?? widgetScope(usageClient, "30d");
   const incomplete = !(size === "large" ? month : today).pricingComplete;
-  const header = usageHeader("magnitude", size, dict, usageClient);
-  const condition = (view) => view.hasCostEstimate === false ? copy.noEstimate : specimen && !view.totals.tokens ? copy.noActivity : null;
-  const canChart = (buckets, view) => buckets.length > 0 && (condition(view) !== copy.noActivity || buckets.some((day) => day.totals.tokens > 0));
+  const usageState = useContext(WidgetUsageStateContext) ?? FRESH_USAGE;
+  const sessions = candidate && usageState.sessions ? sessionRow(usageState.sessions, lang, size) : null;
+  const allUsage = dict.widgets.usageState.allUsage;
+  const header = usageHeader("magnitude", size, dict, usageClient, specimen?.period);
+  const idle = (view) => !!specimen && view.hasCostEstimate !== false && !view.totals.tokens;
+  const condition = (view) => view.hasCostEstimate === false ? copy.noEstimate : idle(view) ? idleText(view, lang, candidate) : null;
+  const canChart = (buckets, view) => (candidate || idle(view) ? drawsTrend(buckets) : buckets.length > 1);
+
+  if (size === "small" && candidate) {
+    const buckets = month.daily.slice(-SMALL_BUCKETS);
+    const status = condition(today);
+    return (
+      <Frame kind="magnitude" size={size} lang={lang} {...header} Icon={ChartBar} pricing={status ?? (incomplete ? dict.widgets.usageState.costIncomplete : null)}>
+        {/* 「无估价」与主读数同一行：页脚只有一行，正文也没有多余的一行。 */}
+        <div className="rd-headline-row">
+          <strong className="w-headline accent">
+            {/* 满 100 时不带小数，与中号三个时段同一写法：28 号字放不下 ≈$123.45。 */}
+            {today.hasCostEstimate === false ? "—" : `${incomplete ? "≈" : ""}${widgetCost(today.totals.cost, { compact: true })}`}
+          </strong>
+          {status === copy.noEstimate && <small>{status}</small>}
+        </div>
+        <small className="w-support">
+          {idle(today) ? status : <>{formatTokens(today.totals.tokens)} · {auxiliary || sessions ? allUsage : `${today.totals.sessions} ${(today.totals.sessions === 1 ? dict.heroOne : dict.hero).sessions}`}</>}
+          {auxiliary && <ScopedSessionCount period="today" lang={lang} />}
+        </small>
+        <SpokenCounts kind="magnitude" size={size} lang={lang} />
+        {sessions && <SessionLine key={lang} row={sessions} />}
+        {canChart(buckets, today) && <UsageTrend buckets={buckets} lang={lang} named={!!specimen} />}
+      </Frame>
+    );
+  }
 
   if (size === "small") {
     const buckets = month.daily.slice(-SMALL_BUCKETS);
@@ -324,8 +432,10 @@ export function Magnitude({ size, lang, usageClient = "all", specimen }) {
     // 20 根柱子是 medium 的规格，不是 30；轴的起点必须跟着这 20 天走，
     // 否则轴说的是 30 天前而柱子画的是 20 天。
     const mediumBuckets = month.daily.slice(-MEDIUM_BUCKETS);
+    // 候选：限定语写在日期刻度行中间，与下面的柱图一样说的是 30 天。不画柱图时写在三列下面。
+    const status = condition(month) ?? (candidate && !month.missing && !month.pricingComplete ? dict.widgets.usageState.costIncomplete : null);
     return (
-      <Frame kind="magnitude" size={size} lang={lang} {...header} Icon={ChartBar}>
+      <Frame kind="magnitude" size={size} lang={lang} {...header} Icon={ChartBar} pricing={status}>
         <div className="w-periods">
           {[
             [dict.periods.today, today],
@@ -334,35 +444,39 @@ export function Magnitude({ size, lang, usageClient = "all", specimen }) {
           ].map(([label, value]) => (
             <div key={label}>
               <span>{label}</span>
-              <strong>{scopedAmount(value.totals.cost, value, lang, { compact: true })}</strong>
+              <strong>{value.missing ? "—" : scopedAmount(value.totals.cost, value, lang, { compact: true }, candidate)}</strong>
               {/* 成本单独一个数没法自检，token 紧跟在下面——每个尺寸都一样 */}
-              <small>{formatTokens(value.totals.tokens)}</small>
+              <small>{value.missing ? "—" : formatTokens(value.totals.tokens)}</small>
+              {label === dict.periods["30d"] && <SpokenCounts kind="magnitude" size={size} lang={lang} />}
             </div>
           ))}
         </div>
         {canChart(mediumBuckets, month) ? (
           <>
             <UsageTrend buckets={mediumBuckets} lang={lang} named={!!specimen} />
-            <TrendAxis buckets={mediumBuckets} lang={lang} note={condition(month)} />
+            <TrendAxis buckets={mediumBuckets} lang={lang} note={status} />
           </>
-        ) : condition(month) && <small className="w-support rd-usage-condition">{condition(month)}</small>}
+        ) : status && <small className="w-support rd-usage-condition">{status}</small>}
       </Frame>
     );
   }
 
   const largeBuckets = month.daily.slice(-LARGE_BUCKETS);
+  // 没有 Token 的时段也有「第一天」和 0% 的读数，都不写。
+  const empty = idle(month) || (candidate && !month.totals.tokens);
   return (
-    <Frame kind="magnitude" size={size} lang={lang} {...header} Icon={ChartBar}>
+    <Frame kind="magnitude" size={size} lang={lang} {...header} Icon={ChartBar} pricing={condition(month) ?? (incomplete ? dict.widgets.usageState.costIncomplete : null)}>
       <div className="w-hero">
         <strong className="accent">
-          {month.hasCostEstimate === false ? "—" : `${incomplete ? "≈" : ""}${formatCost(month.totals.cost, lang)}`}
+          {month.hasCostEstimate === false ? "—" : `${incomplete ? "≈" : ""}${usageCost(month.totals.cost, lang, candidate)}`}
         </strong>
         {(condition(month) || incomplete) && <em className="w-flag">{condition(month) ?? dict.status.costIncomplete(month.pricing.unpricedEvents)}</em>}
       </div>
       <small className="w-support">
-        {formatTokens(month.totals.tokens)} · {auxiliary?(lang==='zh'?'全部消耗':'All usage'):`${month.totals.sessions} ${(month.totals.sessions === 1 ? dict.heroOne : dict.hero).sessions}`}
+        {formatTokens(month.totals.tokens)} · {auxiliary||sessions?allUsage:`${month.totals.sessions} ${(month.totals.sessions === 1 ? dict.heroOne : dict.hero).sessions}`}
         {auxiliary&&<ScopedSessionCount period="30d" lang={lang} />}
       </small>
+      {sessions && <SessionLine key={lang} row={sessions} />}
       <div className="w-periods tight">
         {[
           [dict.periods.today, today],
@@ -370,7 +484,7 @@ export function Magnitude({ size, lang, usageClient = "all", specimen }) {
         ].map(([label, value]) => (
           <div key={label}>
             <span>{label}</span>
-            <strong>{scopedAmount(value.totals.cost, value, lang, { compact: true })}</strong>
+            <strong>{value.missing ? "—" : scopedAmount(value.totals.cost, value, lang, { compact: true }, candidate)}</strong>
           </div>
         ))}
       </div>
@@ -380,14 +494,14 @@ export function Magnitude({ size, lang, usageClient = "all", specimen }) {
       </>}
       <WStats
         items={[
-          { label: dict.usage.avgPerDay, value: scopedAmount(month.averagePerDay, month, lang) },
+          { label: dict.usage.avgPerDay, value: scopedAmount(month.averagePerDay, month, lang, undefined, candidate) },
           {
             label: dict.usage.peak,
-            value: scopedAmount(month.peak.totals.cost, month, lang),
-            sub: condition(month) === copy.noActivity ? null : formatDate(month.peak.date, lang),
+            value: scopedAmount(month.peak.totals.cost, month, lang, undefined, candidate),
+            sub: empty ? null : formatDate(month.peak.date, lang),
           },
           { label: dict.usage.cacheHit, value: candidate
-            ? <ReadPercent value={month.cacheHitShare} format={(number) => formatShare(number, lang)} lang={lang} as="span" />
+            ? <ReadPercent value={empty ? null : month.cacheHitShare} format={quotaPercent} lang={lang} as="span" />
             : month.cacheHitShare == null ? "—" : formatShare(month.cacheHitShare, lang) },
         ]}
       />
@@ -435,27 +549,43 @@ function TokenMix({ items, lang, candidate }) {
   );
 }
 
+// 小号构成的标签行。标签与客户端名不截断，只有提供方名称可以在尾部截断，全名进标题属性。
+// 英文带一个限定语时标签缩成 Top；客户端与提供方同时出现时两者占满一行，分隔点收紧，标签只进辅助功能说明。
+function TopModelLabel({ client, provider, dict }) {
+  const both = client && provider;
+  const lead = both ? [client] : [client || provider ? dict.widgets.usageState.topShort : dict.widgets.topModel, client];
+  const spoken = [dict.widgets.topModel, client, provider].filter(Boolean).join(" · ");
+  return (
+    <span className="w-eyebrow rd-top-model" title={spoken}>
+      <span>{lead.filter(Boolean).join(" · ")}</span>
+      {provider && <span className="rd-provider">{both ? `·${provider}` : ` · ${provider}`}</span>}
+    </span>
+  );
+}
+
 export function Composition({ size, lang, usageClient = "all", specimen }) {
   const useReadability = useContext(WidgetReadabilityContext)?.exactFill;
+  const usageState = useContext(WidgetUsageStateContext) ?? FRESH_USAGE;
   const dict = catalogs[lang];
   const period = size === "large" ? "30d" : "today";
   const view = specimen?.views[period] ?? widgetScope(usageClient, period);
   const top = view.models[0];
-  const header = usageHeader("composition", size, dict, usageClient);
+  const header = usageHeader("composition", size, dict, usageClient, specimen?.period);
   const topClient = top?.client?.trim();
   const smallClient = view.client === "all" && topClient && topClient !== "all" ? dict.clients[topClient] ?? topClient : null;
   if (!top && specimen) return (
     <Frame kind="composition" size={size} lang={lang} {...header} Icon={ChartPieSlice}>
-      <p className="rd-q-none"><b>{READABILITY_USAGE_COPY[lang].noActivity}</b></p>
+      <p className="rd-q-none"><b>{idleText(view, lang, useReadability)}</b><SpokenCounts kind="composition" size={size} lang={lang} /></p>
     </Frame>
   );
 
   if (size === "small") {
-    const qualifiers = [smallClient, top.client === "opencode" ? top.provider : null].filter(Boolean);
+    const provider = top.client === "opencode" ? top.provider : null;
     return (
       <Frame kind="composition" size={size} lang={lang} {...header} Icon={ChartPieSlice}>
         {/* 候选：客户端挪到标签行，模型名独占一行，少截断。 */}
-        <span className="w-eyebrow">{dict.widgets.topModel}{useReadability && qualifiers.length ? ` · ${qualifiers.join(" · ")}` : ""}</span>
+        {useReadability ? <TopModelLabel client={smallClient} provider={provider} dict={dict} />
+          : <span className="w-eyebrow">{dict.widgets.topModel}</span>}
         <strong className="w-model">
           {useReadability ? <span className="model-name" title={top.model}>{top.model}</span> :
             <ModelLabel model={top} scopeClient={view.client} lang={lang} />}
@@ -465,6 +595,7 @@ export function Composition({ size, lang, usageClient = "all", specimen }) {
           <i className="tone-model-b" style={{ width: `${top.share}%` }} />
         </div>}
         <small className="w-support">{dict.widgets.ofTokens(formatTokens(top.tokens), formatTokens(view.totals.tokens))}</small>
+        <SpokenCounts kind="composition" size={size} lang={lang} />
       </Frame>
     );
   }
@@ -472,9 +603,12 @@ export function Composition({ size, lang, usageClient = "all", specimen }) {
   if (size === "medium") {
     return (
       <Frame kind="composition" size={size} lang={lang} {...header} Icon={ChartPieSlice}>
-        <div className="w-list">
-          {view.models.slice(0, 4).map((model) => (
-            <WRow key={modelKey(model)} dot label={<ModelLabel model={model} scopeClient={view.client} lang={lang} fullName={useReadability} />} value={formatTokens(model.tokens)} share={model.share} tone={model.tone} lang={lang} />
+        {/* 四行加观测行时行距与轨道间距收到 0，行高仍是 14。 */}
+        <div className={`w-list${useReadability && usageState.observedMinutes != null && view.models.length > 3 ? " rd-tight" : ""}`}>
+          {view.models.slice(0, 4).map((model, index, shown) => (
+            <WRow key={modelKey(model)} dot label={<ModelLabel model={model} scopeClient={view.client} lang={lang} fullName={useReadability} />} value={formatTokens(model.tokens)} share={model.share} tone={model.tone} lang={lang}>
+              {index === shown.length - 1 && <SpokenCounts kind="composition" size={size} lang={lang} />}
+            </WRow>
           ))}
         </div>
       </Frame>
@@ -494,12 +628,12 @@ export function Composition({ size, lang, usageClient = "all", specimen }) {
         {view.totals.cacheWrite > 0 && <small className="tone-text-warn">{dict.breakdown.cacheWriteBilled}</small>}
       </div>
       <TokenMix items={view.tokenMix} lang={lang} candidate={useReadability} />
-      {usageClient === "all" && <div className="w-inline">
+      {usageClient === "all" && <div className="w-inline" style={useReadability ? { gridTemplateColumns: `repeat(${view.clientSubtotals.length}, minmax(0, 1fr))` } : undefined}>
         <span>{dict.breakdown.subtotals}</span>
         {view.clientSubtotals.map((item) => (
           <strong key={item.client}>
             {useReadability
-              ? <><span>{dict.clients[item.client]}</span><b>{formatCost(item.cost, lang, { compact: true })}</b></>
+              ? <><span>{dict.clients[item.client]}</span><b>{scopedAmount(item.cost, item, lang, { compact: true }, true)}</b></>
               : <>{dict.clients[item.client]} {formatCost(item.cost, lang, { compact: true })}</>}
           </strong>
         ))}
@@ -518,20 +652,41 @@ export function Trust({ size, lang, usageClient = "all", specimen }) {
   const coverageValue = useReadability && noDenominator ? null : view.pricing.coverage;
   const coverageUnknown = noDenominator ? (lang === "zh" ? "无需计价的调用" : "Nothing to price") : undefined;
   const coverageReading = (as, className) => useReadability
-    ? <ReadPercent value={coverageValue} format={(number) => formatShare(number, lang)} lang={lang} as={as} className={className} unknown={coverageUnknown} data-coverage={coverageValue ?? "none"} />
+    ? <ReadPercent value={coverageValue} format={(value) => coveragePercent(value, view.pricing.unpricedEvents)} lang={lang} as={as} className={className} unknown={coverageUnknown} data-coverage={coverageValue ?? "none"} />
     : null;
   const header = usageHeader("trust", size, dict, usageClient);
+  const pricing = view.pricingComplete ? null : dict.widgets.usageState.costIncomplete;
+  const tierAmount = (tier) => useReadability ? tierReading(tier, view, lang).spoken : scopedAmount(tier.cost, view, lang);
   const [determinable, inferred, unattributed] = view.quality;
   const tones = { determinable: "good", inferred: "model-b", unattributed: "warn" };
+
+  if (size === "small" && useReadability) {
+    const copy = dict.widgets.usageState;
+    const lead = tierReading(determinable, view, lang);
+    return (
+      <Frame kind="trust" size={size} lang={lang} {...header} Icon={ShieldCheck} pricing={pricing}>
+        {/* Token 数在各卡都不带单位；整张卡都是 Token 数时单位写在标签行。 */}
+        <span className="w-eyebrow">{dict.attribution.determinable}{lead.tokens ? `·${copy.tokens}` : ""}</span>
+        {lead.tokens ? <strong className="w-headline good">{lead.text}</strong>
+          : <WidgetShare value={determinable.share} lang={lang} className="w-headline good" />}
+        <ReadTrack value={determinable.share} tone="good" />
+        <TierLines key={lang} items={[inferred, unattributed].map((tier) => {
+          const reading = tierReading(tier, view, lang);
+          const label = dict.attribution[tier.quality];
+          return { key: tier.quality, text: `${label} ${reading.text}`, spoken: `${label} ${reading.spoken}` };
+        })} />
+      </Frame>
+    );
+  }
 
   if (size === "small") {
     return (
       <Frame kind="trust" size={size} lang={lang} {...header} Icon={ShieldCheck}>
         <span className="w-eyebrow">{dict.attribution.determinable}</span>
         <WidgetShare value={determinable.share} lang={lang} className="w-headline good" />
-        {useReadability ? <ReadTrack value={determinable.share} tone="good" /> : <div className="w-track">
+        <div className="w-track">
           <i className="tone-good" style={{ width: `${determinable.share}%` }} />
-        </div>}
+        </div>
         <small className="w-support">
           {dict.attribution.inferred} {scopedAmount(inferred.cost, view, lang)} · {dict.attribution.unattributed}{" "}
           {scopedAmount(unattributed.cost, view, lang)}
@@ -542,13 +697,13 @@ export function Trust({ size, lang, usageClient = "all", specimen }) {
 
   if (size === "medium") {
     return (
-      <Frame kind="trust" size={size} lang={lang} {...header} Icon={ShieldCheck}>
+      <Frame kind="trust" size={size} lang={lang} {...header} Icon={ShieldCheck} pricing={pricing}>
         <div className="w-list">
           {view.quality.map((tier) => (
             <WRow
               key={tier.quality}
               label={dict.attribution[tier.quality]}
-              value={scopedAmount(tier.cost, view, lang)}
+              value={tierAmount(tier)}
               share={tier.share}
               tone={tones[tier.quality]}
               lang={lang}
@@ -571,7 +726,7 @@ export function Trust({ size, lang, usageClient = "all", specimen }) {
   }
 
   return (
-    <Frame kind="trust" size={size} lang={lang} {...header} Icon={ShieldCheck}>
+    <Frame kind="trust" size={size} lang={lang} {...header} Icon={ShieldCheck} pricing={pricing}>
       <span className="w-eyebrow">{dict.widgets.measurement}</span>
       <WidgetShare value={determinable.share} lang={lang} className="w-headline good" />
       <small className="w-support">{dict.widgets.determinateCost}</small>
@@ -580,7 +735,7 @@ export function Trust({ size, lang, usageClient = "all", specimen }) {
           <WRow
             key={tier.quality}
             label={dict.attribution[tier.quality]}
-            value={scopedAmount(tier.cost, view, lang)}
+            value={tierAmount(tier)}
             share={tier.share}
             tone={tones[tier.quality]}
             lang={lang}
@@ -591,25 +746,43 @@ export function Trust({ size, lang, usageClient = "all", specimen }) {
         <span className="w-eyebrow">{view.providerQuality.length ? dict.attribution.byProvider : dict.attribution.coverage}</span>
         {coverageReading("small") ?? <small>{formatShare(view.pricing.coverage, lang)}</small>}
       </div>
-      {view.providerQuality.length > 0 && <div className="w-list" data-widget-provider-quality>
-        {view.providerQuality.map((item) => (
-          <WRow
-            key={item.provider}
-            label={dict.clients[item.provider]}
-            value={formatCost(item.cost, lang)}
-            share={item.share}
-            tone="good"
-            lang={lang}
-          />
-        ))}
-      </div>}
+      {view.providerQuality.length > 0 && <ProviderRows key={lang} items={view.providerQuality} lang={lang} fold={useReadability}
+        amount={(item) => `${item.incomplete ? "≈" : ""}${usageCost(item.cost, lang, useReadability)}`} />}
       {view.pricing.mapped && pricingBasisVisible(view.pricing) && <PricingBasisNote key={lang} pricing={view.pricing} dict={dict} />}
-      {!view.pricingComplete && !view.pricing.mapped && <div className="w-note">
+      {!view.pricingComplete && !view.pricing.mapped && view.pricing.identifiers.length > 0 && <div className="w-note">
         <span>{dict.attribution.unpriced}</span>
         <strong>{view.pricing.identifiers[0]}</strong>
         <small>{dict.attribution.incompleteNote}</small>
       </div>}
+      {/* 没有未计价的标识、成本仍不完整时，底部写一行。 */}
+      {useReadability && !view.pricingComplete && !(view.pricing.unpricedEvents > 0) && <small className="w-support" style={{ marginTop: "auto", color: "var(--rd-note)" }}>{dict.widgets.usageState.costIncomplete}</small>}
     </Frame>
+  );
+}
+
+// 按服务商的行。候选画法按金额从高到低列，放不下时减一行，其余合成一行；映射计价依据先收到最少的行数。
+function ProviderRows({ items, lang, fold, amount }) {
+  const dict = catalogs[lang];
+  const ref = useRef(null);
+  const [shown, setShown] = useState(items.length);
+  useLayoutEffect(() => {
+    const body = ref.current?.closest(".widget-body");
+    const basis = body?.querySelector("[data-basis-rows]");
+    if (!fold || !body || shown <= 1 || Number(basis?.dataset.basisRows) > MIN_BASIS_ROWS) return;
+    if (body.scrollHeight > body.clientHeight) setShown(shown - 1);
+  });
+  const sorted = fold ? items.toSorted((left, right) => right.cost - left.cost) : items;
+  const rows = sorted.slice(0, shown);
+  const name = (item) => dict.clients[item.provider] ?? item.provider;
+  const hidden = rows.length < items.length
+    ? hiddenProviders(sorted.slice(shown).map((item) => ({ name: name(item), amount: amount(item) })), lang) : null;
+  return (
+    <div ref={ref} className="w-list" data-widget-provider-quality>
+      {rows.map((item) => (
+        <WRow key={item.provider} label={name(item)} value={amount(item)} share={item.share} tone="good" lang={lang} />
+      ))}
+      {hidden && <small className="w-support" data-rd-more-providers aria-label={hidden.spoken}>{hidden.text}</small>}
+    </div>
   );
 }
 
@@ -620,6 +793,7 @@ export function Rhythm({ size, lang, usageClient = "all", specimen }) {
   const data = specimen?.rhythm ?? rhythm[usageClient];
   const header = usageHeader("rhythm", size, dict, usageClient);
   const idle = data.activeDays === 0;
+  const noTokens = idle && specimen ? idleText(specimen.views["30d"], lang, candidate) : copy.noActivity;
 
   if (size === "small") {
     return (
@@ -630,13 +804,22 @@ export function Rhythm({ size, lang, usageClient = "all", specimen }) {
           <em> / 30</em>
         </strong>
         <small className="w-support">
-          {idle ? copy.noActivity : dict.widgets.busiestAt(dict.rhythm.weekdays[data.busiestDay], formatHourRangeShort(data.peakStart, data.peakEnd, lang))}
+          {idle ? noTokens : dict.widgets.busiestAt(dict.rhythm.weekdays[data.busiestDay], formatHourRangeShort(data.peakStart, data.peakEnd, lang))}
         </small>
       </Frame>
     );
   }
 
   if (size === "medium") {
+    // 候选：图例放页头行，钟点刻度占满整宽，与下面的格子对齐。
+    if (candidate) return (
+      <Frame kind="rhythm" size={size} lang={lang} {...header} Icon={ClockCounterClockwise} headerLegend={<HeaderLegend key={lang} lang={lang} />}>
+        <div className="w-hour-axis" aria-hidden="true">
+          {["00", "06", "12", "18", "24"].map((mark) => <span key={mark}>{mark}</span>)}
+        </div>
+        {idle ? <p className="rd-q-none"><b>{noTokens}</b></p> : <Heat lang={lang} data={data} compact />}
+      </Frame>
+    );
     return (
       <Frame kind="rhythm" size={size} lang={lang} {...header} Icon={ClockCounterClockwise}>
         <div className="w-axis-row">
@@ -647,7 +830,7 @@ export function Rhythm({ size, lang, usageClient = "all", specimen }) {
           </div>
           <WLegend lang={lang} />
         </div>
-        {idle ? <p className="rd-q-none"><b>{copy.noActivity}</b></p> : <Heat lang={lang} data={data} compact />}
+        {idle ? <p className="rd-q-none"><b>{noTokens}</b></p> : <Heat lang={lang} data={data} compact />}
       </Frame>
     );
   }
@@ -666,7 +849,7 @@ export function Rhythm({ size, lang, usageClient = "all", specimen }) {
           <span key={mark}>{mark}</span>
         ))}
       </div>
-      {idle ? <small className="w-support">{copy.noActivity}</small> : <Heat lang={lang} data={data} />}
+      {idle ? <small className="w-support">{noTokens}</small> : <Heat lang={lang} data={data} />}
       <div className="w-divider">
         <span className="w-eyebrow">{dict.widgets.context90}</span>
         {daily.length > 0 && <small>{formatDate(daily[0].date, lang)} – {formatDate(daily.at(-1).date, lang)}</small>}

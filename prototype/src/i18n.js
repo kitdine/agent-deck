@@ -1,7 +1,7 @@
 // 中英两套文案。中文标签普遍比英文宽 30~50%，两套都能切是为了在原型阶段就看出会不会撞版。
 // 数字、货币、日期一律走 Intl，跟着语言走，不在字符串里写死 $ 或 en-US。
 
-import { agyCopy } from "./antigravity.js";
+import { agyCopy } from "./antigravity.js"; import { fixedHalfEven } from "./quotaPercent.js";
 import { priceFreshnessCopy } from "./priceFreshnessHealth.js";
 import { mappingHoverLines, scopeCompact } from "./pricingBasis.js";
 
@@ -440,6 +440,31 @@ const zh = {
     updatedNow: "刚刚更新",
     updated: (rel) => `${rel}更新`,
     scopeUnavailable: "所选客户端的用量数据不可用",
+    // 用量卡的快照状态（opencode-support）。
+    usageState: {
+      now: "刚刚",
+      partial: "部分数据不可用",
+      partialShort: "缺数据",
+      lastUpdated: (rel) => `上次更新于${rel}`,
+      costIncomplete: "成本不完整",
+      allUsage: "全部消耗",
+      callsWithoutTokens: "有调用，无 Token",
+      moreProviders: (count) => `另 ${count} 个服务商`,
+      unknown: "未知",
+      topShort: "最大模型",
+      tokens: "Token",
+      scopes: { work: { short: "工作", spoken: "工作" }, auxiliary: { short: "辅助", spoken: "辅助" }, all: { short: "全部", spoken: "全部" } },
+      sessionLead: (scope, count) => `${scope} ${count} 会话`,
+      sessionScopeUnavailable: "会话范围不可用",
+      sessionsUnavailable: "会话范围不可用",
+      sessionsOnly: (count) => `会话 · ${count}`,
+      observed: (rel) => `来源观测于 ${rel}`,
+      reconcileSpoken: (unavailable, pending, overBudget) => `OpenCode 对账：${[
+        unavailable > 0 && `${unavailable} 个会话${overBudget && unavailable === 1 ? "超出读取预算" : "无法对账"}`,
+        pending > 0 && `${pending} 个${unavailable > 0 ? "" : "会话"}待处理`,
+      ].filter(Boolean).join("，")}。${overBudget && unavailable > 1 ? " 有会话超出读取预算。" : ""}`,
+      reconcile: (unavailable, pending) => `对账：${[unavailable > 0 && `${unavailable} 不可用`, pending > 0 && `${pending} 待处理`].filter(Boolean).join(" · ")}`,
+    },
     quotaContextChanged: "登录已变化",
     quotaIdentityKeyReset: "旧额度无法关联",
     quotaSignedIn: (email) => `当前登录 ${email}`,
@@ -1041,6 +1066,31 @@ const en = {
     updatedNow: "Updated now",
     updated: (rel) => `Updated ${rel}`,
     scopeUnavailable: "Usage data unavailable for this client",
+    // Snapshot state of the usage cards (opencode-support).
+    usageState: {
+      now: "now",
+      partial: "Some data unavailable",
+      partialShort: "Partial",
+      lastUpdated: (rel) => `Last updated ${rel}`,
+      costIncomplete: "Cost incomplete",
+      allUsage: "All usage",
+      callsWithoutTokens: "Calls, no tokens",
+      moreProviders: (count) => `${count} more ${count === 1 ? "provider" : "providers"}`,
+      unknown: "Unknown",
+      topShort: "Top",
+      tokens: "Tokens",
+      scopes: { work: { short: "Work", spoken: "Work" }, auxiliary: { short: "Aux", spoken: "Auxiliary" }, all: { short: "All", spoken: "All" } },
+      sessionLead: (scope, count) => `${scope} ${count}`,
+      sessionScopeUnavailable: "Session scope unavailable",
+      sessionsUnavailable: "Sessions unavailable",
+      sessionsOnly: (count) => `Sessions · ${count}`,
+      observed: (rel) => `Source observed ${rel}`,
+      reconcileSpoken: (unavailable, pending, overBudget) => `OpenCode reconciliation: ${[
+        unavailable > 0 && `${unavailable} ${unavailable === 1 ? "session" : "sessions"} ${overBudget && unavailable === 1 ? "exceeds the read budget" : "cannot be reconciled"}`,
+        pending > 0 && `${pending} ${pending === 1 ? "session is" : "sessions are"} pending`,
+      ].filter(Boolean).join("; ")}.${overBudget && unavailable > 1 ? " A session exceeds the read budget." : ""}`,
+      reconcile: (unavailable, pending) => `Reconcile: ${[unavailable > 0 && `${unavailable} unavailable`, pending > 0 && `${pending} pending`].filter(Boolean).join(" · ")}`,
+    },
     quotaContextChanged: "Sign-in changed",
     quotaIdentityKeyReset: "Prior quota unlinked",
     quotaSignedIn: (email) => `Signed in ${email}`,
@@ -1222,10 +1272,12 @@ export function formatCost(value, lang, options = {}) {
   }).format(value);
 }
 
+// 与原生菜单栏、小组件相同：较小的单位会进位到 1,000 时，从那里起就用较大的单位。
 export function formatTokens(value) {
-  if (value >= 1e9) return `${(value / 1e9).toFixed(1)}B`;
-  if (value >= 1e6) return `${(value / 1e6).toFixed(value >= 1e8 ? 0 : 1)}M`;
-  if (value >= 1e3) return `${(value / 1e3).toFixed(0)}K`;
+  if (value >= 999_950_000) return `${fixedHalfEven(value / 1e9, 1)}B`;
+  if (value >= 99_950_000) return `${fixedHalfEven(value / 1e6, 0)}M`;
+  if (value >= 999_500) return `${fixedHalfEven(value / 1e6, 1)}M`;
+  if (value >= 1e3) return `${fixedHalfEven(value / 1e3, 0)}K`;
   return `${value}`;
 }
 

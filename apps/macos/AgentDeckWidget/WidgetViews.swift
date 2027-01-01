@@ -109,14 +109,31 @@ enum WidgetAccessibility {
 		top: DesktopPresentationModelV1,
 		display: DesktopPresentationModelDisplay,
 		share: WidgetShare,
+		reconciliation: String? = nil,
 		bundle: Bundle? = nil
 	) -> WidgetAccessibilityDescriptor {
 		metric(
 			label: "\(WidgetCopy.text("Top model", bundle: bundle)): \(display.text)",
 			values: [
 				share.accessibilityText(bundle: bundle),
-				"\(WidgetFormat.tokens(top.value.tokens)) \(WidgetCopy.text("of", bundle: bundle)) \(WidgetFormat.tokens(period.totals.tokens)) \(WidgetCopy.text("Tokens", bundle: bundle))",
+				"\(modelVolume(top, of: period, bundle: bundle)) \(WidgetCopy.text("Tokens", bundle: bundle))",
+				reconciliation,
 			]
+		)
+	}
+
+	/// Tokens are total usage: the session scope never filters them. A card draws
+	/// the number without its unit.
+	static func volume(_ totals: DesktopPresentationTotalsV1, bundle: Bundle? = nil) -> String {
+		"\(WidgetFormat.tokens(totals.tokens)) \(WidgetCopy.text("Tokens", bundle: bundle)) · \(WidgetCopy.text("All usage", bundle: bundle))"
+	}
+
+	/// The model's tokens out of the period's.
+	static func modelVolume(
+		_ item: DesktopPresentationModelV1, of period: DesktopUsagePeriodV1, bundle: Bundle? = nil
+	) -> String {
+		WidgetCopy.format(
+			"%@ of %@", [WidgetFormat.tokens(item.value.tokens), WidgetFormat.tokens(period.totals.tokens)], bundle: bundle
 		)
 	}
 
@@ -124,12 +141,13 @@ enum WidgetAccessibility {
 		item: DesktopPresentationModelV1,
 		display: DesktopPresentationModelDisplay,
 		share: WidgetShare,
+		reconciliation: String? = nil,
 		bundle: Bundle? = nil
 	) -> WidgetAccessibilityDescriptor {
 		metric(
 			label: display.text,
 			values: ["\(WidgetFormat.tokens(item.value.tokens)) \(WidgetCopy.text("Tokens", bundle: bundle))",
-				share.accessibilityText(bundle: bundle)]
+				share.accessibilityText(bundle: bundle), reconciliation]
 		)
 	}
 
@@ -143,6 +161,7 @@ enum WidgetAccessibility {
 			return metric(label: label, values: [WidgetCopy.text("Data unavailable", bundle: bundle)])
 		}
 		let unit = WidgetCopy.text(trend.unitKey, bundle: bundle)
+		// A drawn trend has tokens. Without a peak, they all cost $0.00.
 		let peak = trend.peakIndex.map { trend.items[$0] }
 		let firstDate = WidgetFormat.date(first.date, locale: locale)
 		let lastDate = WidgetFormat.date(last.date, locale: locale)
@@ -151,7 +170,7 @@ enum WidgetAccessibility {
 			unit,
 			peak.map {
 				"\(WidgetCopy.text("Peak", bundle: bundle)): \(WidgetFormat.date($0.date, locale: locale)), \(amount($0.value, tokens: trend.usesTokens, bundle: bundle))"
-			} ?? WidgetCopy.text("No activity", bundle: bundle),
+			} ?? WidgetFormat.cost(0, incomplete: false),
 			"\(WidgetCopy.text("Trend", bundle: bundle)): \(trendDirection(trend.values, bundle: bundle))",
 		])
 	}
@@ -159,7 +178,7 @@ enum WidgetAccessibility {
 	static func calendar(
 		_ calendar: WidgetRhythmCalendar, bundle: Bundle? = nil, locale: Locale = .current
 	) -> WidgetAccessibilityDescriptor {
-		let label = WidgetCopy.text("90-day context", bundle: bundle)
+		let label = WidgetCopy.text("90-day activity", bundle: bundle)
 		guard let first = calendar.items.first, let last = calendar.items.last else {
 			return metric(label: label, values: [WidgetCopy.text("Data unavailable", bundle: bundle)])
 		}
@@ -168,19 +187,33 @@ enum WidgetAccessibility {
 		let lastDate = WidgetFormat.date(last.date, locale: locale)
 		return metric(label: label, values: [
 			"\(WidgetCopy.text("Date range", bundle: bundle)): \(firstDate) – \(lastDate)",
-			dates.isEmpty ? WidgetCopy.text("No activity", bundle: bundle)
+			dates.isEmpty ? WidgetCopy.text(calendar.items.idleQualifier.titleKey, bundle: bundle)
 				: "\(WidgetCopy.text("Peak", bundle: bundle)): \(dates), \(WidgetFormat.tokens(calendar.maximum)) \(WidgetCopy.text("Tokens", bundle: bundle))",
 		])
 	}
 
-	static func pricingCoverage(_ coverage: WidgetTrustCoverage, bundle: Bundle? = nil) -> WidgetAccessibilityDescriptor {
+	/// `costIncomplete` is for a card that does not draw that line itself.
+	static func pricingCoverage(
+		_ coverage: WidgetTrustCoverage, costIncomplete: Bool = false, bundle: Bundle? = nil
+	) -> WidgetAccessibilityDescriptor {
 		metric(label: coverage.label(bundle: bundle), values: [
 			coverage.share.accessibilityText(unknown: coverage.unknownReason(bundle: bundle), bundle: bundle),
 			coverage.unpricedText(bundle: bundle),
+			costIncomplete ? WidgetCopy.text("Cost incomplete", bundle: bundle) : nil,
 		])
 	}
 
-	static func hourGrid(_ rhythm: DesktopUsageRhythmV1) -> WidgetAccessibilityDescriptor {
+	/// `period` and `observation` are for a card that does not draw them in full.
+	static func footer(
+		_ presentation: WidgetFooterPresentation, period: String? = nil, observation: String? = nil
+	) -> WidgetAccessibilityDescriptor {
+		metric(label: [period, presentation.updateText].compactMap { $0 }.joined(separator: ", "), values: [
+			presentation.qualifierText.isEmpty ? nil : presentation.qualifierText,
+			observation,
+		])
+	}
+
+	static func hourGrid(_ rhythm: DesktopUsageRhythmV1, idle: String) -> WidgetAccessibilityDescriptor {
 		let weekdays = WidgetFormat.weekdays
 		let range = "\(WidgetFormat.weekday(weekdays[0])) – \(WidgetFormat.weekday(weekdays[6])), 00–24"
 		guard let maximum = rhythm.intensities.max(), maximum > 0,
@@ -188,7 +221,7 @@ enum WidgetAccessibility {
 		else {
 			return metric(label: WidgetCopy.text("Activity by hour"), values: [
 				"\(WidgetCopy.text("Date range")): \(range)",
-				WidgetCopy.text("No activity"),
+				idle,
 			])
 		}
 		let day = index / 24
@@ -255,7 +288,7 @@ struct WidgetHeaderPresentation {
 		case .trust: compact ? "Trust" : "Attribution"
 		case .rhythm: compact ? "Compact rhythm title" : "Activity"
 		case .quota: "Quota"
-		case .clientComparison: "Client comparison"
+		case .clientComparison: "Comparison title"
 		}
 		title = WidgetCopy.text(titleKey, bundle: bundle)
 		let client = WidgetCopy.client(entry.client, bundle: bundle)
@@ -268,7 +301,9 @@ struct WidgetHeaderPresentation {
 				scope = compact ? client : period
 				footerPeriod = compact ? period : nil
 			} else {
-				scope = "\(client) · \(period)"
+				// The fixed-period cards name a client only when one is chosen.
+				let hasFixedPeriod = entry.kind == .trust || entry.kind == .rhythm
+				scope = hasFixedPeriod && entry.client == .all ? period : "\(client) · \(period)"
 				footerPeriod = nil
 			}
 		case .clientComparison:
@@ -332,6 +367,20 @@ private extension View {
 		accessibilityElement(children: .ignore)
 			.accessibilityLabel(Text(descriptor.label))
 			.accessibilityValue(Text(descriptor.value))
+			.preference(key: WidgetDescriptorsPreferenceKey.self, value: [descriptor])
+	}
+
+	/// The same, for a reading whose description ends with the reconciliation
+	/// sentence when there is one.
+	func widgetAccessibility(_ descriptor: WidgetAccessibilityDescriptor, reconciliation: String?) -> some View {
+		widgetAccessibility(descriptor)
+			.preference(key: WidgetReconciliationPreferenceKey.self, value: reconciliation == nil ? [] : [.accessibility(descriptor)])
+	}
+
+	/// The same, for a reading that says more than the card draws.
+	func widgetAccessibility(_ descriptor: WidgetAccessibilityDescriptor, role: WidgetSpokenRole) -> some View {
+		widgetAccessibility(descriptor)
+			.preference(key: WidgetSpokenPreferenceKey.self, value: [role: descriptor])
 	}
 
 	@ViewBuilder
@@ -421,9 +470,8 @@ struct AgentDeckWidgetView: View {
 				} else {
 					Text(WidgetCopy.text("Choose the extra large widget size")).font(.system(size: 11))
 				}
-			} else if model.surface == .unavailable {
-				let missingClient = entry.kind != .quota && entry.client != .all && model.scope == nil
-				UnavailableWidget(kind: entry.kind, missingClient: missingClient)
+			} else if let reason = model.usageUnavailability(family: family) {
+				UnavailableUsage(client: entry.client, reason: reason, reconciliation: model.spokenReconciliation(family: family))
 			} else {
 				switch entry.kind {
 				case .magnitude: MagnitudeWidgetView(model: model, family: family)
@@ -437,6 +485,185 @@ struct AgentDeckWidgetView: View {
 	}
 }
 
+enum WidgetReconciliationCopy {
+	static func compact(_ counts: WidgetReconciliationCounts?, bundle: Bundle? = nil) -> String? {
+		guard let counts else { return nil }
+		if counts.unavailable > 0, counts.pending > 0 {
+			return WidgetCopy.format("opencode.reconciliation.compact_counts", [counts.unavailable, counts.pending], bundle: bundle)
+		}
+		if counts.unavailable > 0 {
+			return WidgetCopy.format("opencode.reconciliation.compact_unavailable", [counts.unavailable], bundle: bundle)
+		}
+		return WidgetCopy.format("opencode.reconciliation.compact_pending", [counts.pending], bundle: bundle)
+	}
+
+	static func accessibility(_ reconciliation: DesktopUsageReconciliationV1?, bundle: Bundle? = nil) -> String? {
+		guard let counts = WidgetReconciliationCounts(reconciliation) else { return nil }
+		let limited = reconciliation?.isOverReadBudget == true
+		let singleLimit = limited && counts.unavailable == 1
+		let sentence: String
+		if counts.unavailable > 0, counts.pending > 0 {
+			let key = singleLimit ? "opencode.reconciliation.accessibility_limit" : "opencode.reconciliation.accessibility_mixed"
+			sentence = WidgetCopy.format(key, [counts.unavailable, counts.pending], bundle: bundle)
+		} else if counts.unavailable > 0 {
+			let key = singleLimit ? "opencode.reconciliation.accessibility_unavailable_limit" : "opencode.reconciliation.accessibility_unavailable"
+			sentence = WidgetCopy.format(key, [counts.unavailable], bundle: bundle)
+		} else {
+			sentence = WidgetCopy.format("opencode.reconciliation.accessibility_pending", [counts.pending], bundle: bundle)
+		}
+		if limited && counts.unavailable > 1 {
+			return "\(sentence) \(WidgetCopy.text("opencode.reconciliation.accessibility_some_over_budget", bundle: bundle))"
+		}
+		return sentence
+	}
+}
+
+private extension WidgetSurfaceModel {
+	/// Large draws the count below its footer. The other sizes only speak it.
+	func spokenReconciliation(family: WidgetFamily) -> String? {
+		family == .systemLarge ? nil : WidgetReconciliationCopy.accessibility(usageReconciliation)
+	}
+
+	/// What a card says when the period it shows has no tokens.
+	var idleText: String {
+		WidgetCopy.text((period?.totals.idleQualifier ?? .empty).titleKey)
+	}
+}
+
+enum WidgetReconciliationPresentation: Equatable {
+	case footnote(String)
+	case accessibility(WidgetAccessibilityDescriptor)
+}
+
+struct WidgetReconciliationPreferenceKey: PreferenceKey {
+	static let defaultValue: [WidgetReconciliationPresentation] = []
+	static func reduce(value: inout [WidgetReconciliationPresentation], nextValue: () -> [WidgetReconciliationPresentation]) {
+		value += nextValue()
+	}
+}
+
+enum WidgetSpokenRole: Hashable {
+	case footer
+	case sessions
+	case magnitude
+	case topModel
+	case busiest
+	case trustSummary
+	case pricingCoverage
+	case moreProviders
+	/// A cell at the bottom of a large card, by its full label.
+	case stat(String)
+	case unavailableUsage
+	case period(WidgetPeriod)
+}
+
+struct WidgetSpokenPreferenceKey: PreferenceKey {
+	static let defaultValue: [WidgetSpokenRole: WidgetAccessibilityDescriptor] = [:]
+
+	static func reduce(
+		value: inout [WidgetSpokenRole: WidgetAccessibilityDescriptor],
+		nextValue: () -> [WidgetSpokenRole: WidgetAccessibilityDescriptor]
+	) {
+		value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+	}
+}
+
+/// Every description of a card, in order.
+struct WidgetDescriptorsPreferenceKey: PreferenceKey {
+	static let defaultValue: [WidgetAccessibilityDescriptor] = []
+
+	static func reduce(value: inout [WidgetAccessibilityDescriptor], nextValue: () -> [WidgetAccessibilityDescriptor]) {
+		value += nextValue()
+	}
+}
+
+enum WidgetUsageGeometryRole: Hashable {
+	case comparisonRow(String)
+	case comparisonCoverage(String)
+	case comparisonCount
+	case comparisonTrend(String)
+	case comparisonTrendChart(String)
+	case comparisonFooter
+	case compositionModel(String)
+	case compositionReadout(String)
+	case compositionTrack(String)
+	case compositionFill(String)
+	case usageFooter
+	case usageTrendChart
+	case largeAmount
+	case periodAmount(WidgetPeriod)
+	case reconciliationFootnote
+	case sourceObservation
+	case headerScope
+	case heatLegend
+	case hourAxis
+	case hourGrid
+	case trustProvider(String)
+	case trustMoreProviders
+	case smallText(WidgetSmallText)
+}
+
+/// The one-line texts of a small card.
+enum WidgetSmallText: Hashable {
+	case footerUpdate
+	case footerPartial
+	case amount
+	case amountStatus
+	case volume
+	case sessions
+	case topModelLabel
+	case topModelProvider
+	case topModel
+	case trustLabel
+	case trustReading
+	case trustTiers
+	case trustTier(String)
+	case busiest
+}
+
+struct WidgetUsageGeometryMeasurement: Equatable {
+	let frame: CGRect
+	let text: String?
+}
+
+struct WidgetUsageGeometryPreferenceKey: PreferenceKey {
+	static let defaultValue: [WidgetUsageGeometryRole: WidgetUsageGeometryMeasurement] = [:]
+
+	static func reduce(
+		value: inout [WidgetUsageGeometryRole: WidgetUsageGeometryMeasurement],
+		nextValue: () -> [WidgetUsageGeometryRole: WidgetUsageGeometryMeasurement]
+	) {
+		value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+	}
+}
+
+private extension View {
+	@ViewBuilder
+	func widgetUsageGeometry(_ role: WidgetUsageGeometryRole?, text: String? = nil) -> some View {
+		if let role {
+			background {
+				GeometryReader { proxy in
+					Color.clear.preference(key: WidgetUsageGeometryPreferenceKey.self, value: [
+						role: WidgetUsageGeometryMeasurement(frame: proxy.frame(in: .global), text: text),
+					])
+				}
+			}
+		} else {
+			self
+		}
+	}
+}
+
+enum WidgetSourceObservationText {
+	static func retained(_ stamp: String?, now: Date, bundle: Bundle? = nil) -> String? {
+		guard let stamp, let observed = DesktopTimestamp.date(from: stamp) else { return nil }
+		let formatter = RelativeDateTimeFormatter()
+		formatter.unitsStyle = .abbreviated
+		let relative = formatter.localizedString(for: min(observed, now), relativeTo: now)
+		return WidgetCopy.format("Source observed %@", value: relative, bundle: bundle)
+	}
+}
+
 enum ClientComparisonText {
 	static func reason(_ reason: WidgetClientComparison.Unavailability, bundle: Bundle? = nil) -> String {
 		let key = switch reason {
@@ -444,7 +671,7 @@ enum ClientComparisonText {
 		case .missingClient: "Snapshot has no entry for this client"
 		case .ambiguousClient: "Snapshot has conflicting client entries"
 		case .periodsUnavailable: "Usage periods unavailable"
-		case .missingPeriod: "Selected period missing"
+		case .missingPeriod: "No entry for this period"
 		case .ambiguousPeriod: "Selected period has conflicting entries"
 		}
 		return WidgetCopy.text(key, bundle: bundle)
@@ -453,20 +680,19 @@ enum ClientComparisonText {
 	static func amount(_ amount: WidgetClientComparison.Amount, bundle: Bundle? = nil) -> (text: String, status: String?) {
 		switch amount {
 		case let .complete(value): (WidgetFormat.cost(value, incomplete: false), nil)
-		case let .partial(value): (WidgetFormat.cost(value, incomplete: true), WidgetCopy.text("Cost incomplete", bundle: bundle))
-		case .noEstimate: ("—", WidgetCopy.text("No estimate", bundle: bundle))
+		case let .partial(value): (WidgetFormat.cost(value, incomplete: true), WidgetCopy.text("Comparison cost incomplete", bundle: bundle))
+		case .noEstimate: ("—", WidgetCopy.text("Comparison no estimate", bundle: bundle))
 		}
 	}
 
 	static func coverage(_ coverage: WidgetClientComparison.Coverage, bundle: Bundle? = nil) -> (share: WidgetShare, status: String) {
 		switch coverage {
-		case .unavailable: return (WidgetShare(percent: nil), WidgetCopy.text("Pricing unavailable", bundle: bundle))
+		case .unavailable: return (WidgetShare(percent: nil), WidgetCopy.text("Comparison pricing unavailable", bundle: bundle))
 		case .noEvents: return (WidgetShare(percent: nil), WidgetCopy.text("Nothing to price", bundle: bundle))
 		case let .events(priced, unpriced):
-			let share = WidgetShare(percent: Double(priced) / (Double(priced) + Double(unpriced)) * 100)
+			let share = WidgetShare(priced: priced, unpriced: unpriced)
 			if unpriced == 0 { return (share, WidgetCopy.text("All priced", bundle: bundle)) }
-			let key = unpriced == 1 ? "%@ unpriced event" : "%@ unpriced events"
-			return (share, WidgetCopy.format(key, value: unpriced.formatted(), bundle: bundle))
+			return (share, WidgetCopy.format("Comparison unpriced calls", value: unpriced.formatted(), bundle: bundle))
 		}
 	}
 
@@ -482,19 +708,17 @@ enum ClientComparisonText {
 		let range: String
 		let peak: String?
 		if period == .today {
-			range = "\(formatter.string(from: trend.firstDay)) · 00:00–\(hour(trend.tokens.count - 1))"
-			peak = trend.peakIndex.map(hour)
+			range = "\(formatter.string(from: trend.firstDay)) · 00:00–\(String(format: "%02d:00", trend.tokens.count - 1))"
+			peak = trend.peakIndex.map { WidgetCopy.format("Peak hour", [Int64($0)], bundle: bundle) }
 		} else {
 			range = "\(formatter.string(from: trend.firstDay))–\(formatter.string(from: trend.lastDay))"
 			peak = trend.peakIndex.flatMap { trend.day(at: $0) }.map(formatter.string(from:))
 		}
 		guard let peak else {
-			return (WidgetCopy.text(usage.hasNoActivity ? "No activity" : "No token peak", bundle: bundle), range)
+			return (WidgetCopy.text(usage.hasNoActivity ? "No activity" : "Calls, no tokens", bundle: bundle), range)
 		}
 		return (WidgetCopy.format("Peak %@", value: peak, bundle: bundle), range)
 	}
-
-	private static func hour(_ index: Int) -> String { String(format: "%02d:00", index) }
 
 	static func age(_ age: WidgetUsageAge, bundle: Bundle? = nil) -> String? {
 		switch age {
@@ -513,7 +737,7 @@ private struct ClientComparisonFooter: View {
 		let updated = updateText
 		let stale = model.usageAge == .old ? ClientComparisonText.age(.old) : nil
 		let partial = model.entry.snapshot?.partial == true ? WidgetCopy.text("Some data unavailable") : nil
-		let provenance = WidgetCopy.text("All three from one snapshot")
+		let provenance = WidgetCopy.text("From the same snapshot")
 		let descriptor = WidgetAccessibility.metric(label: updated, values: [stale, partial, provenance])
 		Text([updated, stale, partial, provenance].compactMap { $0 }.joined(separator: " · "))
 			.font(.system(size: 11))
@@ -522,13 +746,14 @@ private struct ClientComparisonFooter: View {
 			.frame(maxWidth: .infinity, alignment: .leading)
 			.padding(.top, 3)
 			.widgetAccessibility(descriptor)
+			.widgetUsageGeometry(.comparisonFooter)
 	}
 
 	private var updateText: String {
 		guard let snapshot = model.entry.snapshot, let date = DesktopTimestamp.date(from: snapshot.generatedAt) else {
 			return WidgetCopy.text("Update time unknown")
 		}
-		guard model.now.timeIntervalSince(date) >= 60 else { return WidgetCopy.text("Updated now") }
+		guard model.now.timeIntervalSince(date) >= WidgetUsageAge.timedAfter else { return WidgetCopy.text("Updated now") }
 		let formatter = RelativeDateTimeFormatter()
 		formatter.unitsStyle = .abbreviated
 		let relative = formatter.localizedString(for: date, relativeTo: model.now)
@@ -553,23 +778,37 @@ private struct ClientComparisonWidgetView: View {
 	@Environment(\.dynamicTypeSize) private var typeSize
 	let model: WidgetSurfaceModel
 
+	// The four-row measurements of the design. A comparison always has the same
+	// four rows, so the height budget does not depend on what a row discloses.
 	private let margin: CGFloat = 10
-	private let gap: CGFloat = 9
+	private let columnGap: CGFloat = 12
+	private let rowGap: CGFloat = 6
+	private let rowPadding: CGFloat = 6
+	private let headingHeight: CGFloat = 16
+	private let cellGap: CGFloat = 2
+	private let trendHeight: CGFloat = 14
+	// Reserve a single line for the 11pt mixed-state disclosure in both
+	// layouts. The trend column yields space before the usage or cost cells.
+	private let reconciliationWidth: CGFloat = 196
 
 	var body: some View {
 		let comparison = model.comparison
+		let hasCounts = comparison.rows.contains { $0.reconciliation != nil }
 		GeometryReader { geometry in
 			let compact = typeSize == .accessibility5 || geometry.size.width < 550
-			let width = max(0, geometry.size.width - margin * 2 - gap * (compact ? 2 : 4))
-			let columns = (compact ? [0.58, 0.19, 0.23] : [0.16, 0.21, 0.17, 0.21, 0.25]).map { width * $0 }
-			VStack(alignment: .leading, spacing: 6) {
-				if !compact { headings(columns: columns) }
+			let width = max(0, geometry.size.width - margin * 2 - columnGap * (compact ? 2 : 4))
+			let columns = widths(width, compact: compact, hasCounts: hasCounts)
+			VStack(alignment: .leading, spacing: rowGap) {
+				if !compact { headings(columns: columns).frame(height: headingHeight) }
 				ForEach(Array(comparison.rows.enumerated()), id: \.element.id) { index, row in
 					let tint = index == 0 ? WidgetPalette.usageAccent(colorScheme) : WidgetPalette.usageModel(index, colorScheme)
+					// A row with a disclosure line is taller than an even share.
+					// It keeps its own height and the others divide the rest.
 					rowView(row, maximumTokens: comparison.maximumTokens, columns: columns, compact: compact)
 						.padding(.horizontal, margin)
-						.padding(.vertical, 5)
-						.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+						.padding(.vertical, rowPadding)
+						.frame(maxWidth: .infinity, maxHeight: row.reconciliation == nil ? .infinity : nil, alignment: .leading)
+						.widgetUsageGeometry(.comparisonRow(row.client))
 						.background {
 							HStack(spacing: 0) {
 								tint.frame(width: 3)
@@ -583,13 +822,28 @@ private struct ClientComparisonWidgetView: View {
 		}
 	}
 
+	private func widths(_ width: CGFloat, compact: Bool, hasCounts: Bool) -> [CGFloat] {
+		if compact {
+			let left = max(width * 0.58, min(width, reconciliationWidth + columnGap + 78))
+			let remaining = width - left
+			return [left, remaining * 19 / 42, remaining * 23 / 42]
+		}
+		let baseline = [0.16, 0.21, 0.17, 0.21, 0.25].map { width * $0 }
+		guard hasCounts, baseline[3] < reconciliationWidth else { return baseline }
+		let transfer = min(reconciliationWidth - baseline[3], baseline[4])
+		return [baseline[0], baseline[1], baseline[2], baseline[3] + transfer, baseline[4] - transfer]
+	}
+
 	private func headings(columns: [CGFloat]) -> some View {
-		let keys = ["Client", "Tokens · same scale", "Amount", "Pricing coverage", "Token trend"]
-		return HStack(alignment: .top, spacing: gap) {
+		let keys = ["Client", "Tokens", "Amount", "Pricing coverage", "Trend and peak"]
+		return HStack(alignment: .top, spacing: columnGap) {
 			ForEach(Array(keys.enumerated()), id: \.offset) { index, key in
-				Text(WidgetCopy.text(key))
-					.fontWeight(.semibold)
-					.frame(width: columns[index], alignment: .leading)
+				HStack(alignment: .firstTextBaseline, spacing: 6) {
+					Text(WidgetCopy.text(key)).fontWeight(.semibold)
+					if key == "Tokens" { Text(WidgetCopy.text("Same scale")).fontWeight(.medium) }
+				}
+				.lineLimit(1)
+				.frame(width: columns[index], alignment: .leading)
 			}
 		}
 		.foregroundStyle(.secondary)
@@ -602,54 +856,46 @@ private struct ClientComparisonWidgetView: View {
 		_ row: WidgetClientComparison.Row, maximumTokens: Int64, columns: [CGFloat], compact: Bool
 	) -> some View {
 		let client = DesktopPresentationModelV1.clientDisplayLabel(row.client)
+		let reconciliation = WidgetReconciliationCopy.compact(row.reconciliation)
+		let observed = WidgetSourceObservationText.retained(row.retainedObservation, now: model.now)
 		switch row.readout {
 		case let .unavailable(reason):
 			let title = WidgetCopy.text("Usage unavailable for this client")
 			let detail = ClientComparisonText.reason(reason)
-			HStack(alignment: .center, spacing: gap) {
-				clientTitle(client, age: nil).frame(width: compact ? columns[0] / 2 : columns[0], alignment: .leading)
-				VStack(alignment: .leading, spacing: 2) {
+			HStack(alignment: .center, spacing: columnGap) {
+				clientTitle(client, observed: observed).frame(width: compact ? columns[0] / 2 : columns[0], alignment: .leading)
+				VStack(alignment: .leading, spacing: cellGap) {
 					Text(title).font(.system(size: 13, weight: .semibold))
 					Text(detail).foregroundStyle(.secondary)
+					if let reconciliation { countLine(reconciliation) }
 				}
 			}
-			.comparisonAccessibility(WidgetAccessibility.metric(label: client, values: [title, detail]))
+			.comparisonAccessibility(WidgetAccessibility.metric(label: client, values: [title, detail, reconciliation, observed]))
 		case let .usage(usage):
 			let amount = ClientComparisonText.amount(usage.amount)
 			let coverage = ClientComparisonText.coverage(usage.coverage)
 			let trend = ClientComparisonText.trend(usage, period: model.entry.period)
-			let age = ClientComparisonText.age(model.usageAge)
-			HStack(alignment: .center, spacing: gap) {
+			HStack(alignment: .center, spacing: columnGap) {
 				if compact {
-					VStack(alignment: .leading, spacing: 3) {
-						clientTitle(client, age: age)
-						HStack(alignment: .top, spacing: gap) {
-							VStack(alignment: .leading, spacing: 2) {
-								Text(WidgetCopy.text("Amount")).foregroundStyle(.secondary)
-								amountCell(amount)
-							}
-							.frame(maxWidth: .infinity, alignment: .leading)
-							VStack(alignment: .leading, spacing: 2) {
-								Text(WidgetCopy.text("Pricing coverage")).foregroundStyle(.secondary)
-								coverageCell(coverage)
-							}
-							.frame(maxWidth: .infinity, alignment: .leading)
-						}
-					}
-					.frame(width: columns[0], alignment: .leading)
+					compactClientCells(client, id: row.client, observed: observed, amount: amount, coverage: coverage,
+						reconciliation: reconciliation, width: columns[0])
+						.frame(width: columns[0], alignment: .leading)
 					VStack(alignment: .leading, spacing: 2) {
 						Text(WidgetCopy.text("Tokens · same scale")).foregroundStyle(.secondary)
 						tokenCell(usage, maximumTokens: maximumTokens)
 					}
 					.frame(width: columns[1], alignment: .leading)
-					trendCell(usage.trend, summary: trend, compact: true)
+					trendCell(usage.trend, summary: trend.summary, client: row.client, compact: true)
 						.frame(width: columns[2], alignment: .leading)
 				} else {
-					clientTitle(client, age: age).frame(width: columns[0], alignment: .leading)
+					clientTitle(client, observed: observed).frame(width: columns[0], alignment: .leading)
 					tokenCell(usage, maximumTokens: maximumTokens).frame(width: columns[1], alignment: .leading)
 					amountCell(amount).frame(width: columns[2], alignment: .leading)
-					coverageCell(coverage).frame(width: columns[3], alignment: .leading)
-					trendCell(usage.trend, summary: trend, compact: false).frame(width: columns[4], alignment: .leading)
+					coverageCell(coverage, reconciliation: reconciliation)
+						.frame(width: columns[3], alignment: .leading)
+						.widgetUsageGeometry(.comparisonCoverage(row.client))
+					trendCell(usage.trend, summary: trend.summary, client: row.client, compact: false)
+						.frame(width: columns[4], alignment: .leading)
 				}
 			}
 			.comparisonAccessibility(WidgetAccessibility.metric(label: client, values: [
@@ -657,23 +903,62 @@ private struct ClientComparisonWidgetView: View {
 				"\(WidgetCopy.text("Amount")) \(amount.text)",
 				amount.status, WidgetCopy.text("Pricing coverage"),
 				coverage.share.accessibilityText(unknown: coverage.status),
-				coverage.share.percent == nil ? nil : coverage.status,
+				coverage.share.percent == nil ? nil : coverage.status, reconciliation,
 				trend.range.map { "\(WidgetCopy.text("Date range")) \($0)" },
-				trend.summary, age,
+				trend.summary, observed, ClientComparisonText.age(model.usageAge),
 			]))
 		}
 	}
 
-	private func clientTitle(_ name: String, age: String?) -> some View {
+	/// The largest text size puts the amount, the coverage and its disclosure
+	/// below the client name. The lines carry their own leading. The observation
+	/// stays below the name here too, and beside it the count takes no height.
+	private func compactClientCells(
+		_ client: String, id: String, observed: String?,
+		amount: (text: String, status: String?), coverage: (share: WidgetShare, status: String),
+		reconciliation: String?, width: CGFloat
+	) -> some View {
+		VStack(alignment: .leading, spacing: 0) {
+			clientTitle(client)
+			HStack(alignment: .top, spacing: columnGap) {
+				VStack(alignment: .leading, spacing: 0) {
+					if let observed { observationLine(observed).lineLimit(2) }
+					compactAmountCell(amount)
+				}
+				.frame(maxWidth: .infinity, alignment: .leading)
+				compactCoverageCell(coverage, reconciliation: reconciliation)
+					.frame(width: min(reconciliationWidth, width), alignment: .leading)
+					.widgetUsageGeometry(.comparisonCoverage(id))
+			}
+		}
+	}
+
+	/// The snapshot's own age is in the footer, for every row at once.
+	private func clientTitle(_ name: String, observed: String? = nil) -> some View {
 		VStack(alignment: .leading, spacing: 2) {
 			Text(name).font(.system(size: 13, weight: .semibold))
-			if let age { Text(age).foregroundStyle(.secondary) }
+			if let observed { observationLine(observed).lineLimit(2) }
 		}
+	}
+
+	private func observationLine(_ text: String) -> some View {
+		Text(text).foregroundStyle(.secondary).widgetUsageGeometry(.sourceObservation, text: text)
+	}
+
+	private func countLine(_ text: String) -> some View {
+		ViewThatFits(in: .horizontal) {
+			Text(text).lineLimit(1).fixedSize(horizontal: true, vertical: true)
+				.widgetUsageGeometry(.comparisonCount, text: text)
+			Text(text).lineLimit(1).minimumScaleFactor(0.8)
+				.widgetUsageGeometry(.comparisonCount, text: text)
+		}
+		.font(.system(size: 11))
+		.foregroundStyle(.secondary)
 	}
 
 	private func tokenCell(_ usage: WidgetClientComparison.Usage, maximumTokens: Int64) -> some View {
 		let share = maximumTokens == 0 ? WidgetShare(percent: 0) : WidgetShare(part: usage.tokens, total: maximumTokens)
-		return VStack(alignment: .leading, spacing: 3) {
+		return VStack(alignment: .leading, spacing: cellGap) {
 			Text(WidgetFormat.tokens(usage.tokens))
 				.font(.system(size: 17, weight: .semibold)).monospacedDigit().lineLimit(1)
 			ShareTrack(share: share, tone: WidgetPalette.usageModel(0, colorScheme)).frame(height: 8)
@@ -681,30 +966,78 @@ private struct ClientComparisonWidgetView: View {
 	}
 
 	private func amountCell(_ amount: (text: String, status: String?)) -> some View {
-		VStack(alignment: .leading, spacing: 2) {
-			Text(amount.text).font(.system(size: 17, weight: .semibold)).monospacedDigit().lineLimit(1)
-			if let status = amount.status {
-				Text(status).foregroundStyle(amount.text == "—" ? Color.secondary : WidgetPalette.usageWarning(colorScheme))
+		VStack(alignment: .leading, spacing: cellGap) {
+			amountValue(amount.text)
+			if let status = amount.status { amountStatus(status, amount: amount.text) }
+		}
+	}
+
+	private func compactAmountCell(_ amount: (text: String, status: String?)) -> some View {
+		VStack(alignment: .leading, spacing: 0) {
+			HStack(alignment: .firstTextBaseline, spacing: 3) {
+				Text(WidgetCopy.text("Amount")).foregroundStyle(.secondary).lineLimit(1)
+				amountValue(amount.text)
+			}
+			if let status = amount.status { amountStatus(status, amount: amount.text) }
+		}
+	}
+
+	private func amountValue(_ text: String) -> some View {
+		Text(text).font(.system(size: 17, weight: .semibold)).monospacedDigit().lineLimit(1)
+	}
+
+	private func amountStatus(_ status: String, amount: String) -> some View {
+		cellStatus(status)
+			.fontWeight(amount == "—" ? .regular : .semibold)
+			.foregroundStyle(amount == "—" ? Color.secondary : WidgetPalette.usageWarning(colorScheme))
+	}
+
+	/// One line in every column. A wrapped note would add a line to its row,
+	/// and four rows have no height for it.
+	private func cellStatus(_ text: String) -> some View {
+		Text(text).lineLimit(1).minimumScaleFactor(0.8)
+	}
+
+	private func coverageCell(
+		_ coverage: (share: WidgetShare, status: String), reconciliation: String?
+	) -> some View {
+		VStack(alignment: .leading, spacing: cellGap) {
+			ShareReadout(share: coverage.share).font(.system(size: 17, weight: .semibold))
+			ShareTrack(share: coverage.share, tone: WidgetPalette.usageModel(2, colorScheme)).frame(height: 6)
+			// The disclosure is a second line of the coverage note.
+			VStack(alignment: .leading, spacing: 0) {
+				cellStatus(coverage.status).foregroundStyle(.secondary)
+				if let reconciliation { countLine(reconciliation) }
 			}
 		}
 	}
 
-	private func coverageCell(_ coverage: (share: WidgetShare, status: String)) -> some View {
-		VStack(alignment: .leading, spacing: 2) {
-			ShareReadout(share: coverage.share).font(.system(size: 17, weight: .semibold))
-			ShareTrack(share: coverage.share, tone: WidgetPalette.usageModel(2, colorScheme)).frame(height: 6)
-			Text(coverage.status).foregroundStyle(.secondary)
+	private func compactCoverageCell(_ coverage: (share: WidgetShare, status: String), reconciliation: String?) -> some View {
+		VStack(alignment: .leading, spacing: 0) {
+			HStack(alignment: .firstTextBaseline, spacing: 3) {
+				Text(WidgetCopy.text("Pricing coverage")).foregroundStyle(.secondary).lineLimit(1)
+				ShareReadout(share: coverage.share).font(.system(size: 17, weight: .semibold))
+			}
+			HStack(spacing: 4) {
+				cellStatus(coverage.status).foregroundStyle(.secondary)
+				ShareTrack(share: coverage.share, tone: WidgetPalette.usageModel(2, colorScheme)).frame(width: 40, height: 6)
+			}
+			if let reconciliation { countLine(reconciliation) }
 		}
 	}
 
+	/// The date range stays in the row's spoken description.
 	private func trendCell(
-		_ trend: WidgetClientComparison.Trend?, summary: (summary: String, range: String?), compact: Bool
+		_ trend: WidgetClientComparison.Trend?, summary: String, client: String, compact: Bool
 	) -> some View {
-		VStack(alignment: .leading, spacing: 2) {
-			if let trend, !compact { trendBars(trend).frame(height: 30) }
-			Text(summary.summary)
-			if let range = summary.range { Text(range).foregroundStyle(.secondary) }
+		VStack(alignment: .leading, spacing: cellGap) {
+			if let trend, !compact {
+				trendBars(trend).frame(height: trendHeight)
+					.widgetUsageGeometry(.comparisonTrendChart(client))
+			}
+			cellStatus(summary).foregroundStyle(.secondary)
 		}
+		.widgetUsageGeometry(.comparisonTrend(client), text: summary)
 	}
 
 	private func trendBars(_ trend: WidgetClientComparison.Trend) -> some View {
@@ -721,7 +1054,7 @@ private struct ClientComparisonWidgetView: View {
 				}
 			}
 			.frame(maxHeight: .infinity, alignment: .bottom)
-			.background(alignment: .bottom) { Rectangle().fill(Color.secondary).frame(height: 1) }
+			.background(alignment: .bottom) { Rectangle().fill(WidgetPalette.trackOutline(colorScheme)).frame(height: 1) }
 		}
 		.accessibilityHidden(true)
 	}
@@ -768,9 +1101,14 @@ private struct WidgetFrame<Content: View>: View {
 
 	var body: some View {
 		let header = WidgetHeaderPresentation(entry: entry, family: family)
+		let observed = WidgetSourceObservationText.retained(entry.surfaceModel.retainedUsageObservation, now: entry.presentationDate)
+		let drawsObservation = WidgetLayoutContract.drawsSourceObservation(entry.kind, family: family)
+		// Medium rhythm has no line to spare for the legend in its body.
+		let showsHeatLegend = entry.kind == .rhythm && family == .systemMedium
+			&& entry.surfaceModel.scope?.rhythm.available == true
 		VStack(alignment: .leading, spacing: 0) {
 			WidgetHeader(
-				kind: entry.kind, presentation: header,
+				kind: entry.kind, presentation: header, showsHeatLegend: showsHeatLegend,
 				failureAccessibilityNode: failureSemantics?.accessibilityNodes[0],
 				failureGeometryRole: failureSemantics == nil ? nil : .header
 			)
@@ -781,18 +1119,43 @@ private struct WidgetFrame<Content: View>: View {
 			} else if entry.kind == .clientComparison, family == .systemExtraLarge, failureSemantics == nil {
 				ClientComparisonFooter(model: entry.surfaceModel)
 			} else {
-				footer(period: header.footerPeriod)
+				footer(period: header.footerPeriod, observation: drawsObservation ? nil : observed)
+					.widgetUsageGeometry(.usageFooter)
+				if drawsObservation, let observed {
+					Text(observed)
+						.font(.system(size: 11))
+						.foregroundStyle(.secondary)
+						.lineLimit(1)
+						.widgetUsageGeometry(.sourceObservation, text: observed)
+				}
+				// Small and medium have no line to spare for the count. Their
+				// readings speak it instead.
+				if family == .systemLarge,
+					let note = WidgetReconciliationCopy.compact(WidgetReconciliationCounts(entry.surfaceModel.usageReconciliation)) {
+					Text(note)
+						.font(.system(size: 11))
+						.foregroundStyle(.secondary)
+						.fixedSize(horizontal: false, vertical: true)
+						.frame(maxWidth: .infinity, alignment: .leading)
+						.preference(key: WidgetReconciliationPreferenceKey.self, value: [.footnote(note)])
+						.widgetUsageGeometry(.reconciliationFootnote, text: note)
+				}
 			}
 		}
 		.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 		.coordinateSpace(name: "WidgetFailureFrame")
 	}
 
-	private func footer(period: String?) -> some View {
-		WidgetFooter(
-			entry: entry, qualifiers: qualifiers,
+	private func footer(period: String?, observation: String?) -> some View {
+		// The body of an idle card says so. Magnitude states the price qualifier
+		// beside its amounts: small and large next to the headline, medium in the
+		// axis row.
+		let drawn = qualifiers.filter { !$0.isIdle && !(entry.kind == .magnitude && $0.isPricing) }
+		let isSmallUsage = family == .systemSmall && entry.kind != .quota && entry.kind != .clientComparison
+		return WidgetFooter(
+			entry: entry, qualifiers: qualifiers, drawnQualifiers: drawn, observation: observation,
 			fixedText: fixedFooterText, lineLimit: entry.kind == .quota && family == .systemSmall ? 2 : 1,
-			period: period,
+			period: period, isSmallUsage: isSmallUsage,
 			failureAccessibilityNode: failureSemantics?.accessibilityNodes[2],
 			failureGeometryRole: failureSemantics == nil ? nil : .footer
 		)
@@ -802,25 +1165,21 @@ private struct WidgetFrame<Content: View>: View {
 private struct WidgetHeader: View {
 	let kind: AgentDeckWidgetKind
 	let presentation: WidgetHeaderPresentation
+	var showsHeatLegend = false
 	var failureAccessibilityNode: WidgetFailureAccessibilityNode? = nil
 	var failureGeometryRole: WidgetFailureAccessibilityRole? = nil
 
 	var body: some View {
-		HStack(spacing: 5) {
-			Image(systemName: icon)
-				.font(.system(size: 11, weight: .semibold))
-				.foregroundStyle(WidgetPalette.accent)
-				.accessibilityHidden(true)
-			Text(presentation.title)
-				.quotaFont(11, weight: .semibold, id: kind == .quota ? "header.title" : nil)
-				.foregroundStyle(.secondary)
-				.lineLimit(1)
-				.layoutPriority(kind == .quota ? 0 : 1)
-			Spacer(minLength: 4)
-			Text(presentation.scope)
-				.quotaFont(11, id: kind == .quota ? "header.scope" : nil)
-				.foregroundStyle(.secondary)
-				.lineLimit(1)
+		Group {
+			if showsHeatLegend {
+				// Without room for its two words the legend keeps the swatches.
+				ViewThatFits(in: .horizontal) {
+					row(legend: HeatLegend(style: .header))
+					row(legend: HeatLegend(style: .swatches))
+				}
+			} else {
+				row(legend: nil)
+			}
 		}
 		.padding(.bottom, 3)
 		.widgetAccessibility(failureAccessibilityNode?.descriptor ?? presentation.accessibility)
@@ -829,6 +1188,32 @@ private struct WidgetHeader: View {
 			value: failureAccessibilityNode.map { [$0] } ?? []
 		)
 		.widgetFailureGeometry(failureGeometryRole)
+	}
+
+	private func row(legend: HeatLegend?) -> some View {
+		// A small card names its client here. The longest name fits only with
+		// the prototype's gaps of 4 and icon box of 12.
+		let namesClient = presentation.footerPeriod != nil
+		return HStack(spacing: namesClient ? 0 : 5) {
+			Image(systemName: icon)
+				.font(.system(size: 11, weight: .semibold))
+				.foregroundStyle(WidgetPalette.accent)
+				.frame(width: namesClient ? 12 : nil)
+				.padding(.trailing, namesClient ? 4 : 0)
+				.accessibilityHidden(true)
+			Text(presentation.title)
+				.quotaFont(11, weight: .semibold, id: kind == .quota ? "header.title" : nil)
+				.foregroundStyle(.secondary)
+				.lineLimit(1)
+				.layoutPriority(kind == .quota ? 0 : 1)
+			if let legend { legend.padding(.leading, 3) }
+			Spacer(minLength: 4)
+			Text(presentation.scope)
+				.quotaFont(11, weight: namesClient ? .semibold : .regular, id: kind == .quota ? "header.scope" : nil)
+				.foregroundStyle(.secondary)
+				.lineLimit(1)
+				.widgetUsageGeometry(.headerScope, text: presentation.scope)
+		}
 	}
 
 	private var icon: String {
@@ -1289,7 +1674,9 @@ private struct QuotaWidgetView: View {
 	}
 
 	private func bar(_ window: QuotaWindowReadout, height: CGFloat, key: String) -> some View {
-		ShareTrack(share: window.share, tone: WidgetPalette.quotaFill(QuotaTone(usedPercent: window.window.usedPercent), colorScheme))
+		ShareTrack(
+			share: window.share, tone: WidgetPalette.quotaFill(QuotaTone(usedPercent: window.window.usedPercent), colorScheme), markInset: 7
+		)
 			.frame(height: height)
 			.background(quotaGeometry("bar.\(key)"))
 	}
@@ -1384,9 +1771,14 @@ func quotaResetSentence(_ window: AppGroupQuotaWindow, now: Date, bundle: Bundle
 	quotaResetText(window, now: now, compact: false, bundle: bundle)
 }
 
+/// When a window's countdown ends and its row says that it resets now.
+func quotaResetDate(_ window: AppGroupQuotaWindow) -> Date? {
+	guard window.resetsAtReason != .notReported else { return nil }
+	return window.resetsAt.flatMap(WidgetTimelinePolicy.date)
+}
+
 private func quotaResetText(_ window: AppGroupQuotaWindow, now: Date, compact: Bool, bundle: Bundle?) -> String {
-	guard window.resetsAtReason != .notReported, let resetsAt = window.resetsAt,
-		let reset = WidgetTimelinePolicy.date(resetsAt) else {
+	guard let resetsAt = window.resetsAt, let reset = quotaResetDate(window) else {
 		return compact ? "—" : WidgetCopy.text("Reset not reported", bundle: bundle)
 	}
 	if reset <= now { return WidgetCopy.text(compact ? "now" : "resetting now", bundle: bundle) }
@@ -1483,27 +1875,30 @@ private extension View {
 private struct WidgetFooter: View {
 	@Environment(\.colorScheme) private var colorScheme
 	let entry: AgentDeckWidgetEntry
+	/// Everything the footer speaks. `drawnQualifiers` leaves out what another
+	/// row of the card already shows.
 	let qualifiers: [WidgetQualifier]
+	let drawnQualifiers: [WidgetQualifier]
+	var observation: String? = nil
 	var fixedText: String? = nil
 	var lineLimit = 1
 	var period: String? = nil
+	/// The four small usage cards have one line and a short form for it.
+	var isSmallUsage = false
 	var failureAccessibilityNode: WidgetFailureAccessibilityNode? = nil
 	var failureGeometryRole: WidgetFailureAccessibilityRole? = nil
 
 	var body: some View {
-		let presentation = WidgetFooterPresentation(
-			qualifiers: qualifiers, relativeTime: relativeTime(),
-			unavailableText: fixedText ?? (entry.kind == .quota ? WidgetCopy.text("Unavailable") : nil)
-		)
+		let presentation = footerText(drawnQualifiers)
 		Group {
 			if entry.kind == .quota {
 				footerLine(presentation, updateText: presentation.updateText)
 					.font(.system(size: 11))
 					.lineLimit(lineLimit)
+			} else if isSmallUsage, fixedText == nil {
+				smallLine
 			} else {
-				let compact = WidgetFooterPresentation(
-					qualifiers: qualifiers, relativeTime: relativeTime(style: .abbreviated), unavailableText: fixedText
-				)
+				let compact = footerText(drawnQualifiers, style: .abbreviated)
 				let fullText = withPeriod(presentation.updateText)
 				let compactText = withPeriod(compact.updateText)
 				ViewThatFits(in: .horizontal) {
@@ -1530,16 +1925,45 @@ private struct WidgetFooter: View {
 			}
 		}
 		.widgetAccessibility(
-			failureAccessibilityNode?.descriptor ?? WidgetAccessibility.metric(
-				label: presentation.updateText,
-				values: [presentation.qualifierText.isEmpty ? nil : presentation.qualifierText]
-			)
+			failureAccessibilityNode?.descriptor
+				?? WidgetAccessibility.footer(footerText(qualifiers), period: period, observation: observation),
+			role: .footer
 		)
 		.preference(
 			key: WidgetFailureAccessibilityPreferenceKey.self,
 			value: failureAccessibilityNode.map { [$0] } ?? []
 		)
 		.widgetFailureGeometry(failureGeometryRole)
+	}
+
+	private var smallLine: some View {
+		let small = WidgetSmallFooterPresentation(
+			qualifiers: qualifiers, period: period == nil ? nil : entry.surfaceModel.shownPeriod,
+			relativeTime: relativeTime(style: .abbreviated)
+		)
+		return HStack(spacing: 0) {
+			Text(small.updateText)
+				.foregroundStyle(small.isOld ? WidgetPalette.usageWarning(colorScheme) : .secondary)
+				.widgetUsageGeometry(.smallText(.footerUpdate), text: small.updateText)
+			if let partialText = small.partialText {
+				Text(partialText)
+					.foregroundStyle(.secondary)
+					.layoutPriority(1)
+					.widgetUsageGeometry(.smallText(.footerPartial), text: partialText)
+			}
+		}
+		.font(.system(size: 11))
+		.lineLimit(1)
+		.frame(maxWidth: .infinity, alignment: .leading)
+	}
+
+	private func footerText(
+		_ qualifiers: [WidgetQualifier], style: RelativeDateTimeFormatter.UnitsStyle = .full
+	) -> WidgetFooterPresentation {
+		WidgetFooterPresentation(
+			qualifiers: qualifiers, relativeTime: relativeTime(style: style),
+			unavailableText: fixedText ?? (entry.kind == .quota ? WidgetCopy.text("Unavailable") : nil)
+		)
 	}
 
 	private func footerLine(_ presentation: WidgetFooterPresentation, updateText: String) -> some View {
@@ -1574,7 +1998,7 @@ private struct WidgetFooter: View {
 		let source = entry.kind == .quota ? nil : entry.snapshot?.generatedAt
 		guard let generatedAt = source,
 			let generated = WidgetTimelinePolicy.date(generatedAt),
-			entry.presentationDate.timeIntervalSince(generated) >= 60
+			entry.presentationDate.timeIntervalSince(generated) >= WidgetUsageAge.timedAfter
 		else {
 			return nil
 		}
@@ -1638,6 +2062,9 @@ enum WidgetSessionScopeText {
 	static func visible(
 		_ row: WidgetSessionScopeRow, now: Date = Date(), locale: Locale = .current, bundle: Bundle? = nil
 	) -> String {
+		if case let .usageCount(count) = row {
+			return "\(WidgetCopy.text("Sessions", bundle: bundle)) · \(WidgetFormat.sessionCount(count, locale: locale))"
+		}
 		guard case let .value(scope, count, unknownCount, retainedAt) = row else {
 			return WidgetCopy.text("Session scope unavailable", bundle: bundle)
 		}
@@ -1647,9 +2074,41 @@ enum WidgetSessionScopeText {
 		return "\(figures) · \(age)"
 	}
 
+	/// The forms a small card has one line for, longest first. The count is never
+	/// cut: the unknown count goes first, and only the description says it. A
+	/// retained count shows its own age instead, and in Chinese drops its noun
+	/// last. English has no noun here.
+	static func short(
+		_ row: WidgetSessionScopeRow, now: Date = Date(), locale: Locale = .current, bundle: Bundle? = nil
+	) -> [String] {
+		switch row {
+		case .unavailable:
+			return [WidgetCopy.text("Sessions unavailable", bundle: bundle)]
+		case .usageCount:
+			return [visible(row, now: now, locale: locale, bundle: bundle)]
+		case let .value(scope, count, unknownCount, retainedAt):
+			let name = scopeShort(scope, bundle: bundle)
+			let number = WidgetFormat.sessionCount(count, locale: locale)
+			let lead = WidgetCopy.format("Short session count", [name, number], bundle: bundle)
+			if let retainedAt {
+				let age = relativeAge(retainedAt, now: now, style: .abbreviated, locale: locale)
+				let figures = "\(name) \(number)"
+				let heads = lead == figures ? [lead] : [lead, figures]
+				return heads.flatMap { ["\($0) · \(age)", "\($0)·\(age)"] }
+			}
+			let unknown = "\(WidgetCopy.text("Unknown", bundle: bundle)) \(unknownCount.map { WidgetFormat.sessionCount($0, locale: locale) } ?? "—")"
+			return ["\(lead) · \(unknown)", "\(lead)·\(unknown)", lead]
+		}
+	}
+
 	static func accessibility(
 		_ row: WidgetSessionScopeRow, period: WidgetPeriod, now: Date = Date(), locale: Locale = .current, bundle: Bundle? = nil
 	) -> WidgetAccessibilityDescriptor {
+		if case let .usageCount(count) = row {
+			return WidgetAccessibility.metric(label: WidgetCopy.text("Sessions", bundle: bundle), values: [
+				WidgetFormat.fullCount(count, locale: locale), WidgetCopy.period(period, bundle: bundle),
+			])
+		}
 		let label = WidgetCopy.text("Session scope", bundle: bundle)
 		guard case let .value(scope, count, unknownCount, retainedAt) = row else {
 			return WidgetAccessibility.metric(label: label, values: [WidgetCopy.text("Session scope unavailable", bundle: bundle)])
@@ -1670,28 +2129,65 @@ enum WidgetSessionScopeText {
 	/// relative time the formatter gives, still that summary's own instant.
 	static func retainedAge(_ retainedAt: Date?, now: Date, locale: Locale = .current, bundle: Bundle? = nil) -> String? {
 		guard let retainedAt else { return nil }
+		let relative = relativeAge(retainedAt, now: now, style: .full, locale: locale)
+		return WidgetCopy.format(isOld(retainedAt, now: now) ? "Last updated %@" : "Updated %@", value: relative, bundle: bundle)
+	}
+
+	static func isOld(_ retainedAt: Date?, now: Date) -> Bool {
+		WidgetUsageAge(generatedAt: retainedAt, now: now) == .old
+	}
+
+	private static func relativeAge(
+		_ retainedAt: Date, now: Date, style: RelativeDateTimeFormatter.UnitsStyle, locale: Locale
+	) -> String {
 		let formatter = RelativeDateTimeFormatter()
-		formatter.unitsStyle = .full
+		formatter.unitsStyle = style
 		formatter.locale = locale
-		let relative = formatter.localizedString(for: min(retainedAt, now), relativeTo: now)
-		let isOld = now.timeIntervalSince(retainedAt) > 6 * 60 * 60
-		return WidgetCopy.format(isOld ? "Last updated %@" : "Updated %@", value: relative, bundle: bundle)
+		return formatter.localizedString(for: min(retainedAt, now), relativeTo: now)
 	}
 }
 
 private struct SessionScopeLine: View {
+	@Environment(\.colorScheme) private var colorScheme
 	let row: WidgetSessionScopeRow
 	let period: WidgetPeriod
 	let now: Date
+	var isSmall = false
 
 	var body: some View {
-		Text(WidgetSessionScopeText.visible(row, now: now))
-			.font(.system(size: 11))
-			.foregroundStyle(.secondary)
-			.lineLimit(3)
-			.fixedSize(horizontal: false, vertical: true)
-			.frame(maxWidth: .infinity, alignment: .leading)
-			.widgetAccessibility(WidgetSessionScopeText.accessibility(row, period: period, now: now))
+		Group {
+			if isSmall {
+				// One child for each of the at most four forms.
+				let texts = WidgetSessionScopeText.short(row, now: now)
+				ViewThatFits(in: .horizontal) {
+					smallText(texts, 0)
+					smallText(texts, 1)
+					smallText(texts, 2)
+					smallText(texts, 3)
+				}
+			} else {
+				Text(WidgetSessionScopeText.visible(row, now: now))
+					.foregroundStyle(.secondary)
+					.lineLimit(3)
+					.fixedSize(horizontal: false, vertical: true)
+			}
+		}
+		.font(.system(size: 11))
+		.frame(maxWidth: .infinity, alignment: .leading)
+		.widgetAccessibility(WidgetSessionScopeText.accessibility(row, period: period, now: now), role: .sessions)
+	}
+
+	private func smallText(_ texts: [String], _ index: Int) -> some View {
+		let text = texts[min(index, texts.count - 1)]
+		return Text(text)
+			.foregroundStyle(isOld ? WidgetPalette.usageWarning(colorScheme) : .secondary)
+			.lineLimit(1)
+			.widgetUsageGeometry(.smallText(.sessions), text: text)
+	}
+
+	private var isOld: Bool {
+		guard case let .value(_, _, _, retainedAt) = row else { return false }
+		return WidgetSessionScopeText.isOld(retainedAt, now: now)
 	}
 }
 
@@ -1701,101 +2197,128 @@ private struct MagnitudeWidgetView: View {
 	let family: WidgetFamily
 
 	@ViewBuilder var body: some View {
-		if let scope = model.scope, let selected = model.period {
-			switch family {
-			case .systemMedium:
-				medium(scope: scope)
-			case .systemLarge:
-				large(scope: scope, selected: selected)
-			default:
+		if model.surface == .placeholder {
+			PlaceholderUsage(kind: .magnitude)
+		} else if family == .systemMedium {
+			medium
+		} else if let selected = model.period {
+			if family == .systemLarge {
+				large(selected: selected)
+			} else {
 				small(selected: selected)
 			}
-		} else {
-			UnavailableWidget(kind: .magnitude)
 		}
 	}
+
+	private var spokenReconciliation: String? { model.spokenReconciliation(family: family) }
 
 	private func small(selected: DesktopUsagePeriodV1) -> some View {
 		let trend = model.magnitudeTrend(family: .systemSmall)
+		let reconciliation = spokenReconciliation
+		let amount = WidgetMagnitudePrice(selected.totals, compact: true).amount
+		let status = WidgetMagnitudePrice(selected.totals).qualifier.map { WidgetCopy.text($0.titleKey) }
+		let hasEstimate = amount != "—"
+		let usage = selected.totals.isIdle ? WidgetCopy.text(selected.totals.idleQualifier.titleKey)
+			: "\(WidgetFormat.tokens(selected.totals.tokens)) · \(WidgetCopy.text("All usage"))"
+		let accessibility = WidgetAccessibility.metric(
+			label: WidgetCopy.period(WidgetPeriod(rawValue: selected.period) ?? .today),
+			values: [cost(selected), status, WidgetAccessibility.volume(selected.totals), reconciliation]
+		)
 		return VStack(alignment: .leading, spacing: 0) {
 			VStack(alignment: .leading, spacing: 0) {
-				Text(cost(selected))
-					.font(.system(size: 28, weight: .semibold, design: .rounded))
-					.foregroundStyle(WidgetPalette.usageAccent(colorScheme))
+				HStack(alignment: .firstTextBaseline, spacing: 6) {
+					Text(amount)
+						.font(.system(size: 28, weight: .semibold, design: .rounded))
+						.foregroundStyle(WidgetPalette.usageAccent(colorScheme))
+						.widgetUsageGeometry(.smallText(.amount), text: amount)
+					if !hasEstimate, let status {
+						Text(status)
+							.font(.system(size: 11))
+							.foregroundStyle(.secondary)
+							.widgetUsageGeometry(.smallText(.amountStatus), text: status)
+					}
+				}
+				.lineLimit(1)
+				.frame(height: WidgetLayoutContract.smallHeadlineHeight)
+				Text(usage)
+					.font(.system(size: 11))
+					.foregroundStyle(.secondary)
 					.lineLimit(1)
-				Text(volume(selected))
-					.font(.system(size: 11))
-					.foregroundStyle(.secondary)
-					.lineLimit(2)
+					.widgetUsageGeometry(.smallText(.volume), text: usage)
+					.padding(.top, 2)
 			}
-			.widgetAccessibility(WidgetAccessibility.metric(
-				label: WidgetCopy.period(WidgetPeriod(rawValue: selected.period) ?? .today),
-				values: [cost(selected), volume(selected)]
-			))
-			SessionScopeLine(row: model.sessionScopeRow, period: model.entry.period, now: model.now)
-				.padding(.top, 2)
-			HStack(alignment: .bottom, spacing: 5) {
-				Text(trend.items.isEmpty ? "—" : WidgetCopy.text(trend.unitKey))
-					.font(.system(size: 11))
-					.foregroundStyle(.secondary)
+			.widgetAccessibility(accessibility, reconciliation: reconciliation)
+			.preference(key: WidgetSpokenPreferenceKey.self, value: [.magnitude: accessibility])
+			SessionScopeLine(row: model.sessionScopeRow, period: model.entry.period, now: model.now, isSmall: true)
+			if trend.isDrawn {
 				MiniBarChart(trend: trend)
+					.frame(minHeight: 14)
+					.widgetUsageGeometry(.usageTrendChart)
+					.padding(.top, 4)
+					.widgetAccessibility(WidgetAccessibility.trend(trend))
 			}
-			.frame(minHeight: 14)
-			.padding(.top, 4)
-			.widgetAccessibility(WidgetAccessibility.trend(trend))
 		}
 	}
 
-	private func medium(scope: DesktopUsageScopeV1) -> some View {
+	private var medium: some View {
 		let trend = model.magnitudeTrend(family: .systemMedium)
+		// The trend covers the longest column, and the status speaks of it.
+		let month = model.statusTotals(family: .systemMedium)
 		return VStack(alignment: .leading, spacing: 0) {
-			PeriodColumns(items: Array(scope.periods.items.prefix(3)), showsTokens: true)
-			MiniBarChart(trend: trend)
-				.padding(.top, 5)
-				.widgetAccessibility(WidgetAccessibility.trend(trend))
-			DateAxis(trend: trend)
-				.accessibilityHidden(true)
+			PeriodColumns(periods: WidgetPeriod.allCases, style: .compared, model: model, reconciliation: spokenReconciliation)
+			if trend.isDrawn {
+				MiniBarChart(trend: trend)
+					.widgetUsageGeometry(.usageTrendChart)
+					.padding(.top, 5)
+					.widgetAccessibility(WidgetAccessibility.trend(trend))
+				// The footer speaks the status this hidden row shows.
+				DateAxis(trend: trend, note: month?.statusKey.map { WidgetCopy.text($0) })
+					.accessibilityHidden(true)
+			} else if let key = month?.statusKey {
+				Text(WidgetCopy.text(key))
+					.font(.system(size: 11))
+					.foregroundStyle(.secondary)
+					.padding(.top, 6)
+			}
 		}
 	}
 
-	private func large(scope: DesktopUsageScopeV1, selected: DesktopUsagePeriodV1) -> some View {
+	private func large(selected: DesktopUsagePeriodV1) -> some View {
 		let trend = model.magnitudeTrend(family: .systemLarge)
-		let referencePeriods = scope.periods.items.filter {
-			$0.period == WidgetPeriod.today.rawValue || $0.period == WidgetPeriod.sevenDays.rawValue
-		}
+		// Go names a peak day and a cache share of 0% for a period without tokens.
+		let isEmpty = selected.totals.tokens == 0
 		return VStack(alignment: .leading, spacing: 0) {
 			WidgetMagnitudeLargeHeadline(
-				price: WidgetMagnitudePrice(selected.totals),
-				period: WidgetPeriod(rawValue: selected.period) ?? .thirtyDays,
-				volume: volume(selected)
+				totals: selected.totals, period: WidgetPeriod(rawValue: selected.period) ?? .thirtyDays
 			)
 			SessionScopeLine(row: model.sessionScopeRow, period: model.entry.period, now: model.now)
-				.padding(.top, 2)
-			PeriodColumns(items: referencePeriods, showsTokens: false)
-				.frame(maxWidth: 168, alignment: .leading)
-				.padding(.top, 7)
-			AreaSeriesChart(trend: trend)
-				.frame(height: 96)
+			PeriodColumns(periods: [.today, .sevenDays], style: .reference, model: model)
 				.padding(.top, 8)
-				.widgetAccessibility(WidgetAccessibility.trend(trend))
-			DateAxis(trend: trend)
-				.accessibilityHidden(true)
-			Spacer(minLength: 5)
+			if trend.isDrawn {
+				AreaSeriesChart(trend: trend)
+					.frame(
+						minHeight: WidgetLayoutContract.areaChartHeight.lowerBound,
+						idealHeight: WidgetLayoutContract.areaChartHeight.upperBound,
+						maxHeight: WidgetLayoutContract.areaChartHeight.upperBound
+					)
+					.widgetUsageGeometry(.usageTrendChart)
+					.padding(.top, 8)
+					.widgetAccessibility(WidgetAccessibility.trend(trend))
+				DateAxis(trend: trend)
+					.accessibilityHidden(true)
+			}
+			// The chart takes its full height before any space is left over.
+			Spacer(minLength: 7).layoutPriority(-1)
 			StatChipRow(items: [
-				StatItem(label: WidgetCopy.text("Average per day"), value: averageCost(selected)),
+				StatItem(label: WidgetCopy.text("Avg / day"), spokenLabel: WidgetCopy.text("Average per day"), value: averageCost(selected)),
 				StatItem(
-					label: "\(WidgetCopy.text("Peak")) · \(WidgetFormat.date(selected.peak.date))",
-					value: cost(selected.peak.totals)
+					label: WidgetCopy.text("Peak"),
+					note: isEmpty || selected.peak.date.isEmpty ? nil : WidgetFormat.date(selected.peak.date),
+					value: cost(isEmpty ? selected.totals : selected.peak.totals)
 				),
-				StatItem(label: WidgetCopy.text("Cache hit"), value: WidgetFormat.share(selected.cacheHitShare)),
+				StatItem(label: WidgetCopy.text("Cache hit"), value: isEmpty ? "—" : WidgetFormat.share(selected.cacheHitShare)),
 			])
 		}
-	}
-
-	/// Tokens are total usage: the session scope never filters them. The
-	/// legacy all-session total is no longer shown here — the session row is.
-	private func volume(_ item: DesktopUsagePeriodV1) -> String {
-		"\(WidgetFormat.tokens(item.totals.tokens)) \(WidgetCopy.text("Tokens")) · \(WidgetCopy.text("All usage"))"
 	}
 
 	private func averageCost(_ item: DesktopUsagePeriodV1) -> String {
@@ -1817,24 +2340,30 @@ private struct MagnitudeWidgetView: View {
 
 struct WidgetMagnitudeLargeHeadline: View {
 	@Environment(\.colorScheme) private var colorScheme
-	let price: WidgetMagnitudePrice
+	let totals: DesktopPresentationTotalsV1
 	let period: WidgetPeriod
-	let volume: String
 	var bundle: Bundle? = nil
 
+	private var price: WidgetMagnitudePrice { WidgetMagnitudePrice(totals) }
+
 	private var statusText: String? {
-		price.qualifier.map { WidgetCopy.text($0.titleKey, bundle: bundle) }
+		totals.statusKey.map { WidgetCopy.text($0, bundle: bundle) }
 	}
 
 	var badgeText: String? {
 		guard let statusText else { return nil }
-		guard price.unpricedComponents > 0 else { return statusText }
-		return "\(statusText) · \(price.unpricedComponents) \(WidgetCopy.text("unpriced", bundle: bundle))"
+		guard price.qualifier == .incompleteCost, price.unpricedComponents > 0 else { return statusText }
+		return "\(statusText) · \(WidgetCopy.format("Badge unpriced items", [Int64(price.unpricedComponents)], bundle: bundle))"
+	}
+
+	var volume: String {
+		"\(WidgetFormat.tokens(totals.tokens)) · \(WidgetCopy.text("All usage", bundle: bundle))"
 	}
 
 	var accessibility: WidgetAccessibilityDescriptor {
 		WidgetAccessibility.metric(
-			label: WidgetCopy.period(period, bundle: bundle), values: [price.amount, volume, statusText]
+			label: WidgetCopy.period(period, bundle: bundle),
+			values: [price.amount, WidgetAccessibility.volume(totals, bundle: bundle), statusText]
 		)
 	}
 
@@ -1844,24 +2373,27 @@ struct WidgetMagnitudeLargeHeadline: View {
 			Text(volume)
 				.font(.system(size: 11))
 				.foregroundStyle(.secondary)
-				.padding(.top, 3)
+				.padding(.top, 2)
 		}
 		.widgetAccessibility(accessibility)
 	}
 
+	/// 16 points: the chart below is this card's largest element.
 	@ViewBuilder private var amountWithBadge: some View {
 		let amount = Text(price.amount)
-			.font(.system(size: 26, weight: .semibold, design: .rounded))
+			.font(.system(size: 16, weight: .bold, design: .rounded))
 			.foregroundStyle(WidgetPalette.usageAccent(colorScheme))
 			.lineLimit(1)
+			.frame(height: 18)
+			.widgetUsageGeometry(.largeAmount, text: price.amount)
 		if let badgeText {
 			ViewThatFits(in: .horizontal) {
-				HStack(alignment: .firstTextBaseline, spacing: 8) {
+				HStack(alignment: .top, spacing: 8) {
 					amount
-					Spacer(minLength: 4)
+					Spacer(minLength: 0)
 					PricingFlag(text: badgeText)
 				}
-				VStack(alignment: .leading, spacing: 2) {
+				VStack(alignment: .leading, spacing: 3) {
 					amount
 					PricingFlag(text: badgeText)
 				}
@@ -1881,51 +2413,85 @@ private struct CompositionWidgetView: View {
 		if let period = model.period, !model.isEmpty(family: family), let top = period.models.first {
 			switch family {
 			case .systemMedium:
-				modelList(period)
+				// The observation line under the footer takes one line from the
+				// list, and four models then close their gaps.
+				ViewThatFits(in: .vertical) {
+					modelList(period, metrics: .medium)
+					modelList(period, spacing: 0, metrics: .tight)
+				}
 			case .systemLarge:
 				large(period)
 			default:
 				small(period: period, top: top)
 			}
+		} else if model.isEmpty(family: family) {
+			IdleUsage(title: model.idleText, reconciliation: spokenReconciliation)
 		} else {
-			UnavailableWidget(kind: .composition, availableEmpty: model.isEmpty(family: family))
+			PlaceholderUsage(kind: .composition)
 		}
 	}
+
+	private var spokenReconciliation: String? { model.spokenReconciliation(family: family) }
 
 	private func small(period: DesktopUsagePeriodV1, top: DesktopPresentationModelV1) -> some View {
 		let topDisplay = model.modelDisplay(top)
 		let share = model.modelShare(top, period: period)
-		let modelLabel = [WidgetCopy.text("Top model"), topDisplay.clientLabel].compactMap { $0 }.joined(separator: " · ")
+		let label = model.topModelLabel(top)
+		let support = WidgetAccessibility.modelVolume(top, of: period)
 		let tone = WidgetPalette.usageModel(1, colorScheme)
+		let reconciliation = spokenReconciliation
+		let accessibility = WidgetAccessibility.topModel(period: period, top: top, display: topDisplay, share: share, reconciliation: reconciliation)
 		return VStack(alignment: .leading, spacing: 0) {
-			Eyebrow(modelLabel)
+			HStack(spacing: 0) {
+				Text(label.lead)
+					.layoutPriority(1)
+					.widgetUsageGeometry(.smallText(.topModelLabel), text: label.lead)
+				if let provider = label.provider {
+					Text(provider)
+						.truncationMode(.tail)
+						.widgetUsageGeometry(.smallText(.topModelProvider), text: provider)
+				}
+			}
+			.font(.system(size: 11, weight: .semibold))
+			.foregroundStyle(.secondary)
+			.lineLimit(1)
 			Text(topDisplay.model)
 				.font(.system(size: 13, weight: .semibold))
 				.lineLimit(1)
-				.truncationMode(.middle)
-				.padding(.top, 2)
+				.truncationMode(.tail)
+				.widgetUsageGeometry(.smallText(.topModel), text: topDisplay.model)
+				.frame(height: 16)
+				.padding(.top, 1)
 			ShareReadout(share: share)
 				.font(.system(size: 28, weight: .semibold, design: .rounded))
 				.foregroundStyle(tone)
+				.frame(height: WidgetLayoutContract.smallHeadlineHeight)
 			ShareTrack(share: share, tone: tone)
 				.frame(height: 6)
-				.padding(.top, 2)
-			Text("\(WidgetFormat.tokens(top.value.tokens)) \(WidgetCopy.text("of")) \(WidgetFormat.tokens(period.totals.tokens))")
+				.padding(.top, 3)
+			Text(support)
 				.font(.system(size: 11))
 				.foregroundStyle(.secondary)
 				.lineLimit(1)
-				.padding(.top, 3)
+				.widgetUsageGeometry(.smallText(.volume), text: support)
+				.padding(.top, 2)
 		}
-		.widgetAccessibility(WidgetAccessibility.topModel(period: period, top: top, display: topDisplay, share: share))
+		.widgetAccessibility(accessibility, reconciliation: reconciliation)
+		.preference(key: WidgetSpokenPreferenceKey.self, value: [.topModel: accessibility])
 	}
 
-	private func modelList(_ period: DesktopUsagePeriodV1) -> some View {
-		VStack(alignment: .leading, spacing: 3) {
-			ForEach(Array(period.models.prefix(4).enumerated()), id: \.element.id) { index, item in
+	private func modelList(
+		_ period: DesktopUsagePeriodV1, spacing: CGFloat = 3, metrics: ShareRowMetrics
+	) -> some View {
+		let models = Array(period.models.prefix(4))
+		return VStack(alignment: .leading, spacing: spacing) {
+			ForEach(Array(models.enumerated()), id: \.element.id) { index, item in
 				ShareMetricRow(
 					model: item, display: model.modelDisplay(item), share: model.modelShare(item, period: period),
-					tone: WidgetPalette.usageModel(index, colorScheme), trackHeight: family == .systemLarge ? 5 : 4
+					tone: WidgetPalette.usageModel(index, colorScheme), metrics: metrics,
+					reconciliation: index == models.count - 1 ? spokenReconciliation : nil
 				)
+				.widgetUsageGeometry(.compositionModel(item.id))
 			}
 		}
 	}
@@ -1934,21 +2500,26 @@ private struct CompositionWidgetView: View {
 		let components = TokenComponent.items(for: model) ?? []
 		return VStack(alignment: .leading, spacing: 0) {
 			Eyebrow(WidgetCopy.text("Models"))
-			modelList(period).padding(.top, 2)
+			modelList(period, metrics: .large).padding(.top, 3)
 			SectionDivider(
 				title: WidgetCopy.text("Token mix"),
-				trailing: components.contains { $0.id == "cache-write" && $0.value > 0 } ? WidgetCopy.text("Cache write is billed") : nil,
+				trailing: components.contains { $0.id == "cache-write" && $0.value > 0 } ? WidgetCopy.text("cache write is billed") : nil,
 				trailingColor: WidgetPalette.usageWarning(colorScheme)
 			)
-			TokenMix(items: components).padding(.top, 4)
+			TokenMix(items: components).padding(.top, 5)
 			// The summary is the large surface's bottom anchor. Flexible space
 			// belongs above it and collapses before any content is compressed.
 			Spacer(minLength: 0)
 			if model.entry.client == .all {
-				ClientSubtotals(period: period.period, model: model).padding(.top, 5)
+				ClientSubtotals(period: period.period, model: model)
 			}
 		}
 	}
+}
+
+private struct TrustTierText: Identifiable {
+	let id: String
+	let text: String
 }
 
 private struct TrustWidgetView: View {
@@ -1963,121 +2534,185 @@ private struct TrustWidgetView: View {
 			} else {
 				large(coverage)
 			}
+		} else if model.surface == .placeholder {
+			PlaceholderUsage(kind: .trust)
+		} else if let notice {
+			IdleUsage(title: notice)
 		} else if let headline = model.trustHeadline {
 			small(headline)
-		} else {
-			UnavailableWidget(kind: .trust, availableEmpty: model.isEmpty(family: family))
 		}
 	}
 
 	private var headlineTone: Color { WidgetPalette.quality("determinable", colorScheme) }
 
+	private var notice: String? { model.trustNoticeKey.map { WidgetCopy.text($0) } }
+
+	/// When every tier reads its tokens the label row carries the unit, and the
+	/// numbers below go without. The description keeps the unit on each.
 	private func small(_ headline: WidgetTrustTier) -> some View {
-		VStack(alignment: .leading, spacing: 0) {
-			Eyebrow(WidgetCopy.text("Determinable"))
-			headlineReadout(headline, size: 28)
+		let readsTokens = headline.tokens != nil
+		let label = WidgetCopy.text(readsTokens ? "Determinable tokens" : "Determinable")
+		let tiers = model.trustTiers.filter { $0.quality != "determinable" }
+			.map { TrustTierText(id: $0.quality, text: "\(quality($0.quality)) \($0.tokens ?? amountText($0))") }
+		let line = tiers.map(\.text).joined(separator: " · ")
+		return VStack(alignment: .leading, spacing: 0) {
+			Eyebrow(label)
+				.lineLimit(1)
+				.widgetUsageGeometry(.smallText(.trustLabel), text: label)
+			Group {
+				if let tokens = headline.tokens {
+					Text(tokens)
+						.font(.system(size: 28, weight: .semibold, design: .rounded))
+						.foregroundStyle(headlineTone)
+						.lineLimit(1)
+						.widgetUsageGeometry(.smallText(.trustReading), text: tokens)
+				} else {
+					headlineShare(headline, size: 28)
+				}
+			}
+			.frame(height: WidgetLayoutContract.smallHeadlineHeight)
 			ShareTrack(share: WidgetShare(headline.share), tone: headlineTone)
 				.frame(height: 7)
-				.padding(.top, 2)
+				.padding(.top, 3)
 			ViewThatFits(in: .horizontal) {
-				Text(secondaryLine).fixedSize(horizontal: true, vertical: false)
-				VStack(alignment: .leading, spacing: 1) {
-					ForEach(model.trustTiers.filter { $0.quality != "determinable" }) { tier in
-						Text("\(quality(tier.quality)) \(amountText(tier))").lineLimit(1)
+				Text(line)
+					.lineLimit(1)
+					.widgetUsageGeometry(.smallText(.trustTiers), text: line)
+				VStack(alignment: .leading, spacing: 0) {
+					ForEach(tiers) { tier in
+						Text(tier.text)
+							.lineLimit(1)
+							.widgetUsageGeometry(.smallText(.trustTier(tier.id)), text: tier.text)
 					}
 				}
 			}
 			.font(.system(size: 11))
 			.foregroundStyle(.secondary)
-			.padding(.top, 3)
-			if model.trustCostIncomplete {
-				incompleteCost.padding(.top, 2)
-			}
+			.padding(.top, 2)
 		}
 		.widgetAccessibility(WidgetAccessibility.metric(
 			label: WidgetCopy.text("Measurement quality"),
 			values: model.trustTiers.map { tier in
 				"\(quality(tier.quality)): \(amountText(tier)), \(WidgetShare(tier.share).accessibilityText())"
 			} + (model.trustCostIncomplete ? [WidgetCopy.text("Cost incomplete")] : [])
-		))
+		), role: .trustSummary)
 	}
 
 	private func medium(_ coverage: WidgetTrustCoverage) -> some View {
 		let hasMappings = coverage.pricing?.mappedIdentifiers.isEmpty == false
-		// A mapped label can move the track below its readout. Let the
-		// spacer absorb that height before compressing surrounding text.
-		return VStack(alignment: .leading, spacing: hasMappings ? 0 : 3) {
-			VStack(alignment: .leading, spacing: 3) {
-				if model.trustTiers.isEmpty { qualityUnavailable }
-				ForEach(model.trustTiers) { tier in
-					qualityRow(tier, label: quality(tier.quality), trackHeight: 4)
+		// A mapped label can move the track below its readout. The gap above
+		// gives that height back before the text is compressed.
+		return VStack(alignment: .leading, spacing: 0) {
+			if let notice {
+				IdleUsage(title: notice)
+			} else {
+				VStack(alignment: .leading, spacing: 3) {
+					ForEach(model.trustTiers) { tier in
+						qualityRow(tier, label: quality(tier.quality), metrics: .medium)
+					}
 				}
+				Spacer(minLength: hasMappings ? 0 : 3)
 			}
-			Spacer(minLength: 0)
-			VStack(alignment: .leading, spacing: 3) {
-				PricingCoverage(coverage: coverage)
-				if model.trustCostIncomplete {
-					incompleteCost
-				}
-			}
+			PricingCoverage(coverage: coverage, costIncomplete: model.trustCostIncomplete)
 		}
 	}
 
+	/// The basis gives up rows first, then the providers do. Without a note at
+	/// most six providers fit, so six steps reach the last one.
 	private func large(_ coverage: WidgetTrustCoverage) -> some View {
+		let most = min(model.trustProviders.count, 6)
+		return ViewThatFits(in: .vertical) {
+			large(coverage, basisRows: 4, providers: most)
+			large(coverage, basisRows: 3, providers: most)
+			large(coverage, basisRows: 2, providers: most)
+			large(coverage, basisRows: 2, providers: max(1, most - 1))
+			large(coverage, basisRows: 2, providers: max(1, most - 2))
+			large(coverage, basisRows: 2, providers: max(1, most - 3))
+			large(coverage, basisRows: 2, providers: max(1, most - 4))
+			large(coverage, basisRows: 2, providers: 1)
+		}
+	}
+
+	private func large(_ coverage: WidgetTrustCoverage, basisRows: Int, providers: Int) -> some View {
 		VStack(alignment: .leading, spacing: 0) {
 			Eyebrow(WidgetCopy.text("Measurement quality"))
-			if let headline = model.trustHeadline {
-				headlineReadout(headline, size: 32)
+			if notice == nil, let headline = model.trustHeadline {
+				headlineShare(headline, size: 32)
+					.frame(height: 34)
 					.widgetAccessibility(WidgetAccessibility.metric(
 						label: quality(headline.quality),
 						values: [amountText(headline), WidgetShare(headline.share).accessibilityText()]
 					))
-				Text(WidgetCopy.text("Determinate cost"))
+				Text(WidgetCopy.text("determinate cost"))
 					.font(.system(size: 11))
 					.foregroundStyle(.secondary)
+					.padding(.top, 2)
 					.accessibilityHidden(true)
-			} else if model.trustTiers.isEmpty {
-				qualityUnavailable
 			}
-			VStack(spacing: 3) {
-				ForEach(model.trustTiers.filter { $0.quality != "determinable" }) { tier in
-					qualityRow(tier, label: quality(tier.quality), trackHeight: 5)
-				}
-			}
-			.padding(.top, 4)
-			if !model.trustProviders.isEmpty {
-				SectionDivider(
-					title: WidgetCopy.text("By provider"), trailing: nil,
-					trailingShare: coverage.share,
-					trailingAccessibility: coverage.share.accessibilityText(unknown: coverage.unknownReason())
-				)
+			if let notice {
+				Text(notice)
+					.font(.system(size: 12, weight: .semibold))
+					.padding(.top, 2)
+			} else {
 				VStack(spacing: 3) {
-					ForEach(model.trustProviders) { row in
-						qualityRow(row.tier, label: row.provider.capitalized, trackHeight: 5)
+					ForEach(model.trustTiers.filter { $0.quality != "determinable" }) { tier in
+						qualityRow(tier, label: quality(tier.quality), metrics: .large)
 					}
+				}
+				.padding(.top, 3)
+			}
+			coverageDivider(coverage)
+			if !model.trustProviders.isEmpty {
+				VStack(alignment: .leading, spacing: 3) {
+					ForEach(model.trustProviders.prefix(providers)) { row in
+						qualityRow(row.tier, label: row.provider.capitalized, metrics: .large)
+							.widgetUsageGeometry(.trustProvider(row.provider))
+					}
+					moreProviders(Array(model.trustProviders.dropFirst(providers)))
 				}
 				.padding(.top, 3)
 			}
 			Spacer(minLength: 0)
 			VStack(alignment: .leading, spacing: 3) {
 				if let pricing = coverage.pricing, !pricing.mappedIdentifiers.isEmpty {
-					PricingBasisNote(pricing: pricing, coverage: coverage, showsCoverage: model.trustProviders.isEmpty)
+					PricingBasisNote(pricing: pricing, coverage: coverage, rows: basisRows)
 					if !pricing.incomplete, model.trustCostIncomplete { incompleteCost }
-				} else {
-					PricingCoverage(coverage: coverage)
-					if let pricing = coverage.pricing, pricing.incomplete {
-						UnpricedNote(pricing: pricing, countText: coverage.unpricedText())
-					} else if model.trustCostIncomplete {
-						incompleteCost
-					}
+				} else if let pricing = coverage.pricing, pricing.incomplete {
+					UnpricedNote(pricing: pricing)
+				} else if model.trustCostIncomplete {
+					incompleteCost
 				}
 			}
-			.padding(.top, 5)
 		}
 	}
 
-	private var qualityUnavailable: some View {
-		Text(WidgetCopy.text("No attribution data")).font(.system(size: 11)).foregroundStyle(.secondary)
+	/// Counts the providers without a row. Their amounts are spoken.
+	@ViewBuilder private func moreProviders(_ hidden: [WidgetTrustProviderRow]) -> some View {
+		if !hidden.isEmpty {
+			let text = WidgetCopy.format(
+				hidden.count == 1 ? "%lld more provider" : "%lld more providers", [Int64(hidden.count)]
+			)
+			Text(text)
+				.font(.system(size: 11))
+				.foregroundStyle(.secondary)
+				.lineLimit(1)
+				.widgetUsageGeometry(.trustMoreProviders, text: text)
+				.widgetAccessibility(WidgetAccessibility.metric(
+					label: text, values: hidden.map { "\($0.provider.capitalized) \(amountText($0.tier))" }
+				), role: .moreProviders)
+		}
+	}
+
+	/// The coverage share heads the providers when there are any.
+	private func coverageDivider(_ coverage: WidgetTrustCoverage) -> some View {
+		let spoken = WidgetAccessibility.pricingCoverage(coverage)
+		let byProvider = WidgetCopy.text("By provider")
+		return SectionDivider(
+			title: model.trustProviders.isEmpty ? WidgetCopy.text("Pricing coverage") : byProvider,
+			trailing: nil, trailingShare: coverage.share,
+			accessibility: model.trustProviders.isEmpty ? spoken
+				: WidgetAccessibility.metric(label: byProvider, values: ["\(spoken.label) \(spoken.value)"])
+		)
 	}
 
 	private var incompleteCost: some View {
@@ -2086,32 +2721,17 @@ private struct TrustWidgetView: View {
 			.foregroundStyle(WidgetPalette.usageWarning(colorScheme))
 	}
 
-	private func qualityRow(_ tier: WidgetTrustTier, label: String, trackHeight: CGFloat) -> some View {
+	private func qualityRow(_ tier: WidgetTrustTier, label: String, metrics: ShareRowMetrics) -> some View {
 		ShareMetricRow(
 			label: label, value: amountText(tier), share: WidgetShare(tier.share),
-			tone: WidgetPalette.quality(tier.quality, colorScheme), trackHeight: trackHeight
+			tone: WidgetPalette.quality(tier.quality, colorScheme), metrics: metrics
 		)
 	}
 
-	private var secondaryLine: String {
-		model.trustTiers
-			.filter { $0.quality != "determinable" }
-			.map { "\(quality($0.quality)) \(amountText($0))" }
-			.joined(separator: " · ")
-	}
-
-	private func headlineReadout(_ tier: WidgetTrustTier, size: CGFloat) -> some View {
-		let share = WidgetShare(tier.share)
-		return HStack(alignment: .firstTextBaseline, spacing: 5) {
-			if share.percent == nil {
-				Text(amountText(tier)).lineLimit(1)
-				ShareReadout(share: share).font(.system(size: 11))
-			} else {
-				ShareReadout(share: share)
-			}
-		}
-		.font(.system(size: size, weight: .semibold, design: .rounded))
-		.foregroundStyle(headlineTone)
+	private func headlineShare(_ tier: WidgetTrustTier, size: CGFloat) -> some View {
+		ShareReadout(share: WidgetShare(tier.share))
+			.font(.system(size: size, weight: .semibold, design: .rounded))
+			.foregroundStyle(headlineTone)
 	}
 
 	private func amountText(_ tier: WidgetTrustTier) -> String {
@@ -2146,7 +2766,7 @@ private struct RhythmWidgetView: View {
 				small(scope)
 			}
 		} else {
-			UnavailableWidget(kind: .rhythm)
+			PlaceholderUsage(kind: .rhythm)
 		}
 	}
 
@@ -2161,38 +2781,46 @@ private struct RhythmWidgetView: View {
 					.font(.system(size: 13, weight: .semibold))
 					.foregroundStyle(.secondary)
 			}
-			.padding(.top, 3)
+			.frame(height: WidgetLayoutContract.smallHeadlineHeight)
 			.widgetAccessibility(WidgetAccessibility.metric(
 				label: WidgetCopy.text("Active days"),
 				values: ["\(scope.rhythm.activeDays) / 30"]
 			))
-			let busiest = busiestDescription(scope.rhythm)
-			Text(busiest)
+			let isIdle = scope.rhythm.activeDays == 0
+			let busiest = isIdle ? model.idleText : busiestDescription(scope.rhythm)
+			let shown = peakHourRange(scope.rhythm).map { WidgetFormat.shortBusiest(scope.rhythm.busiestDay, hours: $0) } ?? busiest
+			Text(shown)
 				.font(.system(size: 11))
 				.foregroundStyle(.secondary)
-				.lineLimit(2)
-				.padding(.top, 5)
+				.lineLimit(1)
+				.widgetUsageGeometry(.smallText(.busiest), text: shown)
+				.padding(.top, 2)
 				.widgetAccessibility(WidgetAccessibility.metric(
 					label: WidgetCopy.text("Busiest"),
 					values: [busiest]
-				))
+				), role: .busiest)
 		}
 	}
 
 	private func medium(_ scope: DesktopUsageScopeV1) -> some View {
 		VStack(alignment: .leading, spacing: 0) {
 			HourAxis()
-			WeeklyHeatGrid(values: scope.rhythm.intensities, compact: true)
-				.padding(.top, 2)
-				.widgetAccessibility(WidgetAccessibility.hourGrid(scope.rhythm))
-			HeatLegend()
-				.frame(maxWidth: .infinity, alignment: .trailing)
-				.padding(.top, 2)
+				.widgetUsageGeometry(.hourAxis)
+			if scope.rhythm.activeDays == 0 {
+				IdleUsage(title: model.idleText)
+			} else {
+				WeeklyHeatGrid(values: scope.rhythm.intensities, compact: true)
+					.widgetUsageGeometry(.hourGrid)
+					.padding(.top, 2)
+					.widgetAccessibility(WidgetAccessibility.hourGrid(scope.rhythm, idle: model.idleText))
+			}
 		}
 	}
 
 	private func large(_ scope: DesktopUsageScopeV1) -> some View {
 		let calendar = model.rhythmCalendar
+		// The gaps around the hour axis give way first to a line below the footer.
+		let isCrowded = model.retainedUsageObservation != nil
 		return VStack(alignment: .leading, spacing: 0) {
 			HStack(alignment: .center, spacing: 8) {
 				Eyebrow(WidgetCopy.text("Hour of week"))
@@ -2200,13 +2828,23 @@ private struct RhythmWidgetView: View {
 				HeatLegend()
 			}
 			.accessibilityHidden(true)
-			HourAxis().padding(.top, 4)
+			HourAxis().padding(.top, isCrowded ? 0 : 5)
 				.accessibilityHidden(true)
-			WeeklyHeatGrid(values: scope.rhythm.intensities, compact: false)
-				.padding(.top, 3)
-				.widgetAccessibility(WidgetAccessibility.hourGrid(scope.rhythm))
+			Group {
+				if scope.rhythm.activeDays == 0 {
+					Text(model.idleText)
+						.font(.system(size: 11))
+						.foregroundStyle(.secondary)
+						.padding(.top, 2)
+				} else {
+					WeeklyHeatGrid(values: scope.rhythm.intensities, compact: false)
+						.widgetUsageGeometry(.hourGrid)
+				}
+			}
+			.padding(.top, isCrowded ? 2 : 3)
+			.widgetAccessibility(WidgetAccessibility.hourGrid(scope.rhythm, idle: model.idleText))
 			SectionDivider(
-				title: WidgetCopy.text("90-day context"),
+				title: WidgetCopy.text("90-day activity"),
 				trailing: dateRange(calendar.items)
 			)
 			VStack(alignment: .leading, spacing: 3) {
@@ -2217,21 +2855,25 @@ private struct RhythmWidgetView: View {
 				} else {
 					CalendarGrid(calendar: calendar)
 				}
-				if let peak = calendar.peakText() {
-					HStack(spacing: 5) {
+				let peaks = calendar.shownPeaks()
+				if !peaks.dates.isEmpty {
+					HStack(spacing: 4) {
 						Text(WidgetCopy.text("Peak")).foregroundStyle(.secondary)
-						Text(peak).fontWeight(.semibold)
+						ForEach(peaks.dates, id: \.self) { Text($0).fontWeight(.semibold) }
+						if let tied = peaks.tied { Text(verbatim: "· \(tied)").foregroundStyle(.secondary) }
 					}
 					.font(.system(size: 11))
 				}
 			}
-			.padding(.top, 4)
+			.padding(.top, 6)
 			.widgetAccessibility(WidgetAccessibility.calendar(calendar))
-			Spacer(minLength: 5)
+			Spacer(minLength: 7)
 			StatChipRow(items: [
-				StatItem(label: WidgetCopy.text("Active days"), value: "\(scope.rhythm.activeDays) / 30"),
-				StatItem(label: WidgetCopy.text("Busiest"), value: weekdayStat(scope.rhythm.busiestDay, in: scope.rhythm)),
-				StatItem(label: WidgetCopy.text("Quietest"), value: weekdayStat(scope.rhythm.quietestDay, in: scope.rhythm)),
+				StatItem(
+					label: WidgetCopy.text("Active"), spokenLabel: WidgetCopy.text("Active days"), value: "\(scope.rhythm.activeDays) / 30"
+				),
+				StatItem(label: WidgetCopy.text("Busiest"), value: weekdayStat(scope.rhythm.busiestDay, in: scope.rhythm, width: .short)),
+				StatItem(label: WidgetCopy.text("Quietest"), value: weekdayStat(scope.rhythm.quietestDay, in: scope.rhythm, width: .short)),
 			])
 		}
 	}
@@ -2244,8 +2886,10 @@ private struct RhythmWidgetView: View {
 		return "\(WidgetCopy.text("Busiest at")) \(weekday) \(WidgetFormat.hourRange(start: range.lowerBound, end: range.upperBound))"
 	}
 
-	private func weekdayStat(_ day: String, in rhythm: DesktopUsageRhythmV1) -> String {
-		rhythm.activeDays > 0 && !day.isEmpty ? WidgetFormat.weekday(day) : "—"
+	private func weekdayStat(
+		_ day: String, in rhythm: DesktopUsageRhythmV1, width: WidgetFormat.WeekdayWidth = .full
+	) -> String {
+		rhythm.activeDays > 0 && !day.isEmpty ? WidgetFormat.weekday(day, width: width) : "—"
 	}
 
 	private func peakHourRange(_ rhythm: DesktopUsageRhythmV1) -> ClosedRange<Int>? {
@@ -2290,7 +2934,7 @@ private struct PricingFlag: View {
 			.font(.system(size: 11))
 			.foregroundStyle(WidgetPalette.usageWarning(colorScheme))
 			.padding(.horizontal, 6)
-			.padding(.vertical, 3)
+			.padding(.vertical, 2)
 			.background(WidgetPalette.warn.opacity(0.16), in: RoundedRectangle(cornerRadius: 5))
 			.lineLimit(1)
 			.accessibilityLabel(Text(text))
@@ -2298,35 +2942,58 @@ private struct PricingFlag: View {
 }
 
 private struct PeriodColumns: View {
-	let items: [DesktopUsagePeriodV1]
-	let showsTokens: Bool
+	enum Style {
+		/// Medium: three even columns with their tokens.
+		case compared
+		/// Large: the two shorter periods, as wide as their amounts.
+		case reference
+	}
+
+	let periods: [WidgetPeriod]
+	let style: Style
+	let model: WidgetSurfaceModel
+	/// Ends the description of the last column.
+	var reconciliation: String? = nil
 
 	var body: some View {
-		HStack(alignment: .top, spacing: 8) {
-			ForEach(items) { item in
-				VStack(alignment: .leading, spacing: 1) {
-					Text(WidgetCopy.period(WidgetPeriod(rawValue: item.period) ?? .today))
-						.font(.system(size: 11, weight: .semibold))
-						.foregroundStyle(.secondary)
-					Text(WidgetFormat.cost(item.totals.providerCost, known: item.totals.knownProviderCost, incomplete: !item.totals.pricingComplete))
-						.font(.system(size: 15, weight: .semibold))
-						.lineLimit(1)
-					if showsTokens {
-						Text(WidgetFormat.tokens(item.totals.tokens))
-							.font(.system(size: 11))
-							.foregroundStyle(.secondary)
-					}
-				}
-				.frame(maxWidth: .infinity, alignment: .leading)
-				.widgetAccessibility(WidgetAccessibility.metric(
-					label: WidgetCopy.period(WidgetPeriod(rawValue: item.period) ?? .today),
-					values: [
-						WidgetFormat.cost(item.totals.providerCost, known: item.totals.knownProviderCost, incomplete: !item.totals.pricingComplete),
-						showsTokens ? "\(WidgetFormat.tokens(item.totals.tokens)) \(WidgetCopy.text("Tokens"))" : nil,
-					]
-				))
+		HStack(alignment: .top, spacing: style == .compared ? 8 : 16) {
+			ForEach(periods, id: \.self) { column($0) }
+		}
+	}
+
+	/// A period without an item keeps its column and reads a dash.
+	private func column(_ period: WidgetPeriod) -> some View {
+		let totals = model.periodItem(period)?.totals
+		let title = period == .today ? WidgetCopy.text("Column today") : WidgetCopy.period(period)
+		var amount = "—"
+		var tokens = "—"
+		var spoken: [String?] = [WidgetCopy.text("Data unavailable")]
+		if let totals {
+			amount = WidgetMagnitudePrice(totals, compact: true).amount
+			tokens = WidgetFormat.tokens(totals.tokens)
+			spoken = [WidgetMagnitudePrice(totals).amount]
+			if style == .compared { spoken.append("\(tokens) \(WidgetCopy.text("Tokens"))") }
+		}
+		let ending = period == periods.last ? reconciliation : nil
+		let descriptor = WidgetAccessibility.metric(label: title, values: spoken + [ending])
+		return VStack(alignment: .leading, spacing: 0) {
+			Text(title)
+				.font(.system(size: 11, weight: .semibold))
+				.foregroundStyle(.secondary)
+			Text(amount)
+				.font(.system(size: 15, weight: .semibold))
+				.lineLimit(1)
+				.frame(height: 18)
+				.widgetUsageGeometry(.periodAmount(period), text: amount)
+			if style == .compared {
+				Text(tokens)
+					.font(.system(size: 11))
+					.foregroundStyle(.secondary)
 			}
 		}
+		.frame(maxWidth: style == .compared ? .infinity : nil, alignment: .leading)
+		.widgetAccessibility(descriptor, reconciliation: ending)
+		.preference(key: WidgetSpokenPreferenceKey.self, value: [.period(period): descriptor])
 	}
 }
 
@@ -2340,21 +3007,16 @@ private struct MiniBarChart: View {
 				let tone = WidgetPalette.usageModel(0, colorScheme)
 				let maximum = trend.peakIndex.map { trend.values[$0] } ?? 1
 				HStack(alignment: .bottom, spacing: 2) {
-					ForEach(Array(trend.values.enumerated()), id: \.offset) { index, value in
+					ForEach(Array(trend.values.enumerated()), id: \.offset) { _, value in
 						let height = value > 0 ? max(1, proxy.size.height * value / maximum) : 0
-						RoundedRectangle(cornerRadius: 1.5)
+						UnevenRoundedRectangle(topLeadingRadius: 2, topTrailingRadius: 2)
 							.fill(tone)
-							.overlay {
-								if index == trend.peakIndex {
-									RoundedRectangle(cornerRadius: 1.5).strokeBorder(Color.primary, lineWidth: 1)
-								}
-							}
 							.frame(maxWidth: .infinity)
 							.frame(height: height)
 					}
 				}
 				.frame(height: proxy.size.height, alignment: .bottom)
-				.background(alignment: .bottom) { Rectangle().fill(.secondary).frame(height: 1) }
+				.background(alignment: .bottom) { Rectangle().fill(WidgetPalette.trackOutline(colorScheme)).frame(height: 1) }
 			}
 		}
 	}
@@ -2363,66 +3025,59 @@ private struct MiniBarChart: View {
 private struct AreaSeriesChart: View {
 	@Environment(\.colorScheme) private var colorScheme
 	let trend: WidgetMagnitudeTrend
-	private let peakDiameter: CGFloat = 5
 
 	var body: some View {
 		GeometryReader { geometry in
-			if !trend.items.isEmpty {
-				let size = geometry.size
-				ZStack(alignment: .bottom) {
-					if let peak = trend.peakIndex {
-						let tone = WidgetPalette.usageModel(0, colorScheme)
-						let points = chartPoints(size: size, maximum: trend.values[peak])
-						Path { path in
-							guard let first = points.first, let last = points.last else { return }
-							path.move(to: CGPoint(x: first.x, y: size.height))
-							for point in points { path.addLine(to: point) }
-							path.addLine(to: CGPoint(x: last.x, y: size.height))
-							path.closeSubpath()
-						}
-						.fill(tone.opacity(0.18))
-						Path { $0.addLines(points) }
-							.stroke(tone, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
-						Circle().fill(Color.primary)
-							.frame(width: peakDiameter, height: peakDiameter)
-							.position(points[peak])
-					}
-					Rectangle().fill(.secondary).frame(height: 1)
-				}
-				.frame(width: size.width, height: size.height, alignment: .bottom)
+			let tone = WidgetPalette.usageModel(0, colorScheme)
+			let points = chartPoints(size: geometry.size)
+			Path { path in
+				guard let last = points.last else { return }
+				path.move(to: CGPoint(x: 0, y: geometry.size.height))
+				for point in points { path.addLine(to: point) }
+				path.addLine(to: CGPoint(x: last.x, y: geometry.size.height))
+				path.closeSubpath()
 			}
+			.fill(tone.opacity(0.22))
+			Path { $0.addLines(points) }
+				.stroke(tone, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
 		}
 	}
 
-	private func chartPoints(size: CGSize, maximum: Double) -> [CGPoint] {
+	private func chartPoints(size: CGSize) -> [CGPoint] {
 		let divisor = Double(max(trend.values.count - 1, 1))
-		let radius = peakDiameter / 2
-		let width = max(0, size.width - peakDiameter)
-		let height = max(0, size.height - radius)
+		let maximum = trend.peakIndex.map { trend.values[$0] } ?? 1
 		return trend.values.enumerated().map { index, value in
-			CGPoint(
-				x: radius + width * Double(index) / divisor,
-				y: size.height - height * (max(0, value) / maximum)
-			)
+			CGPoint(x: size.width * Double(index) / divisor, y: size.height * (1 - max(0, value) / maximum))
 		}
 	}
 }
 
 private struct DateAxis: View {
 	let trend: WidgetMagnitudeTrend
+	var note: String? = nil
 
 	var body: some View {
 		HStack {
 			Text(trend.items.first.map { WidgetFormat.date($0.date) } ?? "—")
 			Spacer()
-			if !trend.items.isEmpty { Text(WidgetCopy.text(trend.unitKey)) }
+			if let note { Text(note) }
 			Spacer()
 			Text(trend.items.last.map { WidgetFormat.date($0.date) } ?? "—")
 		}
 		.font(.system(size: 11))
 		.foregroundStyle(.secondary)
-		.padding(.top, 3)
+		.frame(height: 13)
+		.padding(.top, 2)
 	}
+}
+
+struct ShareRowMetrics {
+	let trackHeight: CGFloat
+	let trackSpacing: CGFloat
+
+	static let medium = Self(trackHeight: 4, trackSpacing: 1)
+	static let tight = Self(trackHeight: 4, trackSpacing: 0)
+	static let large = Self(trackHeight: 5, trackSpacing: 2)
 }
 
 private struct ShareMetricRow: View {
@@ -2432,40 +3087,44 @@ private struct ShareMetricRow: View {
 	let value: String
 	let share: WidgetShare
 	let tone: Color
-	let trackHeight: CGFloat
+	let metrics: ShareRowMetrics
+	var compositionModelID: String? = nil
 	var accessibility: WidgetAccessibilityDescriptor? = nil
+	var reconciliation: String? = nil
 
 	var body: some View {
-		VStack(spacing: 1) {
+		VStack(spacing: metrics.trackSpacing) {
 			HStack(alignment: .firstTextBaseline, spacing: 5) {
 				Group {
 					if let truncatablePrefix, let preservedSuffix {
 						HStack(spacing: 0) {
 							Text(truncatablePrefix)
 								.lineLimit(1)
-								.truncationMode(.middle)
+								.truncationMode(.tail)
 							Text(preservedSuffix)
 								.lineLimit(1)
 								.layoutPriority(1)
 						}
 					} else {
-						Text(label).lineLimit(1).truncationMode(.middle)
+						Text(label).lineLimit(1).truncationMode(.tail)
 					}
 				}
 				.frame(maxWidth: .infinity, alignment: .leading)
-				Text(value).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
+				Text(value).fontWeight(.medium).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
 				ShareReadout(share: share)
 					.font(.system(size: 12, weight: .semibold))
-					.frame(minWidth: 44, alignment: .trailing)
 					.layoutPriority(1)
 			}
 			.font(.system(size: 11))
-			ShareTrack(share: share, tone: tone).frame(height: trackHeight)
+			.frame(height: WidgetLayoutContract.shareRowHeight)
+			.widgetUsageGeometry(compositionModelID.map { .compositionReadout($0) })
+			ShareTrack(share: share, tone: tone, compositionModelID: compositionModelID).frame(height: metrics.trackHeight)
+				.widgetUsageGeometry(compositionModelID.map { .compositionTrack($0) })
 		}
 		.widgetAccessibility(accessibility ?? WidgetAccessibility.metric(
 			label: label,
 			values: [value, share.accessibilityText()]
-		))
+		), reconciliation: reconciliation)
 	}
 }
 
@@ -2475,7 +3134,7 @@ extension ShareMetricRow {
 	/// the same display, so the client distinction cannot drift between them.
 	init(
 		model item: DesktopPresentationModelV1, display: DesktopPresentationModelDisplay, share: WidgetShare,
-		tone: Color, trackHeight: CGFloat
+		tone: Color, metrics: ShareRowMetrics, reconciliation: String? = nil
 	) {
 		self.init(
 			label: display.text,
@@ -2484,8 +3143,9 @@ extension ShareMetricRow {
 			value: WidgetFormat.tokens(item.value.tokens),
 			share: share,
 			tone: tone,
-			trackHeight: trackHeight,
-			accessibility: WidgetAccessibility.modelRow(item: item, display: display, share: share)
+			metrics: metrics, compositionModelID: item.id,
+			accessibility: WidgetAccessibility.modelRow(item: item, display: display, share: share, reconciliation: reconciliation),
+			reconciliation: reconciliation
 		)
 	}
 }
@@ -2513,22 +3173,27 @@ private struct ShareTrack: View {
 	@Environment(\.displayScale) private var displayScale
 	let share: WidgetShare
 	let tone: Color
+	/// Room for the subpixel mark inside the frame. A usage card has none: its
+	/// track starts with the text above, and the mark hangs in the margin.
+	var markInset: CGFloat = 0
+	var compositionModelID: String? = nil
 
 	var body: some View {
 		GeometryReader { proxy in
-			let width = max(0, proxy.size.width - 7)
-			let interior = max(0, width - 2)
-			HStack(spacing: 3) {
-				Circle().fill(tone).frame(width: 4, height: 4)
-					.opacity(share.isSubpixel(width: interior, scale: displayScale) ? 1 : 0)
-				OutlinedShareTrack(dash: share.outlineDash) {
-					Rectangle().fill(tone)
-						.frame(width: share.fillWidth(in: interior))
-						.frame(maxWidth: .infinity, alignment: .leading)
-				}
-				.frame(width: width)
+			let interior = max(0, proxy.size.width - markInset - 2)
+			OutlinedShareTrack(dash: share.outlineDash) {
+				Rectangle().fill(tone)
+					.frame(width: share.fillWidth(in: interior))
+					.widgetUsageGeometry(compositionModelID.map { .compositionFill($0) })
+					.frame(maxWidth: .infinity, alignment: .leading)
 			}
-			.frame(height: proxy.size.height)
+			.overlay(alignment: .leading) {
+				if share.isSubpixel(width: interior, scale: displayScale) {
+					Circle().fill(tone).frame(width: 4, height: 4)
+						.offset(x: markInset == 0 ? -6 : -markInset)
+				}
+			}
+			.padding(.leading, markInset)
 		}
 		.accessibilityHidden(true)
 	}
@@ -2551,6 +3216,7 @@ private struct OutlinedShareTrack<Content: View>: View {
 private struct PricingCoverage: View {
 	@Environment(\.colorScheme) private var colorScheme
 	let coverage: WidgetTrustCoverage
+	let costIncomplete: Bool
 
 	var body: some View {
 		let tone = WidgetPalette.usageModel(0, colorScheme)
@@ -2558,14 +3224,15 @@ private struct PricingCoverage: View {
 		let percent = ShareReadout(share: coverage.share)
 			.font(.system(size: 12, weight: .semibold))
 			.foregroundStyle(tone)
-		let track = ShareTrack(share: coverage.share, tone: tone).frame(width: 56, height: 6)
+		let track = ShareTrack(share: coverage.share, tone: tone).frame(width: 46, height: 6)
 		ViewThatFits(in: .horizontal) {
-			HStack(spacing: 5) {
+			HStack(spacing: 8) {
 				label.fixedSize(horizontal: true, vertical: false)
-				Spacer(minLength: 3)
+				Spacer(minLength: 0)
 				percent
 				track
 			}
+			.frame(height: WidgetLayoutContract.shareRowHeight)
 			HStack(alignment: .firstTextBaseline, spacing: 5) {
 				label.fixedSize(horizontal: false, vertical: true)
 				Spacer(minLength: 3)
@@ -2576,7 +3243,9 @@ private struct PricingCoverage: View {
 			}
 		}
 		.font(.system(size: 11))
-		.widgetAccessibility(WidgetAccessibility.pricingCoverage(coverage))
+		.widgetAccessibility(
+			WidgetAccessibility.pricingCoverage(coverage, costIncomplete: costIncomplete), role: .pricingCoverage
+		)
 	}
 }
 
@@ -2585,7 +3254,8 @@ private struct SectionDivider: View {
 	let trailing: String?
 	var trailingColor: Color = .secondary
 	var trailingShare: WidgetShare? = nil
-	var trailingAccessibility: String? = nil
+	/// For a share: its description says more than the number.
+	var accessibility: WidgetAccessibilityDescriptor? = nil
 
 	var body: some View {
 		HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -2597,10 +3267,10 @@ private struct SectionDivider: View {
 				Text(trailing).font(.system(size: 11)).foregroundStyle(trailingColor).lineLimit(1)
 			}
 		}
-		.padding(.top, 4)
+		.padding(.top, 7)
 		.overlay(alignment: .top) { Rectangle().fill(WidgetPalette.divider).frame(height: 1) }
-		.padding(.top, 5)
-		.widgetAccessibility(WidgetAccessibility.metric(label: title, values: [trailingAccessibility ?? trailing]))
+		.padding(.top, 7)
+		.widgetAccessibility(accessibility ?? WidgetAccessibility.metric(label: title, values: [trailing]))
 	}
 }
 
@@ -2645,7 +3315,7 @@ private struct TokenMix: View {
 		GeometryReader { proxy in
 			let shares = items.map(\.share)
 			let layout = WidgetTokenStackLayout(shares: shares, width: max(0, proxy.size.width - 2))
-			VStack(spacing: 2) {
+			VStack(spacing: 0) {
 				OutlinedShareTrack(dash: shares.first?.outlineDash ?? [2, 2]) {
 					ZStack(alignment: .leading) {
 						Color.clear
@@ -2657,6 +3327,7 @@ private struct TokenMix: View {
 					}
 				}
 				.frame(height: 8)
+				.padding(.bottom, 3)
 				.accessibilityHidden(true)
 				ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
 					TokenMixRow(
@@ -2667,7 +3338,7 @@ private struct TokenMix: View {
 				}
 			}
 		}
-		.frame(height: 8 + 18 * CGFloat(items.count))
+		.frame(height: 11 + 16 * CGFloat(items.count))
 	}
 }
 
@@ -2682,14 +3353,16 @@ private struct TokenMixRow: View {
 				Circle().fill(tone).frame(width: 6, height: 6)
 				Text(item.label)
 				if tiny {
-					Text(WidgetCopy.text("Tiny share")).foregroundStyle(.secondary)
+					Text(WidgetCopy.text("Tiny share"))
+						.padding(.horizontal, 3)
+						.overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(Color.primary, lineWidth: 1) }
 				}
 			}
 			.frame(maxWidth: .infinity, alignment: .leading)
-			Text(WidgetFormat.tokens(item.value)).foregroundStyle(.secondary)
+			Text(WidgetFormat.tokens(item.value)).fontWeight(.medium).foregroundStyle(.secondary)
 			ShareReadout(share: item.share)
 				.foregroundStyle(.secondary)
-				.frame(minWidth: 44, alignment: .trailing)
+				.frame(minWidth: 38, alignment: .trailing)
 		}
 		.font(.system(size: 11))
 		.lineLimit(1)
@@ -2708,13 +3381,13 @@ private struct ClientSubtotals: View {
 	let period: String
 	let model: WidgetSurfaceModel
 	var body: some View {
-		VStack(alignment: .leading, spacing: 2) {
-			Text(WidgetCopy.text("Client subtotals")).foregroundStyle(.secondary)
+		VStack(alignment: .leading, spacing: 0) {
+			Text(WidgetCopy.text("Client subtotals")).foregroundStyle(.secondary).frame(height: 15)
 			HStack(spacing: 8) {
 				ForEach(items) { item in
-					VStack(alignment: .leading, spacing: 1) {
-						Text(DesktopPresentationModelV1.clientDisplayLabel(item.client)).foregroundStyle(.secondary)
-						Text(cost(item)).font(.system(size: 12, weight: .semibold))
+					VStack(alignment: .leading, spacing: 0) {
+						Text(DesktopPresentationModelV1.clientDisplayLabel(item.client)).foregroundStyle(.secondary).frame(height: 15)
+						Text(cost(item, compact: true)).font(.system(size: 12, weight: .semibold)).frame(height: 15)
 					}
 					.frame(maxWidth: .infinity, alignment: .leading)
 				}
@@ -2723,7 +3396,7 @@ private struct ClientSubtotals: View {
 		.font(.system(size: 11))
 		.lineLimit(1)
 		.padding(.horizontal, 8)
-		.padding(.vertical, 5)
+		.padding(.vertical, 4)
 		.background(WidgetPalette.secondarySurface, in: RoundedRectangle(cornerRadius: 7))
 		.widgetAccessibility(WidgetAccessibility.metric(
 			label: WidgetCopy.text("Client subtotals"),
@@ -2733,8 +3406,10 @@ private struct ClientSubtotals: View {
 		))
 	}
 
-	private func cost(_ item: DesktopClientSubtotalV1) -> String {
-		WidgetFormat.cost(item.value.providerCost, known: item.value.providerCost, incomplete: item.value.costIncomplete)
+	private func cost(_ item: DesktopClientSubtotalV1, compact: Bool = false) -> String {
+		WidgetFormat.cost(
+			item.value.providerCost, known: item.value.providerCost, incomplete: item.value.costIncomplete, compact: compact
+		)
 	}
 
 	private var items: [DesktopClientSubtotalV1] {
@@ -2746,31 +3421,14 @@ private struct PricingBasisNote: View {
 	@Environment(\.colorScheme) private var colorScheme
 	let pricing: WidgetTrustPricing
 	let coverage: WidgetTrustCoverage
-	let showsCoverage: Bool
+	let rows: Int
 
 	var body: some View {
-		ViewThatFits(in: .vertical) {
-			note(4)
-			note(3)
-			note(2)
-		}
-	}
-
-	private func note(_ rows: Int) -> some View {
 		let basis = pricing.basis(rows: rows)
 		let tone = basis.incomplete ? WidgetPalette.usageWarning(colorScheme) : WidgetPalette.usageModel(0, colorScheme)
 		return VStack(alignment: .leading, spacing: 1) {
-			HStack(alignment: .firstTextBaseline) {
-				Text(basis.title).foregroundStyle(tone)
-				Spacer(minLength: 3)
-				if showsCoverage {
-					ShareReadout(share: coverage.share).font(.system(size: 12, weight: .semibold)).foregroundStyle(tone)
-				}
-			}
-			.widgetAccessibility(WidgetAccessibility.metric(label: basis.title, values: [
-				showsCoverage ? coverage.share.accessibilityText(unknown: coverage.unknownReason()) : nil,
-				coverage.unpricedText(),
-			]))
+			Text(basis.title).foregroundStyle(tone)
+				.widgetAccessibility(WidgetAccessibility.metric(label: basis.title, values: [coverage.unpricedText()]))
 			ForEach(basis.lines) { line in
 				Text(line.text).padding(.leading, line.continuation ? 8 : 0)
 					.accessibilityLabel(Text(line.full))
@@ -2790,23 +3448,18 @@ private struct PricingBasisNote: View {
 private struct UnpricedNote: View {
 	@Environment(\.colorScheme) private var colorScheme
 	let pricing: WidgetTrustPricing
-	let countText: String?
 	private var first: String {
 		pricing.unpricedIdentifiers.first.map { pricing.unpricedLabel($0) } ?? "—"
 	}
 	var body: some View {
-		VStack(alignment: .leading, spacing: 1) {
-			HStack {
-				Text(WidgetCopy.text("Unpriced identifiers")).foregroundStyle(WidgetPalette.usageWarning(colorScheme))
-				Spacer(minLength: 3)
-				if let countText { Text(countText).foregroundStyle(.secondary) }
-			}
+		VStack(alignment: .leading, spacing: 2) {
+			Text(WidgetCopy.text("Unpriced identifiers")).foregroundStyle(WidgetPalette.usageWarning(colorScheme))
 			Text(first).font(.system(size: 12, weight: .semibold)).lineLimit(pricing.unpricedReasons.isEmpty ? 1 : nil)
 			Text(WidgetCopy.text("Cost remains visibly incomplete")).foregroundStyle(.secondary)
 		}
 		.font(.system(size: 11))
-		.padding(.horizontal, 7)
-		.padding(.vertical, 4)
+		.padding(.horizontal, 9)
+		.padding(.vertical, 7)
 		.frame(maxWidth: .infinity, alignment: .leading)
 		.background(WidgetPalette.warn.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
 		.widgetAccessibility(WidgetAccessibility.metric(
@@ -2826,20 +3479,30 @@ private struct HourAxis: View {
 		}
 		.font(.system(size: 11))
 		.foregroundStyle(.secondary)
-		.padding(.leading, 15)
+		.frame(height: 12)
+		.padding(.leading, 17)
 		.accessibilityHidden(true)
 	}
 }
 
 private struct HeatLegend: View {
+	enum Style { case body, header, swatches }
+
+	var style = Style.body
+
 	var body: some View {
-		HStack(spacing: 3) {
-			Text(WidgetCopy.text("Low"))
-			ForEach(0 ..< 6, id: \.self) { level in
-				RoundedRectangle(cornerRadius: 1).fill(WidgetPalette.heat(level)).frame(width: 6, height: 6)
+		let side: CGFloat = 7
+		HStack(spacing: style == .body ? 5 : 4) {
+			if style != .swatches { Text(WidgetCopy.text("Low")) }
+			HStack(spacing: style == .body ? 2 : 1) {
+				ForEach(0 ..< 6, id: \.self) { level in
+					RoundedRectangle(cornerRadius: 1).fill(WidgetPalette.heat(level)).frame(width: side, height: side)
+				}
 			}
-			Text(WidgetCopy.text("High"))
+			if style != .swatches { Text(WidgetCopy.text("High")) }
 		}
+		.lineLimit(1)
+		.widgetUsageGeometry(.heatLegend, text: style == .swatches ? nil : WidgetCopy.text("Low"))
 		.font(.system(size: 11))
 		.foregroundStyle(.secondary)
 		.accessibilityHidden(true)
@@ -2854,11 +3517,11 @@ private struct WeeklyHeatGrid: View {
 		VStack(spacing: 2) {
 			ForEach(WidgetFormat.weekdays.indices, id: \.self) { day in
 				HStack(spacing: 4) {
-					Text(WidgetFormat.weekday(WidgetFormat.weekdays[day], short: true))
+					Text(WidgetFormat.weekday(WidgetFormat.weekdays[day], width: .narrow))
 						.font(.system(size: 11))
 						.foregroundStyle(.secondary)
 						.fixedSize()
-						.frame(width: 11, height: compact ? 8 : 10, alignment: .leading)
+						.frame(width: 13, height: compact ? 8 : 10, alignment: .leading)
 						.opacity(compact && !day.isMultiple(of: 2) ? 0 : 1)
 					HStack(spacing: 2) {
 						ForEach(0 ..< 24, id: \.self) { hour in
@@ -2908,13 +3571,17 @@ private struct CalendarGrid: View {
 private struct StatItem: Identifiable {
 	var id: String { label }
 	let label: String
+	/// Belongs to the label, such as the date of a peak.
+	var note: String? = nil
+	/// The full words of a shortened label.
+	var spokenLabel: String? = nil
 	let value: String
 }
 
 private struct StatChipRow: View {
 	let items: [StatItem]
 	var body: some View {
-		HStack(spacing: 5) {
+		HStack(spacing: 4) {
 			ForEach(items) { item in StatChip(item: item) }
 		}
 	}
@@ -2923,36 +3590,72 @@ private struct StatChipRow: View {
 private struct StatChip: View {
 	let item: StatItem
 	var body: some View {
-		VStack(alignment: .leading, spacing: 1) {
-			Text(item.label).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-			Text(item.value).font(.system(size: 12, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.92)
+		let label = item.spokenLabel ?? item.label
+		return VStack(alignment: .leading, spacing: 1) {
+			HStack(spacing: 3) {
+				Text(item.label)
+				if let note = item.note { Text(verbatim: "· \(note)").fontWeight(.medium) }
+			}
+			.font(.system(size: 11))
+			.foregroundStyle(.secondary)
+			.lineLimit(1)
+			Text(item.value).font(.system(size: 13, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.92)
 		}
-		.padding(.horizontal, 6)
-		.padding(.vertical, 5)
+		.padding(EdgeInsets(top: 5, leading: 6, bottom: 5, trailing: 4))
 		.frame(maxWidth: .infinity, alignment: .leading)
 		.background(WidgetPalette.secondarySurface, in: RoundedRectangle(cornerRadius: 7))
-		.widgetAccessibility(WidgetAccessibility.metric(label: item.label, values: [item.value]))
+		.widgetAccessibility(WidgetAccessibility.metric(label: label, values: [item.note, item.value]), role: .stat(label))
 	}
 }
 
-private struct UnavailableWidget: View {
-	let kind: AgentDeckWidgetKind
-	var missingClient = false
-	var availableEmpty = false
+/// A period without tokens, in place of the readings it has none of.
+private struct IdleUsage: View {
+	let title: String
+	var reconciliation: String? = nil
 
 	var body: some View {
-		let title = WidgetCopy.text(availableEmpty ? kind.emptyKey : missingClient ? "Usage data unavailable for this client" : "Data unavailable")
+		Text(title)
+			.font(.system(size: 12, weight: .semibold))
+			.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+			.widgetAccessibility(WidgetAccessibility.metric(label: title, values: [reconciliation]), reconciliation: reconciliation)
+	}
+}
+
+/// A card without usage of its client: two lines, as on that client's row of the
+/// comparison. All clients together have no row, so their title names none.
+private struct UnavailableUsage: View {
+	let client: WidgetClient
+	let reason: WidgetClientComparison.Unavailability
+	let reconciliation: String?
+
+	var body: some View {
+		let title = WidgetCopy.text(client == .all ? "Data unavailable" : "Usage unavailable for this client")
+		let detail = ClientComparisonText.reason(reason)
+		let descriptor = WidgetAccessibility.metric(label: title, values: [detail, reconciliation])
+		VStack(alignment: .leading, spacing: 2) {
+			Text(title).font(.system(size: 12, weight: .semibold))
+			Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+		}
+		.fixedSize(horizontal: false, vertical: true)
+		.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+		.widgetAccessibility(descriptor, reconciliation: reconciliation)
+		.preference(key: WidgetSpokenPreferenceKey.self, value: [.unavailableUsage: descriptor])
+	}
+}
+
+/// The redacted stand-in before a snapshot is there.
+private struct PlaceholderUsage: View {
+	let kind: AgentDeckWidgetKind
+
+	var body: some View {
+		let title = WidgetCopy.text("Data unavailable")
+		let detail = WidgetCopy.text(kind.emptyKey)
 		VStack(alignment: .leading, spacing: 8) {
 			Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
 			Text(title).font(.headline).lineLimit(3)
-			if !missingClient, !availableEmpty {
-				Text(WidgetCopy.text(kind.emptyKey)).font(kind == .quota ? .caption : .system(size: 11)).foregroundStyle(.secondary)
-			}
+			Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
 		}
 		.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-		.widgetAccessibility(WidgetAccessibility.metric(
-			label: title,
-			values: [missingClient || availableEmpty ? nil : WidgetCopy.text(kind.emptyKey)]
-		))
+		.widgetAccessibility(WidgetAccessibility.metric(label: title, values: [detail]))
 	}
 }

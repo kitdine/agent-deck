@@ -123,7 +123,8 @@ final class WidgetTimelineTests: XCTestCase {
 				default: ["claude"]
 				}
 				let expected = Set([0] + expectedClients.compactMap { deadlines[$0] }.filter { $0 > 0 })
-				XCTAssertEqual(entries.map { Int($0.date.timeIntervalSince(now)) }, expected.sorted())
+				// The windows' countdowns end an hour later and after.
+				XCTAssertEqual(entries.map { Int($0.date.timeIntervalSince(now)) }.filter { $0 < 3_600 }, expected.sorted())
 				for entry in entries {
 					let model = WidgetSurfaceModel(entry: entry, now: now)
 					let clients = model.presentedQuotaClients(family: family)
@@ -136,6 +137,28 @@ final class WidgetTimelineTests: XCTestCase {
 							XCTAssertEqual(model.quotaPlan(client, family: family)?.name, entry.date < deadline ? "Fixture plan" : nil)
 						}
 					}
+				}
+			}
+		}
+	}
+
+	/// A countdown ends at its own instant, not at the next read.
+	func testQuotaTimelineEndsTheCountdownOfEachShownWindow() throws {
+		let now = try XCTUnwrap(WidgetTimelinePolicy.date("2026-08-13T10:00:00Z"))
+		let snapshot = try antigravityWidgetFixture()
+		let provider = QuotaTimelineProvider(loader: .init(readSnapshot: { snapshot }), now: { now })
+		let claude = [12_000, 536_400], codex = [9_600, 442_800], antigravity = [3_600]
+		for (family, resets) in [
+			(.systemSmall, [12_000]), (.systemMedium, claude), (.systemLarge, claude + codex),
+			(.systemExtraLarge, claude + codex + antigravity),
+		] as [(WidgetFamily, [Int])] {
+			let entries = provider.timeline(configuration: quotaIntent(.claude, .codex), family: family).entries
+			XCTAssertEqual(entries.map { Int($0.date.timeIntervalSince(now)) }, [0] + resets.sorted(), "\(family)")
+			for entry in entries {
+				let model = entry.surfaceModel
+				for window in model.presentedQuotaClients(family: family).flatMap({ model.quotaWindows(for: $0, family: family) }) {
+					guard let reset = window.resetsAt.flatMap(WidgetTimelinePolicy.date) else { continue }
+					XCTAssertEqual(quotaResetLabel(window, now: entry.date) == WidgetCopy.text("now"), entry.date >= reset, "\(family) \(window.key)")
 				}
 			}
 		}
@@ -160,7 +183,7 @@ final class WidgetTimelineTests: XCTestCase {
 			}
 			let provider = QuotaTimelineProvider(loader: .init(readSnapshot: { snapshot }), now: { now })
 			let timeline = provider.timeline(family: .systemLarge)
-			XCTAssertEqual(timeline.entries.count, 1)
+			XCTAssertEqual(timeline.entries.filter { $0.date < now.addingTimeInterval(3_600) }.count, 1)
 			let model = WidgetSurfaceModel(entry: try XCTUnwrap(timeline.entries.first), now: now)
 			let clients = model.presentedQuotaClients(family: .systemLarge)
 			XCTAssertEqual(clients.count, 2)
@@ -478,7 +501,7 @@ final class WidgetTimelineTests: XCTestCase {
 			XCTAssertEqual(entry.period, .sevenDays)
 			XCTAssertEqual(entry.outcome, .failed(failure))
 			let header = WidgetHeaderPresentation(entry: entry, family: .systemExtraLarge)
-			XCTAssertEqual(header.title, WidgetCopy.text("Client comparison"))
+			XCTAssertEqual(header.title, WidgetCopy.text("Comparison title"))
 			XCTAssertEqual(header.scope, WidgetCopy.period(.sevenDays))
 		}
 	}
@@ -985,7 +1008,7 @@ final class WidgetTimelineTests: XCTestCase {
 			for family in WidgetLayoutContract.quotaFamilies {
 				let entries = provider.timeline(configuration: quotaIntent(.antigravity, .codex), family: family).entries
 				let acceptsNew = state == "identified" && reason != "future"
-				XCTAssertEqual(entries.map(\.date), acceptsNew ? [now, expires] : [now])
+				XCTAssertEqual(entries.map(\.date).filter { $0 < now.addingTimeInterval(3_600) }, acceptsNew ? [now, expires] : [now])
 				for entry in entries {
 					let model = WidgetSurfaceModel(entry: entry, now: entry.date)
 					let slots = model.presentedQuotaClients(family: family)

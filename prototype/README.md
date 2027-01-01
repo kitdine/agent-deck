@@ -707,6 +707,32 @@ node tools/widget-readability.mjs --only '^xl-' --out /tmp/shots   # 只跑匹�
 真实系统编辑器、已放置小组件的升级、VoiceOver 或系统的单色与淡化呈现；超大号画布
 （584 × 330）是按两个中号加间距估出的近似值。
 
+## OpenCode 小组件用量卡标本
+
+`?surface=widgets&oc=current` 和 `?surface=widget-readability&oc=current` 画 OpenCode 的十二张用量卡与特大对比；
+`oc=legacy|zero` 切换旧发布与真零。`?surface=widget-cards&oc=current` 逐卡列出页脚时间、缺失、计价缺口、
+观测时间、对账计数和会话行等状态，`card=<id>` 只画一张。状态清单在 `src/opencodeWidgetCases.js`，
+页脚与附加行文案在 `src/widgetUsageCopy.js`。清单里的画法用户 2026-12-31 已定稿，未采用的画法已从原型移除。
+
+这些标本使用 CI 测量用的画布（155 / 338，四周 16），不是对照板的 148 / 286。
+
+```sh
+npm run build:single
+node tools/opencode-registry.mjs                             # 核对登记图的哈希，不开浏览器
+node tools/opencode-specimens.mjs --check                    # 全部 OpenCode 标本，只检查
+node tools/opencode-specimens.mjs --only '^(widgets|compare)$'   # 只重写匹配的登记图
+node tools/opencode-widget-cards.mjs --check                 # 量每张卡的余量和文字宽度
+node tools/opencode-widget-cards.mjs --out <目录>            # 每张卡一个 PNG，另写 fit.json
+node tools/opencode-widget-cards.mjs --images-only --out ../docs/topics/opencode-support/ux/prototype/widget-cards   # 重写登记图
+```
+
+`opencode-widget-cards` 要求余量不小于 3、没有文字超宽、内容不出卡片，并核对不画出来、只读出的内容：
+小、中号在读数或读不到的原因后面读出的对账计数，以及大号可信度合成一行的服务商金额；另按数据核对量级该不该画走势。
+它量的是 Chrome 排版，不证明原生字体度量、WidgetKit 画布或系统边距。两个工具的 `--check` 和重写总览图之后都会核对登记图：
+设计文档里每张图登记一次，登记的 blob 与文件相同。总览图连续截图会有一两个描边像素来回变，与已有的图相同一次就保留原图。
+版式与文案见
+[`ux/widget.md`](../docs/topics/opencode-support/ux/widget.md#用量卡的版式与文案)。
+
 ## 应用更新标本
 
 自动更新（v0.11.0 T6）采用 Sparkle 的标准窗口，原型只画 AgentDeck 自己的两处：菜单栏右键菜单的更新项（右键菜单栏图标，`?appUpdate=on|available|checking`），以及设置「通用」页的「应用更新」组（`?settings=1&appUpdate=on|off|auto|checking&serving=disk`）。不带 `appUpdate` 参数时两处都不出现，对应没有更新器的本地构建。

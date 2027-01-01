@@ -3,6 +3,8 @@ import Foundation
 enum WidgetUsageAge: Equatable, Sendable {
 	case unknown, current, aging, old
 
+	/// Until then a card says "Updated now" instead of a time.
+	static let timedAfter: TimeInterval = 60
 	static let agingAfter: TimeInterval = 15 * 60
 	static let oldAfter: TimeInterval = 6 * 60 * 60
 
@@ -17,12 +19,56 @@ enum WidgetUsageAge: Equatable, Sendable {
 		else { self = .current }
 	}
 
+	/// The first instant past the limit, which still belongs to the younger age.
+	static func becomesOld(_ generatedAt: Date) -> Date {
+		Date(timeIntervalSinceReferenceDate: generatedAt.addingTimeInterval(oldAfter).timeIntervalSinceReferenceDate.nextUp)
+	}
+
 	static func transitions(generatedAt: Date) -> [Date] {
-		let lastAgingInstant = generatedAt.addingTimeInterval(oldAfter)
-		return [
+		[
+			generatedAt.addingTimeInterval(timedAfter),
 			generatedAt.addingTimeInterval(agingAfter),
-			Date(timeIntervalSinceReferenceDate: lastAgingInstant.timeIntervalSinceReferenceDate.nextUp),
+			becomesOld(generatedAt),
 		]
+	}
+}
+
+/// Whether a session count shows its own time. The Widget draws it and the host
+/// reloads for it by the same rule.
+enum WidgetSessionSummaryAge {
+	/// A summary older than its snapshot by less than this is that snapshot's
+	/// answer (clock granularity between the two producers), not a retained
+	/// age. A batch collected for a snapshot is read after it, so is newer.
+	static let tolerance: TimeInterval = 60
+
+	static func isRetained(generatedAt: Date, snapshotAt: Date?) -> Bool {
+		guard let snapshotAt else { return true }
+		return snapshotAt.timeIntervalSince(generatedAt) >= tolerance
+	}
+}
+
+struct WidgetReconciliationCounts: Encodable, Equatable, Sendable {
+	let unavailable: Int64
+	let pending: Int64
+
+	init?(_ reconciliation: DesktopUsageReconciliationV1?) {
+		unavailable = max(0, reconciliation?.unavailableCount ?? 0)
+		pending = max(0, reconciliation?.pendingCount ?? 0)
+		guard unavailable > 0 || pending > 0 else { return nil }
+	}
+}
+
+extension DesktopUsageReconciliationV1 {
+	/// The one reason that the spoken sentence names.
+	var isOverReadBudget: Bool { reason == "session_view_limit" }
+}
+
+extension DesktopUsageScopeV1 {
+	var widgetRetainedObservation: String? {
+		guard client == "opencode", let historyCoverage,
+			historyCoverage.state == "partial" || historyCoverage.state == "unavailable"
+		else { return nil }
+		return historyCoverage.asOf
 	}
 }
 
@@ -116,6 +162,8 @@ struct WidgetClientComparison: Encodable, Equatable, Sendable {
 	struct Row: Encodable, Equatable, Sendable, Identifiable {
 		let client: String
 		let readout: Readout
+		var reconciliation: WidgetReconciliationCounts? = nil
+		var retainedObservation: String? = nil
 
 		var id: String { client }
 		var usage: Usage? {
@@ -128,27 +176,27 @@ struct WidgetClientComparison: Encodable, Equatable, Sendable {
 
 	var maximumTokens: Int64 { rows.compactMap { $0.usage?.tokens }.max() ?? 0 }
 
-	init(available: Bool, presentation: DesktopUsagePresentationV1, from: String?, to: String?, period: Period,
-		includingOpenCode: Bool = false
-	) {
-		// The current Widget and its reload comparison adopt the fourth row together.
-		let clients = includingOpenCode ? Self.clients : Self.clients.filter { $0 != "opencode" }
-		rows = clients.map { client in
+	init(available: Bool, presentation: DesktopUsagePresentationV1, from: String?, to: String?, period: Period) {
+		rows = Self.clients.map { client in
 			guard available, presentation.available else { return Row(client: client, readout: .unavailable(.usageUnavailable)) }
 			let matches = presentation.scopes.filter { $0.client == client }
 			guard let scope = matches.first else { return Row(client: client, readout: .unavailable(.missingClient)) }
 			guard matches.count == 1 else { return Row(client: client, readout: .unavailable(.ambiguousClient)) }
-			guard scope.periods.available else { return Row(client: client, readout: .unavailable(.periodsUnavailable)) }
+			let reconciliation = client == "opencode" ? WidgetReconciliationCounts(scope.reconciliation) : nil
+			func unavailable(_ reason: Unavailability) -> Row {
+				Row(client: client, readout: .unavailable(reason), reconciliation: reconciliation, retainedObservation: scope.widgetRetainedObservation)
+			}
+			guard scope.periods.available else { return unavailable(.periodsUnavailable) }
 			let periods = scope.periods.items.filter { $0.period == period.rawValue }
-			guard let selected = periods.first else { return Row(client: client, readout: .unavailable(.missingPeriod)) }
-			guard periods.count == 1 else { return Row(client: client, readout: .unavailable(.ambiguousPeriod)) }
+			guard let selected = periods.first else { return unavailable(.missingPeriod) }
+			guard periods.count == 1 else { return unavailable(.ambiguousPeriod) }
 			let totals = selected.totals
-			guard totals.tokens >= 0 else { return Row(client: client, readout: .unavailable(.periodsUnavailable)) }
+			guard totals.tokens >= 0 else { return unavailable(.periodsUnavailable) }
 			return Row(client: client, readout: .usage(Usage(
 				tokens: totals.tokens, hasNoActivity: totals.tokens == 0 && totals.events == 0,
 				amount: Amount(totals), coverage: Coverage(pricing: scope.pricing, period: period),
 				trend: Self.trend(scope: scope, period: period, from: from, to: to)
-			)))
+			)), reconciliation: reconciliation, retainedObservation: scope.widgetRetainedObservation)
 		}
 	}
 

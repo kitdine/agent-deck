@@ -142,6 +142,28 @@ struct WidgetSnapshotLoader: Sendable {
 	}
 }
 
+extension AgentDeckWidgetEntry {
+	/// This entry, and the same snapshot again at each later instant that gives
+	/// its card another state. Nobody publishes at those instants, and the system
+	/// may hold back the next read. A running time ("5 minutes ago") follows the
+	/// reads.
+	func timeline(changingAt instants: [Date]) -> Timeline<AgentDeckWidgetEntry> {
+		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: snapshot?.nextRefreshAt, now: date)
+		let later = Set(instants).filter { $0 > date }.sorted()
+		return Timeline(entries: [self] + later.map { at($0) }, policy: .after(refresh))
+	}
+
+	/// The ages a usage card states: that of its snapshot, and that of a session
+	/// count kept from before it.
+	var usageAgeTransitions: [Date] {
+		var result = snapshot.flatMap { DesktopTimestamp.date(from: $0.generatedAt) }.map(WidgetUsageAge.transitions) ?? []
+		if kind == .magnitude, case let .value(_, _, _, retainedAt?) = surfaceModel.sessionScopeRow {
+			result.append(WidgetUsageAge.becomesOld(retainedAt))
+		}
+		return result
+	}
+}
+
 struct ClientPeriodTimelineProvider: AppIntentTimelineProvider {
 	let kind: AgentDeckWidgetKind
 	private let loader: WidgetSnapshotLoader
@@ -170,9 +192,12 @@ struct ClientPeriodTimelineProvider: AppIntentTimelineProvider {
 	}
 
 	func timeline(for configuration: ClientPeriodWidgetIntent, in context: Context) async -> Timeline<AgentDeckWidgetEntry> {
-		let entry = entry(client: configuration.client ?? .all, period: configuration.period ?? .today)
-		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
-		return Timeline(entries: [entry], policy: .after(refresh))
+		timeline(client: configuration.client ?? .all, period: configuration.period ?? .today)
+	}
+
+	func timeline(client: WidgetClient, period: WidgetPeriod) -> Timeline<AgentDeckWidgetEntry> {
+		let entry = entry(client: client, period: period)
+		return entry.timeline(changingAt: entry.usageAgeTransitions)
 	}
 }
 
@@ -204,9 +229,12 @@ struct ClientTimelineProvider: AppIntentTimelineProvider {
 	}
 
 	func timeline(for configuration: ClientWidgetIntent, in context: Context) async -> Timeline<AgentDeckWidgetEntry> {
-		let entry = entry(client: configuration.client ?? .all)
-		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
-		return Timeline(entries: [entry], policy: .after(refresh))
+		timeline(client: configuration.client ?? .all)
+	}
+
+	func timeline(client: WidgetClient) -> Timeline<AgentDeckWidgetEntry> {
+		let entry = entry(client: client)
+		return entry.timeline(changingAt: entry.usageAgeTransitions)
 	}
 
 	private var fixedPeriod: WidgetPeriod {
@@ -241,10 +269,7 @@ struct ClientComparisonTimelineProvider: AppIntentTimelineProvider {
 
 	func timeline(period: WidgetPeriod) -> Timeline<AgentDeckWidgetEntry> {
 		let entry = entry(period: period)
-		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
-		let transitions = entry.snapshot.flatMap { DesktopTimestamp.date(from: $0.generatedAt) }
-			.map { WidgetUsageAge.transitions(generatedAt: $0).filter { $0 > entry.date } } ?? []
-		return Timeline(entries: [entry] + transitions.map(entry.at), policy: .after(refresh))
+		return entry.timeline(changingAt: entry.usageAgeTransitions)
 	}
 }
 
@@ -308,11 +333,11 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 
 	func timeline(configuration: QuotaWidgetIntent = QuotaWidgetIntent(), family: WidgetFamily) -> Timeline<AgentDeckWidgetEntry> {
 		let entry = entry(configuration: configuration)
-		let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
 		let model = entry.surfaceModel
-		let expiries = Set(model.presentedQuotaClients(family: family).flatMap { slot in
-			[model.quotaLogin(slot, family: family)?.expires, model.quotaPlan(slot, family: family)?.expires].compactMap { $0 }
-		})
-		return Timeline(entries: [entry] + expiries.sorted().map(entry.at), policy: .after(refresh))
+		let instants = model.presentedQuotaClients(family: family).flatMap { slot -> [Date?] in
+			[model.quotaLogin(slot, family: family)?.expires, model.quotaPlan(slot, family: family)?.expires]
+				+ model.quotaWindows(for: slot, family: family).map(quotaResetDate)
+		}
+		return entry.timeline(changingAt: instants.compactMap { $0 })
 	}
 }

@@ -53,6 +53,26 @@ INSERT INTO project VALUES ('private-project-id', 'Project Alpha', '/private/sou
 var openCodeRequest = desktop.Request{WireVersion: 1, RecentLimit: desktop.DefaultRecentLimit}
 var openCodeSlot = ingest.Container{Client: sourceid.OpenCode, Slot: ingest.OpenCodeDatabaseSlot}
 
+// openCodeReadBudget bounds a read of these tests where the product allows
+// 200 ms, its startup identity budget. They hold what a read returns. How soon
+// it has to answer is held by the tests of the budget itself, and a busy
+// machine misses it.
+const openCodeReadBudget = time.Minute
+
+// readOpenCodeHistory is store.ReadOpenCodeHistory within openCodeReadBudget.
+// The store takes its 200 ms from no context, so an attempt that used them up
+// starts over. Every other answer, and a context that ended, is returned.
+func readOpenCodeHistory(ctx context.Context, root string, slot ingest.Container) (store.OpenCodeHistory, error) {
+	ctx, cancel := context.WithTimeout(ctx, openCodeReadBudget)
+	defer cancel()
+	for {
+		evidence, err := store.ReadOpenCodeHistory(ctx, root, slot)
+		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return evidence, err
+		}
+	}
+}
+
 type desktopOpenCodeFixture struct {
 	t       *testing.T
 	service desktop.Service
@@ -72,6 +92,7 @@ func newDesktopOpenCodeFixture(t *testing.T, codex bool) *desktopOpenCodeFixture
 	f.service = desktop.Service{StateRoot: filepath.Join(home, ".agentdeck"), Home: home, Workdir: home,
 		Now: func() time.Time { return f.now }, Location: time.UTC,
 		RegistrationProbe: func(context.Context, bool) doctor.RegistrationDetails { return doctor.RegistrationDetails{} }}
+	desktop.UseOpenCodeHistoryReaderForTest(&f.service, readOpenCodeHistory)
 	if codex {
 		path := filepath.Join(home, ".codex", "sessions", "healthy.jsonl")
 		f.write(path, []byte("{\"type\":\"session_meta\",\"payload\":{\"id\":\"healthy-codex\"}}\n"+
@@ -79,6 +100,12 @@ func newDesktopOpenCodeFixture(t *testing.T, codex bool) *desktopOpenCodeFixture
 			"{\"timestamp\":\"2026-12-08T08:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":21,\"output_tokens\":7,\"total_tokens\":28}}}}\n"))
 	}
 	return f
+}
+
+// reading is the context of every read and publication: each identity check
+// in it has openCodeReadBudget.
+func (f *desktopOpenCodeFixture) reading() context.Context {
+	return store.WithServingIdentityBudget(f.t.Context(), openCodeReadBudget)
 }
 
 func (f *desktopOpenCodeFixture) write(path string, raw []byte) {
@@ -113,6 +140,11 @@ func (f *desktopOpenCodeFixture) create(events ...openCodeEvent) {
 	}
 	defer db.Close()
 	f.exec(db, openCodeSchema)
+	f.add(db, events...)
+}
+
+func (f *desktopOpenCodeFixture) add(db *sql.DB, events ...openCodeEvent) {
+	f.t.Helper()
 	for i, event := range events {
 		at := event.when.UnixMilli()
 		f.exec(db, `INSERT OR IGNORE INTO session_v2 VALUES (?, 'private-project-id', ?, NULL, NULL, 115, 0, 0, 0, 0, 'private-title', ?)`, event.session, at, at)
@@ -124,7 +156,9 @@ func (f *desktopOpenCodeFixture) create(events ...openCodeEvent) {
 
 func (f *desktopOpenCodeFixture) scan(expected string) {
 	f.t.Helper()
-	ctx, cancel := context.WithTimeout(f.t.Context(), 20*time.Second)
+	// Under the race detector a scan takes about ten seconds, and several times
+	// that on a busy machine. The limit only ends one that hangs.
+	ctx, cancel := context.WithTimeout(f.t.Context(), 2*time.Minute)
 	defer cancel()
 	client := scanruntime.Client{Home: f.service.Home, StateRoot: f.service.StateRoot, ForceLocal: true, Now: f.service.Now}
 	for step := range 2 {
@@ -156,7 +190,7 @@ func (f *desktopOpenCodeFixture) servingFile() string {
 
 func (f *desktopOpenCodeFixture) publish(today bool) desktop.ServingSnapshot {
 	f.t.Helper()
-	snapshot, err := f.service.PublishServingSnapshot(f.t.Context(), openCodeRequest, today)
+	snapshot, err := f.service.PublishServingSnapshot(f.reading(), openCodeRequest, today)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -165,7 +199,7 @@ func (f *desktopOpenCodeFixture) publish(today bool) desktop.ServingSnapshot {
 
 func (f *desktopOpenCodeFixture) build() desktop.Result {
 	f.t.Helper()
-	result, err := f.service.Build(f.t.Context(), openCodeRequest)
+	result, err := f.service.Build(f.reading(), openCodeRequest)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -174,7 +208,7 @@ func (f *desktopOpenCodeFixture) build() desktop.Result {
 
 func (f *desktopOpenCodeFixture) history(state store.ContainerCoverageState) store.OpenCodeHistory {
 	f.t.Helper()
-	evidence, err := store.ReadOpenCodeHistory(f.t.Context(), f.service.StateRoot, openCodeSlot)
+	evidence, err := readOpenCodeHistory(f.t.Context(), f.service.StateRoot, openCodeSlot)
 	if err != nil || evidence.State != state {
 		f.t.Fatalf("slot evidence: %+v, %v; expected state %d", evidence, err, state)
 	}
@@ -235,9 +269,19 @@ func openCodeFixtureJSON(t *testing.T, envelope desktop.ServingEnvelope) []byte 
 
 func checkOpenCodeGolden(t *testing.T, byName string, envelope desktop.ServingEnvelope) {
 	t.Helper()
+	checkOpenCodeFixtureBytes(t, byName, envelope, os.Getenv("AGENTDECK_UPDATE_OPENCODE_FIXTURES") == "1")
+}
+
+func checkOpenCodeWidgetGolden(t *testing.T, byName string, envelope desktop.ServingEnvelope) {
+	t.Helper()
+	checkOpenCodeFixtureBytes(t, byName, envelope, os.Getenv("AGENTDECK_UPDATE_OPENCODE_WIDGET_FIXTURES") == "1")
+}
+
+func checkOpenCodeFixtureBytes(t *testing.T, byName string, envelope desktop.ServingEnvelope, update bool) {
+	t.Helper()
 	raw := openCodeFixtureJSON(t, envelope)
 	path := filepath.Join("..", "..", "desktop", "fixtures", "v1", byName)
-	if os.Getenv("AGENTDECK_UPDATE_OPENCODE_FIXTURES") == "1" {
+	if update {
 		if err := os.WriteFile(path, raw, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -321,6 +365,23 @@ func TestOpenCodeDesktopUsageZeroThenMissing(t *testing.T) {
 	if today := f.publish(true); openCodePeriod(t, today.Payload.Data, "opencode", "today").Totals.Events != 0 {
 		t.Fatal("Today did not keep the proved zero")
 	}
+	// The fixture replaces the reader of the slot. The service's own one has
+	// to prove the same history, in any build in which its time was enough.
+	own := f.service
+	desktop.UseOpenCodeHistoryReaderForTest(&own, nil)
+	for until := time.Now().Add(openCodeReadBudget); ; {
+		result, err := own.Build(f.reading(), openCodeRequest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		history := openCodeUsageScope(t, result.Snapshot, "opencode").OpenCodeHistory
+		if history != nil && history.State == "complete" && history.AsOf != nil && *history.AsOf == proof.HistoryObservedAt {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatalf("the service's own reader did not prove the slot: %+v, want %s", history, proof.HistoryObservedAt)
+		}
+	}
 	checkOpenCodeGolden(t, "snapshot-opencode-zero.json", zero.Payload)
 
 	file := f.servingFile()
@@ -339,12 +400,12 @@ func TestOpenCodeDesktopUsageZeroThenMissing(t *testing.T) {
 	if missingProof.Failure != store.ContainerMissing || missingProof.ObservedAt != proof.ObservedAt || missingProof.Revision <= proof.Revision {
 		t.Fatalf("coverage did not commit failure with the original observation: %+v", missingProof)
 	}
-	cold, err := f.service.ReadServingSnapshot(t.Context())
+	cold, err := f.service.ReadServingSnapshot(f.reading())
 	if err != nil || cold.Header.PublicationID != zero.Header.PublicationID || cold.Header.Freshness != "stale" ||
 		!bytes.Equal(openCodeJSON(t, cold.Payload.Data.Usage), openCodeJSON(t, zero.Payload.Data.Usage)) {
 		t.Fatalf("cold read lost the original nested usage: %+v %v", cold.Header, err)
 	}
-	if err := f.service.PublishDerivedSnapshotCache(t.Context(), 1); err != nil {
+	if err := f.service.PublishDerivedSnapshotCache(f.reading(), 1); err != nil {
 		t.Fatal(err)
 	}
 	cached := f.build()
@@ -360,7 +421,7 @@ func TestOpenCodeDesktopUsageZeroThenMissing(t *testing.T) {
 		}
 		if !today {
 			checkOpenCodeGolden(t, "snapshot-opencode-missing.json", snapshot.Payload)
-			read, err := f.service.ReadServingSnapshot(t.Context())
+			read, err := f.service.ReadServingSnapshot(f.reading())
 			if err != nil || read.Header.PublicationID != snapshot.Header.PublicationID || read.Header.UsageCoverage.State != "partial" {
 				t.Fatalf("replacement cold read: %+v %v", read.Header, err)
 			}
@@ -502,7 +563,7 @@ func TestOpenCodeDesktopUsageMixedReconciliation(t *testing.T) {
 	if strings.Count(string(raw), `"model_id": "model-x"`) == 0 {
 		t.Fatal("missing native model extension")
 	}
-	read, err := f.service.ReadServingSnapshot(t.Context())
+	read, err := f.service.ReadServingSnapshot(f.reading())
 	if err != nil || !bytes.Equal(raw, openCodeFixtureJSON(t, read.Payload)) {
 		t.Fatalf("serving round trip changed the wire usage: %v", err)
 	}
@@ -700,7 +761,7 @@ func TestOpenCodeDesktopUsageClaudeCoverageParity(t *testing.T) {
 			}
 			f.scan("partial")
 			f.write(f.servingFile(), body)
-			cold, err := f.service.ReadServingSnapshot(t.Context())
+			cold, err := f.service.ReadServingSnapshot(f.reading())
 			if err != nil || cold.Header.PublicationID != original.Header.PublicationID || cold.Header.Freshness != "stale" ||
 				!bytes.Equal(openCodeJSON(t, cold.Payload.Data.Usage), openCodeJSON(t, original.Payload.Data.Usage)) ||
 				!bytes.Equal(openCodeJSON(t, cold.Payload.Data.Pricing), openCodeJSON(t, original.Payload.Data.Pricing)) {
@@ -720,6 +781,7 @@ func TestOpenCodeDesktopUsageClaudeCoverageParity(t *testing.T) {
 				}
 			}
 			if tc.retained {
+				checkOpenCodeWidgetGolden(t, "snapshot-opencode-retained-"+tc.client+"-unavailable.json", replacement.Payload)
 				for _, client := range []string{"claude", "opencode"} {
 					if got := openCodePeriod(t, replacement.Payload.Data, client, "7d").Totals.Tokens; got != historicalTokens {
 						t.Fatalf("%s retained %d of %d tokens", client, got, historicalTokens)
@@ -737,7 +799,7 @@ func TestOpenCodeDesktopUsageClaudeCoverageParity(t *testing.T) {
 					t.Fatalf("%s unreadable range with no retained rows was available: %+v", tc.client, failed)
 				}
 			}
-			read, err := f.service.ReadServingSnapshot(t.Context())
+			read, err := f.service.ReadServingSnapshot(f.reading())
 			if err != nil || read.Header.PublicationID != replacement.Header.PublicationID || read.Header.UsageCoverage.State != "partial" {
 				t.Fatalf("cold read did not move to the new publication: %+v %v", read.Header, err)
 			}
@@ -756,7 +818,11 @@ func TestOpenCodeDesktopUsagePricingAndOracle(t *testing.T) {
 	log = bytes.ReplaceAll(log, []byte(`"input_tokens":21,"output_tokens":7,"total_tokens":28`), []byte(`"input_tokens":300,"output_tokens":0,"total_tokens":300`))
 	f.write(codex, log)
 	at := f.now.Add(-time.Hour)
-	f.create(openCodeEvent{"cost-a", "provider-a", "model-x", at, 115}, openCodeEvent{"cost-b", "provider-b", "model-x", at, 115})
+	f.create(
+		openCodeEvent{"cost-a", "provider-a", "model-x", at.Add(-time.Hour), 76},
+		openCodeEvent{"cost-a", "provider-a", "model-x", at, 39},
+		openCodeEvent{"cost-b", "provider-b", "model-x", at, 115},
+	)
 	f.scan("complete")
 
 	core, err := store.Open(t.Context(), f.service.StateRoot)
@@ -792,7 +858,7 @@ func TestOpenCodeDesktopUsagePricingAndOracle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.service.PublishDerivedSnapshotCache(t.Context(), 1); err != nil {
+	if err := f.service.PublishDerivedSnapshotCache(f.reading(), 1); err != nil {
 		t.Fatal(err)
 	}
 	fast := f.build()
@@ -803,6 +869,7 @@ func TestOpenCodeDesktopUsagePricingAndOracle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	full := f.publish(false)
 	for _, publication := range []struct {
 		name     string
 		snapshot func() desktop.Snapshot
@@ -832,8 +899,603 @@ func TestOpenCodeDesktopUsagePricingAndOracle(t *testing.T) {
 				t.Fatal("usage or pricing differs from the corresponding oracle")
 			}
 			checkOpenCodePricingFallback(t, snapshot)
+			scope := openCodeUsageScope(t, snapshot, "opencode")
+			index := slices.IndexFunc(scope.Pricing.Items, func(item usage.PresentationPricingItem) bool {
+				return item.Period == "today"
+			})
+			if index < 0 || scope.Pricing.Items[index].PricedEvents != 2 || scope.Pricing.Items[index].UnpricedEvents != 1 {
+				t.Fatalf("OpenCode did not publish the expected 2/3 catalog coverage: %+v", scope.Pricing)
+			}
+			if totals := openCodePeriod(t, snapshot, "opencode", "today").Totals; totals.Tokens != 230 || totals.Events != 3 {
+				t.Fatalf("OpenCode model usage was duplicated or lost: %+v", totals)
+			}
 		})
 	}
+	checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-pricing.json", full.Payload)
+	withoutPricing := full.Payload
+	withoutPricing.Data.Pricing = nil
+	checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-pricing-fallback.json", withoutPricing)
+}
+
+// createWidgetGeometry gives OpenCode four model rows at one time, the most a
+// medium composition card shows.
+func (f *desktopOpenCodeFixture) createWidgetGeometry(at time.Time) {
+	f.t.Helper()
+	f.create(
+		openCodeEvent{"geometry-ready", "provider-a", "model-x", at, 115},
+		openCodeEvent{"geometry-pending", "provider-b", "model-x", at, 115},
+		openCodeEvent{"geometry-limited", "provider-c", "model-y", at, 0},
+		openCodeEvent{"geometry-ready", "provider-d", "model-z", at, 0},
+	)
+}
+
+// addWidgetGeometryPeers gives Claude and Antigravity usage today, so that
+// every comparison row beside Codex is a full one.
+func (f *desktopOpenCodeFixture) addWidgetGeometryPeers(db *sql.DB) {
+	f.t.Helper()
+	at := f.now.Add(-time.Hour)
+	for _, client := range []string{"claude", "antigravity"} {
+		id := "widget-geometry-" + client
+		f.exec(db, `INSERT INTO usage_events
+			(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset,turn_index)
+			VALUES (?,?,?,?,?,'public-shared-model',80,20,?,0,0)`, id, client, id, id, at.UTC().Format(time.RFC3339), id)
+	}
+}
+
+func (f *desktopOpenCodeFixture) leaveWidgetGeometryUnreconciled(db *sql.DB) {
+	f.t.Helper()
+	f.exec(db, `UPDATE opencode_session_state SET current_status=?,current_reason=? WHERE source_key=(
+		SELECT path FROM usage_source_files WHERE session_id='geometry-pending' AND client='opencode')`,
+		"pending", usage.CurrentViewTimeout)
+	f.exec(db, `UPDATE opencode_session_state SET current_status=?,current_reason=? WHERE source_key=(
+		SELECT path FROM usage_source_files WHERE session_id='geometry-limited' AND client='opencode')`,
+		"unavailable", usage.CurrentViewLimit)
+}
+
+func (f *desktopOpenCodeFixture) openCore() *store.Store {
+	f.t.Helper()
+	core, err := store.Open(f.t.Context(), f.service.StateRoot)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { core.Close() })
+	return core
+}
+
+// checkWidgetGeometry holds the readings that make a publication a worst case
+// for the Widget layout, then compares it with its frozen file.
+func checkWidgetGeometry(t *testing.T, name string, payload desktop.ServingEnvelope, period, history string, counts *[2]int) {
+	t.Helper()
+	for _, client := range []string{"codex", "claude", "antigravity"} {
+		if usage := openCodePeriod(t, payload.Data, client, "today"); usage.Totals.Tokens <= 0 {
+			t.Fatalf("missing geometry stress data for %s: %+v", client, usage.Totals)
+		}
+	}
+	if usage := openCodePeriod(t, payload.Data, "opencode", period); usage.Totals.Tokens != 230 || len(usage.Models) != 4 {
+		t.Fatalf("expected four model rows and 230 OpenCode tokens: %+v", usage)
+	}
+	var wire struct {
+		Usage struct {
+			Presentation struct {
+				Scopes []struct {
+					Client         string
+					History        *usage.OpenCodeHistoryCoverage `json:"history_coverage"`
+					Reconciliation *struct {
+						Pending     *int `json:"pending_count"`
+						Unavailable *int `json:"unavailable_count"`
+					}
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal(openCodeJSON(t, payload.Data), &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range wire.Usage.Presentation.Scopes {
+		if scope.Client != "opencode" {
+			continue
+		}
+		if scope.History == nil || scope.History.State != history || scope.History.AsOf == nil || scope.Reconciliation == nil {
+			t.Fatalf("history %+v, reconciliation %+v, want %s", scope.History, scope.Reconciliation, history)
+		}
+		pending, unavailable := scope.Reconciliation.Pending, scope.Reconciliation.Unavailable
+		if counts == nil && (pending != nil || unavailable != nil) ||
+			counts != nil && (pending == nil || unavailable == nil || *unavailable != counts[0] || *pending != counts[1]) {
+			t.Fatalf("reconciliation counts %v %v, want %v", unavailable, pending, counts)
+		}
+		checkOpenCodeWidgetGolden(t, name, payload)
+		return
+	}
+	t.Fatal("no OpenCode scope was published")
+}
+
+func TestOpenCodeDesktopUsageWidgetMixedGeometry(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, true)
+	f.createWidgetGeometry(f.now.Add(-time.Hour))
+	f.scan("complete")
+	core := f.openCore()
+	f.addWidgetGeometryPeers(core.DB)
+	// The usual state has nothing to disclose, and is no smaller.
+	checkWidgetGeometry(t, "snapshot-opencode-widget-four-usage.json", f.publish(false).Payload, "today", "complete", &[2]int{0, 0})
+
+	f.leaveWidgetGeometryUnreconciled(core.DB)
+	checkWidgetGeometry(t, "snapshot-opencode-widget-mixed-geometry.json", f.publish(false).Payload, "today", "complete", &[2]int{1, 1})
+}
+
+// The source can no longer be read. The counted history stays with the time it
+// was observed, and no session count is known.
+func TestOpenCodeDesktopUsageWidgetObservedGeometry(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, true)
+	f.createWidgetGeometry(f.now.Add(-time.Hour))
+	f.scan("complete")
+	f.write(f.path, []byte("unreadable SQLite file"))
+	f.scan("partial")
+	f.addWidgetGeometryPeers(f.openCore().DB)
+	checkWidgetGeometry(t, "snapshot-opencode-widget-observed-geometry.json", f.publish(false).Payload, "today", "partial", nil)
+}
+
+// During the scan that recovers a failed source, the kept observation time and
+// the counts of sessions that still wait are known at once.
+func TestOpenCodeDesktopUsageWidgetRecoveryGeometry(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, true)
+	f.createWidgetGeometry(f.now.AddDate(0, 0, -1))
+	f.scan("complete")
+	core := f.openCore()
+	f.addWidgetGeometryPeers(core.DB)
+	f.leaveWidgetGeometryUnreconciled(core.DB)
+	// The answer of the cold reader in the recovery cases of
+	// TestServingColdReadDuringAnImport, over this slot's real generation.
+	desktop.UseOpenCodeHistoryReaderForTest(&f.service, func(ctx context.Context, root string, slot ingest.Container) (store.OpenCodeHistory, error) {
+		evidence, err := readOpenCodeHistory(ctx, root, slot)
+		evidence.State, evidence.Failure = store.ContainerUnavailable, store.ContainerUnreadable
+		evidence.History = store.OpenCodeHistoryPartial
+		return evidence, err
+	})
+	payload := f.publish(false).Payload
+	if slices.ContainsFunc(openCodeUsageScope(t, payload.Data, "opencode").Periods.Items, func(period usage.PresentationPeriod) bool { return period.Period == "today" }) {
+		t.Fatal("a partial history published an unproven zero for today")
+	}
+	checkWidgetGeometry(t, "snapshot-opencode-widget-recovery-geometry.json", payload, "7d", "partial", &[2]int{1, 1})
+}
+
+// While the history is imported for the first time, only today is published.
+// No shorter window stands for the missing ones, and a client that was last
+// used on an earlier day has nothing at all.
+func TestOpenCodeDesktopUsageWidgetFirstImport(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, true)
+	f.createWidgetGeometry(f.now.Add(-time.Hour))
+	f.scan("complete")
+	db := f.openCore().DB
+	f.addWidgetGeometryPeers(db)
+	f.exec(db, `UPDATE usage_events SET event_at=? WHERE client='antigravity'`, f.now.AddDate(0, 0, -3).Format(time.RFC3339))
+
+	payload := f.publish(true).Payload
+	if !payload.Partial {
+		t.Fatalf("today alone was published as a whole snapshot: %v", payload.Warnings)
+	}
+	for client, tokens := range map[string]int64{"all": 358, "codex": 28, "claude": 100, "opencode": 230, "antigravity": 0} {
+		scope := openCodeUsageScope(t, payload.Data, client)
+		if scope.Rhythm.Available {
+			t.Fatalf("%s: one day published a rhythm", client)
+		}
+		if tokens == 0 {
+			if scope.Periods.Available || scope.Quality.Available || scope.Daily.Available {
+				t.Fatalf("%s: usage of an earlier day was published: %+v", client, scope)
+			}
+			continue
+		}
+		if len(scope.Periods.Items) != 1 || scope.Periods.Items[0].Period != "today" || scope.Periods.Items[0].Totals.Tokens != tokens ||
+			len(scope.Daily.Items) != 1 || !scope.Quality.Available {
+			t.Fatalf("%s: want today alone with %d tokens: %+v", client, tokens, scope)
+		}
+	}
+	checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-first-import.json", payload)
+}
+
+func TestOpenCodeDesktopUsageWidgetZeroEvent(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, true)
+	f.create(openCodeEvent{"zero-event", "provider-a", "model-x", f.now.Add(-time.Hour), 0})
+	f.scan("complete")
+	payload := f.publish(false).Payload
+	totals := openCodePeriod(t, payload.Data, "opencode", "today").Totals
+	if totals.Tokens != 0 || totals.Events != 1 {
+		t.Fatalf("expected one measured zero-token event: %+v", totals)
+	}
+	checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-zero-event.json", payload)
+}
+
+// Calls without tokens that a scan adds to days already published. No card gets
+// another token, and today's hours stay the same.
+func TestOpenCodeDesktopUsageWidgetLateZeroCalls(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, true)
+	f.create()
+	f.scan("complete")
+	checkOpenCodeGolden(t, "snapshot-opencode-zero.json", f.publish(false).Payload)
+
+	db, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, late := range []struct {
+		name          string
+		days          int
+		month, active int64
+	}{
+		{"quarter", 45, 0, 1},
+		{"month", 10, 1, 2},
+	} {
+		f.add(db, openCodeEvent{"late-" + late.name, "provider-a", "model-x", f.now.AddDate(0, 0, -late.days), 0})
+		f.scan("complete")
+		payload := f.publish(false).Payload
+		scope := openCodeUsageScope(t, payload.Data, "opencode")
+		var calls, tokens int64
+		for _, day := range scope.Daily.Items {
+			calls, tokens = calls+day.Value.Events, tokens+day.Value.Tokens
+		}
+		if month := openCodePeriod(t, payload.Data, "opencode", "30d").Totals; payload.Partial || tokens != 0 || calls != late.active ||
+			month.Events != late.month || month.Tokens != 0 || !scope.Rhythm.Available || scope.Rhythm.ActiveDays != 0 {
+			t.Fatalf("%s: %d calls and %d tokens in 90 days, 30 days %+v, rhythm %+v", late.name, calls, tokens, month, scope.Rhythm)
+		}
+		checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-late-call-"+late.name+".json", payload)
+	}
+}
+
+// A publication without any usage proves nothing, and the next one may prove
+// nothing either, however much later the App is refreshed. The two then differ
+// in their times alone.
+func TestOpenCodeDesktopUsageWidgetUnread(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		today bool
+		prove func(*desktopOpenCodeFixture)
+	}{
+		{"source cannot be read and no call is counted", false, func(f *desktopOpenCodeFixture) {
+			f.create()
+			f.scan("complete")
+			f.write(f.path, []byte("unreadable SQLite file"))
+			f.scan("partial")
+		}},
+		{"day has no call yet and is not scanned", true, func(f *desktopOpenCodeFixture) {
+			// A scan takes its own time from the real clock.
+			f.now = time.Now().UTC()
+			f.create(openCodeEvent{"earlier", "provider-a", "model-x", f.now.Add(-time.Hour), 100})
+			f.scan("complete")
+			f.now = time.Date(f.now.Year(), f.now.Month(), f.now.Day()+2, 5, 0, 0, 0, time.UTC)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDesktopOpenCodeFixture(t, false)
+			f.now = f.now.Add(-7 * time.Hour)
+			tc.prove(f)
+			first := f.publish(tc.today).Payload
+			f.now = f.now.Add(7 * time.Hour)
+			later := f.publish(tc.today).Payload
+			for _, payload := range []desktop.ServingEnvelope{first, later} {
+				if !payload.Partial || payload.Data.Usage.Available || payload.Data.Usage.Presentation.Available || len(payload.Data.Usage.Presentation.Scopes) != 0 {
+					t.Fatalf("%s: partial %v, usage %+v", payload.GeneratedAt, payload.Partial, payload.Data.Usage)
+				}
+			}
+			if first.GeneratedAt == later.GeneratedAt || !bytes.Equal(openCodeJSON(t, first.Data.Usage), openCodeJSON(t, later.Data.Usage)) {
+				t.Fatalf("%s and %s do not publish the same usage", first.GeneratedAt, later.GeneratedAt)
+			}
+			if !tc.today {
+				checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-unread.json", first)
+				checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-unread-later.json", later)
+			}
+		})
+	}
+}
+
+// widgetCall is one completed call in a client's own session log.
+type widgetCall struct {
+	at    time.Time
+	model string
+	input int
+}
+
+func widgetCodexLog(session string, calls ...widgetCall) []byte {
+	log := fmt.Appendf(nil, `{"type":"session_meta","payload":{"id":%q}}`+"\n", session)
+	for i, call := range calls {
+		log = fmt.Appendf(log, `{"type":"turn_context","payload":{"turn_id":"turn-%d","model":%q}}`+"\n", i, call.model)
+		log = fmt.Appendf(log, `{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":%d,"output_tokens":0,"total_tokens":%[2]d}}}}`+"\n",
+			call.at.Format(time.RFC3339), call.input)
+	}
+	return log
+}
+
+func widgetClaudeLog(session string, calls ...widgetCall) []byte {
+	var log []byte
+	for i, call := range calls {
+		log = fmt.Appendf(log, `{"type":"assistant","sessionId":%[1]q,"requestId":"request-%[1]s-%[2]d","timestamp":%[3]q,"message":{"role":"assistant","id":"message-%[1]s-%[2]d","model":%[4]q,"usage":{"input_tokens":%[5]d,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}`+"\n",
+			session, i, call.at.Format(time.RFC3339), call.model, call.input)
+	}
+	return log
+}
+
+// writeWidgetLog stores a session log where its client keeps it.
+func (f *desktopOpenCodeFixture) writeWidgetLog(client, session string, calls ...widgetCall) {
+	f.t.Helper()
+	if client == "codex" {
+		f.write(filepath.Join(f.service.Home, ".codex", "sessions", session+".jsonl"), widgetCodexLog(session, calls...))
+		return
+	}
+	f.write(filepath.Join(f.service.Home, ".claude", "projects", "project", session+".jsonl"), widgetClaudeLog(session, calls...))
+}
+
+// routeWidgetCalls binds the calls of a client whose time matches the pattern
+// to one managed run of a provider.
+func (f *desktopOpenCodeFixture) routeWidgetCalls(db *sql.DB, run int, client, provider, events string) {
+	f.t.Helper()
+	f.exec(db, `INSERT INTO usage_runs(id,client,provider,multiplier,started_at,exact)
+		VALUES (?,?,?,'1','2026-12-08T00:00:00Z',1)`, run, client, provider)
+	f.exec(db, `UPDATE usage_events SET run_id=? WHERE client=? AND event_at LIKE ?`, run, client, events)
+}
+
+// addAntigravityCall stores a call and its request facts as the reader of the
+// Antigravity log does.
+func (f *desktopOpenCodeFixture) addAntigravityCall(db *sql.DB, call widgetCall) {
+	f.t.Helper()
+	at, input, zero := call.at.Format(time.RFC3339), int64(call.input), int64(0)
+	key := "antigravity-" + at
+	f.exec(db, `INSERT INTO usage_events
+		(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset,turn_index)
+		VALUES (?,'antigravity','widget-antigravity',?,?,?,?,0,'widget-antigravity',0,0)`, key, at, at, call.model, input)
+	f.exec(db, `INSERT INTO usage_request_facts(event_key,facts_json) VALUES (?,?)`, key, string(openCodeJSON(f.t, usage.RequestFacts{
+		Source: "antigravity_jsonl", Association: "planner_response", ObservedAt: at,
+		InputTokens: &input, CachedReadTokens: &zero, OutputTokens: &zero, ContextInputTokens: &input, CacheWriteTokens: &zero,
+	})))
+}
+
+// settleWidgetCoverage ends the update that the direct writes above announced,
+// as the scan that stores such rows does.
+func (f *desktopOpenCodeFixture) settleWidgetCoverage(db *sql.DB) {
+	f.t.Helper()
+	f.exec(db, `UPDATE inventory_runs SET state='complete' WHERE state='update_pending'`)
+}
+
+// widgetTiers reads today's attribution: the tiers of the client, then those of
+// each provider.
+func widgetTiers(t *testing.T, payload desktop.ServingEnvelope, client string) []string {
+	t.Helper()
+	var out []string
+	for _, item := range openCodeUsageScope(t, payload.Data, client).Quality.Items {
+		if item.Period != "today" {
+			continue
+		}
+		name := "today"
+		if item.Provider != nil {
+			name = *item.Provider
+		}
+		for _, tier := range item.Tiers {
+			name += fmt.Sprintf(" %s", strings.TrimRight(tier.Value.ProviderCost, "0"))
+			if tier.Value.CostIncomplete {
+				name += "+"
+			}
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+// Two readings the Widget draws apart. Claude made calls that finished without
+// a token, which known routes price at a true $0.00 each. Codex used five
+// providers in one day, whose amounts do not follow their names, and one of
+// its calls has no price.
+func TestOpenCodeDesktopUsageWidgetUsageStates(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, false)
+	hour := func(value, minute int) time.Time { return time.Date(2026, 12, 8, value, minute, 0, 0, time.UTC) }
+	providers := []string{"official", "provider-a", "provider-b", "provider-c", "provider-d", "provider-b"}
+	f.writeWidgetLog("codex", "provider-codex",
+		widgetCall{hour(3, 0), "gpt-5", 4_144_000}, widgetCall{hour(4, 0), "gpt-5", 680_000}, widgetCall{hour(5, 0), "gpt-5", 1_888_000},
+		widgetCall{hour(6, 0), "gpt-5", 7_536_000}, widgetCall{hour(7, 0), "gpt-5", 1_416_000},
+		widgetCall{hour(8, 0), "fixture-without-price", 1_888_000})
+	f.writeWidgetLog("claude", "empty-calls", widgetCall{hour(1, 30), "claude-opus-5-5", 0},
+		widgetCall{hour(2, 30), "claude-opus-5-5", 0}, widgetCall{hour(3, 30), "claude-opus-5-5", 0})
+	f.create()
+	f.scan("complete")
+
+	db := f.openCore().DB
+	for i, provider := range []string{"provider-b", "official", "provider-a"} {
+		f.routeWidgetCalls(db, 811+i, "claude", provider, fmt.Sprintf("2026-12-08T%02d:%%", i+1))
+	}
+	for i, provider := range providers {
+		f.routeWidgetCalls(db, 821+i, "codex", provider, fmt.Sprintf("2026-12-08T%02d:%%", i+3))
+	}
+
+	payload := f.publish(false).Payload
+	for _, key := range []string{"today", "7d", "30d"} {
+		totals := openCodePeriod(t, payload.Data, "claude", key).Totals
+		if totals.Tokens != 0 || totals.Events != 3 || !totals.PricingComplete || totals.ProviderCost == nil || *totals.ProviderCost != "0.000000000" {
+			t.Fatalf("%s: expected three priced calls without tokens: %+v", key, totals)
+		}
+	}
+	for client, want := range map[string][]string{
+		"codex": {
+			"today 19.58+ 0. 0.", "official 5.18 0. 0.", "provider-a 0.85 0. 0.", "provider-b 2.36+ 0. 0.",
+			"provider-c 9.42 0. 0.", "provider-d 1.77 0. 0.",
+		},
+		"claude": {"today 0. 0. 0.", "official 0. 0. 0.", "provider-a 0. 0. 0.", "provider-b 0. 0. 0."},
+	} {
+		if tiers := widgetTiers(t, payload, client); !slices.Equal(tiers, want) {
+			t.Fatalf("%s tiers %q, want %q", client, tiers, want)
+		}
+	}
+	checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-usage-states.json", payload)
+}
+
+// checkWidgetPrice holds the amount, the calls and the price gap of a period.
+func checkWidgetPrice(t *testing.T, payload desktop.ServingEnvelope, client, period, known string, complete bool, priced, unpriced int64) {
+	t.Helper()
+	totals := openCodePeriod(t, payload.Data, client, period).Totals
+	if totals.KnownProviderCost != known || (totals.ProviderCost != nil) != complete || totals.Events != priced+unpriced {
+		t.Fatalf("%s %s: %+v, want %s, complete %t", client, period, totals, known, complete)
+	}
+	for _, item := range openCodeUsageScope(t, payload.Data, client).Pricing.Items {
+		if item.Period == period && (item.PricedEvents != priced || item.UnpricedEvents != unpriced) {
+			t.Fatalf("%s %s: %d of %d calls have a price, want %d", client, period, item.PricedEvents, totals.Events, priced)
+		}
+	}
+}
+
+// Three clients whose 30 days are priced in part. Codex made 5,000 calls today
+// and one has no price. Claude's only call today has none, and Antigravity was
+// idle today. Each of the two was busiest on a Wednesday, once up to midnight.
+func TestOpenCodeDesktopUsageWidgetPriceStates(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, false)
+	wednesday := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	const calls, apart = 5_000, 8
+	call := func(i int, model string) widgetCall {
+		return widgetCall{f.now.Add(time.Duration(i-calls) * apart * time.Second), model, 1_975_708}
+	}
+	f.writeWidgetLog("codex", "many-calls", call(0, "fixture-without-price"), call(1, "gpt-5"), call(calls-1, "gpt-5"))
+	f.writeWidgetLog("claude", "late-call", widgetCall{wednesday.Add(23*time.Hour + 10*time.Minute), "claude-opus-5-5", 30_862_500})
+	f.writeWidgetLog("claude", "unpriced-call", widgetCall{f.now.Add(-time.Hour), "fixture-without-price", 1_000})
+	f.create()
+	f.scan("complete")
+
+	db := f.openCore().DB
+	// The calls between the second and the last are copies of the second as the
+	// scan stored it. Reading them all from the log makes the scan, which is not
+	// what this test is about, four times as long.
+	const copies = `WITH RECURSIVE copies(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM copies WHERE n<?) `
+	f.exec(db, copies+`INSERT INTO usage_events
+		(event_key,client,session_id,event_id,event_at,model,input_tokens,output_tokens,source_path,source_offset,turn_index)
+		SELECT event_key||'-'||n,client,session_id,event_id||'-'||n,strftime('%Y-%m-%dT%H:%M:%SZ',event_at,(n*?)||' seconds'),
+			model,input_tokens,output_tokens,source_path,source_offset,turn_index
+		FROM usage_events,copies WHERE client='codex' AND event_id='turn-1'`, calls-3, apart)
+	f.exec(db, copies+`INSERT INTO usage_request_facts(event_key,facts_json)
+		SELECT event_key||'-'||n,json_set(facts_json,'$.observed_at',strftime('%Y-%m-%dT%H:%M:%SZ',event_at,(n*?)||' seconds'))
+		FROM usage_events JOIN usage_request_facts USING(event_key),copies WHERE client='codex' AND event_id='turn-1'`, calls-3, apart)
+	f.routeWidgetCalls(db, 831, "codex", "official", "2026-12-%")
+	f.routeWidgetCalls(db, 832, "claude", "official", "2026-12-%")
+	f.addAntigravityCall(db, widgetCall{wednesday.Add(-time.Hour), "fixture-without-price", 1_000})
+	for hour := 14; hour < 17; hour++ {
+		f.addAntigravityCall(db, widgetCall{wednesday.Add(time.Duration(hour) * time.Hour), "gemini-3-flash-preview", 1_000_000})
+	}
+	f.settleWidgetCoverage(db)
+
+	payload := f.publish(false).Payload
+	if payload.Partial {
+		t.Fatalf("a whole publication was partial: %v", payload.Warnings)
+	}
+	checkWidgetPrice(t, payload, "codex", "today", "12345.705365000", false, 4_999, 1)
+	checkWidgetPrice(t, payload, "claude", "today", "0.000000000", false, 0, 1)
+	checkWidgetPrice(t, payload, "claude", "30d", "123.450000000", false, 1, 1)
+	checkWidgetPrice(t, payload, "antigravity", "today", "0.000000000", true, 0, 0)
+	checkWidgetPrice(t, payload, "antigravity", "30d", "1.500000000", false, 3, 1)
+	for client, hours := range map[string][]int{"claude": {23}, "antigravity": {14, 15, 16}} {
+		rhythm := openCodeUsageScope(t, payload.Data, client).Rhythm
+		var busiest []int
+		for index, intensity := range rhythm.Intensities {
+			if intensity == 100 {
+				busiest = append(busiest, index-2*24)
+			}
+		}
+		if rhythm.BusiestDay != "wednesday" || !slices.Equal(busiest, hours) {
+			t.Fatalf("%s was busiest on %s at %v, want Wednesday at %v", client, rhythm.BusiestDay, busiest, hours)
+		}
+	}
+	checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-price-states.json", payload)
+}
+
+// Today's attribution in three states. Codex knows every amount, one of them
+// inferred from a provider change during the session, and misses one only
+// yesterday. One call of Claude has a price and no route, so its cost has a gap
+// and no model is to blame. Antigravity used a free model. The provider of the
+// largest OpenCode model has a name that no small card fits.
+func TestOpenCodeDesktopUsageWidgetTrustStates(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, false)
+	at := func(hour int) time.Time { return time.Date(2026, 12, 8, hour, 0, 0, 0, time.UTC) }
+	f.writeWidgetLog("codex", "routed", widgetCall{at(1), "gpt-5", 1_000_000})
+	f.writeWidgetLog("codex", "moved", widgetCall{at(3), "gpt-5", 200_000}, widgetCall{at(9), "gpt-5", 200_000})
+	f.writeWidgetLog("codex", "before", widgetCall{at(-12), "gpt-5", 100_000})
+	f.writeWidgetLog("claude", "routes", widgetCall{at(1), "claude-opus-5-5", 250_000}, widgetCall{at(3), "claude-opus-5-5", 1_000_000},
+		widgetCall{at(4), "claude-opus-5-5", 500_000}, widgetCall{at(5), "claude-opus-5-5", 257_500})
+	f.writeWidgetLog("claude", "unrouted", widgetCall{at(6), "claude-opus-5-5", 125_000})
+	f.create(
+		openCodeEvent{"long-provider", "github-copilot-enterprise", "model-x", at(10), 115},
+		openCodeEvent{"short-provider", "provider-a", "model-y", at(10), 80},
+	)
+	f.scan("complete")
+
+	core := f.openCore()
+	for _, selection := range []store.Selection{
+		{Client: "codex", ProviderName: "provider-a", MultiplierSnapshot: "1", SelectedAt: at(2)},
+		{Client: "codex", ProviderName: "official", MultiplierSnapshot: "1", SelectedAt: at(8)},
+		{Client: "claude", ProviderName: "provider-c", MultiplierSnapshot: "1", SelectedAt: at(2)},
+	} {
+		if err := core.RecordSelection(t.Context(), selection); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.routeWidgetCalls(core.DB, 841, "codex", "official", "2026-12-08T01:%")
+	for i, provider := range []string{"official", "provider-a", "provider-b"} {
+		f.routeWidgetCalls(core.DB, 842+i, "claude", provider, fmt.Sprintf("2026-12-08T%02d:%%", i+3))
+	}
+	for _, day := range []int{-1, 0} {
+		f.addAntigravityCall(core.DB, widgetCall{at(7).AddDate(0, 0, day), "gemma-4-31b-it", 600})
+	}
+	f.settleWidgetCoverage(core.DB)
+
+	payload := f.publish(false).Payload
+	if payload.Partial {
+		t.Fatalf("a whole publication was partial: %v", payload.Warnings)
+	}
+	checkWidgetPrice(t, payload, "codex", "today", "1.750000000", true, 3, 0)
+	checkWidgetPrice(t, payload, "codex", "30d", "1.750000000", false, 4, 0)
+	checkWidgetPrice(t, payload, "claude", "today", "7.530000000", false, 5, 0)
+	checkWidgetPrice(t, payload, "antigravity", "30d", "0.000000000", true, 2, 0)
+	for client, want := range map[string][]string{
+		"codex":  {"today 1.25 0.5 0.", "official 1.25 0. 0.", "provider-a 0. 0.5 0."},
+		"claude": {"today 7.03 0.5 0.+", "official 4. 0. 0.", "provider-a 2. 0. 0.", "provider-b 1.03 0. 0.", "provider-c 0. 0.5 0.", "unknown 0. 0. 0.+"},
+	} {
+		if tiers := widgetTiers(t, payload, client); !slices.Equal(tiers, want) {
+			t.Fatalf("%s tiers %q, want %q", client, tiers, want)
+		}
+	}
+	checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-trust-states.json", payload)
+}
+
+// Usage of 25 days ago, which is in the 30 days of a card and not among the last
+// 7 or 20 that its bars show. Codex has a price for one of its two calls, and
+// OpenCode for none. Claude's periods each end in half a dollar, above $100.
+func TestOpenCodeDesktopUsageWidgetQuietDays(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, false)
+	quiet := f.now.AddDate(0, 0, -25)
+	f.writeWidgetLog("codex", "november", widgetCall{quiet, "gpt-5", 1_000_000}, widgetCall{quiet.Add(time.Hour), "fixture-without-price", 20_000})
+	f.writeWidgetLog("claude", "half-dollars", widgetCall{quiet, "claude-opus-5-5", 250_000},
+		widgetCall{f.now.AddDate(0, 0, -3), "claude-opus-5-5", 250_000}, widgetCall{f.now.Add(-time.Hour), "claude-opus-5-5", 25_125_000})
+	f.create(openCodeEvent{"november", "provider-a", "model-x", quiet, 230})
+	f.scan("complete")
+
+	db := f.openCore().DB
+	f.routeWidgetCalls(db, 851, "codex", "official", "2026-1%")
+	f.routeWidgetCalls(db, 852, "claude", "official", "2026-1%")
+	f.settleWidgetCoverage(db)
+
+	payload := f.publish(false).Payload
+	if payload.Partial {
+		t.Fatalf("a whole publication was partial: %v", payload.Warnings)
+	}
+	checkWidgetPrice(t, payload, "codex", "7d", "0.000000000", true, 0, 0)
+	checkWidgetPrice(t, payload, "codex", "30d", "1.250000000", false, 1, 1)
+	checkWidgetPrice(t, payload, "opencode", "30d", "0.000000000", false, 0, 1)
+	checkWidgetPrice(t, payload, "claude", "today", "100.500000000", true, 1, 0)
+	checkWidgetPrice(t, payload, "claude", "7d", "101.500000000", true, 2, 0)
+	checkWidgetPrice(t, payload, "claude", "30d", "102.500000000", true, 3, 0)
+	for client, tokens := range map[string]int64{"codex": 1_020_000, "opencode": 230} {
+		var used []int
+		for index, day := range openCodeUsageScope(t, payload.Data, client).Daily.Items {
+			if day.Value.Tokens > 0 {
+				used = append(used, index)
+			}
+		}
+		if total := openCodePeriod(t, payload.Data, client, "30d").Totals.Tokens; total != tokens || !slices.Equal(used, []int{90 - 26}) {
+			t.Fatalf("%s used %d tokens on the days %v, want %d on day 64 of 90", client, total, used, tokens)
+		}
+	}
+	checkOpenCodeWidgetGolden(t, "snapshot-opencode-widget-quiet-days.json", payload)
 }
 
 func openCodePricingPeriod(t *testing.T, pricing *usage.PricingPresentation, client, key string) usage.PricingPeriod {
@@ -892,7 +1554,7 @@ func TestOpenCodeDesktopUsageOllamaTag(t *testing.T) {
 			if name == "direct" {
 				snapshot = f.build().Snapshot
 			} else {
-				published, err := f.service.PublishServingSnapshot(t.Context(), openCodeRequest, name == "today")
+				published, err := f.service.PublishServingSnapshot(f.reading(), openCodeRequest, name == "today")
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -978,6 +1640,36 @@ func TestOpenCodeDesktopUsageLegacyPricingBytes(t *testing.T) {
 	openCodePricingPeriod(t, published.Payload.Data.Pricing, "claude", "today")
 }
 
+func TestOpenCodeDesktopUsagePartialHistoryOutsideVisibleWindow(t *testing.T) {
+	f := newDesktopOpenCodeFixture(t, true)
+	f.create(openCodeEvent{"older-history", "provider-a", "model-x", f.now.AddDate(0, 0, -100), 115})
+	f.scan("complete")
+
+	// An admitted history page can contain only records before the Widget's
+	// visible windows. Keep the real generation, supplying the partial history
+	// result as the reader would during such a sweep.
+	desktop.UseOpenCodeHistoryReaderForTest(&f.service, func(ctx context.Context, root string, slot ingest.Container) (store.OpenCodeHistory, error) {
+		evidence, err := readOpenCodeHistory(ctx, root, slot)
+		if err != nil {
+			return evidence, err
+		}
+		evidence.State = store.ContainerUnconfirmed
+		evidence.History = store.OpenCodeHistoryPartial
+		return evidence, nil
+	})
+	result := f.build()
+	checkOpenCodeLostZero(t, result.Snapshot, result.Partial, result.Warnings, nil)
+	for _, client := range []string{"opencode", "all"} {
+		scope := openCodeUsageScope(t, result.Snapshot, client)
+		if scope.OpenCodeHistory == nil || scope.OpenCodeHistory.State != "partial" {
+			t.Fatalf("%s lost committed partial history outside the display window: %+v", client, scope.OpenCodeHistory)
+		}
+	}
+	if scope := openCodeUsageScope(t, result.Snapshot, "opencode"); scope.Daily.Available || len(scope.Daily.Items) != 0 {
+		t.Fatalf("an old history page must not fabricate a daily series: %+v", scope.Daily)
+	}
+}
+
 func TestOpenCodeDesktopUsageT2TimeoutPublication(t *testing.T) {
 	f := newDesktopOpenCodeFixture(t, true)
 	f.create(openCodeEvent{"retained", "provider-a", "model-x", f.now.AddDate(0, 0, -1), 115})
@@ -986,7 +1678,7 @@ func TestOpenCodeDesktopUsageT2TimeoutPublication(t *testing.T) {
 	// The scan publishes in the process's time zone, which this service
 	// rejects unless it is UTC as well.
 	f.publish(false)
-	previous, err := f.service.ReadServingSnapshot(t.Context())
+	previous, err := f.service.ReadServingSnapshot(f.reading())
 	if err != nil || !previous.Header.SessionPrepared || previous.Header.UsageCoverage.State != "complete" {
 		t.Fatalf("expected a complete serving file before the timeout: %+v, %v", previous.Header, err)
 	}
@@ -994,11 +1686,16 @@ func TestOpenCodeDesktopUsageT2TimeoutPublication(t *testing.T) {
 		t.Fatalf("expected a proved zero today: %+v", today.Totals)
 	}
 
+	wantRoot, err := os.Stat(f.service.StateRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
 	queryCount := 0
 	desktop.UseOpenCodeHistoryReaderForTest(&f.service, func(ctx context.Context, root string, slot ingest.Container) (store.OpenCodeHistory, error) {
 		queryCount++
-		if ctx.Err() != nil || root != f.service.StateRoot || slot != openCodeSlot {
-			t.Fatalf("unexpected T2 query: %v %s %+v", ctx.Err(), root, slot)
+		gotRoot, err := os.Stat(root)
+		if ctx.Err() != nil || err != nil || !os.SameFile(gotRoot, wantRoot) || slot != openCodeSlot {
+			t.Fatalf("unexpected T2 query: context=%v root=%s slot=%+v stat=%v", ctx.Err(), root, slot, err)
 		}
 		expired, cancel := context.WithTimeout(ctx, 0)
 		defer cancel()
@@ -1066,7 +1763,7 @@ func TestOpenCodeDesktopUsageT2TimeoutPublication(t *testing.T) {
 				t.Fatalf("serving header reported %s on T2 timeout", result.Header.UsageCoverage.State)
 			}
 			check(t, result.Payload.Data, result.Payload.Partial, result.Payload.Warnings, publication.todayOnly)
-			read, err := f.service.ReadServingSnapshot(t.Context())
+			read, err := f.service.ReadServingSnapshot(f.reading())
 			// A narrow Today result cannot replace the existing full file.
 			if publication.todayOnly {
 				if err != nil || read.Header.PublicationID != previous.Header.PublicationID || read.Header.UsageCoverage.State != "complete" {
@@ -1128,7 +1825,7 @@ func TestOpenCodeDesktopUsageModelDisclosure(t *testing.T) {
 					if mode == "direct" {
 						snapshot = f.build().Snapshot
 					} else {
-						publication, err := f.service.PublishServingSnapshot(t.Context(), openCodeRequest, mode == "today")
+						publication, err := f.service.PublishServingSnapshot(f.reading(), openCodeRequest, mode == "today")
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -1264,7 +1961,7 @@ func TestOpenCodeDesktopUsageModelDisclosureAlias(t *testing.T) {
 					}
 					checkDesktopModelDisclosure(t, snapshot, "private-alias-checkpoint|private-alias-sibling", tc.key, proof.HistoryObservedAt)
 					if mode == "full" {
-						read, err := f.service.ReadServingSnapshot(t.Context())
+						read, err := f.service.ReadServingSnapshot(f.reading())
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -1419,7 +2116,7 @@ func TestOpenCodeDesktopUsageHiddenModelsKeepOtherClients(t *testing.T) {
 	t.Run("today", func(t *testing.T) { check(t, f.publish(true).Payload.Data) })
 	t.Run("full", func(t *testing.T) {
 		check(t, f.publish(false).Payload.Data)
-		read, err := f.service.ReadServingSnapshot(t.Context())
+		read, err := f.service.ReadServingSnapshot(f.reading())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1653,7 +2350,7 @@ func TestOpenCodeDesktopUsageHiddenModelsKeepOtherNotes(t *testing.T) {
 	t.Run("today", func(t *testing.T) { check(t, f.publish(true).Payload.Data, true) })
 	t.Run("full", func(t *testing.T) {
 		check(t, f.publish(false).Payload.Data, false)
-		read, err := f.service.ReadServingSnapshot(t.Context())
+		read, err := f.service.ReadServingSnapshot(f.reading())
 		if err != nil {
 			t.Fatal(err)
 		}

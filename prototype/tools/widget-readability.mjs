@@ -13,6 +13,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { paletted } from "./paletted-png.mjs";
 import { catalogs, formatDate, formatShare, formatTokens } from "../src/i18n.js";
+import { quotaPercent } from "../src/quotaPercent.js";
 import { usageSpecimen } from "../src/readabilityData.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -250,8 +251,8 @@ function checkIdentityAndUsage(audit, byId, fail) {
 
   for (const [prefix, reading, value, former] of [
     ["nodenominator", "—", null, "0.0%"],
-    ["zerocoverage", "0.0%", 0, "0.0%"],
-    ["roundedcoverage", "0.0%>0", 0.04, "0.0%"],
+    ["zerocoverage", "0%", 0, "0.0%"],
+    ["roundedcoverage", "0%>0", 0.04, "0.0%"],
     ["subpixelcoverage", "0.2%", 0.2, "0.2%"],
   ]) {
     const id = `${prefix}-trust-medium`;
@@ -262,15 +263,15 @@ function checkIdentityAndUsage(audit, byId, fail) {
   }
   for (const size of ["medium", "large"]) {
     const card = byId(`tiny-model-composition-${size}`);
-    if (!card?.percents.some((percent) => percent.value === 0.04 && percent.text === "0.0%>0" && percent.visible)
+    if (!card?.percents.some((percent) => percent.value === 0.04 && percent.text === "0%>0" && percent.visible)
       || !card.percents.some((percent) => percent.value === 0.2 && percent.text === "0.2%" && percent.visible)
       || !card.tracks.some((track) => track.value === 0.04 && track.tick)) fail(`${size} composition tiny models not readable`);
   }
-  if (!byId("micro-leader-composition-small")?.percents.some((percent) => percent.value === 0.04 && percent.text === "0.0%>0" && percent.visible)) {
+  if (!byId("micro-leader-composition-small")?.percents.some((percent) => percent.value === 0.04 && percent.text === "0%>0" && percent.visible)) {
     fail("small composition headline lost its above-zero hint");
   }
   for (const size of ["small", "large"]) {
-    if (!byId(`roundedcoverage-trust-${size}`)?.percents.some((percent) => !percent.coverage && percent.text === "0.0%>0" && percent.hintVisible)) {
+    if (!byId(`roundedcoverage-trust-${size}`)?.percents.some((percent) => !percent.coverage && percent.text === "0%>0" && percent.hintVisible)) {
       fail(`trust ${size} headline lost its above-zero hint`);
     }
   }
@@ -399,7 +400,7 @@ function checkCompositionStack(card, lang, fail) {
       const tiny = positive && segment.width < 1;
       if (segment.component !== item.key || row.component !== item.key || Math.abs(segment.width - usableWidth * item.share / 100) > 0.035
         || (!positive && segment.width !== 0)) fail(`${side} ${item.key} stack width changed its share`);
-      const baseReading = formatShare(item.share, lang);
+      const baseReading = side === "candidate" ? quotaPercent(item.share) : formatShare(item.share, lang);
       const roundedPositive = positive && Number.parseFloat(baseReading) === 0;
       const expectedReading = side === "candidate" && roundedPositive ? `${baseReading}>0` : baseReading;
       if (row.reading.replace(/\s/g, "") !== expectedReading) fail(`${side} ${item.key} shows the wrong percentage`);

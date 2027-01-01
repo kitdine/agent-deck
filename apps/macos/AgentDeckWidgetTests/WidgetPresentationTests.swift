@@ -187,6 +187,29 @@ final class WidgetPresentationTests: XCTestCase {
 		let symbols = DateFormatter().standaloneWeekdaySymbols!
 		XCTAssertEqual(WidgetFormat.weekday("monday"), symbols[1])
 		XCTAssertEqual(WidgetFormat.weekday("sunday"), symbols[0])
+		// Only the small headline drops the cents. Neither form writes $1000.
+		for (value, plain, small) in [
+			(0, "$0.00", "$0.00"), (99.99, "$99.99", "$99.99"), (99.996, "$100.00", "$100"),
+			(123.45, "$123.45", "$123"), (999.4, "$999.40", "$999"), (999.6, "$999.60", "$1.0k"),
+			(999.99, "$999.99", "$1.0k"), (999.994, "$999.99", "$1.0k"), (999.995, "$1.0k", "$1.0k"),
+			(999.999, "$1.0k", "$1.0k"), (1_000, "$1.0k", "$1.0k"), (1_234, "$1.2k", "$1.2k"),
+			// An exact half goes to the even digit, as in the menu bar.
+			(1.125, "$1.12", "$1.12"), (1.375, "$1.38", "$1.38"), (1_250, "$1.2k", "$1.2k"), (1_750, "$1.8k", "$1.8k"),
+			(100.5, "$100.50", "$100"), (101.5, "$101.50", "$102"), (999.5, "$999.50", "$1.0k"), (1_249.5, "$1.2k", "$1.2k"),
+		] as [(Double, String, String)] {
+			XCTAssertEqual(WidgetFormat.cost(value, incomplete: false), plain)
+			XCTAssertEqual(WidgetFormat.cost(value, incomplete: true), "≈\(plain)")
+			XCTAssertEqual(WidgetFormat.cost(value, incomplete: false, compact: true), small)
+			XCTAssertEqual(WidgetFormat.cost(value, incomplete: true, compact: true), "≈\(small)")
+		}
+		// A unit starts where the smaller one would round up into it.
+		for (value, text) in [
+			(0, "0"), (999, "999"), (1_000, "1K"), (1_440, "1K"), (27_300, "27K"), (999_499, "999K"), (999_500, "1.0M"),
+			(16_400_000, "16.4M"), (99_949_999, "99.9M"), (99_950_000, "100M"), (391_200_000, "391M"),
+			(999_950_000, "1.0B"), (13_300_000_000, "13.3B"),
+		] as [(Int64, String)] {
+			XCTAssertEqual(WidgetFormat.tokens(value), text, "\(value)")
+		}
 	}
 
 	func testSmallQuotaWidgetSelectsTheConfiguredClientsHighestUsedWindow() throws {
@@ -740,7 +763,7 @@ final class WidgetPresentationTests: XCTestCase {
 		let empty = WidgetAccessibility.trend(WidgetMagnitudeTrend(items: []))
 		XCTAssertEqual(empty.value, WidgetCopy.text("Data unavailable"))
 
-		let hourGrid = WidgetAccessibility.hourGrid(scope.rhythm)
+		let hourGrid = WidgetAccessibility.hourGrid(scope.rhythm, idle: WidgetCopy.text("No activity"))
 		XCTAssertEqual(hourGrid.label, WidgetCopy.text("Activity by hour"))
 		XCTAssertTrue(hourGrid.value.contains(WidgetCopy.text("Date range")))
 		XCTAssertTrue(hourGrid.value.contains(WidgetCopy.text("Peak")))
@@ -788,14 +811,17 @@ final class WidgetPresentationTests: XCTestCase {
 				let bundle = try readabilityBundle(language)
 				let isChinese = language == "zh-Hans"
 				let status = isChinese ? expected.zh : expected.en
-				let unpriced = isChinese ? "3 未定价" : "3 unpriced"
-				let volume = "\(WidgetFormat.tokens(period.totals.tokens)) \(WidgetCopy.text("Tokens", bundle: bundle))"
-				let headline = WidgetMagnitudeLargeHeadline(price: price, period: .thirtyDays, volume: volume, bundle: bundle)
+				let unpriced = isChinese ? "3 项未计价" : "3 unpriced"
+				let tokens = WidgetFormat.tokens(period.totals.tokens)
+				let volume = isChinese ? "\(tokens) Token · 全部消耗" : "\(tokens) Tokens · All usage"
+				let headline = WidgetMagnitudeLargeHeadline(totals: period.totals, period: .thirtyDays, bundle: bundle)
 				let footer = WidgetFooterPresentation(qualifiers: qualifiers, relativeTime: nil, bundle: bundle)
-				XCTAssertEqual(headline.badgeText, "\(status) · \(unpriced)", language)
+				// Without an estimate the count adds nothing.
+				XCTAssertEqual(headline.badgeText, expected.qualifier == .noEstimate ? status : "\(status) · \(unpriced)", language)
+				XCTAssertEqual(headline.volume, isChinese ? "\(tokens) · 全部消耗" : "\(tokens) · All usage", language)
 				XCTAssertEqual(footer.qualifierText, status, language)
 				XCTAssertEqual(headline.accessibility, WidgetAccessibilityDescriptor(
-					label: isChinese ? "30 天" : "30 days", value: "\(expected.amount), \(volume), \(status)"
+					label: isChinese ? "30 天" : "30 Days", value: "\(expected.amount), \(volume), \(status)"
 				), language)
 
 				let content = headline
@@ -825,12 +851,12 @@ final class WidgetPresentationTests: XCTestCase {
 		let locale = Locale(identifier: "en_US")
 		let english = try readabilityBundle("en")
 		let chinese = try readabilityBundle("zh-Hans")
-		for (tokens, peaks, visible) in [
-			([0, 0, 0, 0], [], nil),
-			([0, 0, 0, 100], [3], "Aug 13"),
-			([100, 99, 0, 100], [0, 3], "Aug 10, Aug 13"),
-			([100, 100, 100, 99], [0, 1, 2], "Aug 12 · 3 peak days"),
-		] as [([Int], [Int], String?)] {
+		for (tokens, peaks, shown, tied) in [
+			([0, 0, 0, 0], [], [], nil),
+			([0, 0, 0, 100], [3], ["Aug 13"], nil),
+			([100, 99, 0, 100], [0, 3], ["Aug 10", "Aug 13"], 2),
+			([100, 100, 100, 99], [0, 1, 2], ["Aug 12"], 3),
+		] as [([Int], [Int], [String], Int?)] {
 			let snapshot = try snapshotEditingReadabilityScope(fixture) { scope in
 				let costs = ["7.00", "7.00", "1.00", "3.00"]
 				let days = dates.indices.map { readabilityDay(dates[$0], tokens: tokens[$0], cost: costs[$0]) }
@@ -840,12 +866,16 @@ final class WidgetPresentationTests: XCTestCase {
 			XCTAssertEqual(calendar.peakDates, peaks.map { dates[$0] })
 			XCTAssertEqual(calendar.items.indices.filter { calendar.isPeak(calendar.items[$0]) }, peaks)
 			XCTAssertEqual(calendar.items.map(calendar.level), tokens.map { $0 == 0 ? 0 : 5 })
-			XCTAssertEqual(calendar.peakText(bundle: english, locale: locale), visible)
+			for (bundle, text) in [(english, tied.map { "\($0) tied" }), (chinese, tied.map { "并列 \($0) 天" })] {
+				let visible = calendar.shownPeaks(bundle: bundle, locale: locale)
+				XCTAssertEqual(visible.dates, shown)
+				XCTAssertEqual(visible.tied, text)
+			}
 			let englishValue = WidgetAccessibility.calendar(calendar, bundle: english, locale: locale).value
 			let chineseValue = WidgetAccessibility.calendar(calendar, bundle: chinese, locale: locale).value
 			if peaks.isEmpty {
 				XCTAssertTrue(englishValue.hasSuffix("No activity"))
-				XCTAssertTrue(chineseValue.hasSuffix("暂无活动"))
+				XCTAssertTrue(chineseValue.hasSuffix("无活动"))
 			} else {
 				let peakDates = peaks.map { WidgetFormat.date(dates[$0], locale: locale) }.joined(separator: ", ")
 				XCTAssertTrue(englishValue.hasSuffix("Peak: \(peakDates), 100 Tokens"))
@@ -889,7 +919,12 @@ final class WidgetPresentationTests: XCTestCase {
 					XCTAssertEqual(WidgetAccessibility.pricingCoverage(coverage, bundle: english),
 						WidgetAccessibilityDescriptor(label: "Pricing coverage", value: expectedEN + expectedSuffixEN))
 					XCTAssertEqual(WidgetAccessibility.pricingCoverage(coverage, bundle: chinese),
-						WidgetAccessibilityDescriptor(label: "定价覆盖", value: expectedZH + expectedSuffixZH))
+						WidgetAccessibilityDescriptor(label: "计价覆盖", value: expectedZH + expectedSuffixZH))
+					// Medium does not draw the line, so its description ends with it.
+					XCTAssertEqual(WidgetAccessibility.pricingCoverage(coverage, costIncomplete: true, bundle: english).value,
+						expectedEN + expectedSuffixEN + ", Cost incomplete")
+					XCTAssertEqual(WidgetAccessibility.pricingCoverage(coverage, costIncomplete: true, bundle: chinese).value,
+						expectedZH + expectedSuffixZH + ", 成本不完整")
 				}
 			}
 		}
@@ -903,8 +938,11 @@ final class WidgetPresentationTests: XCTestCase {
 		let model = try readabilityModel(snapshot, kind: .trust, client: .codex)
 		let lines = try ocrLines(entry: model.entry, family: .systemLarge)
 		XCTAssertTrue(lines.contains { $0.contains("Pricing coverage") }, "\(lines)")
-		XCTAssertTrue(lines.contains("0%"), "\(lines)")
-		XCTAssertTrue(lines.contains { $0.contains("3 unpriced events") }, "\(lines)")
+		// The share ends the coverage heading's line, and OCR may join the two.
+		XCTAssertTrue(lines.contains { $0 == "0%" || $0.hasSuffix(" 0%") }, "\(lines)")
+		// The heading speaks the count. The note names what has no price.
+		XCTAssertTrue(lines.contains { $0.contains("Unpriced identifiers") }, "\(lines)")
+		XCTAssertFalse(lines.contains { $0.contains("unpriced events") }, "\(lines)")
 		XCTAssertTrue(lines.contains { $0.contains("usage-readability-model") }, "\(lines)")
 		XCTAssertFalse(lines.contains { $0.contains("By provider") }, "\(lines)")
 	}
@@ -1062,10 +1100,11 @@ final class WidgetPresentationTests: XCTestCase {
 
 		XCTAssertEqual(model.trustTiers.map(\.quality), ["determinable", "inferred", "unattributed"])
 		let unattributed = try XCTUnwrap(model.trustTiers.first { $0.quality == "unattributed" })
-		XCTAssertEqual(unattributed.amount, .tokens("1.8k"))
+		XCTAssertEqual(unattributed.amount, .tokens("2K"))
+		XCTAssertEqual(unattributed.tokens, "2K")
 		XCTAssertTrue(unattributed.costIncomplete)
 		XCTAssertNil(unattributed.share)
-		XCTAssertEqual(model.trustTiers.first { $0.quality == "inferred" }?.amount, .cost("$0.00"))
+		XCTAssertEqual(model.trustTiers.first { $0.quality == "inferred" }?.amount, .tokens("0"), "one card reads one unit")
 
 		let headline = try XCTUnwrap(model.trustHeadline)
 		XCTAssertEqual(headline.quality, "determinable")
@@ -1076,7 +1115,7 @@ final class WidgetPresentationTests: XCTestCase {
 		XCTAssertEqual(pricing.pricedEvents, 0)
 		XCTAssertEqual(model.trustCoverage(family: .systemMedium)?.share.text, "0%")
 		XCTAssertEqual(pricing.unpricedIdentifiers, ["claude/claude-sonnet-5", "codex/gpt-5"])
-		XCTAssertTrue(model.trustCostIncomplete, "every size must state that cost is incomplete")
+		XCTAssertTrue(model.trustCostIncomplete, "every size must show or speak that cost is incomplete")
 		XCTAssertFalse(model.qualifiers.contains(.empty), "1800 unattributed tokens are not an empty period")
 	}
 
@@ -1102,6 +1141,7 @@ final class WidgetPresentationTests: XCTestCase {
 			client: .all, period: .today, isPlaceholder: false
 		), now: now)
 		XCTAssertFalse(unpriced.trustTiers.contains { $0.costIncomplete })
+		XCTAssertEqual(unpriced.trustTiers.map(\.amount), [.cost("≈$1.25"), .cost("≈$0.50"), .cost("≈$0.25")])
 		XCTAssertTrue(unpriced.trustCostIncomplete, "missing prices alone leave the cost incomplete")
 	}
 
@@ -1117,7 +1157,7 @@ final class WidgetPresentationTests: XCTestCase {
 		case (.trust, .systemMedium): ["quality", "share-tracks", "coverage"]
 		case (.trust, .systemLarge): ["eyebrow", "headline", "quality", "providers", "pricing-summary"]
 		case (.rhythm, .systemSmall): ["eyebrow", "active-days", "busiest"]
-		case (.rhythm, .systemMedium): ["hour-axis", "legend", "hour-grid"]
+		case (.rhythm, .systemMedium): ["legend", "hour-axis", "hour-grid"]
 		case (.rhythm, .systemLarge): ["legend", "hour-axis", "hour-grid", "daily-grid", "day-statistics"]
 		case (.quota, .systemSmall): ["client", "tightest-window", "attribution"]
 		case (.quota, .systemMedium): ["client", "windows", "attribution"]
@@ -1274,6 +1314,10 @@ private actor WidgetBatchReader: WidgetSessionScopeReading {
 private let widgetBatchClock: @Sendable () -> Date = { ISO8601DateFormatter().date(from: "2026-08-13T10:00:00Z")! }
 
 extension WidgetPresentationTests {
+	private var sessionBatchClients: [WidgetClient] {
+		DesktopSessionScopeSelectionV1.clients.compactMap { WidgetClient(rawValue: $0) }
+	}
+
 	private func appGroupWrite(_ summary: AppGroupSessionScopeSummarySetV1?, to directory: URL) throws -> WidgetDesktopSnapshotV1 {
 		let url = try XCTUnwrap(Bundle(for: WidgetBatchBundleMarker.self).url(forResource: "snapshot-complete", withExtension: "json"))
 		let envelope = try decodeDesktopWireEnvelopeV1(Data(contentsOf: url))
@@ -1307,7 +1351,7 @@ extension WidgetPresentationTests {
 		guard case let .accepted(first) = await collector.collect(default: auxiliary[0].default) else { return XCTFail("rejected") }
 		let snapshot = try appGroupWrite(first, to: directory)
 		var figures = Set<Int>()
-		for client in WidgetClient.allCases {
+		for client in sessionBatchClients {
 			for period in WidgetPeriod.allCases {
 				let oracle = try XCTUnwrap(resource.oracle["auxiliary"]?["\(client.rawValue)/\(period.rawValue)"])
 				XCTAssertEqual(row(snapshot, client, period), .value(scope: .auxiliary, count: oracle.count, unknownCount: 0, retainedAt: nil), "\(client)/\(period)")
@@ -1332,7 +1376,7 @@ extension WidgetPresentationTests {
 			.collect(default: all[0].default)
 		else { return XCTFail("rejected") }
 		let allSnapshot = try appGroupWrite(replaced, to: directory)
-		for client in WidgetClient.allCases {
+		for client in sessionBatchClients {
 			for period in WidgetPeriod.allCases {
 				let oracle = try XCTUnwrap(resource.oracle["all"]?["\(client.rawValue)/\(period.rawValue)"])
 				XCTAssertEqual(row(allSnapshot, client, period), .value(scope: .all, count: oracle.count, unknownCount: oracle.unknown, retainedAt: nil))
@@ -1639,7 +1683,7 @@ extension WidgetPresentationTests {
 		func rows(_ snapshot: WidgetDesktopSnapshotV1, retained: Bool) throws -> (valid: Int, unavailable: [String]) {
 			var valid = 0
 			var unavailable = [String]()
-			for client in WidgetClient.allCases {
+			for client in sessionBatchClients {
 				for period in WidgetPeriod.allCases {
 					let value = row(snapshot, client, period)
 					guard value != .unavailable else { unavailable.append("\(client.rawValue)/\(period.rawValue)"); continue }
@@ -1739,7 +1783,7 @@ extension WidgetPresentationTests {
 			try JSONSerialization.data(withJSONObject: object).write(to: path)
 
 			func check(_ snapshot: WidgetDesktopSnapshotV1, retained: Bool, _ label: String) throws {
-				for client in WidgetClient.allCases {
+				for client in sessionBatchClients {
 					for period in WidgetPeriod.allCases {
 						let key = "\(client.rawValue)/\(period.rawValue)"
 						let value = row(snapshot, client, period)
@@ -1815,7 +1859,9 @@ extension WidgetPresentationTests {
 		)
 		XCTAssertEqual(smallTopAX.label, "\(WidgetCopy.text("Top model")): \(longModel) · Codex")
 		let smallAllLines = try ocrLines(entry: smallAll, family: .systemSmall)
-		XCTAssertTrue(smallAllLines.contains { $0.contains("Top model") && $0.contains("Codex") }, "small all renders client in the top-model label: \(smallAllLines)")
+		XCTAssertEqual(smallAllModel.topModelLabel(smallTop).lead, "\(WidgetCopy.text("Short top model")) · Codex")
+		XCTAssertTrue(smallAllLines.contains { $0.contains("Top") && $0.contains("Codex") }, "small all renders client in the top-model label: \(smallAllLines)")
+		XCTAssertFalse(smallAllLines.contains { $0.contains("Top model") }, "the client takes the place of the long label: \(smallAllLines)")
 		XCTAssertTrue(smallAllLines.contains { matchesModelPrefix($0) && !$0.contains("Codex") }, "the small model name has its own line: \(smallAllLines)")
 
 		let mediumAll = AgentDeckWidgetEntry(date: generated, snapshot: snapshot, kind: .composition, client: .all, period: .today, isPlaceholder: false)
@@ -2651,7 +2697,8 @@ extension WidgetPresentationTests {
 			let provider = QuotaTimelineProvider(loader: .init(readSnapshot: { bare }), now: { now })
 			for family in WidgetLayoutContract.quotaFamilies {
 				let timeline = provider.timeline(configuration: quotaIntent(.claude, .some(.none)), family: family)
-				let dates = timeline.entries.map { Int($0.date.timeIntervalSince(now)) }
+				// The windows' countdowns end hours later.
+				let dates = timeline.entries.map { Int($0.date.timeIntervalSince(now)) }.filter { $0 < 3_600 }
 				XCTAssertEqual(dates, family == .systemLarge || family == .systemExtraLarge ? [0, seconds] : [0], "\(familyName(family)) \(seconds)")
 			}
 		}
@@ -2744,8 +2791,8 @@ extension WidgetPresentationTests {
 			let header = WidgetHeaderPresentation(entry: current.entry, family: .systemLarge, bundle: english)
 			let scope = switch kind {
 			case .trust: "Antigravity · Today"
-			case .rhythm: "Antigravity · 30 days"
-			default: "Antigravity · 7 days"
+			case .rhythm: "Antigravity · 30 Days"
+			default: "Antigravity · 7 Days"
 			}
 			XCTAssertEqual(header.scope, scope)
 			if kind == .composition {
@@ -2766,6 +2813,2285 @@ extension WidgetPresentationTests {
 		XCTAssertEqual(WidgetFormat.cost("0", known: "0", incomplete: false), "$0.00")
 	}
 
+}
+
+// Usage portion of the 24b081e1 host transcode and Widget reader. Freeze the
+// affected Codable layers and the old row key, while sharing the unchanged
+// totals and period families. New metadata is lost by decoding, not by
+// constructing a new helper payload in Swift.
+private enum FrozenOpenCodeWidgetV1 {
+	struct HelperEnvelope: Decodable {
+		struct Payload: Decodable { let usage: Usage }
+		let data: Payload
+	}
+
+	struct Snapshot: Decodable {
+		let schemaVersion: Int
+		let partial: Bool
+		let usage: Usage
+		enum CodingKeys: String, CodingKey {
+			case schemaVersion = "schema_version"
+			case partial, usage
+		}
+	}
+
+	struct Usage: Decodable {
+		let available: Bool
+		let presentation: Presentation
+
+		init(from decoder: Decoder) throws {
+			let container = try decoder.container(keyedBy: CodingKeys.self)
+			available = try container.decode(Bool.self, forKey: .available)
+			presentation = try container.decodeIfPresent(Presentation.self, forKey: .presentation)
+				?? Presentation(available: false, scopes: [], clientSubtotals: DesktopClientSubtotalsV1(available: false, items: []))
+		}
+
+		enum CodingKeys: String, CodingKey { case available, presentation }
+
+		func period(_ client: String, _ period: String) -> Period? {
+			guard available, presentation.available,
+				let scope = presentation.scopes.first(where: { $0.client == client }), scope.periods.available
+			else { return nil }
+			return scope.periods.items.first { $0.period == period }
+		}
+	}
+
+	struct Presentation: Codable {
+		let available: Bool
+		let scopes: [Scope]
+		let clientSubtotals: DesktopClientSubtotalsV1
+
+		enum CodingKeys: String, CodingKey {
+			case available, scopes
+			case clientSubtotals = "client_subtotals"
+		}
+	}
+
+	struct Scope: Codable {
+		let client: String
+		let periods: Periods
+		let daily: DesktopUsageDailyV1
+		let hourly: DesktopUsageHourlyV1?
+		let quality: DesktopUsageQualityV1
+		let pricing: DesktopUsagePricingV1
+		let rhythm: DesktopUsageRhythmV1
+
+		enum CodingKeys: String, CodingKey {
+			case client, periods, daily, hourly, quality, pricing, rhythm
+		}
+
+		init(from decoder: Decoder) throws {
+			let fields = try decoder.container(keyedBy: CodingKeys.self)
+			client = try fields.decode(String.self, forKey: .client)
+			periods = try fields.decode(Periods.self, forKey: .periods)
+			daily = try fields.decode(DesktopUsageDailyV1.self, forKey: .daily)
+			// 24b081e1 permits an omitted hourly family, not explicit null.
+			hourly = fields.contains(.hourly) ? try fields.decode(DesktopUsageHourlyV1.self, forKey: .hourly) : nil
+			quality = try fields.decode(DesktopUsageQualityV1.self, forKey: .quality)
+			pricing = try fields.decode(DesktopUsagePricingV1.self, forKey: .pricing)
+			rhythm = try fields.decode(DesktopUsageRhythmV1.self, forKey: .rhythm)
+		}
+	}
+
+	struct Periods: Codable {
+		let available: Bool
+		let items: [Period]
+	}
+
+	struct Period: Codable {
+		let period: String
+		let totals: DesktopPresentationTotalsV1
+		let averagePerDay: DesktopPresentationAverageV1
+		let peak: DesktopPresentationPeakV1
+		let cacheHitShare: String?
+		let models: [Model]
+
+		enum CodingKeys: String, CodingKey {
+			case period, totals, peak, models
+			case averagePerDay = "average_per_day"
+			case cacheHitShare = "cache_hit_share"
+		}
+	}
+
+	struct Model: Codable, Identifiable {
+		let client: String?
+		let model: String
+		let value: DesktopPresentationValueV1
+		let share: String?
+		var id: String { [client ?? "", model].joined(separator: "\u{0}") }
+
+		enum CodingKeys: String, CodingKey { case client, model, value, totals, share }
+
+		init(from decoder: Decoder) throws {
+			let container = try decoder.container(keyedBy: CodingKeys.self)
+			client = try container.decodeIfPresent(String.self, forKey: .client)
+			model = try container.decode(String.self, forKey: .model)
+			value = try container.decodeIfPresent(DesktopPresentationValueV1.self, forKey: .value)
+				?? DesktopPresentationValueV1(legacy: container.decode(DesktopPresentationTotalsV1.self, forKey: .totals))
+			share = try container.decodeIfPresent(String.self, forKey: .share)
+		}
+
+		func encode(to encoder: Encoder) throws {
+			var container = encoder.container(keyedBy: CodingKeys.self)
+			try container.encodeIfPresent(client, forKey: .client)
+			try container.encode(model, forKey: .model)
+			try container.encode(value, forKey: .value)
+			try container.encodeIfPresent(share, forKey: .share)
+		}
+	}
+}
+
+@MainActor
+private final class WidgetReconciliationRenderCapture {
+	var notes = [WidgetReconciliationPresentation]()
+	var geometry = [WidgetUsageGeometryRole: WidgetUsageGeometryMeasurement]()
+	var spoken = [WidgetSpokenRole: WidgetAccessibilityDescriptor]()
+}
+
+/// Layout calls and the preference actions all run while the hosting view lays
+/// out, on the main thread.
+final class WidgetHeightReading: @unchecked Sendable {
+	/// With no height limit: nothing is cut or squeezed.
+	var needed: CGFloat?
+	/// With no height at all: charts are at their minimum and texts keep one line.
+	var least: CGFloat?
+	var geometry = [WidgetUsageGeometryRole: WidgetUsageGeometryMeasurement]()
+	var rows = [ClientComparisonRenderedRow]()
+	var spoken = [WidgetSpokenRole: WidgetAccessibilityDescriptor]()
+	var descriptors = [WidgetAccessibilityDescriptor]()
+}
+
+/// Takes exactly the canvas and places the card at its top left, so a card that
+/// is too tall runs past the bottom by its whole excess. `fittingSize` reads
+/// wrapped text too short; asking the card itself does not.
+struct WidgetHeightLayout: Layout {
+	let size: CGSize
+	let reading: WidgetHeightReading
+
+	func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+		size
+	}
+
+	func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+		guard let card = subviews.first else { return }
+		let canvas = ProposedViewSize(width: size.width, height: size.height)
+		reading.needed = card.sizeThatFits(ProposedViewSize(width: size.width, height: nil)).height
+		reading.least = card.sizeThatFits(ProposedViewSize(width: size.width, height: 0)).height
+		card.place(at: bounds.origin, anchor: .topLeading, proposal: canvas)
+	}
+}
+
+@MainActor
+func widgetHeightReading<Content: View>(_ content: Content, size: CGSize) -> WidgetHeightReading {
+	let reading = WidgetHeightReading()
+	let layout = WidgetHeightLayout(size: size, reading: reading)
+	let probe = layout { content }
+		.onPreferenceChange(WidgetUsageGeometryPreferenceKey.self) { reading.geometry = $0 }
+		.onPreferenceChange(ClientComparisonRowPreferenceKey.self) { reading.rows = $0 }
+		.onPreferenceChange(WidgetSpokenPreferenceKey.self) { reading.spoken = $0 }
+		.onPreferenceChange(WidgetDescriptorsPreferenceKey.self) { reading.descriptors = $0 }
+	let hosting = NSHostingView(rootView: probe)
+	hosting.frame = NSRect(origin: .zero, size: size)
+	hosting.layoutSubtreeIfNeeded()
+	hosting.displayIfNeeded()
+	if let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+		hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+	}
+	return reading
+}
+
+/// One state of the small magnitude card: what it draws, and parts of what it speaks.
+private struct SmallMagnitudeCase {
+	typealias Pair = (en: String, zh: String)
+
+	let name: String
+	let client: WidgetClient
+	var period: WidgetPeriod = .today
+	let snapshot: WidgetDesktopSnapshotV1
+	let amount: String
+	let status: Pair?
+	let volume: Pair
+	let sessions: Pair
+	let spokenAmount: [Pair]
+	let spokenSessions: [Pair]
+}
+
+/// The width a small card's text takes alone, in the font the card gives it.
+@MainActor
+func widgetTextWidth(_ text: String, role: WidgetSmallText) -> CGFloat {
+	let font: Font = switch role {
+	case .amount, .trustReading: .system(size: 28, weight: .semibold, design: .rounded)
+	case .topModel: .system(size: 13, weight: .semibold)
+	case .topModelLabel, .topModelProvider, .trustLabel: .system(size: 11, weight: .semibold)
+	case .footerUpdate, .footerPartial, .amountStatus, .volume, .sessions, .trustTiers, .trustTier, .busiest: .system(size: 11)
+	}
+	return NSHostingView(rootView: Text(verbatim: text).font(font).lineLimit(1).fixedSize()).fittingSize.width
+}
+
+extension WidgetPresentationTests {
+	@MainActor
+	func testOpenCodeUsageScopes() throws {
+		let regular: [AgentDeckWidgetKind] = [.magnitude, .composition, .trust, .rhythm]
+		let clients = ["all", "codex", "claude", "antigravity", "opencode"]
+		XCTAssertEqual(WidgetClient.allCases.map(\.rawValue), clients)
+		XCTAssertEqual(Set(WidgetClient.caseDisplayRepresentations.keys), Set(WidgetClient.allCases))
+		XCTAssertEqual(QuotaWidgetClient.allCases.map(\.rawValue), Array(clients[1 ... 3]))
+		XCTAssertEqual(QuotaWidgetSecondaryClient.allCases.map(\.rawValue), Array(clients[1 ... 3]))
+		XCTAssertEqual(WidgetSessionScopeBatchCollector.selections.count, 12)
+		XCTAssertEqual(ClientPeriodWidgetIntent().client, .all)
+		XCTAssertEqual(ClientPeriodWidgetIntent().period, .today)
+		XCTAssertEqual(ClientWidgetIntent().client, .all)
+		for client in clients {
+			XCTAssertEqual(try JSONDecoder().decode(WidgetClient.self, from: JSONEncoder().encode(client)).rawValue, client)
+		}
+
+		let directory = temporaryAppGroup()
+		let legacy = try coldOpenCodeFixture("snapshot-complete", at: directory)
+		XCTAssertFalse(legacy.snapshot.usage.presentation.scopes.contains { $0.client == "opencode" })
+		for kind in regular {
+			XCTAssertEqual(WidgetLayoutContract.supportedFamilies(kind), [.systemSmall, .systemMedium, .systemLarge])
+			XCTAssertEqual(try readabilityModel(legacy.snapshot, kind: kind, client: .opencode).surface, .unavailable)
+			for client in [WidgetClient.all, .codex, .claude, .antigravity] {
+				let card = try readabilityModel(legacy.snapshot, kind: kind, client: client)
+				XCTAssertEqual(card.surface, .data)
+			}
+		}
+		let oldComparison = try readabilityModel(legacy.snapshot, kind: .clientComparison).comparison
+		XCTAssertEqual(oldComparison.rows.map(\.client), Array(clients.dropFirst()))
+		XCTAssertEqual(oldComparison.rows.last?.readout, .unavailable(.missingClient))
+		XCTAssertEqual(WidgetLayoutContract.supportedFamilies(.clientComparison), [.systemExtraLarge])
+
+		for frozenHost in [false, true] {
+			let zero = try coldOpenCodeFixture("snapshot-opencode-zero", at: directory, frozenHost: frozenHost)
+			let missing = try coldOpenCodeFixture("snapshot-opencode-missing", at: directory, frozenHost: frozenHost)
+			XCTAssertFalse(zero.legacy.partial)
+			XCTAssertTrue(missing.legacy.partial)
+			XCTAssertEqual(zero.legacy.schemaVersion, 1)
+			XCTAssertEqual(missing.legacy.schemaVersion, 1)
+			XCTAssertEqual(missing.envelope.warnings, ["source_coverage_partial"])
+			for period in WidgetPeriod.allCases {
+				let key = period.rawValue
+				for client in ["all", "codex"] {
+					XCTAssertEqual(zero.legacy.usage.period(client, key)?.totals.tokens, 28)
+					XCTAssertEqual(missing.legacy.usage.period(client, key)?.totals.tokens, 28)
+				}
+				XCTAssertEqual(zero.legacy.usage.period("opencode", key)?.totals.tokens, 0)
+				XCTAssertNil(missing.legacy.usage.period("opencode", key))
+				let confirmed = try readabilityModel(zero.snapshot, kind: .clientComparison, period: period).comparison
+				let failedSource = try readabilityModel(missing.snapshot, kind: .clientComparison, period: period)
+				XCTAssertEqual(confirmed.rows.last?.usage?.tokens, 0)
+				XCTAssertEqual(confirmed.rows.last?.usage?.hasNoActivity, true)
+				XCTAssertNil(failedSource.comparison.rows.last?.usage)
+				XCTAssertEqual(failedSource.comparison.rows.first?.usage?.tokens, 28)
+			}
+			let oldAll = try readabilityModel(missing.snapshot, kind: .magnitude)
+			XCTAssertEqual(oldAll.period?.totals.tokens, 28)
+			XCTAssertTrue(oldAll.qualifiers.contains(.partial))
+			let footer = WidgetFooterPresentation(qualifiers: oldAll.qualifiers, relativeTime: nil)
+			XCTAssertTrue(footer.qualifierText.contains(WidgetCopy.text("Some data unavailable")))
+			XCTAssertNil(try readabilityModel(missing.snapshot, kind: .magnitude, client: .opencode).period)
+			let lost = try readabilityModel(missing.snapshot, kind: .magnitude, client: .opencode)
+			let empty = try readabilityModel(zero.snapshot, kind: .magnitude, client: .opencode)
+			XCTAssertNil(WidgetReconciliationCounts(lost.usageReconciliation))
+			XCTAssertNil(WidgetReconciliationCounts(empty.usageReconciliation))
+		}
+		try assertOpenCodeWidgetPricing(at: directory)
+		try assertOpenCodeWidgetRetention(at: directory)
+
+		let mixed = try coldOpenCodeFixture("snapshot-opencode-reconciliation-mixed", at: directory).snapshot
+		for kind in regular {
+			let model = try readabilityModel(mixed, kind: kind, client: .opencode)
+			XCTAssertEqual(model.surface, .data)
+			XCTAssertEqual(model.period?.totals.tokens, 230)
+			XCTAssertFalse(model.qualifiers.contains(.partial))
+		}
+		let sourceTime = try XCTUnwrap(WidgetTimelinePolicy.date(mixed.generatedAt))
+		let entry = try readabilityModel(mixed, kind: .magnitude, client: .opencode).entry
+		XCTAssertEqual(entry.surfaceModel.sessionScopeRow, .usageCount(3))
+		XCTAssertEqual(entry.surfaceModel.usageAge, .current)
+		XCTAssertEqual(entry.at(sourceTime.addingTimeInterval(15 * 60)).surfaceModel.usageAge, .aging)
+		XCTAssertEqual(entry.at(sourceTime.addingTimeInterval(6 * 60 * 60)).surfaceModel.usageAge, .aging)
+		XCTAssertEqual(entry.at(sourceTime.addingTimeInterval(6 * 60 * 60 + 1)).surfaceModel.usageAge, .old)
+		let geometry = try coldOpenCodeFixture("snapshot-opencode-widget-mixed-geometry", at: directory).snapshot
+		try assertOpenCodeWidgetReconciliation(mixed, geometry: geometry)
+		try assertComparisonGeometry(at: directory)
+		try assertCompositionGeometry(at: directory)
+		try assertUsageCardGeometry(at: directory)
+		try assertOpenCodeReconciliationCopy()
+
+		let unreadable = directory.appendingPathComponent(WidgetSnapshotReader.fileName)
+		try Data("{".utf8).write(to: unreadable)
+		XCTAssertThrowsError(try WidgetSnapshotReader(directoryURL: directory).read()) {
+			XCTAssertEqual($0 as? WidgetLoadFailure, .unreadable(category: .decode))
+		}
+		for kind in regular + [.clientComparison] {
+			let failed = AgentDeckWidgetEntry(date: sourceTime, outcome: .failed(.unreadable(category: .decode)),
+				kind: kind, client: .opencode, period: .today).surfaceModel
+			XCTAssertEqual(failed.surface, .unavailable)
+			XCTAssertNil(failed.period)
+			XCTAssertNil(failed.usageReconciliation)
+			XCTAssertTrue(failed.comparison.rows.allSatisfy { $0.readout == .unavailable(.usageUnavailable) })
+			// The layout budget is for four rows. No input makes three.
+			XCTAssertEqual(failed.comparison.rows.map(\.client), Array(clients.dropFirst()))
+		}
+	}
+
+	private func coldOpenCodeFixture(
+		_ name: String, at directory: URL, frozenHost: Bool = false,
+		sessionScopeSummary: AppGroupSessionScopeSummarySetV1? = nil
+	) throws -> (envelope: DesktopWireEnvelopeV1, snapshot: WidgetDesktopSnapshotV1, legacy: FrozenOpenCodeWidgetV1.Snapshot) {
+		let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+			.deletingLastPathComponent().deletingLastPathComponent()
+		let data = try Data(contentsOf: root.appendingPathComponent("desktop/fixtures/v1/\(name).json"))
+		let envelope = try decodeDesktopWireEnvelopeV1(data)
+		let time = try XCTUnwrap(WidgetTimelinePolicy.date(envelope.data.generatedAt))
+		let store = AppGroupSnapshotStore(directoryURL: directory)
+		try store.write(AppGroupDesktopSnapshotV1(
+			envelope: envelope, sessionScopeSummary: sessionScopeSummary, publicationTime: time
+		), publicationTime: time)
+		let url = directory.appendingPathComponent(WidgetSnapshotReader.fileName)
+		if frozenHost {
+			let old = try JSONDecoder().decode(FrozenOpenCodeWidgetV1.HelperEnvelope.self, from: data)
+			var published = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? Object)
+			var usage = try XCTUnwrap(published["usage"] as? Object)
+			usage["presentation"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(old.data.usage.presentation))
+			published["usage"] = usage
+			// Emulate the old host's usage transcode. The producer payload and
+			// every other App Group field are the fixture's original values.
+			try JSONSerialization.data(withJSONObject: published).write(to: url)
+		}
+		let snapshot = try WidgetSnapshotReader(directoryURL: directory).read()
+		let legacy = try JSONDecoder().decode(FrozenOpenCodeWidgetV1.Snapshot.self, from: Data(contentsOf: url))
+		return (envelope, snapshot, legacy)
+	}
+
+	private func assertOpenCodeWidgetPricing(at directory: URL) throws {
+		for (name, priced) in [("snapshot-opencode-widget-pricing", true), ("snapshot-opencode-widget-pricing-fallback", false)] {
+			for frozenHost in [false, true] {
+				let sample = try coldOpenCodeFixture(name, at: directory, frozenHost: frozenHost)
+				XCTAssertEqual(sample.envelope.data.pricing != nil, priced)
+				if priced {
+					XCTAssertEqual(sample.envelope.data.pricing?.scope("all")?.period("today")?.pricing.apiEquivalent.knownAmount, "0.830000000")
+					XCTAssertEqual(sample.envelope.data.pricing?.scope("opencode")?.period("today")?.pricing.apiEquivalent.knownAmount, "0.230000000")
+				}
+				let model = try readabilityModel(sample.snapshot, kind: .composition)
+				let totals = try XCTUnwrap(model.period?.totals)
+				XCTAssertEqual(totals.tokens, 530)
+				XCTAssertEqual(totals.knownProviderCost, "0.600000000")
+				XCTAssertEqual(WidgetMagnitudePrice(totals).amount, "≈$0.60")
+				let top = try XCTUnwrap(model.period?.models.prefix(4))
+				let openCode = top.filter { $0.client == "opencode" }
+				let expectedNames: Set<String> = ["provider-a/model-x", "provider-b/model-x"]
+				XCTAssertEqual(Set(openCode.map(\.model)), expectedNames)
+				XCTAssertEqual(openCode.count, 2)
+				XCTAssertEqual(Set(top.map(\.id)).count, top.count)
+				XCTAssertEqual(openCode.map(\.value.tokens), [115, 115])
+				let displayed = openCode.map { model.modelDisplay($0) }
+				if frozenHost {
+					XCTAssertEqual(Set(displayed.map(\.model)), expectedNames)
+					XCTAssertTrue(openCode.allSatisfy { $0.openCodeIdentity == nil })
+				} else {
+					XCTAssertEqual(displayed.map(\.model), ["model-x", "model-x"])
+					XCTAssertEqual(Set(displayed.compactMap(\.clientLabel)), ["OpenCode · provider-a", "OpenCode · provider-b"])
+				}
+				let legacy = try XCTUnwrap(sample.legacy.usage.period("all", "today"))
+				let oldTop = legacy.models.prefix(4)
+				let oldOpenCode = oldTop.filter { $0.client == "opencode" }
+				XCTAssertEqual(Set(oldOpenCode.map(\.model)), expectedNames)
+				XCTAssertEqual(Set(oldTop.map(\.id)).count, oldTop.count)
+				XCTAssertEqual(oldOpenCode.map(\.value.tokens), [115, 115])
+				XCTAssertEqual(legacy.totals.tokens, 530)
+
+				let comparison = try readabilityModel(sample.snapshot, kind: .clientComparison).comparison
+				let usage = try XCTUnwrap(comparison.rows.last?.usage)
+				XCTAssertEqual(comparison.maximumTokens, 300)
+				XCTAssertEqual(usage.tokens, 230)
+				XCTAssertEqual(usage.amount, .noEstimate)
+				XCTAssertEqual(ClientComparisonText.amount(usage.amount).text, "—")
+				XCTAssertEqual(usage.coverage, .events(priced: 2, unpriced: 1))
+				XCTAssertEqual(ClientComparisonText.coverage(usage.coverage).share.percent ?? -1, 200.0 / 3, accuracy: 0.001)
+			}
+		}
+	}
+
+	@MainActor
+	private func assertOpenCodeWidgetRetention(at directory: URL) throws {
+		for (name, client) in [
+			("snapshot-opencode-retained-claude-unavailable", WidgetClient.claude),
+			("snapshot-opencode-retained-opencode-unavailable", WidgetClient.opencode),
+		] {
+			let current = try coldOpenCodeFixture(name, at: directory)
+			let frozen = try coldOpenCodeFixture(name, at: directory, frozenHost: true)
+			XCTAssertTrue(frozen.legacy.partial)
+			XCTAssertEqual(frozen.legacy.usage.period("codex", "today")?.totals.tokens, 28)
+			XCTAssertEqual(frozen.legacy.usage.period(client.rawValue, "7d")?.totals.tokens, 115)
+			let dailyExpected: [Int64] = [115, 0]
+			var civilTrends = [WidgetClientComparison.Trend]()
+			for peer in [WidgetClient.claude, .opencode] {
+				let magnitude = try readabilityModel(current.snapshot, kind: .magnitude, client: peer, period: .sevenDays)
+				let rhythm = try readabilityModel(current.snapshot, kind: .rhythm, client: peer)
+				XCTAssertEqual(magnitude.period?.totals.tokens, 115)
+				let daily = magnitude.magnitudeTrend(family: .systemMedium).items
+				let calendar = rhythm.rhythmCalendar.items
+				XCTAssertEqual(Array(daily.suffix(2).map(\.date)), ["2026-12-07", "2026-12-08"])
+				XCTAssertEqual(Array(calendar.suffix(2).map(\.date)), ["2026-12-07", "2026-12-08"])
+				XCTAssertEqual(Array(daily.suffix(2).map(\.value.tokens)), dailyExpected)
+				XCTAssertEqual(Array(calendar.suffix(2).map(\.value.tokens)), dailyExpected)
+
+				let comparison = try readabilityModel(current.snapshot, kind: .clientComparison, period: .sevenDays)
+				let row = try XCTUnwrap(comparison.comparison.rows.first { $0.client == peer.rawValue })
+				let trend = try XCTUnwrap(row.usage?.trend)
+				civilTrends.append(trend)
+				XCTAssertEqual(trend.tokens, [0, 0, 0, 0, 0, 115, 0])
+				XCTAssertEqual(trend.lastDay, DesktopTimestamp.date(from: "2026-12-08T00:00:00Z"))
+				let nextLocalDay = comparison.entry.at(comparison.now.addingTimeInterval(22 * 60 * 60)).surfaceModel
+				XCTAssertEqual(nextLocalDay.comparison, comparison.comparison)
+			}
+			XCTAssertEqual(civilTrends.first, civilTrends.last)
+			let today = try readabilityModel(current.snapshot, kind: .clientComparison).comparison
+			if client == .opencode {
+				XCTAssertEqual(today.rows.last?.readout, .unavailable(.missingPeriod))
+				XCTAssertEqual(today.rows.last?.retainedObservation, "2026-12-08T10:00:00Z")
+				let magnitude = try readabilityModel(current.snapshot, kind: .magnitude, client: .opencode, period: .sevenDays)
+				XCTAssertEqual(magnitude.retainedUsageObservation, today.rows.last?.retainedObservation)
+				XCTAssertEqual(magnitude.usageAge, .current)
+				try assertOpenCodeObservationRendered(current.snapshot)
+				XCTAssertNil(frozen.legacy.usage.period("opencode", "today"))
+			} else {
+				XCTAssertEqual(today.rows.first { $0.client == "claude" }?.usage?.tokens, 0)
+			}
+		}
+		let active = try coldOpenCodeFixture("snapshot-opencode-widget-zero-event", at: directory).snapshot
+		let usage = try XCTUnwrap(readabilityModel(active, kind: .clientComparison).comparison.rows.last?.usage)
+		XCTAssertEqual(usage.tokens, 0)
+		XCTAssertFalse(usage.hasNoActivity)
+	}
+
+	@MainActor
+	private func assertOpenCodeWidgetReconciliation(_ mixed: WidgetDesktopSnapshotV1, geometry: WidgetDesktopSnapshotV1) throws {
+		let copies = [
+			("en", "Reconcile: 1 unavailable · 1 pending", "OpenCode reconciliation: 1 session exceeds the read budget; 1 session is pending."),
+			("zh-Hans", "对账：1 不可用 · 1 待处理", "OpenCode 对账：1 个会话超出读取预算，1 个待处理。"),
+		]
+		for (language, compact, spoken) in copies {
+			try withWidgetLanguage(language) {
+				for kind in [AgentDeckWidgetKind.magnitude, .composition] {
+					let selected = try readabilityModel(mixed, kind: kind, client: .opencode)
+					let all = try readabilityModel(mixed, kind: kind)
+					XCTAssertNil(all.usageReconciliation)
+					XCTAssertEqual(WidgetReconciliationCopy.accessibility(selected.usageReconciliation), spoken)
+					for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+						let capture = WidgetReconciliationRenderCapture()
+						let size = WidgetLayoutContract.canvas(family)
+						let view = AgentDeckWidgetView(entry: selected.entry, familyOverride: family)
+							.frame(width: size.width, height: size.height)
+							.onPreferenceChange(WidgetReconciliationPreferenceKey.self) { capture.notes = $0 }
+						_ = try renderedViewPNG(view, size: size)
+						let footnotes = capture.notes.compactMap { note -> String? in
+							guard case let .footnote(text) = note else { return nil }
+							return text
+						}
+						let values = capture.notes.compactMap { note -> String? in
+							guard case let .accessibility(descriptor) = note else { return nil }
+							return descriptor.value
+						}
+						if family == .systemLarge {
+							XCTAssertEqual(footnotes, [compact], "\(language) \(kind) \(family)")
+							XCTAssertTrue(values.isEmpty)
+						} else {
+							XCTAssertTrue(footnotes.isEmpty, "\(language) \(kind) \(family)")
+							XCTAssertEqual(Set(values).count, 1, "\(language) \(kind) \(family): \(values)")
+							XCTAssertTrue(try XCTUnwrap(values.first).hasSuffix(spoken))
+						}
+					}
+				}
+				try assertMixedCompositionGeometry(geometry, spoken: spoken, language: language)
+			}
+		}
+		XCTAssertNil(WidgetReconciliationCopy.compact(nil))
+	}
+
+	private func assertOpenCodeReconciliationCopy() throws {
+		let english = try readabilityBundle("en")
+		let chinese = try readabilityBundle("zh-Hans")
+		let limit = "session_view_limit"
+		let cases: [(unavailable: Int64, pending: Int64, reason: String?, compactEN: String, compactZH: String, spokenEN: String, spokenZH: String)] = [
+			(2, 1, nil, "Reconcile: 2 unavailable · 1 pending", "对账：2 不可用 · 1 待处理",
+			 "OpenCode reconciliation: 2 sessions cannot be reconciled; 1 session is pending.",
+			 "OpenCode 对账：2 个会话无法对账，1 个待处理。"),
+			(2, 1, limit, "Reconcile: 2 unavailable · 1 pending", "对账：2 不可用 · 1 待处理",
+			 "OpenCode reconciliation: 2 sessions cannot be reconciled; 1 session is pending. A session exceeds the read budget.",
+			 "OpenCode 对账：2 个会话无法对账，1 个待处理。 有会话超出读取预算。"),
+			(2, 0, nil, "Reconcile: 2 unavailable", "对账：2 不可用",
+			 "OpenCode reconciliation: 2 sessions cannot be reconciled.", "OpenCode 对账：2 个会话无法对账。"),
+			(2, 0, limit, "Reconcile: 2 unavailable", "对账：2 不可用",
+			 "OpenCode reconciliation: 2 sessions cannot be reconciled. A session exceeds the read budget.",
+			 "OpenCode 对账：2 个会话无法对账。 有会话超出读取预算。"),
+			(0, 3, "view_timeout_retry", "Reconcile: 3 pending", "对账：3 待处理",
+			 "OpenCode reconciliation: 3 sessions are pending.", "OpenCode 对账：3 个会话待处理。"),
+			(1, 0, nil, "Reconcile: 1 unavailable", "对账：1 不可用",
+			 "OpenCode reconciliation: 1 session cannot be reconciled.", "OpenCode 对账：1 个会话无法对账。"),
+			(1, 0, limit, "Reconcile: 1 unavailable", "对账：1 不可用",
+			 "OpenCode reconciliation: 1 session exceeds the read budget.", "OpenCode 对账：1 个会话超出读取预算。"),
+		]
+		for item in cases {
+			let value = DesktopUsageReconciliationV1(state: "unavailable", reason: item.reason, asOf: nil,
+				pendingCount: item.pending, unavailableCount: item.unavailable)
+			let counts = WidgetReconciliationCounts(value)
+			let name = "unavailable \(item.unavailable), pending \(item.pending), reason \(item.reason ?? "none")"
+			XCTAssertEqual(WidgetReconciliationCopy.compact(counts, bundle: english), item.compactEN, name)
+			XCTAssertEqual(WidgetReconciliationCopy.compact(counts, bundle: chinese), item.compactZH, name)
+			XCTAssertEqual(WidgetReconciliationCopy.accessibility(value, bundle: english), item.spokenEN, name)
+			XCTAssertEqual(WidgetReconciliationCopy.accessibility(value, bundle: chinese), item.spokenZH, name)
+		}
+	}
+
+	/// Every full comparison row beside every OpenCode disclosure. The canvas is
+	/// the smallest content area, after the system's margins.
+	@MainActor
+	private func assertComparisonGeometry(at directory: URL) throws {
+		let clients = ["codex", "claude", "antigravity", "opencode"]
+		let fourUsage = try coldOpenCodeFixture("snapshot-opencode-widget-four-usage", at: directory).snapshot
+		let mixed = try coldOpenCodeFixture("snapshot-opencode-widget-mixed-geometry", at: directory).snapshot
+		let observed = try coldOpenCodeFixture("snapshot-opencode-widget-observed-geometry", at: directory).snapshot
+		let recovery = try coldOpenCodeFixture("snapshot-opencode-widget-recovery-geometry", at: directory).snapshot
+		// `spare` is what the rows must leave over beyond their contents and the
+		// regular spacing. The default mixed state has 10pt with a 20pt line for
+		// the 17pt readings and 6pt with a 21pt line. A 3pt cell gap leaves 2pt
+		// or none. The two-line English age note leaves 4pt and 3pt. At the
+		// largest size the time takes a line of its own below the client's name.
+		let aging: TimeInterval = 20 * 60
+		let cases: [(name: String, snapshot: WidgetDesktopSnapshotV1, period: WidgetPeriod, age: TimeInterval,
+			hasCounts: Bool, hasObservation: Bool, openCodeUsage: Bool, spare: (regular: CGFloat, largest: CGFloat))] = [
+			("four usages", fourUsage, .today, 0, false, false, true, (16, 16)),
+			("four usages, 30 days", fourUsage, .thirtyDays, 0, false, false, true, (16, 16)),
+			("four usages, aging", fourUsage, .today, aging, false, false, true, (12, 16)),
+			("observed", observed, .today, 0, false, true, true, (16, 6)),
+			("mixed", mixed, .today, 0, true, false, true, (4, 4)),
+			("mixed, aging", mixed, .today, aging, true, false, true, (2, 4)),
+			("recovery", recovery, .sevenDays, 0, true, true, true, (4, 4)),
+			("recovery without today", recovery, .today, 0, true, true, false, (12, 12)),
+		]
+		let canvas = WidgetLayoutContract.canvas(.systemExtraLarge)
+		let size = CGSize(width: canvas.width - 32, height: canvas.height - 32)
+		for (language, compact) in [("en", "Reconcile: 1 unavailable · 1 pending"), ("zh-Hans", "对账：1 不可用 · 1 待处理")] {
+			try withWidgetLanguage(language) {
+				for item in cases {
+					let current = try readabilityModel(item.snapshot, kind: .clientComparison, period: item.period)
+					let entry = current.entry.at(current.now.addingTimeInterval(item.age))
+					let rows = entry.surfaceModel.comparison.rows
+					XCTAssertEqual(rows.map(\.client), clients, item.name)
+					XCTAssertEqual(rows.map { $0.usage?.trend != nil }, [true, true, true, item.openCodeUsage], item.name)
+					XCTAssertTrue(rows.allSatisfy { $0.usage == nil || ($0.usage?.tokens ?? 0) > 0 }, item.name)
+					XCTAssertEqual(rows.last?.reconciliation != nil, item.hasCounts, item.name)
+					XCTAssertEqual(rows.last?.retainedObservation != nil, item.hasObservation, item.name)
+					for typeSize in [DynamicTypeSize.large, .accessibility5] {
+						let context = "\(item.name) \(language) \(typeSize)"
+						let capture = try renderComparison(entry, typeSize: typeSize, size: size, name: context)
+						XCTAssertEqual(capture.rows.map(\.accessibility.label), ["Codex", "Claude", "Antigravity", "OpenCode"], context)
+						XCTAssertEqual(capture.rows.filter { $0.accessibility.value.contains(compact) }.map(\.accessibility.label),
+							item.hasCounts ? ["OpenCode"] : [], context)
+						let spare = try assertComparisonRows(capture, size: size, context: context)
+						XCTAssertGreaterThanOrEqual(spare + 0.5, typeSize == .large ? item.spare.regular : item.spare.largest, context)
+						for client in clients where client != "opencode" || item.openCodeUsage {
+							try assertComparisonTrend(capture, client: client, hasChart: typeSize == .large, context: context)
+						}
+						let last = try XCTUnwrap(capture.geometry[.comparisonRow("opencode")]?.frame, context).insetBy(dx: -0.5, dy: -0.5)
+						let observation = capture.geometry[.sourceObservation]
+						XCTAssertEqual(observation != nil, item.hasObservation, context)
+						if let observation {
+							XCTAssertTrue(last.contains(observation.frame), context)
+							// It starts below the client's name, in the same column.
+							let content = try XCTUnwrap(capture.rows.last?.frame, context)
+							XCTAssertEqual(observation.frame.minX, content.minX, accuracy: 0.5, context)
+							XCTAssertGreaterThanOrEqual(observation.frame.minY, content.minY + 14, context)
+						}
+						let disclosure = capture.geometry[.comparisonCount]
+						XCTAssertEqual(disclosure?.text, item.hasCounts ? compact : nil, context)
+						if let disclosure {
+							let line = (compact as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11)])
+							XCTAssertTrue(last.contains(disclosure.frame), context)
+							XCTAssertGreaterThanOrEqual(disclosure.frame.width + 1, line.width, context)
+							XCTAssertLessThanOrEqual(disclosure.frame.height, ceil(line.height) + 1, context)
+							if item.openCodeUsage {
+								let coverage = try XCTUnwrap(capture.geometry[.comparisonCoverage("opencode")]?.frame, context)
+								XCTAssertTrue(coverage.insetBy(dx: -0.5, dy: -0.5).contains(disclosure.frame), context)
+								if let observation, typeSize != .large {
+									XCTAssertGreaterThanOrEqual(disclosure.frame.minY, observation.frame.maxY - 0.5, context)
+								}
+							} else if let observation {
+								// The time stays below the client's name, beside the two lines.
+								XCTAssertLessThan(observation.frame.maxX, disclosure.frame.minX, context)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	@MainActor
+	private func renderComparison(
+		_ entry: AgentDeckWidgetEntry, typeSize: DynamicTypeSize, size: CGSize, name: String
+	) throws -> ClientComparisonRenderCapture {
+		let capture = ClientComparisonRenderCapture()
+		let view = AgentDeckWidgetView(entry: entry, familyOverride: .systemExtraLarge)
+			.environment(\.dynamicTypeSize, typeSize)
+			.environment(\.colorScheme, .light)
+			.frame(width: size.width, height: size.height)
+			.background(Color.white)
+			.onPreferenceChange(ClientComparisonRowPreferenceKey.self) { capture.rows = $0 }
+			.onPreferenceChange(WidgetUsageGeometryPreferenceKey.self) { capture.geometry = $0 }
+		let attachment = XCTAttachment(data: try renderedViewPNG(view, size: size), uniformTypeIdentifier: "public.png")
+		attachment.name = "Client comparison · \(name)"
+		attachment.lifetime = .keepAlways
+		add(attachment)
+		return capture
+	}
+
+	/// The four rows and the footer stay in the canvas, in order, with the
+	/// prototype's 6pt gaps and 6pt row padding. Returns the height left over.
+	@MainActor
+	private func assertComparisonRows(_ capture: ClientComparisonRenderCapture, size: CGSize, context: String) throws -> CGFloat {
+		let rows = try ["codex", "claude", "antigravity", "opencode"].map {
+			try XCTUnwrap(capture.geometry[.comparisonRow($0)]?.frame, context)
+		}
+		let footer = try XCTUnwrap(capture.geometry[.comparisonFooter]?.frame, context)
+		assertWidgetBounds(rows + [footer], size: size, context: context)
+		for (upper, lower) in zip(rows, rows.dropFirst()) {
+			XCTAssertEqual(lower.minY - upper.maxY, 6, accuracy: 0.5, context)
+		}
+		XCTAssertEqual(capture.rows.count, rows.count, context)
+		var spare = footer.minY - (rows.last?.maxY ?? 0)
+		for (row, content) in zip(rows, capture.rows.map(\.frame)) {
+			XCTAssertGreaterThanOrEqual(content.minY - row.minY, 5.5, context)
+			XCTAssertGreaterThanOrEqual(row.maxY - content.maxY, 5.5, context)
+			spare += row.height - 12 - content.height
+		}
+		return spare
+	}
+
+	/// A 14pt chart above one line, or that line alone at the largest size. A
+	/// second visible line, such as the date range, makes the cell taller.
+	@MainActor
+	private func assertComparisonTrend(
+		_ capture: ClientComparisonRenderCapture, client: String, hasChart: Bool, context: String
+	) throws {
+		let cell = try XCTUnwrap(capture.geometry[.comparisonTrend(client)], context)
+		let chart = capture.geometry[.comparisonTrendChart(client)]?.frame
+		XCTAssertEqual(chart != nil, hasChart, context)
+		if let chart { XCTAssertEqual(chart.height, 14, accuracy: 0.5, context) }
+		XCTAssertLessThanOrEqual(cell.frame.height, (chart == nil ? 0 : 16) + 16, context)
+	}
+
+	/// Four models beside no line, and beside the observation line, below the
+	/// footer. The count never takes a line of its own.
+	@MainActor
+	private func assertCompositionGeometry(at directory: URL) throws {
+		let medium = WidgetLayoutContract.canvas(.systemMedium)
+		let size = CGSize(width: medium.width - 32, height: medium.height - 32)
+		let spoken = [
+			"en": "OpenCode reconciliation: 1 session exceeds the read budget; 1 session is pending.",
+			"zh-Hans": "OpenCode 对账：1 个会话超出读取预算，1 个待处理。",
+		]
+		let cases: [(name: String, period: WidgetPeriod, hasObservation: Bool, hasCounts: Bool)] = [
+			("four-usage", .today, false, false),
+			("observed-geometry", .today, true, false),
+			("recovery-geometry", .sevenDays, true, true),
+		]
+		for item in cases {
+			let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-\(item.name)", at: directory).snapshot
+			for (language, sentence) in spoken {
+				try withWidgetLanguage(language) {
+					for count in [4, 3, 1] {
+						let context = "\(item.name) \(language) \(count) models"
+						let short = try shorteningComposition(snapshot, period: item.period, to: count)
+						let sample = try renderMediumComposition(short, period: item.period, size: size)
+						XCTAssertEqual(sample.models.count, count, context)
+						assertSpokenReconciliation(sample, spoken: item.hasCounts ? sentence : nil, context: context)
+						XCTAssertEqual(sample.geometry[.sourceObservation] != nil, item.hasObservation, context)
+						// Only four models beside a second line need the gaps.
+						try assertCompositionRows(sample.models, geometry: sample.geometry, size: size,
+							keepsGaps: count < 4 || !item.hasObservation, context: context)
+					}
+				}
+			}
+		}
+	}
+
+	/// The last row's description ends with the sentence, and no line shows it.
+	private func assertSpokenReconciliation(_ sample: MediumComposition, spoken: String?, context: String) {
+		XCTAssertNil(sample.geometry[.reconciliationFootnote], context)
+		let descriptors = sample.notes.compactMap { note -> WidgetAccessibilityDescriptor? in
+			guard case let .accessibility(descriptor) = note else { return nil }
+			return descriptor
+		}
+		XCTAssertEqual(descriptors.count, sample.notes.count, context)
+		XCTAssertEqual(Set(descriptors.map(\.label)).count, spoken == nil ? 0 : 1, context)
+		if let spoken {
+			XCTAssertEqual(descriptors.last?.label, sample.lastLabel, context)
+			XCTAssertEqual(descriptors.last?.value.hasSuffix(", \(spoken)"), true, context)
+		}
+	}
+
+	/// The other states that hold their notes. The contents cannot shrink below
+	/// their own height, so an overflow pushes the lines out of the canvas.
+	@MainActor
+	private func assertUsageCardGeometry(at directory: URL) throws {
+		let mixed = try coldOpenCodeFixture("snapshot-opencode-widget-mixed-geometry", at: directory).snapshot
+		let observed = try coldOpenCodeFixture("snapshot-opencode-widget-observed-geometry", at: directory).snapshot
+		let recovery = try coldOpenCodeFixture("snapshot-opencode-widget-recovery-geometry", at: directory).snapshot
+		let cases: [(kind: AgentDeckWidgetKind, family: WidgetFamily, snapshot: WidgetDesktopSnapshotV1, period: WidgetPeriod,
+			hasObservation: Bool, hasCounts: Bool)] = [
+			(.magnitude, .systemLarge, observed, .today, true, false),
+			(.magnitude, .systemLarge, mixed, .today, false, true),
+			(.composition, .systemLarge, observed, .today, true, false),
+			(.composition, .systemLarge, mixed, .today, false, true),
+			(.composition, .systemLarge, recovery, .sevenDays, true, true),
+			(.trust, .systemLarge, observed, .today, true, false),
+			(.rhythm, .systemLarge, observed, .today, true, false),
+			(.magnitude, .systemMedium, mixed, .today, false, true),
+			(.composition, .systemMedium, mixed, .today, false, true),
+			(.trust, .systemMedium, observed, .today, true, false),
+			(.rhythm, .systemMedium, observed, .today, true, false),
+			// Today is missing. Medium magnitude still draws the other periods.
+			(.magnitude, .systemMedium, recovery, .today, true, true),
+			(.magnitude, .systemLarge, recovery, .today, true, true),
+			(.composition, .systemMedium, recovery, .today, true, true),
+			(.composition, .systemLarge, recovery, .today, true, true),
+			(.trust, .systemMedium, recovery, .today, true, false),
+		]
+		for (language, compact, spoken) in [
+			("en", "Reconcile: 1 unavailable · 1 pending", "OpenCode reconciliation: 1 session exceeds the read budget; 1 session is pending."),
+			("zh-Hans", "对账：1 不可用 · 1 待处理", "OpenCode 对账：1 个会话超出读取预算，1 个待处理。"),
+		] {
+			try withWidgetLanguage(language) {
+				for item in cases {
+					let entry = try readabilityModel(item.snapshot, kind: item.kind, client: .opencode, period: item.period).entry
+					let canvas = WidgetLayoutContract.canvas(item.family)
+					let size = CGSize(width: canvas.width - 32, height: canvas.height - 32)
+					// The largest type size draws the next smaller layout.
+					for typeSize in [DynamicTypeSize.large, .accessibility5] {
+						let context = "\(item.kind) \(item.family) \(item.period) \(language) \(typeSize)"
+						let capture = WidgetReconciliationRenderCapture()
+						let view = AgentDeckWidgetView(entry: entry, familyOverride: item.family)
+							.environment(\.dynamicTypeSize, typeSize)
+							.frame(width: size.width, height: size.height)
+							.onPreferenceChange(WidgetReconciliationPreferenceKey.self) { capture.notes = $0 }
+							.onPreferenceChange(WidgetUsageGeometryPreferenceKey.self) { capture.geometry = $0 }
+							.onPreferenceChange(WidgetSpokenPreferenceKey.self) { capture.spoken = $0 }
+						_ = try renderedViewPNG(view, size: size)
+						let showsCount = item.hasCounts && item.family == .systemLarge && typeSize == .large
+						let drawsMedium = item.family == (typeSize == .large ? .systemMedium : .systemLarge)
+						let showsObservation = item.hasObservation
+							&& (item.family == .systemLarge && typeSize == .large || item.kind == .composition && drawsMedium)
+						let footer = try XCTUnwrap(capture.geometry[.usageFooter]?.frame, context)
+						let observation = capture.geometry[.sourceObservation]
+						let footnote = capture.geometry[.reconciliationFootnote]
+						XCTAssertEqual(observation != nil, showsObservation, context)
+						XCTAssertEqual(footnote?.text, showsCount ? compact : nil, context)
+						let source = try XCTUnwrap(WidgetSourceObservationText.retained("2026-12-08T10:00:00Z", now: entry.presentationDate))
+						XCTAssertEqual(capture.spoken[.footer]?.value.hasSuffix(source), item.hasObservation && !showsObservation, context)
+						assertWidgetBounds([footer] + [observation?.frame, footnote?.frame].compactMap { $0 }, size: size, context: context)
+						let values = capture.notes.compactMap { note -> String? in
+							guard case let .accessibility(descriptor) = note else { return nil }
+							return descriptor.value
+						}
+						XCTAssertEqual(Set(values).count, item.hasCounts && !showsCount ? 1 : 0, "\(context): \(values)")
+						XCTAssertTrue(values.allSatisfy { $0.hasSuffix(spoken) }, context)
+					}
+				}
+			}
+		}
+	}
+
+	/// Every card on the canvas the system leaves inside its margins, at the
+	/// default type size. No card needs more height than it has, and a small one
+	/// cuts none of its lines.
+	@MainActor
+	func testUsageCardsFitTheirCanvasAtDefaultType() throws {
+		let directory = temporaryAppGroup()
+		let complete = try widgetFixture("snapshot-complete")
+		var samples: [(name: String, client: WidgetClient, snapshot: WidgetDesktopSnapshotV1, period: WidgetPeriod, hasObservation: Bool)] = [
+			("complete", .codex, complete, .today, false),
+			("complete", .claude, complete, .today, false),
+			("complete", .all, complete, .thirtyDays, false),
+		]
+		for (name, period, hasObservation) in [
+			("four-usage", WidgetPeriod.today, false), ("mixed-geometry", .today, false),
+			("observed-geometry", .today, true), ("recovery-geometry", .sevenDays, true),
+		] {
+			let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-\(name)", at: directory).snapshot
+			samples.append((name, .opencode, snapshot, period, hasObservation))
+		}
+		let kinds: [AgentDeckWidgetKind] = [.magnitude, .composition, .trust, .rhythm]
+		// Every tier of the small footer. The larger footers only turn old.
+		let ages: [(seconds: TimeInterval, smallOnly: Bool)] = [(0, false), (5 * 60, true), (59 * 60, true), (23 * 60 * 60, false)]
+		for language in ["en", "zh-Hans"] {
+			try withWidgetLanguage(language) {
+				for sample in samples {
+					// A kept observation means a source that was not read.
+					for isPartial in sample.hasObservation ? [true] : [false, true] {
+						let snapshot = try settingPartial(isPartial, in: sample.snapshot)
+						// Trust reads today, which the last fixture does not have.
+						for kind in kinds where kind != .trust || sample.name != "recovery-geometry" {
+							let current = try readabilityModel(snapshot, kind: kind, client: sample.client, period: sample.period).entry
+							for age in ages {
+								let entry = current.at(current.date.addingTimeInterval(age.seconds))
+								for family in age.smallOnly ? [WidgetFamily.systemSmall] : [.systemSmall, .systemMedium, .systemLarge] {
+									let context = "\(sample.client) \(sample.name) \(kind) \(family) partial=\(isPartial) \(Int(age.seconds))s \(language)"
+									let size = contentSize(family)
+									let reading = cardReading(entry, family: family)
+									try assertSpokenLines(reading, entry: entry, family: family, language: language,
+										hasObservation: sample.hasObservation, context: context)
+									try assertCardFits(reading, kind: kind, family: family, size: size, context: context)
+									if family == .systemSmall {
+										try assertSmallFooter(reading, entry: entry, isPartial: isPartial, language: language, context: context)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// A period without tokens says so in the body and hides the chart that
+	/// would have nothing to draw. Calls without tokens are not "No activity".
+	/// The footer leaves the line out and only speaks it.
+	@MainActor
+	func testIdleUsageCardsStateItOnceAndHideEmptyCharts() throws {
+		let directory = temporaryAppGroup()
+		typealias Pair = SmallMagnitudeCase.Pair
+		let idle: Pair = ("No activity", "无活动")
+		let called: Pair = ("Calls, no tokens", "有调用，无 Token")
+		let samples: [(client: WidgetClient, snapshot: WidgetDesktopSnapshotV1, title: Pair, other: Pair)] = [
+			(.opencode, try coldOpenCodeFixture("snapshot-opencode-zero", at: directory).snapshot, idle, called),
+			(.claude, try coldOpenCodeFixture("snapshot-opencode-widget-usage-states", at: directory).snapshot, called, idle),
+		]
+		// Recognition may read a fullwidth comma as a halfwidth one.
+		func letters(_ text: String) -> String { text.filter(\.isLetter) }
+		for (language, recognition) in [("en", "en-US"), ("zh-Hans", "zh-Hans")] {
+			try withWidgetLanguage(language) {
+				for sample in samples {
+					let title = language == "en" ? sample.title.en : sample.title.zh
+					let other = language == "en" ? sample.other.en : sample.other.zh
+					for kind in [AgentDeckWidgetKind.magnitude, .composition, .rhythm] {
+						let model = try readabilityModel(sample.snapshot, kind: kind, client: sample.client)
+						for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+							let context = "\(sample.client) \(kind) \(family) \(language)"
+							let reading = cardReading(model.entry, family: family)
+							try assertCardFits(reading, kind: kind, family: family, size: contentSize(family),
+								hasChart: false, hasModels: false, context: context)
+							XCTAssertNil(reading.geometry[.hourGrid], "\(context): an empty grid says nothing")
+							let footer = try XCTUnwrap(reading.spoken[.footer]?.value, context)
+							XCTAssertTrue(footer.contains(title), "\(context): \(footer)")
+							XCTAssertFalse(footer.contains(other), "\(context): \(footer)")
+							let lines = try ocrLines(entry: model.entry, family: family, recognitionLanguages: [recognition]).map(letters)
+							XCTAssertEqual(lines.filter { $0.contains(letters(title)) }.count, 1, "\(context): \(lines)")
+							XCTAssertFalse(lines.contains { $0.contains(letters(other)) }, "\(context): \(lines)")
+						}
+						if kind == .rhythm {
+							XCTAssertTrue(WidgetAccessibility.calendar(model.rhythmCalendar).value.hasSuffix(title), "\(sample.client) \(language)")
+						}
+					}
+					let comparison = try readabilityModel(sample.snapshot, kind: .clientComparison).comparison
+					let usage = try XCTUnwrap(comparison.rows.first { $0.client == sample.client.rawValue }?.usage)
+					XCTAssertEqual(ClientComparisonText.trend(usage, period: .today).summary, title, "\(sample.client) \(language)")
+				}
+			}
+		}
+	}
+
+	/// The three ways a card has no usage of its client, each as Go publishes it:
+	/// an older host leaves the client out, no usage was read at all, and the
+	/// client has none. Every card says so in the words of the comparison.
+	@MainActor
+	func testCardsWithoutUsageSayWhyInTheComparisonWording() throws {
+		typealias Pair = SmallMagnitudeCase.Pair
+		let client: Pair = ("Usage unavailable for this client", "该端用量数据不可用")
+		let all: Pair = ("Data unavailable", "数据不可用")
+		let notRead: Pair = ("Data not read", "数据未读到")
+		let noPeriods: Pair = ("Usage periods unavailable", "用量时段不可用")
+		let unread = try widgetFixture("snapshot-partial")
+		let sparse = try coldOpenCodeFixture("snapshot-opencode-missing", at: temporaryAppGroup()).snapshot
+		let absent: Pair = ("Snapshot has no entry for this client", "快照缺少该客户端")
+		let states: [(name: String, snapshot: WidgetDesktopSnapshotV1, client: WidgetClient,
+			why: WidgetClientComparison.Unavailability, title: Pair, reason: Pair)] = [
+			("missing client", try widgetFixture("snapshot-complete"), .opencode, .missingClient, client, absent),
+			("unread", unread, .all, .usageUnavailable, all, notRead),
+			("unread client", unread, .claude, .usageUnavailable, client, notRead),
+			("no data", sparse, .claude, .periodsUnavailable, client, noPeriods),
+			("no data, OpenCode", sparse, .opencode, .periodsUnavailable, client, noPeriods),
+		]
+		for (language, recognition) in [("en", "en-US"), ("zh-Hans", "zh-Hans")] {
+			let english = language == "en"
+			try withWidgetLanguage(language) {
+				for state in states {
+					let title = english ? state.title.en : state.title.zh
+					let reason = english ? state.reason.en : state.reason.zh
+					for kind in [AgentDeckWidgetKind.magnitude, .composition, .trust, .rhythm] {
+						let entry = try readabilityModel(state.snapshot, kind: kind, client: state.client).entry
+						for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+							let context = "\(state.name) \(kind) \(family) \(language)"
+							XCTAssertEqual(entry.surfaceModel.usageUnavailability(family: family), state.why, context)
+							let reading = cardReading(entry, family: family)
+							XCTAssertEqual(reading.spoken[.unavailableUsage], WidgetAccessibilityDescriptor(label: title, value: reason), context)
+							try assertCardFits(reading, kind: kind, family: family, size: contentSize(family),
+								hasChart: false, hasModels: false, context: context)
+							if family == .systemSmall {
+								try assertSmallFooter(reading, entry: entry, isPartial: state.snapshot.partial, language: language, context: context)
+							}
+							// The body is the same for the four kinds.
+							guard kind == .magnitude else { continue }
+							// A small card wraps the sentences.
+							let text = try ocrLines(entry: entry, family: family, recognitionLanguages: [recognition]).joined(separator: " ")
+							for word in "\(title) \(reason)".split(separator: " ") {
+								XCTAssertTrue(text.contains(word), "\(context): \(text)")
+							}
+							XCTAssertFalse(text.contains(english ? "No spend" : "暂无支出"), "\(context): \(text)")
+						}
+					}
+					guard state.client != .all else { continue }
+					let comparison = try readabilityModel(state.snapshot, kind: .clientComparison).comparison
+					let row = try XCTUnwrap(comparison.rows.first { $0.client == state.client.rawValue })
+					XCTAssertEqual(row.readout, .unavailable(state.why), state.name)
+					XCTAssertEqual(ClientComparisonText.reason(state.why), reason, "\(state.name) \(language)")
+				}
+			}
+		}
+	}
+
+	/// The age and the gaps belong to the snapshot, so a card without usage of
+	/// its client keeps both in its footer. A failed load has neither.
+	func testCardsWithoutUsageKeepTheSnapshotQualifiers() throws {
+		let directory = temporaryAppGroup()
+		let sixHoursOn: TimeInterval = 6 * 60 * 60 + 1
+		let samples: [(snapshot: WidgetDesktopSnapshotV1, client: WidgetClient, gaps: [WidgetQualifier])] = [
+			// An older host knows no OpenCode. A failed read has no usage at all.
+			(try widgetFixture("snapshot-complete"), .opencode, []),
+			(try widgetFixture("snapshot-partial"), .all, [.partial]),
+			(try coldOpenCodeFixture("snapshot-opencode-missing", at: directory).snapshot, .opencode, [.partial]),
+		]
+		for (snapshot, client, gaps) in samples {
+			for kind in [AgentDeckWidgetKind.magnitude, .composition, .trust, .rhythm] {
+				let entry = try readabilityModel(snapshot, kind: kind, client: client).entry
+				XCTAssertNotNil(entry.surfaceModel.usageUnavailability(family: .systemSmall), "\(kind) \(client)")
+				XCTAssertEqual(entry.surfaceModel.qualifiers, gaps, "\(kind) \(client)")
+				XCTAssertEqual(entry.at(entry.date.addingTimeInterval(sixHoursOn)).surfaceModel.qualifiers, gaps + [.old], "\(kind) \(client)")
+			}
+		}
+		let failed = AgentDeckWidgetEntry(date: Date(timeIntervalSince1970: 0), outcome: .failed(.missing), kind: .magnitude, client: .all, period: .today)
+		XCTAssertEqual(failed.surfaceModel.qualifiers, [])
+		XCTAssertNil(failed.surfaceModel.usageUnavailability(family: .systemSmall))
+		let placeholder = AgentDeckWidgetEntry(date: Date(timeIntervalSince1970: 0), outcome: .placeholder, kind: .magnitude, client: .all, period: .today)
+		XCTAssertNil(placeholder.surfaceModel.usageUnavailability(family: .systemSmall))
+	}
+
+	/// Part of the OpenCode history is back, and today has no item yet. A card
+	/// that reads today says so. Magnitude with several periods draws the others.
+	@MainActor
+	func testCardsWithoutTheirPeriodSaySoAndKeepTheOthers() throws {
+		let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-recovery-geometry", at: temporaryAppGroup()).snapshot
+		XCTAssertTrue(snapshot.partial)
+		let cards: [(kind: AgentDeckWidgetKind, family: WidgetFamily)] = [
+			(.magnitude, .systemSmall), (.magnitude, .systemLarge),
+			(.composition, .systemSmall), (.composition, .systemMedium), (.composition, .systemLarge),
+		]
+		for (language, title, reason, sentence) in [
+			("en", "Usage unavailable for this client", "No entry for this period",
+				"OpenCode reconciliation: 1 session exceeds the read budget; 1 session is pending."),
+			("zh-Hans", "该端用量数据不可用", "所选时段没有数据项", "OpenCode 对账：1 个会话超出读取预算，1 个待处理。"),
+		] {
+			let english = language == "en"
+			try withWidgetLanguage(language) {
+				for card in cards {
+					let context = "\(card.kind) \(card.family) \(language)"
+					let entry = try readabilityModel(snapshot, kind: card.kind, client: .opencode).entry
+					XCTAssertEqual(entry.surfaceModel.usageUnavailability(family: card.family), .missingPeriod, context)
+					XCTAssertEqual(entry.surfaceModel.qualifiers(family: card.family), [.partial], context)
+					let reading = cardReading(entry, family: card.family)
+					// Large draws the count below its footer instead.
+					let value = card.family == .systemLarge ? reason : "\(reason), \(sentence)"
+					XCTAssertEqual(reading.spoken[.unavailableUsage], WidgetAccessibilityDescriptor(label: title, value: value), context)
+					XCTAssertEqual(reading.geometry[.reconciliationFootnote] != nil, card.family == .systemLarge, context)
+					try assertCardFits(reading, kind: card.kind, family: card.family, size: contentSize(card.family),
+						hasChart: false, hasModels: false, context: context)
+				}
+
+				let missing = WidgetAccessibilityDescriptor(label: english ? "Today" : "今日", value: english ? "Data unavailable" : "数据不可用")
+				let tokens = "—, 230 \(english ? "Tokens" : "Token")"
+				let medium = try readabilityModel(snapshot, kind: .magnitude, client: .opencode)
+				XCTAssertNil(medium.usageUnavailability(family: .systemMedium))
+				// The status speaks of 30 days, which are there.
+				XCTAssertEqual(medium.qualifiers(family: .systemMedium), [.partial, .noEstimate])
+				let mediumReading = cardReading(medium.entry, family: .systemMedium)
+				XCTAssertEqual(mediumReading.spoken[.period(.today)], missing, language)
+				XCTAssertEqual(mediumReading.spoken[.period(.sevenDays)]?.value, tokens, language)
+				XCTAssertEqual(mediumReading.spoken[.period(.thirtyDays)]?.value, "\(tokens), \(sentence)", language)
+				try assertCardFits(mediumReading, kind: .magnitude, family: .systemMedium, size: contentSize(.systemMedium), context: language)
+
+				let week = try readabilityModel(snapshot, kind: .magnitude, client: .opencode, period: .sevenDays)
+				XCTAssertNil(week.usageUnavailability(family: .systemLarge))
+				let large = cardReading(week.entry, family: .systemLarge)
+				XCTAssertEqual(large.spoken[.period(.today)], missing, language)
+				XCTAssertEqual(large.spoken[.period(.sevenDays)]?.value, "—", language)
+				XCTAssertNil(large.spoken[.period(.thirtyDays)], language)
+			}
+		}
+	}
+
+	/// While the history is imported for the first time Go publishes today alone.
+	/// The longer periods and the rhythm read as missing, not as empty.
+	@MainActor
+	func testFirstImportReadsTodayAndSaysWhatIsMissing() throws {
+		let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-first-import", at: temporaryAppGroup()).snapshot
+		XCTAssertTrue(snapshot.partial)
+		// Antigravity was last used three days before, so it has nothing at all.
+		let clients: [WidgetClient] = [.all, .codex, .claude, .antigravity, .opencode]
+		let cards: [(kind: AgentDeckWidgetKind, period: WidgetPeriod, families: [WidgetFamily])] = [
+			(.rhythm, .today, [.systemSmall, .systemMedium, .systemLarge]),
+			(.composition, .sevenDays, [.systemSmall, .systemMedium, .systemLarge]),
+			(.magnitude, .thirtyDays, [.systemSmall, .systemLarge]),
+		]
+		for language in ["en", "zh-Hans"] {
+			let english = language == "en"
+			let missing = english ? "Data unavailable" : "数据不可用"
+			let noPeriod = english ? "No entry for this period" : "所选时段没有数据项"
+			let noPeriods = english ? "Usage periods unavailable" : "用量时段不可用"
+			try withWidgetLanguage(language) {
+				for client in clients {
+					let title = client == .all ? missing : english ? "Usage unavailable for this client" : "该端用量数据不可用"
+					let isUnused = client == .antigravity
+					let expected = WidgetAccessibilityDescriptor(label: title, value: isUnused ? noPeriods : noPeriod)
+					for card in cards {
+						let entry = try readabilityModel(snapshot, kind: card.kind, client: client, period: card.period).entry
+						for family in card.families {
+							let context = "\(client) \(card.kind) \(family) \(language)"
+							XCTAssertEqual(entry.surfaceModel.usageUnavailability(family: family),
+								isUnused ? .periodsUnavailable : .missingPeriod, context)
+							let reading = cardReading(entry, family: family)
+							XCTAssertEqual(reading.spoken[.unavailableUsage], expected, context)
+							XCTAssertNil(reading.geometry[.heatLegend], context)
+							try assertCardFits(reading, kind: card.kind, family: family, size: contentSize(family),
+								hasChart: false, hasModels: false, context: context)
+							if family == .systemSmall {
+								try assertSmallFooter(reading, entry: entry, isPartial: true, language: language, context: context)
+							}
+						}
+					}
+				}
+
+				for kind in [AgentDeckWidgetKind.magnitude, .composition, .trust] {
+					XCTAssertNil(try readabilityModel(snapshot, kind: kind, client: .claude).usageUnavailability(family: .systemSmall), "\(kind)")
+				}
+				let today = try readabilityModel(snapshot, kind: .magnitude, client: .claude)
+				XCTAssertNil(today.usageUnavailability(family: .systemMedium))
+				XCTAssertEqual(today.qualifiers(family: .systemMedium), [.partial])
+				let columns = cardReading(today.entry, family: .systemMedium).spoken
+				XCTAssertEqual(columns[.period(.today)]?.value, "—, 100 \(english ? "Tokens" : "Token")", language)
+				XCTAssertEqual(columns[.period(.sevenDays)]?.value, missing, language)
+				XCTAssertEqual(columns[.period(.thirtyDays)]?.value, missing, language)
+			}
+		}
+		let comparison = try readabilityModel(snapshot, kind: .clientComparison, period: .thirtyDays).comparison
+		XCTAssertEqual(comparison.rows.map(\.readout), [
+			.unavailable(.missingPeriod), .unavailable(.missingPeriod), .unavailable(.periodsUnavailable), .unavailable(.missingPeriod),
+		])
+	}
+
+	/// While the history is imported for the first time only today is published.
+	/// One day is no trend, so magnitude draws neither a chart nor its dates.
+	@MainActor
+	func testMagnitudeDrawsNoTrendOfASingleDay() throws {
+		let directory = temporaryAppGroup()
+		let single = try coldOpenCodeFixture("snapshot-opencode-widget-first-import", at: directory).snapshot
+		let whole = try coldOpenCodeFixture("snapshot-opencode-widget-four-usage", at: directory).snapshot
+		for (language, recognition) in [("en", "en-US"), ("zh-Hans", "zh-Hans")] {
+			try withWidgetLanguage(language) {
+				for client in [WidgetClient.all, .codex, .claude, .opencode] {
+					let model = try readabilityModel(single, kind: .magnitude, client: client)
+					let charted = try readabilityModel(whole, kind: .magnitude, client: client)
+					for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+						let context = "\(client) \(family) \(language)"
+						XCTAssertEqual(model.magnitudeTrend(family: family).items.count, 1, context)
+						try assertCardFits(cardReading(model.entry, family: family), kind: .magnitude, family: family,
+							size: contentSize(family), hasChart: false, context: context)
+						XCTAssertNotNil(cardReading(charted.entry, family: family).geometry[.usageTrendChart], context)
+					}
+				}
+				let model = try readabilityModel(single, kind: .magnitude)
+				let day = WidgetFormat.date(try XCTUnwrap(model.scope?.daily.items.first).date)
+				let lines = try ocrLines(entry: model.entry, family: .systemMedium, recognitionLanguages: [recognition])
+				XCTAssertFalse(lines.contains { $0.contains(day) }, "\(language): \(lines)")
+			}
+		}
+	}
+
+	/// A day without a single call says so in every size of the trust card. Calls
+	/// without tokens still have their tiers to read.
+	@MainActor
+	func testTrustWithoutACallTodaySaysNoActivityInEverySize() throws {
+		let directory = temporaryAppGroup()
+		let called = try coldOpenCodeFixture("snapshot-opencode-widget-usage-states", at: directory).snapshot
+		let samples: [(client: WidgetClient, snapshot: WidgetDesktopSnapshotV1)] = [
+			(.opencode, try coldOpenCodeFixture("snapshot-opencode-zero", at: directory).snapshot),
+			(.claude, try coldOpenCodeFixture("snapshot-opencode-retained-claude-unavailable", at: directory).snapshot),
+		]
+		for (language, recognition, title, unknown, unattributed) in [
+			("en", "en-US", "No activity", "Nothing to price", "No attribution data"),
+			("zh-Hans", "zh-Hans", "无活动", "无需计价的调用", "暂无归因数据"),
+		] {
+			try withWidgetLanguage(language) {
+				for sample in samples {
+					let model = try readabilityModel(sample.snapshot, kind: .trust, client: sample.client)
+					XCTAssertFalse(model.trustTiers.isEmpty, "\(sample.client): Go publishes tiers of zero")
+					for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+						let context = "\(sample.client) \(family) \(language)"
+						let reading = cardReading(model.entry, family: family)
+						try assertCardFits(reading, kind: .trust, family: family, size: contentSize(family), context: context)
+						XCTAssertNil(reading.spoken[.trustSummary], context)
+						if family == .systemMedium { XCTAssertEqual(reading.spoken[.pricingCoverage]?.value, unknown, context) }
+						let footer = try XCTUnwrap(reading.spoken[.footer]?.value, context)
+						XCTAssertTrue(footer.contains(title), "\(context): \(footer)")
+						let lines = try ocrLines(entry: model.entry, family: family, recognitionLanguages: [recognition])
+						XCTAssertEqual(lines.filter { $0.contains(title) }.count, 1, "\(context): \(lines)")
+						XCTAssertFalse(lines.contains { $0.contains("$") || $0.contains(unattributed) }, "\(context): \(lines)")
+					}
+				}
+				let model = try readabilityModel(called, kind: .trust, client: .claude)
+				XCTAssertNil(model.trustNoticeKey)
+				XCTAssertNotNil(cardReading(model.entry, family: .systemSmall).spoken[.trustSummary], language)
+			}
+		}
+	}
+
+	/// Part of the OpenCode history is back, and today has no attribution yet.
+	/// Every size of the trust card says the same, and none calls it a day
+	/// without activity. Medium and large keep the coverage line.
+	@MainActor
+	func testTrustWithoutAttributionTodayReadsTheSameInEverySize() throws {
+		let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-recovery-geometry", at: temporaryAppGroup()).snapshot
+		let model = try readabilityModel(snapshot, kind: .trust, client: .opencode)
+		XCTAssertNil(model.usageUnavailability(family: .systemSmall))
+		XCTAssertEqual(model.trustTiers, [])
+		for (language, recognition, title, unknown, idle) in [
+			("en", "en-US", "No attribution data", "Pricing unavailable", "No activity"),
+			("zh-Hans", "zh-Hans", "暂无归因数据", "计价不可用", "无活动"),
+		] {
+			try withWidgetLanguage(language) {
+				for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+					let context = "\(family) \(language)"
+					let reading = cardReading(model.entry, family: family)
+					try assertCardFits(reading, kind: .trust, family: family, size: contentSize(family), context: context)
+					let footer = try XCTUnwrap(reading.spoken[.footer]?.value, context)
+					XCTAssertFalse(footer.contains(idle), "\(context): \(footer)")
+					if family == .systemMedium { XCTAssertEqual(reading.spoken[.pricingCoverage]?.value, unknown, context) }
+					let lines = try ocrLines(entry: model.entry, family: family, recognitionLanguages: [recognition])
+					XCTAssertEqual(lines.filter { $0.contains(title) }.count, 1, "\(context): \(lines)")
+				}
+			}
+		}
+	}
+
+	/// Coverage reads 100% only when every call has a price, as in the menu bar.
+	/// The track keeps the real ratio.
+	func testCoverageStaysBelowOneHundredWhileACallHasNoPrice() throws {
+		for (priced, unpriced, text) in [
+			(4_999, 1, "99.9%"), (9_994, 6, "99.9%"), (2, 1, "66.7%"), (0, 3, "0%"), (5_000, 0, "100%"), (0, 0, "—"),
+		] as [(Int64, Int64, String)] {
+			let share = WidgetShare(priced: priced, unpriced: unpriced)
+			XCTAssertEqual(share.text, text, "\(priced) \(unpriced)")
+			XCTAssertEqual(share.percent, WidgetShare(part: priced, total: priced + unpriced).percent, "\(priced) \(unpriced)")
+		}
+		XCTAssertTrue(WidgetShare(priced: 1, unpriced: 99_999).roundsToZero)
+
+		// Codex made 5,000 calls today and one of them has no price.
+		let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-price-states", at: temporaryAppGroup()).snapshot
+		let trust = try readabilityModel(snapshot, kind: .trust, client: .codex)
+		XCTAssertEqual(trust.period?.totals.events, 5_000)
+		let coverage = try XCTUnwrap(trust.trustCoverage(family: .systemMedium))
+		XCTAssertEqual(coverage.share.text, "99.9%")
+		XCTAssertEqual(coverage.share.fraction ?? 0, 0.9998, accuracy: 0.000001)
+		XCTAssertTrue(WidgetAccessibility.pricingCoverage(coverage).value.hasPrefix("99.9%"))
+		let comparison = try readabilityModel(snapshot, kind: .clientComparison).comparison
+		let usage = try XCTUnwrap(comparison.rows.first { $0.client == "codex" }?.usage)
+		XCTAssertEqual(ClientComparisonText.coverage(usage.coverage).share.text, "99.9%")
+	}
+
+	/// The chart of a free model's days lies flat, and its description names the
+	/// amount.
+	func testFlatMagnitudeTrendSpeaksWhatTheCardShows() throws {
+		let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-trust-states", at: temporaryAppGroup()).snapshot
+		let trend = try readabilityModel(snapshot, kind: .magnitude, client: .antigravity).magnitudeTrend(family: .systemSmall)
+		XCTAssertTrue(trend.isDrawn)
+		XCTAssertNil(trend.peakIndex)
+		for (language, steady) in [("en", "Trend: Steady"), ("zh-Hans", "趋势: 持平")] {
+			let spoken = WidgetAccessibility.trend(trend, bundle: try readabilityBundle(language)).value
+			XCTAssertTrue(spoken.hasSuffix(", $0.00, \(steady)"), "\(language): \(spoken)")
+		}
+	}
+
+	/// A card draws its trend when one of the days it shows has tokens, whatever
+	/// the period around them holds. OpenCode made a call without tokens or a
+	/// price, and in the other fixture two clients were last used 25 days ago.
+	@MainActor
+	func testMagnitudeDrawsNoTrendOfDaysWithoutTokens() throws {
+		typealias Pair = SmallMagnitudeCase.Pair
+		let directory = temporaryAppGroup()
+		let called = try coldOpenCodeFixture("snapshot-opencode-widget-zero-event", at: directory).snapshot
+		let quiet = try coldOpenCodeFixture("snapshot-opencode-widget-quiet-days", at: directory).snapshot
+		let unpriced: Pair = ("No estimate", "无估价")
+		let partial: Pair = ("Cost incomplete", "成本不完整")
+		let charted: Set<WidgetFamily> = [.systemSmall, .systemMedium, .systemLarge]
+		let samples: [(name: String, client: WidgetClient, snapshot: WidgetDesktopSnapshotV1, tokens: Int64, volume: String,
+			status: Pair?, drawn: Set<WidgetFamily>)] = [
+			("calls", .opencode, called, 0, "0", unpriced, []),
+			("unpriced month", .opencode, quiet, 230, "230", unpriced, [.systemLarge]),
+			("partly priced month", .codex, quiet, 1_020_000, "1.0M", partial, [.systemLarge]),
+			("recent days", .claude, quiet, 25_625_000, "25.6M", nil, charted),
+		]
+		for (language, recognition) in [("en", "en-US"), ("zh-Hans", "zh-Hans")] {
+			let english = language == "en"
+			try withWidgetLanguage(language) {
+				for sample in samples {
+					let model = try readabilityModel(sample.snapshot, kind: .magnitude, client: sample.client, period: .thirtyDays)
+					XCTAssertEqual(model.period?.totals.tokens, sample.tokens, sample.name)
+					for family in [WidgetFamily.systemSmall, .systemMedium, .systemLarge] {
+						let context = "\(sample.name) \(family) \(language)"
+						let reading = cardReading(model.entry, family: family)
+						try assertCardFits(reading, kind: .magnitude, family: family, size: contentSize(family),
+							hasChart: sample.drawn.contains(family), context: context)
+						if family == .systemSmall {
+							XCTAssertEqual(reading.geometry[.smallText(.volume)]?.text, "\(sample.volume) · \(english ? "All usage" : "全部消耗")", context)
+						}
+						guard family == .systemMedium else { continue }
+						// The dates leave with the bars, and the qualifier stays.
+						let lines = try ocrLines(entry: model.entry, family: family, recognitionLanguages: [recognition])
+							.map { $0.filter { !$0.isWhitespace } }
+						if !sample.drawn.contains(family) {
+							let first = WidgetFormat.date(try XCTUnwrap(model.trendItems(family: family).first).date).filter { !$0.isWhitespace }
+							XCTAssertFalse(lines.contains { $0.contains(first) }, "\(context): \(lines)")
+						}
+						if let status = sample.status.map({ english ? $0.en : $0.zh }) {
+							XCTAssertEqual(lines.filter { $0.contains(status.filter { !$0.isWhitespace }) }.count, 1, "\(context): \(lines)")
+							XCTAssertEqual(reading.spoken[.footer]?.value, status, context)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Go names the first day as the peak of a period without tokens, and a cache
+	/// share of 0%. A large card says neither.
+	@MainActor
+	func testLargeMagnitudeStatesNoPeakDayOrCacheShareWithoutTokens() throws {
+		let directory = temporaryAppGroup()
+		func published(_ name: String) throws -> WidgetDesktopSnapshotV1 {
+			try coldOpenCodeFixture("snapshot-opencode-\(name)", at: directory).snapshot
+		}
+		let samples: [(name: String, client: WidgetClient, snapshot: WidgetDesktopSnapshotV1, peakDay: String,
+			average: String, peak: String, cache: String)] = [
+			("unpriced calls", .opencode, try published("widget-zero-event"), "2026-11-09", "—", "—", "—"),
+			("priced calls", .claude, try published("widget-usage-states"), "2026-11-09", "$0.00", "$0.00", "—"),
+			("idle", .opencode, try published("zero"), "2026-11-09", "$0.00", "$0.00", "—"),
+			("tokens", .codex, try published("widget-quiet-days"), "2026-11-13", "≈$0.04", "≈$1.25", "0%"),
+		]
+		for language in ["en", "zh-Hans"] {
+			try withWidgetLanguage(language) {
+				for sample in samples {
+					let model = try readabilityModel(sample.snapshot, kind: .magnitude, client: sample.client, period: .thirtyDays)
+					let period = try XCTUnwrap(model.period, sample.name)
+					XCTAssertEqual(period.cacheHitShare, "0.00", sample.name)
+					XCTAssertEqual(period.peak.date, sample.peakDay, sample.name)
+					let peak = period.totals.tokens == 0 ? sample.peak : "\(WidgetFormat.date(sample.peakDay)), \(sample.peak)"
+					let spoken = cardReading(model.entry, family: .systemLarge).spoken
+					for (key, value) in [("Average per day", sample.average), ("Peak", peak), ("Cache hit", sample.cache)] {
+						let label = WidgetCopy.text(key)
+						XCTAssertEqual(spoken[.stat(label)], WidgetAccessibilityDescriptor(label: label, value: value), "\(sample.name) \(key) \(language)")
+					}
+				}
+			}
+		}
+	}
+
+	private var usageKinds: [AppGroupWidgetKind] { AppGroupWidgetKind.allCases.filter { $0 != .quota } }
+
+	private func affectedKinds(
+		from old: AppGroupDesktopSnapshotV1, to new: AppGroupDesktopSnapshotV1
+	) throws -> Set<AppGroupWidgetKind> {
+		let time = try XCTUnwrap(DesktopTimestamp.date(from: old.generatedAt))
+		return try WidgetSemanticProjection(snapshot: new).affectedKinds(comparedTo: WidgetSemanticProjection(snapshot: old), at: time)
+	}
+
+	private func usageEntry(
+		_ published: AppGroupDesktopSnapshotV1, kind: AgentDeckWidgetKind, client: WidgetClient, period: WidgetPeriod
+	) throws -> AgentDeckWidgetEntry {
+		let snapshot = try JSONDecoder().decode(WidgetDesktopSnapshotV1.self, from: JSONEncoder().encode(published))
+		return try readabilityModel(snapshot, kind: kind, client: client, period: period).entry
+	}
+
+	/// The cards of a kind draw and speak the same from both publications, at
+	/// every size and period.
+	@MainActor
+	private func assertSameCards(
+		_ kind: AppGroupWidgetKind, from old: AppGroupDesktopSnapshotV1, to new: AppGroupDesktopSnapshotV1,
+		client: WidgetClient, context: String
+	) throws {
+		let kind = try XCTUnwrap(AgentDeckWidgetKind(rawValue: kind.rawValue))
+		let periods = kind == .trust || kind == .rhythm ? [WidgetPeriod.today] : WidgetPeriod.allCases
+		for period in periods {
+			let before = try usageEntry(old, kind: kind, client: client, period: period)
+			let after = try usageEntry(new, kind: kind, client: client, period: period)
+			for family in WidgetLayoutContract.supportedFamilies(kind) {
+				let context = "\(context): \(client) \(kind) \(period) \(family)"
+				let reading = cardReading(before, family: family)
+				let changed = cardReading(after, family: family)
+				XCTAssertFalse(reading.descriptors.isEmpty, context)
+				XCTAssertEqual(changed.descriptors, reading.descriptors, context)
+				XCTAssertEqual(changed.geometry, reading.geometry, context)
+				XCTAssertEqual(changed.rows, reading.rows, context)
+				func bitmap(_ entry: AgentDeckWidgetEntry) throws -> Data {
+					try renderedViewPNG(AgentDeckWidgetView(entry: entry, familyOverride: family, reduceMotionOverride: true), size: contentSize(family))
+				}
+				// Two renderings of one view can differ in a pixel.
+				var isSame = false
+				for _ in 0 ..< 3 where !isSame { isSame = try bitmap(before) == bitmap(after) }
+				XCTAssertTrue(isSame, context)
+			}
+		}
+	}
+
+	/// Go's snapshots before and after a scan found calls without tokens on
+	/// earlier days. Rhythm reloads and says so; what the host leaves alone stays.
+	@MainActor
+	func testLateCallsWithoutTokensChangeOnlyTheCardsTheHostReloads() throws {
+		let directory = temporaryAppGroup()
+		func published(_ name: String) throws -> AppGroupDesktopSnapshotV1 {
+			try AppGroupDesktopSnapshotV1(envelope: coldOpenCodeFixture("snapshot-opencode-\(name)", at: directory).envelope)
+		}
+		let idle = try published("zero")
+		let quarter = try published("widget-late-call-quarter")
+		let month = try published("widget-late-call-month")
+		for (name, old, new, sizes) in [
+			("45 days ago", idle, quarter, [.systemLarge]),
+			("10 days ago", quarter, month, [.systemSmall, .systemMedium, .systemLarge]),
+		] as [(String, AppGroupDesktopSnapshotV1, AppGroupDesktopSnapshotV1, [WidgetFamily])] {
+			let affected = try affectedKinds(from: old, to: new)
+			XCTAssertTrue(affected.contains(.rhythm), name)
+			for family in sizes {
+				let before = try cardReading(usageEntry(old, kind: .rhythm, client: .opencode, period: .today), family: family)
+				let after = try cardReading(usageEntry(new, kind: .rhythm, client: .opencode, period: .today), family: family)
+				let none = WidgetCopy.text("No activity"), calls = WidgetCopy.text("Calls, no tokens")
+				func count(_ text: String, in reading: WidgetHeightReading) -> Int {
+					reading.descriptors.filter { $0.label.contains(text) || $0.value.contains(text) }.count
+				}
+				XCTAssertLessThan(count(none, in: after), count(none, in: before), "\(name) \(family)")
+				XCTAssertGreaterThan(count(calls, in: after), count(calls, in: before), "\(name) \(family)")
+			}
+			for kind in usageKinds where !affected.contains(kind) {
+				for client in [WidgetClient.all, .opencode] {
+					try assertSameCards(kind, from: old, to: new, client: client, context: name)
+				}
+			}
+		}
+	}
+
+	/// What a card says at an entry, without its running times. "Updated over 15
+	/// minutes ago" is a state and stays whole: at that minute the running time
+	/// is part of its words.
+	@MainActor
+	private func timedState(_ entry: AgentDeckWidgetEntry, family: WidgetFamily) -> [String] {
+		let model = entry.surfaceModel
+		let stamps = [entry.snapshot?.generatedAt, model.retainedUsageObservation] + model.comparison.rows.map(\.retainedObservation)
+		var dates = stamps.compactMap { $0 }.compactMap { DesktopTimestamp.date(from: $0) }
+		if case let .value(_, _, _, retainedAt?) = model.sessionScopeRow { dates.append(retainedAt) }
+		let formatter = RelativeDateTimeFormatter()
+		var times = [String]()
+		for style in [RelativeDateTimeFormatter.UnitsStyle.full, .abbreviated] {
+			formatter.unitsStyle = style
+			times += dates.map { formatter.localizedString(for: min($0, entry.date), relativeTo: entry.date) }
+		}
+		times.sort { $0.count > $1.count }
+		let aging = WidgetCopy.text("Updated over 15 minutes ago")
+		return cardReading(entry, family: family).descriptors.map { said in
+			let parts = "\(said.label) | \(said.value)".components(separatedBy: aging)
+			return parts.map { part in
+				times.reduce(part) { $0.replacingOccurrences(of: $1, with: "…") }
+			}.joined(separator: aging)
+		}
+	}
+
+	/// At some instants a card says another thing of the same snapshot. Each of
+	/// them has its entry, and between two entries only running times go on.
+	@MainActor
+	func testEveryTimedStateOfAUsageCardHasItsEntry() async throws {
+		let directory = temporaryAppGroup()
+		let kept = try await collectedSessions(count: 12, unknown: 0, hoursOld: 3)
+		let samples: [(name: String, client: WidgetClient, sessions: AppGroupSessionScopeSummarySetV1?)] = [
+			("unread", .all, nil), ("observed-geometry", .opencode, nil), ("trust-states", .claude, kept),
+		]
+		for (name, client, sessions) in samples {
+			let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-\(name)", at: directory, sessionScopeSummary: sessions).snapshot
+			let published = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.generatedAt))
+			let loader = WidgetSnapshotLoader(readSnapshot: { snapshot })
+			for kind in [AgentDeckWidgetKind.magnitude, .composition, .trust, .rhythm, .clientComparison] {
+				let entries = switch kind {
+				case .magnitude, .composition:
+					ClientPeriodTimelineProvider(kind: kind, loader: loader, now: { published }).timeline(client: client, period: .today).entries
+				case .clientComparison:
+					ClientComparisonTimelineProvider(loader: loader, now: { published }).timeline(period: .today).entries
+				default:
+					ClientTimelineProvider(kind: kind, loader: loader, now: { published }).timeline(client: client).entries
+				}
+				let keepsSessions = kind == .magnitude && sessions != nil
+				let expected = keepsSessions ? [0, 60, 900, 10_800, 21_600] : [0, 60, 900, 21_600]
+				guard entries.map({ Int($0.date.timeIntervalSince(published)) }) == expected else {
+					XCTFail("\(name) \(kind): \(entries.map(\.date))")
+					continue
+				}
+				for family in WidgetLayoutContract.supportedFamilies(kind) {
+					let context = "\(name) \(kind) \(family)"
+					let states = entries.map { timedState($0, family: family) }
+					for (index, entry) in entries.enumerated() {
+						let end = index + 1 < entries.count ? entries[index + 1].date.addingTimeInterval(-1) : entry.date.addingTimeInterval(8 * 24 * 60 * 60)
+						XCTAssertEqual(timedState(entry.at(end), family: family), states[index], "\(context) from \(expected[index]) s")
+					}
+					XCTAssertNotEqual(states[1], states[0], "\(context): the time is stated after a minute")
+					XCTAssertNotEqual(states[states.count - 1], states[states.count - 2], "\(context): the snapshot is old after six hours")
+					if kind == .clientComparison, name != "unread" { XCTAssertNotEqual(states[2], states[1], "\(context): a row says 15 minutes") }
+					// Medium magnitude has no session row.
+					if keepsSessions, family != .systemMedium { XCTAssertNotEqual(states[3], states[2], "\(context): the kept sessions are old") }
+				}
+			}
+		}
+	}
+
+	/// Names each value of a JSON tree once, whatever its place in an array.
+	private static func fields(of value: Any, at path: String = "") -> Set<String> {
+		if let object = value as? Object {
+			return object.reduce(into: Set<String>()) { $0.formUnion(fields(of: $1.value, at: "\(path).\($1.key)")) }
+		}
+		if let items = value as? [Any] {
+			return items.reduce(into: Set<String>()) { $0.formUnion(fields(of: $1, at: "\(path)[]")) }
+		}
+		return value is NSNull ? [] : [path]
+	}
+
+	/// The same tree with other values of the same type in the named fields.
+	private static func changing(_ fields: Set<String>, in value: Any, at path: String = "") -> Any {
+		if let object = value as? Object {
+			return Dictionary(uniqueKeysWithValues: object.map { key, value in
+				(key, changing(fields, in: value, at: "\(path).\(key)"))
+			})
+		}
+		if let items = value as? [Any] { return items.map { changing(fields, in: $0, at: "\(path)[]") } }
+		guard fields.contains(path) else { return value }
+		if let text = value as? String {
+			if text.range(of: #"^\d{4}-"#, options: .regularExpression) != nil { return "2025\(text.dropFirst(4))" }
+			return Double(text) == nil ? "\(text)x" : "1\(text)"
+		}
+		guard let number = value as? NSNumber else { return value }
+		if CFGetTypeID(number) == CFBooleanGetTypeID() { return !number.boolValue }
+		return number.int64Value + 1
+	}
+
+	/// The host reloads a card for what `WidgetSemanticProjection` keeps of the
+	/// usage. All that it ignores for a kind changes here at once, and the cards
+	/// of that kind stay the same. A card that comes to read another field fails
+	/// this until the host compares that field.
+	@MainActor
+	func testCardsReadNoUsageFieldTheHostIgnores() throws {
+		let directory = temporaryAppGroup()
+		let samples: [(name: String, client: WidgetClient)] = [
+			("zero", .opencode), ("widget-zero-event", .opencode), ("widget-observed-geometry", .opencode),
+			("missing", .opencode), ("widget-first-import", .claude), ("widget-trust-states", .claude),
+		]
+		for (name, client) in samples {
+			let envelope = try coldOpenCodeFixture("snapshot-opencode-\(name)", at: directory).envelope
+			let published = try JSONEncoder().encode(AppGroupDesktopSnapshotV1(envelope: envelope))
+			let root = try XCTUnwrap(JSONSerialization.jsonObject(with: published) as? Object)
+			let whole = try XCTUnwrap(root["usage"] as? Object)
+			let presentation = try XCTUnwrap(whole["presentation"] as? Object)
+			let scopes = try XCTUnwrap(presentation["scopes"] as? [Object]).filter { $0["client"] as? String == client.rawValue }
+			XCTAssertEqual(scopes.count, 1, name)
+			let usage = whole.merging(["presentation": presentation.merging(["scopes": scopes]) { _, new in new }]) { _, new in new }
+			func snapshot(changing fields: Set<String>) throws -> AppGroupDesktopSnapshotV1 {
+				let changed = root.merging(["usage": Self.changing(fields, in: usage)]) { _, new in new }
+				return try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: JSONSerialization.data(withJSONObject: changed))
+			}
+			let original = try snapshot(changing: [])
+			let fields = Self.fields(of: usage)
+			var ignored = [AppGroupWidgetKind: Set<String>]()
+			for field in fields {
+				guard let changed = try? snapshot(changing: [field]) else {
+					// An hour out of its place is no series, and the decoder refuses it.
+					XCTAssertTrue(field.contains(".hourly."), "\(name): \(field)")
+					continue
+				}
+				let affected = try affectedKinds(from: original, to: changed)
+				for kind in usageKinds where !affected.contains(kind) { ignored[kind, default: []].insert(field) }
+			}
+			for kind in usageKinds {
+				let unread = ignored[kind, default: []]
+				XCTAssertFalse(unread.isEmpty || unread.count == fields.count, "\(name) \(kind)")
+				let changed = try snapshot(changing: unread)
+				XCTAssertFalse(try affectedKinds(from: original, to: changed).contains(kind), "\(name) \(kind)")
+				try assertSameCards(kind, from: original, to: changed, client: client, context: name)
+			}
+		}
+	}
+
+	/// Claude's three periods cost $100.50, $101.50 and $102.50.
+	@MainActor
+	func testAmountsWithoutCentsRoundHalfADollarToEven() throws {
+		let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-quiet-days", at: temporaryAppGroup()).snapshot
+		for (period, drawn, spoken) in [
+			(.today, "$100", "$100.50"), (.sevenDays, "$102", "$101.50"), (.thirtyDays, "$102", "$102.50"),
+		] as [(WidgetPeriod, String, String)] {
+			let model = try readabilityModel(snapshot, kind: .magnitude, client: .claude, period: period)
+			let small = cardReading(model.entry, family: .systemSmall)
+			XCTAssertEqual(small.geometry[.smallText(.amount)]?.text, drawn, "\(period)")
+			XCTAssertTrue(try XCTUnwrap(small.spoken[.magnitude]).value.hasPrefix("\(spoken), "), "\(period)")
+			let medium = cardReading(model.entry, family: .systemMedium)
+			XCTAssertEqual(medium.geometry[.periodAmount(period)]?.text, drawn, "\(period)")
+			XCTAssertTrue(try XCTUnwrap(medium.spoken[.period(period)]).value.hasPrefix("\(spoken), "), "\(period)")
+			// Large draws its own period in full above the two shorter ones.
+			let large = cardReading(model.entry, family: .systemLarge)
+			XCTAssertEqual(large.geometry[.largeAmount]?.text, spoken, "\(period)")
+			for (shorter, amount, full) in [
+				(.today, "$100", "$100.50"), (.sevenDays, "$102", "$101.50"),
+			] as [(WidgetPeriod, String, String)] {
+				XCTAssertEqual(large.geometry[.periodAmount(shorter)]?.text, amount, "\(shorter) beside \(period)")
+				XCTAssertEqual(large.spoken[.period(shorter)]?.value, full, "\(shorter) beside \(period)")
+			}
+		}
+	}
+
+	/// The large composition card of all clients ends with one amount for each of
+	/// the four. The names above it belong to the model rows.
+	@MainActor
+	func testLargeCompositionKeepsTheSubtotalsOfFourClients() throws {
+		let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-four-usage", at: temporaryAppGroup()).snapshot
+		let model = try readabilityModel(snapshot, kind: .composition, client: .all)
+		let names = ["Codex", "Claude", "Antigravity", "OpenCode"]
+		let rows = try XCTUnwrap(model.period).models.prefix(4).map { model.modelDisplay($0).text }
+		for (language, recognition) in [("en", "en-US"), ("zh-Hans", "zh-Hans")] {
+			try withWidgetLanguage(language) {
+				let reading = cardReading(model.entry, family: .systemLarge)
+				try assertCardFits(reading, kind: .composition, family: .systemLarge, size: contentSize(.systemLarge), context: language)
+				let text = try ocrLines(entry: model.entry, family: .systemLarge, recognitionLanguages: [recognition]).joined()
+					.filter { !$0.isWhitespace }
+				for name in names {
+					let inRows = rows.filter { $0.contains(name) }.count
+					XCTAssertGreaterThan(text.components(separatedBy: name).count - 1, inRows, "\(name) \(language): \(text)")
+				}
+			}
+		}
+	}
+
+	/// Medium magnitude draws three periods over a 30-day chart. Its status
+	/// speaks of the 30 days, whatever today's cost is.
+	@MainActor
+	func testMediumMagnitudeStatusSpeaksOfThirtyDays() throws {
+		let directory = temporaryAppGroup()
+		let prices = try coldOpenCodeFixture("snapshot-opencode-widget-price-states", at: directory).snapshot
+		let cases: [(name: String, client: WidgetClient, snapshot: WidgetDesktopSnapshotV1, small: [WidgetQualifier])] = [
+			("priced", .codex, try coldOpenCodeFixture("snapshot-opencode-widget-trust-states", at: directory).snapshot, []),
+			("unestimated", .claude, prices, [.noEstimate]), ("idle", .antigravity, prices, [.empty]),
+		]
+		for (language, recognition, note) in [("en", "en-US", "Cost incomplete"), ("zh-Hans", "zh-Hans", "成本不完整")] {
+			try withWidgetLanguage(language) {
+				for item in cases {
+					let context = "\(item.name) \(language)"
+					let model = try readabilityModel(item.snapshot, kind: .magnitude, client: item.client)
+					XCTAssertEqual(model.qualifiers(family: .systemSmall), item.small, context)
+					XCTAssertEqual(model.qualifiers(family: .systemMedium), [.incompleteCost], context)
+					XCTAssertEqual(cardReading(model.entry, family: .systemMedium).spoken[.footer]?.value, note, context)
+					let lines = try ocrLines(entry: model.entry, family: .systemMedium, recognitionLanguages: [recognition])
+						.map { $0.filter { !$0.isWhitespace } }
+					XCTAssertEqual(lines.filter { $0.contains(note.filter { !$0.isWhitespace }) }.count, 1, "\(context): \(lines)")
+				}
+			}
+		}
+	}
+
+	/// Large trust lists its providers by amount. Those that do not fit above
+	/// the pricing note end in one line, which speaks their amounts.
+	@MainActor
+	func testLargeTrustFoldsTheProvidersThatDoNotFit() throws {
+		let directory = temporaryAppGroup()
+		let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-usage-states", at: directory).snapshot
+		let model = try readabilityModel(snapshot, kind: .trust, client: .codex)
+		let byAmount = ["provider-c", "official", "provider-b", "provider-d", "provider-a"]
+		XCTAssertEqual(model.trustProviders.map(\.provider), byAmount)
+		XCTAssertEqual(try readabilityModel(snapshot, kind: .trust, client: .claude).trustProviders.map(\.provider),
+			["official", "provider-a", "provider-b"], "equal amounts keep the producer's order")
+		// A call without a route leaves a gap that no model explains. The card
+		// has one line in place of the note, and room for every provider.
+		let costGap = try coldOpenCodeFixture("snapshot-opencode-widget-trust-states", at: directory).snapshot
+		let gapRows = ["official", "provider-a", "provider-b", "provider-c", "unknown"]
+		let size = contentSize(.systemLarge)
+		for (language, recognition, more, incomplete) in [
+			("en", "en-US", "3 more providers", "Cost incomplete"), ("zh-Hans", "zh-Hans", "另 3 个服务商", "成本不完整"),
+		] {
+			try withWidgetLanguage(language) {
+				let folded = cardReading(model.entry, family: .systemLarge)
+				XCTAssertLessThanOrEqual(try XCTUnwrap(folded.least), size.height + 0.5, language)
+				let rows = byAmount.compactMap { folded.geometry[.trustProvider($0)]?.frame }
+				XCTAssertEqual(byAmount.filter { folded.geometry[.trustProvider($0)] != nil }, ["provider-c", "official"], language)
+				XCTAssertEqual(rows.map(\.minY), rows.map(\.minY).sorted(), language)
+				let line = try XCTUnwrap(folded.geometry[.trustMoreProviders], language)
+				let footer = try XCTUnwrap(folded.geometry[.usageFooter]?.frame, language)
+				XCTAssertEqual(line.text, more, language)
+				XCTAssertGreaterThanOrEqual(line.frame.minY, try XCTUnwrap(rows.last).maxY, language)
+				XCTAssertLessThan(line.frame.maxY, footer.minY, language)
+				XCTAssertEqual(folded.spoken[.moreProviders],
+					WidgetAccessibilityDescriptor(label: more, value: "Provider-B ≈$2.36, Provider-D $1.77, Provider-A $0.85"), language)
+				assertWidgetBounds(rows + [line.frame, footer], size: size, context: language)
+
+				let gap = try readabilityModel(costGap, kind: .trust, client: .claude)
+				XCTAssertEqual(gap.trustPricing?.incomplete, false, language)
+				XCTAssertEqual(gap.trustProviders.map(\.provider), gapRows, language)
+				let entry = gap.entry
+				let whole = cardReading(entry, family: .systemLarge)
+				try assertCardFits(whole, kind: .trust, family: .systemLarge, size: size, context: language)
+				XCTAssertEqual(gapRows.filter { whole.geometry[.trustProvider($0)] != nil }, gapRows, language)
+				XCTAssertNil(whole.geometry[.trustMoreProviders], language)
+				let lines = try ocrLines(entry: entry, family: .systemLarge, recognitionLanguages: [recognition])
+					.map { $0.filter { !$0.isWhitespace } }
+				XCTAssertEqual(lines.filter { $0.contains(incomplete.filter { !$0.isWhitespace }) }.count, 1, "\(language): \(lines)")
+			}
+		}
+	}
+
+	/// The large trend is the card's largest element, so its amount takes one
+	/// 16-point line. The badge beside it counts only what an estimate leaves out.
+	@MainActor
+	func testLargeMagnitudeHeadlineIsOneLineBesideItsBadge() throws {
+		let directory = temporaryAppGroup()
+		let codex = try coldOpenCodeFixture("snapshot-opencode-widget-price-states", at: directory).snapshot
+		let idle = try coldOpenCodeFixture("snapshot-opencode-zero", at: directory).snapshot
+		let cases: [(client: WidgetClient, snapshot: WidgetDesktopSnapshotV1, amount: String, en: String, zh: String)] = [
+			(.codex, codex, "≈$12.3k", "Cost incomplete", "成本不完整"),
+			(.opencode, idle, "$0.00", "No activity", "无活动"),
+		]
+		for language in ["en", "zh-Hans"] {
+			let bundle = try readabilityBundle(language)
+			try withWidgetLanguage(language) {
+				for item in cases {
+					let context = "\(item.client) \(language)"
+					let model = try readabilityModel(item.snapshot, kind: .magnitude, client: item.client)
+					let headline = WidgetMagnitudeLargeHeadline(totals: try XCTUnwrap(model.period).totals, period: .today, bundle: bundle)
+					XCTAssertEqual(headline.badgeText?.hasPrefix(language == "en" ? item.en : item.zh), true, context)
+					let amount = try XCTUnwrap(cardReading(model.entry, family: .systemLarge).geometry[.largeAmount], context)
+					XCTAssertEqual(amount.text, item.amount, context)
+					XCTAssertEqual(amount.frame.height, 18, accuracy: 0.5, context)
+					let whole = NSHostingView(rootView: Text(verbatim: item.amount)
+						.font(.system(size: 16, weight: .bold, design: .rounded)).fixedSize()).fittingSize.width
+					XCTAssertGreaterThanOrEqual(amount.frame.width, whole - 1, context)
+				}
+			}
+		}
+	}
+
+	private func contentSize(_ family: WidgetFamily) -> CGSize {
+		let canvas = WidgetLayoutContract.canvas(family)
+		return CGSize(width: canvas.width - 32, height: canvas.height - 32)
+	}
+
+	@MainActor
+	private func cardReading(_ entry: AgentDeckWidgetEntry, family: WidgetFamily, width: CGFloat? = nil) -> WidgetHeightReading {
+		var size = contentSize(family)
+		if let width { size.width = width }
+		return widgetHeightReading(
+			AgentDeckWidgetView(entry: entry, familyOverride: family).environment(\.dynamicTypeSize, .large), size: size
+		)
+	}
+
+	@MainActor
+	private func assertCardFits(
+		_ reading: WidgetHeightReading, kind: AgentDeckWidgetKind, family: WidgetFamily, size: CGSize,
+		hasChart: Bool = true, hasModels: Bool = true, context: String
+	) throws {
+		let needed = try XCTUnwrap(reading.needed, context)
+		let least = try XCTUnwrap(reading.least, context)
+		let lines = [WidgetUsageGeometryRole.usageFooter, .sourceObservation, .reconciliationFootnote]
+			.compactMap { reading.geometry[$0]?.frame }
+		assertWidgetBounds(lines, size: size, context: context)
+		XCTAssertLessThanOrEqual(least, size.height + 0.5, context)
+		let chart = reading.geometry[.usageTrendChart]?.frame.height
+		if kind == .magnitude { XCTAssertEqual(chart != nil, hasChart, context) }
+		switch (kind, family) {
+		case (.composition, .systemMedium) where hasModels:
+			// Four rows close their gaps beside the observation line.
+			let rows = reading.geometry.compactMap { role, row -> CGRect? in
+				guard case .compositionModel = role else { return nil }
+				return row.frame
+			}
+			XCTAssertFalse(rows.isEmpty, context)
+			let footer = try XCTUnwrap(lines.first, context)
+			XCTAssertTrue(rows.allSatisfy { $0.maxY <= footer.minY + 0.5 }, "\(context): \(rows)")
+		case (.magnitude, .systemLarge) where hasChart:
+			// Only the chart gives way, and only by what is missing.
+			let height = try XCTUnwrap(chart, context)
+			XCTAssertEqual(height, min(96, 96 + size.height - needed), accuracy: 0.5, context)
+			XCTAssertGreaterThanOrEqual(height, 64 - 0.5, context)
+		default:
+			XCTAssertLessThanOrEqual(needed, size.height + 0.5, context)
+			if kind == .magnitude, hasChart {
+				let height = try XCTUnwrap(chart, context)
+				XCTAssertGreaterThanOrEqual(height, (family == .systemMedium ? 16 : 14) - 0.5, context)
+			}
+		}
+		if family == .systemSmall { assertSmallTexts(reading, context: context) }
+	}
+
+	/// A text that was cut is narrower than the same text alone.
+	@MainActor
+	private func assertSmallTexts(_ reading: WidgetHeightReading, mayCut: Set<WidgetSmallText> = [], context: String) {
+		let size = contentSize(.systemSmall)
+		var count = 0
+		for (role, measurement) in reading.geometry {
+			guard case let .smallText(text) = role, let shown = measurement.text else { continue }
+			count += 1
+			let width = widgetTextWidth(shown, role: text)
+			XCTAssertLessThanOrEqual(measurement.frame.maxX, size.width + 0.5, "\(context): \(text) leaves the card")
+			if !mayCut.contains(text) {
+				XCTAssertGreaterThanOrEqual(measurement.frame.width, width - 1, "\(context): \(text) cuts \(shown)")
+			}
+		}
+		XCTAssertGreaterThan(count, 0, context)
+	}
+
+	/// The one line a small footer draws, and the full wording it speaks.
+	private func assertSmallFooter(
+		_ reading: WidgetHeightReading, entry: AgentDeckWidgetEntry, isPartial: Bool, language: String, context: String
+	) throws {
+		let english = language == "en"
+		let snapshot = try XCTUnwrap(entry.snapshot)
+		let generated = try XCTUnwrap(WidgetTimelinePolicy.date(snapshot.generatedAt))
+		let age = entry.presentationDate.timeIntervalSince(generated)
+		let period = WidgetSurfaceModel(entry: entry, now: entry.presentationDate).shownPeriod
+		let periods: [WidgetPeriod: (short: String, full: String)] = english
+			? [.today: ("Today", "Today"), .sevenDays: ("7 Days", "7 Days"), .thirtyDays: ("30d", "30 Days")]
+			: [.today: ("今天", "今天"), .sevenDays: ("7 天", "7 天"), .thirtyDays: ("30 天", "30 天")]
+		// The header of the All clients card names the period.
+		let names = entry.client == .all ? nil : periods[period]
+		func relative(_ style: RelativeDateTimeFormatter.UnitsStyle) -> String {
+			let formatter = RelativeDateTimeFormatter()
+			formatter.unitsStyle = style
+			return formatter.localizedString(for: generated, relativeTo: entry.presentationDate)
+		}
+		let now = isPartial ? (english ? "now" : "刚刚") : (english ? "Updated now" : "刚刚更新")
+		let update = [names?.short, age < 60 ? now : relative(.abbreviated)].compactMap { $0 }.joined(separator: isPartial ? "·" : " · ")
+		XCTAssertEqual(reading.geometry[.smallText(.footerUpdate)]?.text, update, context)
+		XCTAssertEqual(reading.geometry[.smallText(.footerPartial)]?.text, isPartial ? (english ? "·Partial" : "·缺数据") : nil, context)
+		XCTAssertEqual(try XCTUnwrap(reading.geometry[.usageFooter]?.frame.height, context), 17, accuracy: 0.5, context)
+
+		let full = switch age {
+		case ..<60: english ? "Updated now" : "刚刚更新"
+		case ...(6 * 60 * 60): english ? "Updated \(relative(.full))" : "\(relative(.full))更新"
+		default: english ? "Last updated \(relative(.full))" : "上次更新于\(relative(.full))"
+		}
+		let spoken = try XCTUnwrap(reading.spoken[.footer], context)
+		XCTAssertEqual(spoken.label, [names?.full, full].compactMap { $0 }.joined(separator: ", "), context)
+		XCTAssertEqual(spoken.value.hasPrefix(english ? "Some data unavailable" : "部分数据不可用"), isPartial, "\(context): \(spoken.value)")
+	}
+
+	/// What a card has no line for stays in what it speaks.
+	private func assertSpokenLines(
+		_ reading: WidgetHeightReading, entry: AgentDeckWidgetEntry, family: WidgetFamily, language: String,
+		hasObservation: Bool, context: String
+	) throws {
+		let english = language == "en"
+		let footer = try XCTUnwrap(reading.spoken[.footer]?.value, context)
+		let source = try XCTUnwrap(WidgetSourceObservationText.retained("2026-12-08T10:00:00Z", now: entry.presentationDate))
+		XCTAssertTrue(source.hasPrefix(english ? "Source observed " : "来源观测于 "), context)
+		let drawsLine = family == .systemLarge || family == .systemMedium && entry.kind == .composition
+		XCTAssertEqual(reading.geometry[.sourceObservation]?.text, hasObservation && drawsLine ? source : nil, context)
+		XCTAssertEqual(footer.hasSuffix(source), hasObservation && !drawsLine, "\(context): \(footer)")
+		if entry.kind == .magnitude {
+			XCTAssertTrue(footer.contains(english ? "No estimate" : "无估价"), "\(context): \(footer)")
+		}
+		if entry.kind == .trust, family != .systemLarge {
+			let role: WidgetSpokenRole = family == .systemSmall ? .trustSummary : .pricingCoverage
+			let value = try XCTUnwrap(reading.spoken[role]?.value, context)
+			XCTAssertTrue(value.hasSuffix(english ? "Cost incomplete" : "成本不完整"), "\(context): \(value)")
+		}
+	}
+
+	/// The snapshot's own flag. Any source that was not read raises it, so each
+	/// state below is published with and without it. This only varies the footer
+	/// of a decoded snapshot.
+	private func settingPartial(_ isPartial: Bool, in snapshot: WidgetDesktopSnapshotV1) throws -> WidgetDesktopSnapshotV1 {
+		var root = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? Object)
+		root["partial"] = isPartial
+		return try JSONDecoder().decode(WidgetDesktopSnapshotV1.self, from: JSONSerialization.data(withJSONObject: root))
+	}
+
+	/// Go's complete batch, collected as the host collects it for a confirmed Work
+	/// default. No fixture holds thousands of sessions, so Claude's figures move to
+	/// the one under test and the totals of all clients move with them. After a
+	/// later batch failed the host keeps the last one, which then shows its own age.
+	@MainActor
+	private func collectedSessions(
+		count: Int, unknown: Int, period: WidgetPeriod = .today, hoursOld: Int = 0
+	) async throws -> AppGroupSessionScopeSummarySetV1 {
+		let published = try XCTUnwrap(WidgetTimelinePolicy.date("2026-12-08T12:00:00Z"))
+		let time = published.addingTimeInterval(TimeInterval(-hoursOld * 60 * 60))
+		let stamp = ISO8601DateFormatter().string(from: time)
+		let url = try XCTUnwrap(Bundle(for: WidgetBatchBundleMarker.self).url(forResource: "session-scope-batch", withExtension: "json"))
+		let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? Object)
+		let oracle = try XCTUnwrap((root["oracle"] as? [String: [String: [String: Int]]])?["all"])
+		func figure(_ key: String, _ client: String, _ window: String, target: Int) throws -> Int {
+			let own = try XCTUnwrap(oracle["\(client)/\(window)"]?[key])
+			guard client == "claude" else { return own }
+			let moved = try XCTUnwrap(oracle["claude/\(period.rawValue)"]?[key])
+			return max(0, own + target - moved)
+		}
+		let views = try XCTUnwrap((root["batches"] as? [String: [Object]])?["all"]).map { envelope -> DesktopSessionScopeViewV1 in
+			var envelope = envelope
+			var data = try XCTUnwrap(envelope["data"] as? Object)
+			var selection = try XCTUnwrap(data["selection"] as? Object)
+			let client = try XCTUnwrap(selection["client"] as? String)
+			let window = try XCTUnwrap(selection["period"] as? String)
+			let clients = client == "all" ? ["codex", "claude", "antigravity"] : [client]
+			selection["scope"] = "work"
+			data["selection"] = selection
+			data["default"] = try XCTUnwrap(data["default"] as? Object).merging(["value": "work"]) { _, new in new }
+			data["counts"] = try XCTUnwrap(data["counts"] as? Object).merging([
+				"sessions": clients.reduce(0) { try $0 + figure("count", $1, window, target: count) },
+			]) { _, new in new }
+			data["origin_coverage"] = try XCTUnwrap(data["origin_coverage"] as? Object).merging([
+				"unknown_count": clients.reduce(0) { try $0 + figure("unknown", $1, window, target: unknown) },
+			]) { _, new in new }
+			data["generated_at"] = stamp
+			envelope["generated_at"] = stamp
+			envelope["data"] = data
+			return try decodeDesktopSessionScopeEnvelopeV1(JSONSerialization.data(withJSONObject: envelope))
+		}
+		let collector = WidgetSessionScopeBatchCollector(reader: WidgetBatchReader(views), now: { time })
+		guard case let .accepted(set) = await collector.collect(default: views[0].default) else {
+			XCTFail("the host rejected the batch")
+			throw WidgetBatchReaderError()
+		}
+		XCTAssertEqual(set.items.count, WidgetSessionScopeBatchCollector.selections.count)
+		return hoursOld > 0 ? set.retained(reason: AppGroupSessionScopeSummaryReason.selectionUnavailable) : set
+	}
+
+	/// Each reading of the small magnitude card takes one line. The description
+	/// carries what the line leaves out.
+	@MainActor
+	func testSmallMagnitudeKeepsOneLinePerReading() async throws {
+		let directory = temporaryAppGroup()
+		func priced(_ sessions: AppGroupSessionScopeSummarySetV1) throws -> WidgetDesktopSnapshotV1 {
+			try coldOpenCodeFixture("snapshot-opencode-widget-trust-states", at: directory, sessionScopeSummary: sessions).snapshot
+		}
+		let work = try await priced(collectedSessions(count: 12, unknown: 0))
+		let month = try coldOpenCodeFixture("snapshot-opencode-widget-price-states", at: directory,
+			sessionScopeSummary: await collectedSessions(count: 12, unknown: 0, period: .thirtyDays)).snapshot
+		let idle = try coldOpenCodeFixture("snapshot-opencode-zero", at: directory).snapshot
+		let thousand = try await priced(collectedSessions(count: 1_234, unknown: 567))
+		let retained = try await priced(collectedSessions(count: 12, unknown: 4, hoursOld: 3))
+		let retainedThousands = try await priced(collectedSessions(count: 8_888, unknown: 0, hoursOld: 23))
+		let many = WidgetFormat.sessionCount(1_234)
+		typealias Pair = SmallMagnitudeCase.Pair
+		func age(_ style: RelativeDateTimeFormatter.UnitsStyle, hours: Double = 3) -> String {
+			let formatter = RelativeDateTimeFormatter()
+			formatter.unitsStyle = style
+			return formatter.localizedString(for: Date(timeIntervalSince1970: 0), relativeTo: Date(timeIntervalSince1970: hours * 60 * 60))
+		}
+		let wide = WidgetFormat.sessionCount(8_888)
+		let volume: Pair = ("2.1M · All usage", "2.1M · 全部消耗")
+		let workRow: Pair = ("Work 12 · Unknown 0", "工作 12 会话 · 未知 0")
+		let incomplete: Pair = ("Cost incomplete", "成本不完整")
+		let noEstimate: Pair = ("No estimate", "无估价")
+		let cases = [
+			SmallMagnitudeCase(
+				name: "work", client: .claude, snapshot: work, amount: "≈$7.53", status: nil, volume: volume, sessions: workRow,
+				spokenAmount: [("≈$7.53", "≈$7.53"), incomplete, ("2.1M Tokens · All usage", "2.1M Token · 全部消耗")],
+				spokenSessions: [("Work, 12 sessions, Unknown 0", "工作, 12 会话, 未知 0")]
+			),
+			SmallMagnitudeCase(
+				name: "many", client: .claude, snapshot: thousand,
+				amount: "≈$7.53", status: nil, volume: volume, sessions: ("Work \(many)", "工作 \(many) 会话"),
+				spokenAmount: [], spokenSessions: [("\(many) sessions, Unknown 567", "\(many) 会话, 未知 567")]
+			),
+			SmallMagnitudeCase(
+				name: "retained", client: .claude, snapshot: retained,
+				amount: "≈$7.53", status: nil, volume: volume,
+				sessions: ("Work 12 · \(age(.abbreviated))", "工作 12 会话 · \(age(.abbreviated))"),
+				spokenAmount: [], spokenSessions: [("Unknown 4", "未知 4"), ("Updated \(age(.full))", "\(age(.full))更新")]
+			),
+			SmallMagnitudeCase(
+				name: "unavailable", client: .claude, snapshot: try priced(.unavailable("selection_unavailable")),
+				amount: "≈$7.53", status: nil, volume: volume,
+				sessions: ("Sessions unavailable", "会话范围不可用"),
+				spokenAmount: [], spokenSessions: [("Session scope unavailable", "会话范围不可用")]
+			),
+			SmallMagnitudeCase(
+				name: "hundred", client: .claude, period: .thirtyDays, snapshot: month,
+				amount: "≈$123", status: nil, volume: ("30.9M · All usage", "30.9M · 全部消耗"), sessions: workRow,
+				spokenAmount: [("≈$123.45", "≈$123.45"), incomplete], spokenSessions: []
+			),
+			SmallMagnitudeCase(
+				name: "no estimate", client: .opencode, snapshot: work, amount: "—", status: noEstimate,
+				volume: ("195 · All usage", "195 · 全部消耗"), sessions: ("Sessions · 2", "会话 · 2"),
+				spokenAmount: [noEstimate, ("195 Tokens", "195 Token")], spokenSessions: []
+			),
+			SmallMagnitudeCase(
+				name: "no activity", client: .opencode, snapshot: idle, amount: "$0.00", status: nil,
+				volume: ("No activity", "无活动"), sessions: ("Sessions · 0", "会话 · 0"),
+				spokenAmount: [("$0.00", "$0.00")], spokenSessions: []
+			),
+			SmallMagnitudeCase(
+				name: "retained thousands", client: .claude, snapshot: retainedThousands,
+				amount: "≈$7.53", status: nil, volume: volume,
+				sessions: ("Work \(wide) · \(age(.abbreviated, hours: 23))", "工作 \(wide) · \(age(.abbreviated, hours: 23))"),
+				spokenAmount: [], spokenSessions: [("\(wide) sessions, Unknown 0", "\(wide) 会话, 未知 0")]
+			),
+		]
+		let spokenByFooter: [(item: SmallMagnitudeCase, qualifier: Pair)] = [
+			(cases[0], incomplete), (cases[5], noEstimate), (cases[6], ("No activity", "无活动")),
+		]
+		for language in ["en", "zh-Hans"] {
+			let english = language == "en"
+			func text(_ pair: Pair) -> String { english ? pair.en : pair.zh }
+			try withWidgetLanguage(language) {
+				for item in cases {
+					let context = "\(item.name) \(language)"
+					let entry = try readabilityModel(item.snapshot, kind: .magnitude, client: item.client, period: item.period).entry
+					let reading = cardReading(entry, family: .systemSmall)
+					func shown(_ role: WidgetSmallText) -> String? { reading.geometry[.smallText(role)]?.text }
+					XCTAssertEqual(shown(.amount), item.amount, context)
+					XCTAssertEqual(shown(.amountStatus), item.status.map(text), context)
+					XCTAssertEqual(shown(.volume), text(item.volume), context)
+					XCTAssertEqual(shown(.sessions), text(item.sessions), context)
+					try assertCardFits(reading, kind: .magnitude, family: .systemSmall, size: contentSize(.systemSmall),
+						hasChart: item.name != "no activity", context: context)
+					let amount = try XCTUnwrap(reading.spoken[.magnitude]?.value, context)
+					let sessions = try XCTUnwrap(reading.spoken[.sessions]?.value, context)
+					for part in item.spokenAmount { XCTAssertTrue(amount.contains(text(part)), "\(context): \(amount)") }
+					for part in item.spokenSessions { XCTAssertTrue(sessions.contains(text(part)), "\(context): \(sessions)") }
+				}
+				// The footer has no room for these. It speaks them.
+				for (item, qualifier) in spokenByFooter {
+					let entry = try readabilityModel(item.snapshot, kind: .magnitude, client: item.client).entry
+					let footer = try XCTUnwrap(cardReading(entry, family: .systemSmall).spoken[.footer]?.value)
+					XCTAssertEqual(footer, text(qualifier), "\(item.name) \(language)")
+				}
+			}
+		}
+	}
+
+	/// The label row names the client or the provider. Only a provider's name
+	/// may be cut, and the description reads it whole.
+	@MainActor
+	func testSmallCompositionLabelKeepsTheClientAndCutsOnlyTheProvider() throws {
+		let directory = temporaryAppGroup()
+		let complete = try widgetFixture("snapshot-complete")
+		let openCode = try coldOpenCodeFixture("snapshot-opencode-widget-four-usage", at: directory).snapshot
+		let longName = "github-copilot-enterprise"
+		let long = try coldOpenCodeFixture("snapshot-opencode-widget-trust-states", at: directory).snapshot
+		let cases: [(client: WidgetClient, snapshot: WidgetDesktopSnapshotV1, en: String, zh: String, provider: String?, spoken: String)] = [
+			(.codex, complete, "Top model", "最大模型", nil, "gpt-5"),
+			(.all, complete, "Top · Codex", "最大模型 · Codex", nil, "gpt-5 · Codex"),
+			(.opencode, openCode, "Top", "最大模型", " · provider-a", "model-x · provider-a"),
+			(.all, openCode, "OpenCode", "OpenCode", "·provider-a", "model-x · OpenCode · provider-a"),
+			(.opencode, long, "Top", "最大模型", " · \(longName)", "model-x · \(longName)"),
+		]
+		for language in ["en", "zh-Hans"] {
+			let english = language == "en"
+			try withWidgetLanguage(language) {
+				for item in cases {
+					let context = "\(item.client) \(item.spoken) \(language)"
+					let entry = try readabilityModel(item.snapshot, kind: .composition, client: item.client).entry
+					let reading = cardReading(entry, family: .systemSmall)
+					XCTAssertEqual(reading.geometry[.smallText(.topModelLabel)]?.text, english ? item.en : item.zh, context)
+					XCTAssertEqual(reading.geometry[.smallText(.topModelProvider)]?.text, item.provider, context)
+					XCTAssertEqual(reading.spoken[.topModel]?.label, "\(english ? "Top model" : "最大模型"): \(item.spoken)", context)
+					let isLong = item.spoken.hasSuffix(longName)
+					assertSmallTexts(reading, mayCut: isLong ? [.topModelProvider] : [], context: context)
+					XCTAssertLessThanOrEqual(try XCTUnwrap(reading.needed), contentSize(.systemSmall).height + 0.5, context)
+				}
+			}
+		}
+	}
+
+	/// The label row states the unit once when no tier has an amount. A pricing
+	/// gap marks both amounts, also at zero, and no line repeats it.
+	@MainActor
+	func testSmallTrustStatesItsUnitOnceAndMarksPricingGaps() throws {
+		let directory = temporaryAppGroup()
+		let states = try coldOpenCodeFixture("snapshot-opencode-widget-trust-states", at: directory).snapshot
+		let used = try coldOpenCodeFixture("snapshot-opencode-widget-usage-states", at: directory).snapshot
+		// A call without a route never has an amount, so that tier is $0.00.
+		let cases: [(name: String, client: WidgetClient, snapshot: WidgetDesktopSnapshotV1, reading: String?,
+			inferred: String, unattributed: String, hasGap: Bool)] = [
+			("tokens", .codex, try widgetFixture("snapshot-complete"), "0", "0", "1K", true),
+			("complete", .codex, states, nil, "$0.50", "$0.00", false),
+			("gap", .claude, states, nil, "≈$0.50", "≈$0.00", true),
+			("zero", .codex, used, nil, "≈$0.00", "≈$0.00", true),
+		]
+		for language in ["en", "zh-Hans"] {
+			let english = language == "en"
+			try withWidgetLanguage(language) {
+				for item in cases {
+					let context = "\(item.name) \(language)"
+					let entry = try readabilityModel(item.snapshot, kind: .trust, client: item.client).entry
+					let reading = cardReading(entry, family: .systemSmall)
+					func shown(_ role: WidgetSmallText) -> String? { reading.geometry[.smallText(role)]?.text }
+					let readsTokens = item.reading != nil
+					XCTAssertEqual(shown(.trustLabel), readsTokens ? (english ? "Determinable·Tokens" : "可确定·Token")
+						: (english ? "Determinable" : "可确定"), context)
+					XCTAssertEqual(shown(.trustReading), item.reading, context)
+					let inferred = "\(english ? "Inferred" : "推断") \(item.inferred)"
+					let unattributed = "\(english ? "Unattributed" : "未归因") \(item.unattributed)"
+					// One line when it fits, otherwise one line for each tier.
+					let line = "\(inferred) · \(unattributed)"
+					let fits = widgetTextWidth(line, role: .trustTiers) <= contentSize(.systemSmall).width
+					XCTAssertEqual(shown(.trustTiers), fits ? line : nil, context)
+					XCTAssertEqual(shown(.trustTier("inferred")), fits ? nil : inferred, context)
+					XCTAssertEqual(shown(.trustTier("unattributed")), fits ? nil : unattributed, context)
+					try assertCardFits(reading, kind: .trust, family: .systemSmall, size: contentSize(.systemSmall), context: context)
+
+					let spoken = try XCTUnwrap(reading.spoken[.trustSummary]?.value, context)
+					let unit = readsTokens ? (english ? " Tokens" : " Token") : ""
+					XCTAssertTrue(spoken.contains("\(english ? "Inferred" : "推断"): \(item.inferred)\(unit)"), "\(context): \(spoken)")
+					XCTAssertTrue(spoken.contains("\(english ? "Unattributed" : "未归因"): \(item.unattributed)\(unit)"), "\(context): \(spoken)")
+					XCTAssertEqual(spoken.hasSuffix(english ? "Cost incomplete" : "成本不完整"), item.hasGap, "\(context): \(spoken)")
+				}
+			}
+		}
+	}
+
+	/// The busiest hours take one line with a short weekday. The description
+	/// names it in full.
+	@MainActor
+	func testSmallRhythmKeepsTheBusiestHoursOnOneLine() throws {
+		let snapshot = try coldOpenCodeFixture("snapshot-opencode-widget-price-states", at: temporaryAppGroup()).snapshot
+		// The weekday follows the locale of the test process.
+		let short = try XCTUnwrap(DateFormatter().shortStandaloneWeekdaySymbols)[3]
+		let full = try XCTUnwrap(DateFormatter().standaloneWeekdaySymbols)[3]
+		for (language, client, shown, spoken) in [
+			("en", .antigravity, "Busiest at \(short) 14–17h", "Busiest at \(full) 14–17"),
+			("zh-Hans", .antigravity, "\(short) 14–17 时 最忙", "最忙时段 \(full) 14–17"),
+			// A range up to midnight ends at 0.
+			("en", .claude, "Busiest at \(short) 23–0h", "Busiest at \(full) 23–0"),
+			("zh-Hans", .claude, "\(short) 23–0 时 最忙", "最忙时段 \(full) 23–0"),
+		] as [(String, WidgetClient, String, String)] {
+			try withWidgetLanguage(language) {
+				let entry = try readabilityModel(snapshot, kind: .rhythm, client: client).entry
+				let reading = cardReading(entry, family: .systemSmall)
+				XCTAssertEqual(reading.geometry[.smallText(.busiest)]?.text, shown, language)
+				XCTAssertEqual(reading.spoken[.busiest]?.value.hasPrefix(spoken), true, language)
+				try assertCardFits(reading, kind: .rhythm, family: .systemSmall, size: contentSize(.systemSmall), context: language)
+			}
+		}
+	}
+
+	/// The legend shares the header's line, and the hour axis spans the grid.
+	@MainActor
+	func testMediumRhythmKeepsItsLegendInTheHeader() throws {
+		let snapshot = try widgetFixture("snapshot-complete")
+		// A narrow header drops the legend's two words, never its swatches.
+		let widths: [String: [(CGFloat, Bool)]] = ["en": [(306, true), (240, false)], "zh-Hans": [(306, true), (196, false)]]
+		for (language, layouts) in widths {
+			try withWidgetLanguage(language) {
+				let entry = try readabilityModel(snapshot, kind: .rhythm, client: .codex).entry
+				for (width, showsWords) in layouts {
+					let context = "\(language) \(width)"
+					let reading = cardReading(entry, family: .systemMedium, width: width)
+					let legend = try XCTUnwrap(reading.geometry[.heatLegend], context)
+					let scope = try XCTUnwrap(reading.geometry[.headerScope], context)
+					let axis = try XCTUnwrap(reading.geometry[.hourAxis]?.frame, context)
+					let grid = try XCTUnwrap(reading.geometry[.hourGrid]?.frame, context)
+					let footer = try XCTUnwrap(reading.geometry[.usageFooter]?.frame, context)
+					let scopeWidth = widgetTextWidth(try XCTUnwrap(scope.text), role: .volume)
+					XCTAssertEqual(legend.text != nil, showsWords, context)
+					XCTAssertLessThanOrEqual(legend.frame.maxX, scope.frame.minX, context)
+					XCTAssertGreaterThanOrEqual(scope.frame.width, scopeWidth - 1, context)
+					XCTAssertLessThanOrEqual(scope.frame.maxX, width + 0.5, context)
+					XCTAssertLessThanOrEqual(legend.frame.maxY, axis.minY + 0.5, context)
+					XCTAssertEqual(axis.height, 12, accuracy: 0.5, context)
+					XCTAssertEqual(axis.minX, grid.minX, accuracy: 0.5, context)
+					XCTAssertEqual(axis.maxX, grid.maxX, accuracy: 0.5, context)
+					XCTAssertEqual(grid.minY - axis.maxY, 2, accuracy: 0.5, context)
+					XCTAssertLessThanOrEqual(grid.maxY, footer.minY + 0.5, context)
+				}
+			}
+		}
+	}
+
+	/// The price qualifier is drawn once on each magnitude card: beside the
+	/// headline, or in the axis row on medium. Trust marks its amounts instead.
+	@MainActor
+	func testPriceQualifierIsDrawnOnceOnMagnitudeAndNeverOnSmallerTrust() throws {
+		let snapshot = try widgetFixture("snapshot-complete")
+		let cases: [(kind: AgentDeckWidgetKind, family: WidgetFamily, en: String, zh: String, count: Int)] = [
+			(.magnitude, .systemSmall, "No estimate", "无估价", 1),
+			(.magnitude, .systemMedium, "No estimate", "无估价", 1),
+			(.magnitude, .systemLarge, "No estimate", "无估价", 1),
+			(.trust, .systemSmall, "Cost incomplete", "成本不完整", 0),
+			(.trust, .systemMedium, "Cost incomplete", "成本不完整", 0),
+		]
+		for (language, recognition) in [("en", "en-US"), ("zh-Hans", "zh-Hans")] {
+			try withWidgetLanguage(language) {
+				for item in cases {
+					let model = try readabilityModel(snapshot, kind: item.kind, client: .codex)
+					if item.kind == .magnitude { XCTAssertEqual(model.qualifiers(family: item.family), [.noEstimate]) }
+					let note = (language == "en" ? item.en : item.zh).filter { !$0.isWhitespace }
+					let lines = try ocrLines(entry: model.entry, family: item.family, recognitionLanguages: [recognition])
+						.map { $0.filter { !$0.isWhitespace } }
+					XCTAssertFalse(lines.isEmpty)
+					XCTAssertEqual(lines.filter { $0.contains(note) }.count, item.count, "\(item.kind) \(item.family) \(language): \(lines)")
+				}
+			}
+		}
+	}
+
+	@MainActor
+	private func assertCompositionRows(
+		_ models: [DesktopPresentationModelV1], geometry: [WidgetUsageGeometryRole: WidgetUsageGeometryMeasurement],
+		size: CGSize, keepsGaps: Bool, context: String
+	) throws {
+		let rows = try models.map { try XCTUnwrap(geometry[.compositionModel($0.id)]?.frame, context) }
+		let footer = try XCTUnwrap(geometry[.usageFooter]?.frame, context)
+		let lines = [geometry[.sourceObservation]?.frame, geometry[.reconciliationFootnote]?.frame].compactMap { $0 }
+		assertWidgetBounds(rows + [footer] + lines, size: size, context: context)
+		for model in models {
+			let readout = try XCTUnwrap(geometry[.compositionReadout(model.id)]?.frame, context)
+			let track = try XCTUnwrap(geometry[.compositionTrack(model.id)]?.frame, context)
+			XCTAssertEqual(track.height, 4, accuracy: 0.5, context)
+			if keepsGaps { XCTAssertEqual(track.minY - readout.maxY, 1, accuracy: 0.5, context) }
+			else { XCTAssertGreaterThanOrEqual(track.minY, readout.maxY - 0.5, context) }
+		}
+		for (upper, lower) in zip(rows, rows.dropFirst()) where keepsGaps {
+			XCTAssertEqual(lower.minY - upper.maxY, 3, accuracy: 0.5, context)
+		}
+	}
+
+	/// Exercise available height independently of the supply of comparison
+	/// data. This only shortens the model list in the already decoded
+	/// rendering input; the Go fixtures themselves stay unchanged.
+	private func shorteningComposition(
+		_ snapshot: WidgetDesktopSnapshotV1, period: WidgetPeriod = .today, to count: Int
+	) throws -> WidgetDesktopSnapshotV1 {
+		try snapshotEditingReadabilityScope(snapshot, client: "opencode") { scope in
+			var periods = try XCTUnwrap(scope["periods"] as? Object)
+			var items = try XCTUnwrap(periods["items"] as? [Object])
+			let index = try XCTUnwrap(items.firstIndex { $0["period"] as? String == period.rawValue })
+			let models = try XCTUnwrap(items[index]["models"] as? [Object])
+			items[index]["models"] = Array(models.prefix(count))
+			periods["items"] = items
+			scope["periods"] = periods
+		}
+	}
+
+	@MainActor
+	private func assertMixedCompositionGeometry(_ snapshot: WidgetDesktopSnapshotV1, spoken: String, language: String) throws {
+		let medium = WidgetLayoutContract.canvas(.systemMedium)
+		let mediumSize = CGSize(width: medium.width - 32, height: medium.height - 32)
+		let sample = try renderMediumComposition(snapshot, size: mediumSize)
+		XCTAssertEqual(sample.models.count, 4)
+		assertSpokenReconciliation(sample, spoken: spoken, context: "\(language) mixed composition")
+		try assertCompositionRows(sample.models, geometry: sample.geometry, size: mediumSize, keepsGaps: true,
+			context: "\(language) mixed composition")
+
+		let positive = try XCTUnwrap(sample.models.first { $0.value.tokens == 115 })
+		let zero = try XCTUnwrap(sample.models.first { $0.value.tokens == 0 })
+		let positiveTrack = try XCTUnwrap(sample.geometry[.compositionTrack(positive.id)]?.frame)
+		let zeroTrack = try XCTUnwrap(sample.geometry[.compositionTrack(zero.id)]?.frame)
+		let positiveFill = try XCTUnwrap(sample.geometry[.compositionFill(positive.id)]?.frame)
+		XCTAssertGreaterThan(positiveFill.height, 1)
+		// The track starts with the text above it, and only its outline is left out.
+		XCTAssertEqual(positiveTrack.width, mediumSize.width, accuracy: 0.5)
+		XCTAssertEqual(positiveFill.width, (positiveTrack.width - 2) / 2, accuracy: 1)
+		XCTAssertEqual(sample.geometry[.compositionFill(zero.id)]?.frame.width ?? 0, 0, accuracy: 0.5)
+		let image = try XCTUnwrap(NSBitmapImageRep(data: sample.png))
+		let scale = CGFloat(image.pixelsWide) / mediumSize.width
+		func rgb(_ point: CGPoint) throws -> NSColor {
+			try XCTUnwrap(image.colorAt(x: Int((point.x * scale).rounded()), y: Int((point.y * scale).rounded()))?.usingColorSpace(.sRGB))
+		}
+		let tint = try rgb(CGPoint(x: positiveFill.midX, y: positiveFill.midY))
+		let empty = try rgb(CGPoint(x: zeroTrack.minX + positiveFill.midX - positiveTrack.minX, y: zeroTrack.midY))
+		let colorDistance = abs(tint.redComponent - empty.redComponent)
+			+ abs(tint.greenComponent - empty.greenComponent)
+			+ abs(tint.blueComponent - empty.blueComponent)
+		XCTAssertGreaterThan(colorDistance, 0.2, "\(language): a half-filled track must look different from an empty one")
+
+		for count in [1, 2, 3] {
+			let context = "\(language) mixed composition, \(count) models"
+			let short = try renderMediumComposition(shorteningComposition(snapshot, to: count), size: mediumSize)
+			XCTAssertEqual(short.models.count, count, context)
+			assertSpokenReconciliation(short, spoken: spoken, context: context)
+			try assertCompositionRows(short.models, geometry: short.geometry, size: mediumSize, keepsGaps: true, context: context)
+		}
+	}
+
+	private typealias MediumComposition = (
+		models: [DesktopPresentationModelV1], lastLabel: String?,
+		geometry: [WidgetUsageGeometryRole: WidgetUsageGeometryMeasurement], notes: [WidgetReconciliationPresentation], png: Data
+	)
+
+	@MainActor
+	private func renderMediumComposition(
+		_ snapshot: WidgetDesktopSnapshotV1, period: WidgetPeriod = .today, size: CGSize
+	) throws -> MediumComposition {
+		let composition = try readabilityModel(snapshot, kind: .composition, client: .opencode, period: period)
+		let models = Array(try XCTUnwrap(composition.period?.models).prefix(4))
+		let capture = WidgetReconciliationRenderCapture()
+		let view = AgentDeckWidgetView(entry: composition.entry, familyOverride: .systemMedium)
+			.environment(\.colorScheme, .light)
+			.frame(width: size.width, height: size.height)
+			.background(Color.white)
+			.onPreferenceChange(WidgetReconciliationPreferenceKey.self) { capture.notes = $0 }
+			.onPreferenceChange(WidgetUsageGeometryPreferenceKey.self) { capture.geometry = $0 }
+		let png = try renderedViewPNG(view, size: size)
+		return (models, models.last.map { composition.modelDisplay($0).text }, capture.geometry, capture.notes, png)
+	}
+
+	private func assertWidgetBounds(_ frames: [CGRect], size: CGSize, context: String) {
+		let boundary = CGRect(origin: .zero, size: size).insetBy(dx: -0.5, dy: -0.5)
+		for frame in frames {
+			XCTAssertFalse(frame.isEmpty, "\(context): empty view \(frame)")
+			XCTAssertTrue(boundary.contains(frame), "\(context): \(frame) is outside \(boundary)")
+		}
+		for (upper, lower) in zip(frames, frames.dropFirst()) {
+			XCTAssertLessThanOrEqual(upper.maxY, lower.minY + 0.5, "\(context): \(upper) overlaps \(lower)")
+		}
+	}
+
+	@MainActor
+	private func assertOpenCodeObservationRendered(_ snapshot: WidgetDesktopSnapshotV1) throws {
+		for language in ["en", "zh-Hans"] {
+			try withWidgetLanguage(language) {
+				for (kind, family) in [(AgentDeckWidgetKind.magnitude, WidgetFamily.systemLarge),
+					(.clientComparison, .systemExtraLarge)] {
+					let model = try readabilityModel(snapshot, kind: kind,
+						client: kind == .magnitude ? .opencode : .all, period: .sevenDays)
+					let size = WidgetLayoutContract.canvas(family)
+					let capture = WidgetReconciliationRenderCapture()
+					let view = AgentDeckWidgetView(entry: model.entry, familyOverride: family)
+						.frame(width: size.width, height: size.height)
+						.onPreferenceChange(WidgetUsageGeometryPreferenceKey.self) { capture.geometry = $0 }
+					_ = try renderedViewPNG(view, size: size)
+					let rendered = try XCTUnwrap(capture.geometry[.sourceObservation], "\(kind) \(language)")
+					let expected = try XCTUnwrap(WidgetSourceObservationText.retained("2026-12-08T10:00:00Z", now: model.now))
+					XCTAssertEqual(rendered.text, expected)
+					XCTAssertTrue(expected.hasPrefix(language == "en" ? "Source observed " : "来源观测于 "))
+					XCTAssertFalse(rendered.frame.isEmpty)
+					if kind == .clientComparison {
+						let openCode = try XCTUnwrap(capture.geometry[.comparisonRow("opencode")]?.frame)
+						XCTAssertTrue(openCode.insetBy(dx: -0.5, dy: -0.5).contains(rendered.frame))
+					}
+				}
+			}
+		}
+	}
 }
 
 extension WidgetPresentationTests {
@@ -2796,13 +5122,14 @@ extension WidgetPresentationTests {
 		XCTAssertEqual(decoded.usage.to, published.usage.to)
 
 		let comparison = try readabilityModel(decoded, kind: .clientComparison).comparison
-		XCTAssertEqual(comparison.rows.map(\.client), ["codex", "claude", "antigravity"])
+		XCTAssertEqual(comparison.rows.map(\.client), ["codex", "claude", "antigravity", "opencode"])
 		let codex = try XCTUnwrap(comparison.rows[0].usage)
 		XCTAssertEqual(codex.tokens, 1_440)
 		XCTAssertEqual(codex.amount, .noEstimate)
 		XCTAssertEqual(codex.coverage, .events(priced: 1, unpriced: 0))
 		XCTAssertEqual(comparison.rows[1].usage?.tokens, 360)
 		XCTAssertEqual(comparison.rows[2].readout, .unavailable(.periodsUnavailable))
+		XCTAssertEqual(comparison.rows[3].readout, .unavailable(.missingClient))
 
 		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? Object)
 		var usage = try XCTUnwrap(object["usage"] as? Object)
@@ -2869,7 +5196,7 @@ extension WidgetPresentationTests {
 		}
 		let zeroWithCalls = try XCTUnwrap(readabilityModel(noEvents, kind: .clientComparison).comparison.rows[2].usage)
 		XCTAssertFalse(zeroWithCalls.hasNoActivity)
-		XCTAssertEqual(ClientComparisonText.trend(zeroWithCalls, period: .today).summary, WidgetCopy.text("No token peak"))
+		XCTAssertEqual(ClientComparisonText.trend(zeroWithCalls, period: .today).summary, WidgetCopy.text("Calls, no tokens"))
 	}
 
 	func testClientComparisonRetainsSlotsForMissingAndNonuniqueInputs() throws {
@@ -2890,9 +5217,9 @@ extension WidgetPresentationTests {
 			usage["presentation"] = presentation
 		}
 		let comparison = try readabilityModel(changed, kind: .clientComparison).comparison
-		XCTAssertEqual(comparison.rows.map(\.client), ["codex", "claude", "antigravity"])
+		XCTAssertEqual(comparison.rows.map(\.client), ["codex", "claude", "antigravity", "opencode"])
 		XCTAssertEqual(comparison.rows.map(\.readout), [
-			.unavailable(.ambiguousClient), .unavailable(.ambiguousPeriod), .unavailable(.missingClient),
+			.unavailable(.ambiguousClient), .unavailable(.ambiguousPeriod), .unavailable(.missingClient), .unavailable(.missingClient),
 		])
 		let todayOnly = try snapshotEditingReadabilityScope(snapshot, client: "codex") { scope in
 			var periods = try XCTUnwrap(scope["periods"] as? Object)
@@ -2905,7 +5232,7 @@ extension WidgetPresentationTests {
 		let unavailable = try editComparisonUsage(snapshot) { $0["available"] = false }
 		let unavailableModel = try readabilityModel(unavailable, kind: .clientComparison)
 		XCTAssertEqual(unavailableModel.surface, .data)
-		XCTAssertEqual(unavailableModel.comparison.rows.map(\.readout), Array(repeating: .unavailable(.usageUnavailable), count: 3))
+		XCTAssertEqual(unavailableModel.comparison.rows.map(\.readout), Array(repeating: .unavailable(.usageUnavailable), count: 4))
 	}
 
 	func testClientComparisonTrendsUsePublishedCivilDatesAcrossDSTAndMidnight() throws {
@@ -2984,7 +5311,7 @@ extension WidgetPresentationTests {
 	}
 
 	@MainActor
-	func testClientComparisonXLShowsThreeRowsAtDefaultAndLargestTypeAndRejectsOtherFamilies() throws {
+	func testClientComparisonXLShowsFourRowsAtDefaultAndLargestTypeAndRejectsOtherFamilies() throws {
 		let snapshot = try snapshotWithoutClient(mixedComparisonFixture(), client: "antigravity")
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.generatedAt)).addingTimeInterval(6 * 60 * 60 + 1)
 		let entry = AgentDeckWidgetEntry(date: now, outcome: .loaded(snapshot), kind: .clientComparison, client: .all, period: .today)
@@ -3000,18 +5327,30 @@ extension WidgetPresentationTests {
 						.frame(width: size.width, height: size.height)
 						.background(theme == .dark ? Color.black : Color.white)
 						.onPreferenceChange(ClientComparisonRowPreferenceKey.self) { capture.rows = $0 }
+						.onPreferenceChange(WidgetUsageGeometryPreferenceKey.self) { capture.geometry = $0 }
 					let png = try renderedViewPNG(view, size: size)
-					XCTAssertEqual(capture.rows.map(\.accessibility.label), ["Codex", "Claude", "Antigravity"])
+					XCTAssertEqual(capture.rows.map(\.accessibility.label), ["Codex", "Claude", "Antigravity", "OpenCode"])
+					let rowIDs = ["codex", "claude", "antigravity", "opencode"]
+					let rowFrames = try rowIDs.map { try XCTUnwrap(capture.geometry[.comparisonRow($0)]?.frame) }
+					for (upper, lower) in zip(rowFrames, rowFrames.dropFirst()) {
+						XCTAssertEqual(lower.minY - upper.maxY, 6, accuracy: 0.5)
+					}
+					if type == .large {
+						let coverage = try XCTUnwrap(capture.geometry[.comparisonCoverage("codex")]?.frame)
+						XCTAssertEqual(coverage.width, (size.width - 20 - 48) * 0.21, accuracy: 0.5)
+					}
+					try assertComparisonTrend(capture, client: "codex", hasChart: type == .large, context: "\(language) \(type)")
 					let canvas = CGRect(origin: .zero, size: size).insetBy(dx: -1, dy: -1)
 					for row in capture.rows { XCTAssertTrue(canvas.contains(row.frame), "\(language) \(type): \(row.frame)") }
 					for (upper, lower) in zip(capture.rows, capture.rows.dropFirst()) { XCTAssertLessThan(upper.frame.maxY, lower.frame.minY) }
 					let descriptors = capture.rows.map(\.accessibility.value)
-					XCTAssertTrue(descriptors[0].contains(WidgetCopy.text("No estimate")))
+					XCTAssertTrue(descriptors[0].contains(WidgetCopy.text("Comparison no estimate")))
 					XCTAssertTrue(descriptors[0].contains(WidgetCopy.format("Above zero, displayed as %@", value: "0%")))
 					XCTAssertTrue(descriptors[0].contains(WidgetCopy.text("Stale")))
 					XCTAssertTrue(descriptors[1].contains("≈$3.25"))
 					XCTAssertTrue(descriptors[1].contains(WidgetCopy.text("No trend data")))
 					XCTAssertTrue(descriptors[2].contains(WidgetCopy.text("Snapshot has no entry for this client")))
+					XCTAssertTrue(descriptors[3].contains(WidgetCopy.text("Snapshot has no entry for this client")))
 					let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
 					attachment.name = "Client comparison · \(language) · \(type)"
 					attachment.lifetime = .keepAlways
@@ -3052,7 +5391,7 @@ extension WidgetPresentationTests {
 					.frame(width: size.width, height: size.height)
 					.onPreferenceChange(ClientComparisonRowPreferenceKey.self) { capture.rows = $0 }
 				_ = try renderedViewPNG(view, size: size)
-				XCTAssertEqual(capture.rows.map(\.accessibility.label), ["Codex", "Claude", "Antigravity"], language)
+				XCTAssertEqual(capture.rows.map(\.accessibility.label), ["Codex", "Claude", "Antigravity", "OpenCode"], language)
 				for row in capture.rows {
 					let message = "\(language): \(row.accessibility.label) \(row.accessibility.value)"
 					XCTAssertTrue(row.accessibility.value.contains(title), message)
@@ -3140,6 +5479,7 @@ extension WidgetPresentationTests {
 @MainActor
 private final class ClientComparisonRenderCapture {
 	var rows: [ClientComparisonRenderedRow] = []
+	var geometry: [WidgetUsageGeometryRole: WidgetUsageGeometryMeasurement] = [:]
 }
 
 extension WidgetPresentationTests {
@@ -3153,8 +5493,8 @@ extension WidgetPresentationTests {
 				rest: 1, reasons: ["model_mapping_unproven"])],
 			reasons: ["codex-auto-review": "model_mapping_unproven"]
 		)
-		XCTAssertEqual(fixture.coverageLabel(bundle: english), "Pricing coverage · 1 mapped · 2 unpriced")
-		XCTAssertEqual(fixture.coverageLabel(bundle: chinese), "定价覆盖 · 映射 1 · 未计价 2")
+		XCTAssertEqual(fixture.coverageLabel(bundle: english), "Coverage · 1 mapped · 2 unpriced")
+		XCTAssertEqual(fixture.coverageLabel(bundle: chinese), "计价覆盖 · 映射 1 · 未计价 2")
 		let en = fixture.basis(rows: 4, bundle: english)
 		let zh = fixture.basis(rows: 4, bundle: chinese)
 		XCTAssertEqual(en.title, "Pricing basis · dated mappings")
@@ -3174,11 +5514,10 @@ extension WidgetPresentationTests {
 		XCTAssertEqual(en.lines[1].full, "acme-route-alias, Other 1 call · Model not confirmed")
 		XCTAssertNil(en.more)
 		XCTAssertEqual(en.note, "Cost remains visibly incomplete")
-		XCTAssertEqual(zh.note, "成本仍明确标记为不完整")
+		XCTAssertEqual(zh.note, "成本仍然可见地不完整")
 		let unmapped = try identityPricing(priced: 3, unpriced: 1, identifiers: ["codex-auto-review"])
 		for bundle in [english, chinese] {
-			let prefix = unmapped.coverageLabel(bundle: bundle) + " · "
-			XCTAssertTrue(fixture.coverageLabel(bundle: bundle).hasPrefix(prefix))
+			XCTAssertEqual(unmapped.coverageLabel(bundle: bundle), bundle == english ? "Pricing coverage" : "计价覆盖")
 			XCTAssertEqual(fixture.basis(rows: 4, bundle: bundle).note, unmapped.basis(rows: 4, bundle: bundle).note)
 		}
 
@@ -3241,18 +5580,18 @@ extension WidgetPresentationTests {
 			mapped: [steady, identityGroups(relay, [dual, identityGroup("gpt-5.4", rule: "relay-A", calls: 2, priced: 2)],
 				rest: 1, reasons: ["model_mapping_unproven"])])
 		let trimmed = multi.basis(rows: 4, bundle: english)
-		XCTAssertEqual(multi.coverageLabel(bundle: english), "Pricing coverage · 2 mapped · 3 unpriced")
+		XCTAssertEqual(multi.coverageLabel(bundle: english), "Coverage · 2 mapped · 3 unpriced")
 		XCTAssertEqual(trimmed.lines.map(\.id), [.interval(relay, "relay-A"), .remainder(relay)])
 		XCTAssertEqual(trimmed.more, "2 more mappings · 2 more unpriced")
 
 		let complete = try identityPricing(priced: 7, unpriced: 0,
 			mapped: [steady, identityGroups(relay, [dual, identityGroup("gpt-5.4", rule: "relay-A", calls: 2, priced: 2)])])
 		let completeBasis = complete.basis(rows: 4, bundle: english)
-		XCTAssertEqual(complete.coverageLabel(bundle: english), "Pricing coverage · 2 mapped")
-		XCTAssertEqual(complete.coverageLabel(bundle: chinese), "定价覆盖 · 映射 2")
+		XCTAssertEqual(complete.coverageLabel(bundle: english), "Coverage · 2 mapped")
+		XCTAssertEqual(complete.coverageLabel(bundle: chinese), "计价覆盖 · 映射 2")
 		let legacyComplete = try identityPricing(priced: 7, unpriced: 0)
 		for bundle in [english, chinese] {
-			XCTAssertTrue(complete.coverageLabel(bundle: bundle).hasPrefix(legacyComplete.coverageLabel(bundle: bundle) + " · "))
+			XCTAssertEqual(legacyComplete.coverageLabel(bundle: bundle), bundle == english ? "Pricing coverage" : "计价覆盖")
 			for rows in [4, 3, 2] {
 				XCTAssertNil(complete.basis(rows: rows, bundle: bundle).note)
 			}
@@ -3297,7 +5636,7 @@ extension WidgetPresentationTests {
 			let model = try readabilityModel(snapshot, kind: .trust, client: .codex)
 			let lines = try ocrLines(entry: model.entry, family: .systemLarge)
 			XCTAssertTrue(lines.contains { $0.contains("Pricing basis") }, "\(lines)")
-			XCTAssertTrue(lines.contains("100%"), "\(lines)")
+			XCTAssertTrue(lines.contains { $0 == "100%" || $0.hasSuffix(" 100%") }, "\(lines)")
 			XCTAssertEqual(lines.contains { $0.contains("By provider") }, providers, "\(lines)")
 			XCTAssertFalse(lines.contains { $0.contains("visibly incomplete") }, "\(lines)")
 		}
@@ -3328,7 +5667,7 @@ extension WidgetPresentationTests {
 		func normalized(_ text: String) -> String {
 			text.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "%" }
 		}
-		let contextLabels = ["Attribution", "Determinable", "Inferred", "Unattributed", "Cost incomplete", "Updated now", "Today"]
+		let contextLabels = ["Attribution", "Determinable", "Inferred", "Unattributed", "Updated now", "Today"]
 			.map { WidgetCopy.text($0) } + [WidgetCopy.client(.codex)]
 		print("Medium Trust content widths and heights (\(languages[0])): 338×155, 316×133, 306×123")
 		for sample in cases {
@@ -3340,7 +5679,7 @@ extension WidgetPresentationTests {
 			}
 			let legacyModel = try readabilityModel(legacy, kind: .trust, client: .codex)
 			let model = try readabilityModel(updated, kind: .trust, client: .codex)
-			let prefix = chinese ? "定价覆盖" : "Pricing coverage"
+			let prefix = chinese ? "计价覆盖" : "Coverage"
 			let percent = try XCTUnwrap(model.trustCoverage(family: .systemMedium)).share.text
 			for size in sizes {
 				let legacyLines = try ocrLines(entry: legacyModel.entry, family: .systemMedium, recognitionLanguages: languages, size: size)

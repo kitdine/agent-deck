@@ -67,6 +67,7 @@ enum WidgetQualifier: String, CaseIterable, Equatable, Sendable {
 	case stale
 	case incompleteCost
 	case noEstimate
+	case noTokens
 	case empty
 
 	var titleKey: String {
@@ -77,9 +78,16 @@ enum WidgetQualifier: String, CaseIterable, Equatable, Sendable {
 		case .stale: "Stale"
 		case .incompleteCost: "Cost incomplete"
 		case .noEstimate: "No estimate"
+		case .noTokens: "Calls, no tokens"
 		case .empty: "No activity"
 		}
 	}
+
+	/// Says how much of the cost is known.
+	var isPricing: Bool { self == .incompleteCost || self == .noEstimate }
+
+	/// Says that the period has nothing to chart.
+	var isIdle: Bool { self == .noTokens || self == .empty }
 }
 
 struct WidgetFooterPresentation: Equatable {
@@ -104,6 +112,50 @@ struct WidgetFooterPresentation: Equatable {
 			.filter { $0 != .aging && $0 != .old }
 			.map { WidgetCopy.text($0.titleKey, bundle: bundle) }
 			.joined(separator: " · ")
+	}
+}
+
+/// The footer of a small usage card. It always takes one line: the period and a
+/// short age, then a short word when data is missing. The spoken footer says the
+/// rest.
+struct WidgetSmallFooterPresentation: Equatable {
+	let updateText: String
+	let partialText: String?
+	let isOld: Bool
+
+	/// Missing data closes the spaces around the separators to make room.
+	init(qualifiers: [WidgetQualifier], period: WidgetPeriod?, relativeTime: String?, bundle: Bundle? = nil) {
+		let isPartial = qualifiers.contains(.partial)
+		let period = period.map { $0 == .thirtyDays ? WidgetCopy.text("Short 30 days", bundle: bundle) : WidgetCopy.period($0, bundle: bundle) }
+		let age = relativeTime ?? WidgetCopy.text(isPartial ? "Short updated now" : "Updated now", bundle: bundle)
+		updateText = [period, age].compactMap { $0 }.joined(separator: isPartial ? "·" : " · ")
+		partialText = isPartial ? "·\(WidgetCopy.text("Short some data unavailable", bundle: bundle))" : nil
+		isOld = qualifiers.contains(.old)
+	}
+}
+
+/// The label row above a small card's top model. Only the provider's name comes
+/// from data and may be cut.
+struct WidgetTopModelLabel: Equatable {
+	let lead: String
+	let provider: String?
+
+	init(client: String?, provider: String?, bundle: Bundle? = nil) {
+		let short = WidgetCopy.text("Short top model", bundle: bundle)
+		switch (client, provider) {
+		case let (client?, provider?):
+			lead = client
+			self.provider = "·\(provider)"
+		case let (client?, nil):
+			lead = "\(short) · \(client)"
+			self.provider = nil
+		case let (nil, provider?):
+			lead = short
+			self.provider = " · \(provider)"
+		case (nil, nil):
+			lead = WidgetCopy.text("Top model", bundle: bundle)
+			self.provider = nil
+		}
 	}
 }
 
@@ -312,6 +364,7 @@ struct AgentDeckWidgetEntry: TimelineEntry {
 
 enum WidgetSessionScopeRow: Equatable, Sendable {
 	case unavailable
+	case usageCount(Int)
 	/// `retainedAt` is the summary's own success time when it is not this
 	/// snapshot's current answer: the host kept it (stale) after a later batch
 	/// failed, or it is older than the snapshot that carries it. The row then
@@ -337,6 +390,25 @@ struct WidgetSurfaceModel {
 		return .data
 	}
 
+	/// Why a usage card has no reading, as the comparison states it for its
+	/// client's row. Medium magnitude draws three periods and does with any one.
+	/// Trust and rhythm read families of their own, and trust states a missing
+	/// day itself.
+	func usageUnavailability(family: WidgetFamily) -> WidgetClientComparison.Unavailability? {
+		guard surface != .placeholder, let usage = entry.snapshot?.usage else { return nil }
+		guard usage.available, usage.presentation.available else { return .usageUnavailable }
+		guard let scope else { return .missingClient }
+		let hasReading = switch entry.kind {
+		case .magnitude where family == .systemMedium: WidgetPeriod.allCases.contains { periodItem($0) != nil }
+		case .magnitude, .composition: period != nil
+		case .trust: scope.quality.available || scope.periods.available
+		case .rhythm: scope.rhythm.available
+		case .quota, .clientComparison: true
+		}
+		if hasReading { return nil }
+		return scope.periods.available ? .missingPeriod : .periodsUnavailable
+	}
+
 	var loadFailure: WidgetLoadFailure? {
 		guard case let .failed(failure) = entry.outcome else { return nil }
 		return failure
@@ -346,14 +418,42 @@ struct WidgetSurfaceModel {
 		entry.snapshot?.usage.presentation.scopes.first { $0.client == entry.client.rawValue }
 	}
 
-	var period: DesktopUsagePeriodV1? {
-		let requested = entry.kind == .trust ? WidgetPeriod.today : entry.kind == .rhythm ? .thirtyDays : entry.period
+	/// Trust and rhythm have a fixed period.
+	var shownPeriod: WidgetPeriod {
+		entry.kind == .trust ? .today : entry.kind == .rhythm ? .thirtyDays : entry.period
+	}
+
+	var period: DesktopUsagePeriodV1? { periodItem(shownPeriod) }
+
+	func periodItem(_ period: WidgetPeriod) -> DesktopUsagePeriodV1? {
 		guard let scope, scope.periods.available else { return nil }
-		return scope.periods.items.first { $0.period == requested.rawValue }
+		return scope.periods.items.first { $0.period == period.rawValue }
 	}
 
 	func modelDisplay(_ item: DesktopPresentationModelV1) -> DesktopPresentationModelDisplay {
-		item.display(inScope: entry.client.rawValue)
+		guard let identity = item.openCodeIdentity else { return item.display(inScope: entry.client.rawValue) }
+		let subtitle = entry.client == .all ? "\(WidgetCopy.client(.opencode)) · \(identity.provider)" : identity.provider
+		return DesktopPresentationModelDisplay(model: identity.model, clientLabel: subtitle)
+	}
+
+	func topModelLabel(_ item: DesktopPresentationModelV1, bundle: Bundle? = nil) -> WidgetTopModelLabel {
+		guard let identity = item.openCodeIdentity else {
+			return WidgetTopModelLabel(client: modelDisplay(item).clientLabel, provider: nil, bundle: bundle)
+		}
+		let client = entry.client == .all ? WidgetCopy.client(.opencode, bundle: bundle) : nil
+		return WidgetTopModelLabel(client: client, provider: identity.provider, bundle: bundle)
+	}
+
+	var usageReconciliation: DesktopUsageReconciliationV1? {
+		guard entry.client == .opencode, surface == .data,
+			entry.kind == .magnitude || entry.kind == .composition
+		else { return nil }
+		return scope?.reconciliation
+	}
+
+	var retainedUsageObservation: String? {
+		guard entry.kind != .quota, entry.kind != .clientComparison, entry.client == .opencode, surface == .data else { return nil }
+		return scope?.widgetRetainedObservation
 	}
 
 	func modelShare(_ item: DesktopPresentationModelV1, period: DesktopUsagePeriodV1) -> WidgetShare {
@@ -371,23 +471,25 @@ struct WidgetSurfaceModel {
 	/// mismatched item all leave the row unavailable rather than borrowing
 	/// another window's figure or the legacy all-session total.
 	var sessionScopeRow: WidgetSessionScopeRow {
+		if entry.client == .opencode {
+			guard surface == .data, let period, let count = Int(exactly: period.totals.sessions), count >= 0 else {
+				return .unavailable
+			}
+			return .usageCount(count)
+		}
 		guard let snapshot = entry.snapshot, case let .present(set) = snapshot.sessionScopeSummary else {
 			return .unavailable
 		}
 		let matches = set.items.filter { $0.client == entry.client.rawValue && $0.period == entry.period.rawValue }
 		guard matches.count == 1, let value = matches[0].value else { return .unavailable }
-		let snapshotTime = WidgetTimelinePolicy.date(snapshot.generatedAt)
-		let olderThanSnapshot = snapshotTime.map { $0.timeIntervalSince(value.generatedAt) >= Self.sessionScopeTimeTolerance } ?? true
+		let isRetained = set.stale || WidgetSessionSummaryAge.isRetained(
+			generatedAt: value.generatedAt, snapshotAt: WidgetTimelinePolicy.date(snapshot.generatedAt)
+		)
 		return .value(
 			scope: value.scope, count: value.count, unknownCount: value.unknownCount,
-			retainedAt: set.stale || olderThanSnapshot ? value.generatedAt : nil
+			retainedAt: isRetained ? value.generatedAt : nil
 		)
 	}
-
-	/// A summary older than its snapshot by less than this is that snapshot's
-	/// answer (clock granularity between the two producers), not a retained
-	/// age. A batch collected for a snapshot is read after it, so is newer.
-	static let sessionScopeTimeTolerance: TimeInterval = 60
 
 	var qualifiers: [WidgetQualifier] {
 		qualifiers(family: .systemLarge)
@@ -405,8 +507,18 @@ struct WidgetSurfaceModel {
 		)
 	}
 
+	/// The period a card's status speaks of. Medium magnitude draws three, and
+	/// goes by the one its chart covers.
+	func statusTotals(family: WidgetFamily) -> DesktopPresentationTotalsV1? {
+		periodItem(entry.kind == .magnitude && family == .systemMedium ? .thirtyDays : shownPeriod)?.totals
+	}
+
 	func qualifiers(family: WidgetFamily) -> [WidgetQualifier] {
-		guard surface == .data, let snapshot = entry.snapshot else { return [] }
+		// The age and the gaps are the snapshot's own. They hold for a client that
+		// it has no usage of.
+		guard surface == .data || usageUnavailability(family: family) != nil && entry.kind != .quota,
+			let snapshot = entry.snapshot
+		else { return [] }
 		var result = [WidgetQualifier]()
 		let quota = entry.kind == .quota ? presentedQuotaClients(family: family) : []
 		if snapshot.partial || quota.contains(where: { !$0.windows.isEmpty && $0.record?.failure != nil }) {
@@ -423,11 +535,12 @@ struct WidgetSurfaceModel {
 			case .current, .unknown: break
 			}
 		}
-		if entry.kind == .magnitude, let totals = period?.totals, let qualifier = WidgetMagnitudePrice(totals).qualifier {
+		let totals = statusTotals(family: family)
+		if entry.kind == .magnitude, let totals, let qualifier = WidgetMagnitudePrice(totals).qualifier {
 			result.append(qualifier)
 		}
 		if entry.kind != .quota, isEmpty(family: family) {
-			result.append(.empty)
+			result.append(totals?.idleQualifier ?? .empty)
 		}
 		return result
 	}
@@ -437,14 +550,16 @@ struct WidgetSurfaceModel {
 		guard let scope else { return false }
 		switch entry.kind {
 		case .magnitude:
-			guard let period else { return false }
-			return period.totals.tokens == 0 && period.totals.sessions == 0
+			guard let totals = statusTotals(family: family) else { return false }
+			return totals.isIdle || totals.tokens == 0 && totals.sessions == 0
 		case .composition:
 			guard let period else { return false }
 			return period.models.isEmpty || period.models.allSatisfy { $0.value.tokens == 0 }
 		case .trust:
 			let current = scope.quality.items.filter { $0.period == WidgetPeriod.today.rawValue && $0.provider == nil }
-			return scope.quality.available && (current.isEmpty || current.flatMap(\.tiers).allSatisfy { $0.value.tokens == 0 })
+			// Without today's item there is no reading, not a day without activity.
+			return scope.quality.available && !current.isEmpty
+				&& current.flatMap(\.tiers).allSatisfy { $0.value.tokens == 0 }
 		case .rhythm:
 			return scope.rhythm.available && (scope.rhythm.activeDays == 0 || scope.rhythm.intensities.allSatisfy { $0 == 0 })
 		case .quota, .clientComparison:
@@ -861,7 +976,7 @@ enum WidgetLayoutContract {
 		case (.trust, .systemMedium): ["quality", "share-tracks", "coverage"]
 		case (.trust, .systemLarge): ["eyebrow", "headline", "quality", "providers", "pricing-summary"]
 		case (.trust, _): ["eyebrow", "headline", "share-track", "support"]
-		case (.rhythm, .systemMedium): ["hour-axis", "legend", "hour-grid"]
+		case (.rhythm, .systemMedium): ["legend", "hour-axis", "hour-grid"]
 		case (.rhythm, .systemLarge): ["legend", "hour-axis", "hour-grid", "daily-grid", "day-statistics"]
 		case (.rhythm, _): ["eyebrow", "active-days", "busiest"]
 		case (.quota, .systemMedium): ["client", "windows", "attribution"]
@@ -875,6 +990,23 @@ enum WidgetLayoutContract {
 
 	static func sections(_ kind: AgentDeckWidgetKind) -> [String] {
 		sections(kind, family: .systemLarge)
+	}
+
+	/// The prototype's line for a small headline. The 28-point font alone
+	/// takes 33.
+	static let smallHeadlineHeight: CGFloat = 30
+
+	/// Share rows hold this line although their 12-point percentages take 15.
+	static let shareRowHeight: CGFloat = 14
+
+	/// The large trend is 96 high and gives up height, down to 64, only when
+	/// the lines below the footer need it.
+	static let areaChartHeight: ClosedRange<CGFloat> = 64 ... 96
+
+	/// Large cards and medium composition draw the source's observation time.
+	/// The other usage cards have no line to spare and only speak it.
+	static func drawsSourceObservation(_ kind: AgentDeckWidgetKind, family: WidgetFamily) -> Bool {
+		family == .systemLarge || (kind == .composition && family == .systemMedium)
 	}
 
 	static func depth(_ kind: AgentDeckWidgetKind, family: WidgetFamily) -> Int {
@@ -896,18 +1028,23 @@ enum WidgetFormat {
 		return parsed
 	}
 
-	static func cost(_ current: String?, known: String, incomplete: Bool) -> String {
+	static func cost(_ current: String?, known: String, incomplete: Bool, compact: Bool = false) -> String {
 		guard let value = Double(current ?? known), value.isFinite,
 			!incomplete || value > 0 else { return "—" }
-		return cost(value, incomplete: incomplete)
+		return cost(value, incomplete: incomplete, compact: compact)
 	}
 
-	static func cost(_ value: Double, incomplete: Bool) -> String {
+	/// `compact` drops the cents from $100 up: at 28 points ≈$123.45 is wider
+	/// than a small card. An exact half goes to the even digit, as in the menu bar.
+	static func cost(_ amount: Double, incomplete: Bool, compact: Bool = false) -> String {
 		let prefix = incomplete ? "≈" : ""
-		if value >= 1_000 {
+		let dropsCents = compact && amount >= 99.995
+		let value = dropsCents ? amount.rounded(.toNearestOrEven) : amount
+		// $999.995 would round up to $1000.00.
+		if value >= 999.995 {
 			return String(format: "%@$%.1fk", prefix, value / 1_000)
 		}
-		return String(format: "%@$%.2f", prefix, value)
+		return String(format: dropsCents ? "%@$%.0f" : "%@$%.2f", prefix, value)
 	}
 
 	/// A session count as shown: a localized integer below 10,000, compact
@@ -923,10 +1060,15 @@ enum WidgetFormat {
 		value.formatted(.number.locale(locale))
 	}
 
+	/// `27K`, `16.4M`, `391M`, `13.3B`: the menu bar's written form. Each step
+	/// starts where the smaller unit would round up into it.
 	static func tokens(_ value: Int64) -> String {
-		switch abs(value) {
-		case 1_000_000...: String(format: "%.1fM", Double(value) / 1_000_000)
-		case 1_000...: String(format: "%.1fk", Double(value) / 1_000)
+		let number = Double(value)
+		return switch value {
+		case 999_950_000...: String(format: "%.1fB", number / 1e9)
+		case 99_950_000...: String(format: "%.0fM", number / 1e6)
+		case 999_500...: String(format: "%.1fM", number / 1e6)
+		case 1_000...: String(format: "%.0fK", number / 1e3)
 		default: String(value)
 		}
 	}
@@ -956,27 +1098,42 @@ enum WidgetFormat {
 
 	static let weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
-	static func weekday(_ canonical: String, short: Bool = false) -> String {
+	enum WeekdayWidth { case full, short, narrow }
+
+	static func weekday(_ canonical: String, width: WeekdayWidth = .full, locale: Locale = .current) -> String {
 		guard let index = weekdays.firstIndex(of: canonical.lowercased()) else { return canonical.capitalized }
 		let formatter = DateFormatter()
-		formatter.locale = .current
-		guard let symbols = short ? formatter.veryShortStandaloneWeekdaySymbols : formatter.standaloneWeekdaySymbols,
-			symbols.count == 7
-		else {
-			return canonical.capitalized
+		formatter.locale = locale
+		let symbols: [String]? = switch width {
+		case .full: formatter.standaloneWeekdaySymbols
+		case .short: formatter.shortStandaloneWeekdaySymbols
+		case .narrow: formatter.veryShortStandaloneWeekdaySymbols
 		}
+		guard let symbols, symbols.count == 7 else { return canonical.capitalized }
 		return symbols[(index + 1) % 7]
 	}
 
+	/// The busiest weekday and hours in the one line a small card has. The
+	/// description names the weekday in full.
+	static func shortBusiest(
+		_ canonical: String, hours: ClosedRange<Int>, locale: Locale = .current, bundle: Bundle? = nil
+	) -> String {
+		WidgetCopy.format("Short busiest hours", [
+			weekday(canonical, width: .short, locale: locale), "\(hours.lowerBound)–\(hours.upperBound % 24)",
+		], bundle: bundle)
+	}
+
+	/// A range that ends at midnight reads `23–0`.
 	static func hourRange(start: Int, end: Int) -> String {
 		let suffix = Locale.current.language.languageCode?.identifier == "zh" ? "时" : "h"
-		return "\(start)–\(end)\(suffix)"
+		return "\(start)–\(end % 24)\(suffix)"
 	}
 }
 
 /// A formatted share, with a separate unrounded value for layout.
 struct WidgetShare: Equatable, Sendable {
 	let percent: Double?
+	private var isBelowWhole = false
 
 	init(_ wire: String?) {
 		self.init(percent: wire.flatMap(Double.init))
@@ -990,7 +1147,18 @@ struct WidgetShare: Equatable, Sendable {
 		self.init(percent: total > 0 ? Double(part) / Double(total) * 100 : nil)
 	}
 
-	var text: String { percent.map(WidgetFormat.share(percent:)) ?? "—" }
+	/// Pricing coverage. Like the menu bar it reads at most 99.9% while a call
+	/// has no price. Its track keeps the real ratio.
+	init(priced: Int64, unpriced: Int64) {
+		let total = Double(priced) + Double(unpriced)
+		self.init(percent: total > 0 ? Double(priced) / total * 100 : nil)
+		isBelowWhole = unpriced > 0
+	}
+
+	var text: String {
+		guard let percent else { return "—" }
+		return WidgetFormat.share(percent: isBelowWhole ? min(percent, 99.9) : percent)
+	}
 	var fraction: Double? { percent.map { $0 / 100 } }
 	var roundsToZero: Bool { (percent ?? 0) > 0 && text == "0%" }
 	var outlineDash: [CGFloat] { percent == nil ? [2, 2] : [] }
@@ -1037,14 +1205,36 @@ struct WidgetTokenStackLayout {
 	}
 }
 
+extension DesktopPresentationTotalsV1 {
+	/// A known zero. Without an estimate the card says that instead.
+	var isIdle: Bool { tokens == 0 && WidgetMagnitudePrice(self).qualifier != .noEstimate }
+
+	/// What a card says of a period without tokens. Its calls are activity.
+	var idleQualifier: WidgetQualifier { events > 0 ? .noTokens : .empty }
+
+	/// Why there is no amount to read, or nothing to chart.
+	var conditionKey: String? {
+		if WidgetMagnitudePrice(self).qualifier == .noEstimate { return "No estimate" }
+		return isIdle ? idleQualifier.titleKey : nil
+	}
+
+	/// The condition, or else how much of the cost is known.
+	var statusKey: String? { conditionKey ?? WidgetMagnitudePrice(self).qualifier?.titleKey }
+}
+
+extension Array where Element == DesktopUsageDailyItemV1 {
+	/// What is said of days without tokens. Their calls are activity.
+	var idleQualifier: WidgetQualifier { contains { $0.value.events > 0 } ? .noTokens : .empty }
+}
+
 struct WidgetMagnitudePrice {
 	let amount: String
 	let qualifier: WidgetQualifier?
 	let unpricedComponents: Int
 
-	init(_ totals: DesktopPresentationTotalsV1) {
+	init(_ totals: DesktopPresentationTotalsV1, compact: Bool = false) {
 		amount = WidgetFormat.cost(
-			totals.providerCost, known: totals.knownProviderCost, incomplete: !totals.pricingComplete
+			totals.providerCost, known: totals.knownProviderCost, incomplete: !totals.pricingComplete, compact: compact
 		)
 		if totals.pricingComplete {
 			qualifier = nil
@@ -1073,6 +1263,11 @@ struct WidgetMagnitudeTrend {
 	}
 
 	var unitKey: String { usesTokens ? "Tokens" : "Cost (USD)" }
+
+	/// Whether a card draws this trend. A single day is none: it is all that is
+	/// published while the history is first imported. Nor are days without tokens,
+	/// though the card's period may hold some from before them.
+	var isDrawn: Bool { items.count > 1 && items.contains { $0.value.tokens > 0 } }
 }
 
 struct WidgetRhythmCalendar {
@@ -1095,15 +1290,13 @@ struct WidgetRhythmCalendar {
 
 	var peakDates: [String] { items.filter(isPeak).map(\.date).sorted() }
 
-	func peakText(bundle: Bundle? = nil, locale: Locale = .current) -> String? {
-		let dates = peakDates
-		guard let last = dates.last else { return nil }
-		if dates.count <= 2 {
-			return dates.map { WidgetFormat.date($0, locale: locale) }.joined(separator: ", ")
-		}
-		let latest = WidgetFormat.date(last, locale: locale)
-		let count = WidgetCopy.format("%@ peak days", value: dates.count.formatted(.number.locale(locale)), bundle: bundle)
-		return "\(latest) · \(count)"
+	/// Up to two peak dates, or only the latest of more, and how many tie.
+	func shownPeaks(bundle: Bundle? = nil, locale: Locale = .current) -> (dates: [String], tied: String?) {
+		let all = peakDates
+		return (
+			all.suffix(all.count <= 2 ? 2 : 1).map { WidgetFormat.date($0, locale: locale) },
+			all.count > 1 ? WidgetCopy.format("%@ tied", value: all.count.formatted(.number.locale(locale)), bundle: bundle) : nil
+		)
 	}
 }
 
@@ -1119,13 +1312,22 @@ struct WidgetTrustTier: Identifiable, Equatable, Sendable {
 	let amount: WidgetTrustAmount
 	let share: String?
 	let costIncomplete: Bool
+	var tokens: String? {
+		guard case let .tokens(text) = amount else { return nil }
+		return text
+	}
 
-	init(tier: DesktopUsageQualityTierV1, showsUnpricedTokens: Bool = true) {
+	init(tier: DesktopUsageQualityTierV1, amount: WidgetTrustAmount) {
 		quality = tier.quality
 		share = tier.share
 		costIncomplete = tier.value.costIncomplete
-		let cost = WidgetFormat.cost(tier.value.providerCost, known: tier.value.providerCost, incomplete: costIncomplete)
-		amount = cost == "—" && showsUnpricedTokens ? .tokens(WidgetFormat.tokens(tier.value.tokens)) : .cost(cost)
+		self.amount = amount
+	}
+
+	/// A provider row reads on its own: an unpriced zero becomes its tokens.
+	init(tier: DesktopUsageQualityTierV1) {
+		let cost = WidgetFormat.cost(tier.value.providerCost, known: tier.value.providerCost, incomplete: tier.value.costIncomplete)
+		self.init(tier: tier, amount: cost == "—" ? .tokens(WidgetFormat.tokens(tier.value.tokens)) : .cost(cost))
 	}
 }
 
@@ -1163,8 +1365,8 @@ struct WidgetTrustPricing: Equatable, Sendable {
 		guard mappedCount > 0 else { return WidgetCopy.text("Pricing coverage", bundle: bundle) }
 		let unpricedCount = Int64(allUnpricedIdentifiers.count)
 		return unpricedCount == 0
-			? WidgetCopy.format("Pricing coverage · %lld mapped", [mappedCount], bundle: bundle)
-			: WidgetCopy.format("Pricing coverage · %lld mapped · %lld unpriced", [mappedCount, unpricedCount], bundle: bundle)
+			? WidgetCopy.format("Coverage · %lld mapped", [mappedCount], bundle: bundle)
+			: WidgetCopy.format("Coverage · %lld mapped · %lld unpriced", [mappedCount, unpricedCount], bundle: bundle)
 	}
 
 	func unpricedLabel(_ identifier: String, bundle: Bundle? = nil) -> String {
@@ -1306,11 +1508,8 @@ struct WidgetTrustCoverage {
 	}
 
 	var share: WidgetShare {
-		guard let pricing, pricing.pricedEvents > 0 || pricing.unpricedEvents > 0 else {
-			return WidgetShare(percent: nil)
-		}
-		let priced = Double(pricing.pricedEvents)
-		return WidgetShare(percent: priced / (priced + Double(pricing.unpricedEvents)) * 100)
+		guard let pricing else { return WidgetShare(percent: nil) }
+		return WidgetShare(priced: pricing.pricedEvents, unpriced: pricing.unpricedEvents)
 	}
 
 	func unknownReason(bundle: Bundle? = nil) -> String? {
@@ -1327,31 +1526,55 @@ struct WidgetTrustCoverage {
 }
 
 extension WidgetSurfaceModel {
+	/// Today's tiers all read the same way. With no known amount they read their
+	/// tokens. Otherwise a pricing gap marks every amount, $0.00 included: the
+	/// two smaller tiers are often exactly that.
 	var trustTiers: [WidgetTrustTier] {
 		guard let scope, scope.quality.available else { return [] }
 		let aggregate = scope.quality.items.first {
 			$0.period == WidgetPeriod.today.rawValue && $0.provider == nil
 		}
-		return (aggregate?.tiers ?? []).map { WidgetTrustTier(tier: $0, showsUnpricedTokens: entry.client != .antigravity) }
+		let tiers = aggregate?.tiers ?? []
+		let hasGap = tiers.contains { $0.value.costIncomplete } || trustPricing?.incomplete == true
+		let hasAmount = tiers.contains { WidgetFormat.decimal($0.value.providerCost) > 0 }
+		return tiers.map { tier in
+			let amount: WidgetTrustAmount
+			if !hasGap || hasAmount {
+				amount = .cost(WidgetFormat.cost(WidgetFormat.decimal(tier.value.providerCost), incomplete: hasGap))
+			} else if entry.client == .antigravity {
+				amount = .cost("—")
+			} else {
+				amount = .tokens(WidgetFormat.tokens(tier.value.tokens))
+			}
+			return WidgetTrustTier(tier: tier, amount: amount)
+		}
+	}
+
+	/// Why there are no tiers to read: no call was made today, or today has no
+	/// attribution. Calls without tokens do have tiers.
+	var trustNoticeKey: String? {
+		if let totals = period?.totals, totals.tokens == 0, totals.events == 0 { return WidgetQualifier.empty.titleKey }
+		return trustTiers.isEmpty ? "No attribution data" : nil
 	}
 
 	var trustHeadline: WidgetTrustTier? {
 		trustTiers.first { $0.quality == "determinable" }
 	}
 
+	/// Largest amount first. Equal amounts keep the producer's order.
 	var trustProviders: [WidgetTrustProviderRow] {
 		guard entry.client != .antigravity, let scope, scope.quality.available else { return [] }
 		let items = scope.quality.items.filter {
 			$0.period == WidgetPeriod.today.rawValue && $0.provider != nil
 		}
-		return items.compactMap { item in
-			guard let provider = item.provider else { return nil }
-			let tiers = item.tiers.map { WidgetTrustTier(tier: $0) }
-			guard let tier = tiers.first(where: { $0.quality == "determinable" }) ?? tiers.first else {
-				return nil
-			}
-			return WidgetTrustProviderRow(provider: provider, tier: tier)
+		let rows = items.enumerated().compactMap { index, item -> (index: Int, cost: Double, row: WidgetTrustProviderRow)? in
+			guard let provider = item.provider,
+				let tier = item.tiers.first(where: { $0.quality == "determinable" }) ?? item.tiers.first
+			else { return nil }
+			let row = WidgetTrustProviderRow(provider: provider, tier: WidgetTrustTier(tier: tier))
+			return (index, WidgetFormat.decimal(tier.value.providerCost), row)
 		}
+		return rows.sorted { ($1.cost, $0.index) < ($0.cost, $1.index) }.map { $0.row }
 	}
 
 	var trustPricing: WidgetTrustPricing? {

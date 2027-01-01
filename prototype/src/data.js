@@ -564,7 +564,7 @@ export function scope(client, period) {
     ].map((item) => ({ ...item, share: totals.tokens === 0 ? 0 : (item.value / totals.tokens) * 100 })),
     clientSubtotals: USAGE_CLIENTS.map((name) => {
       const part = periodTotals(name, period);
-      return { client: name, cost: part.cost, tokens: part.tokens, share: totals.tokens === 0 ? 0 : (part.tokens / periodTotals("all", period).tokens) * 100 };
+      return { client: name, cost: part.cost, pricingComplete: PRICING[name].unpricedEvents === 0, tokens: part.tokens, share: totals.tokens === 0 ? 0 : (part.tokens / periodTotals("all", period).tokens) * 100 };
     }),
     sessions: sessionStats(client, period),
     pricingComplete: PRICING[client].unpricedEvents === 0,

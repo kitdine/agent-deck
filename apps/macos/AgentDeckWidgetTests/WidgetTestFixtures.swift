@@ -2,9 +2,10 @@ import CryptoKit
 import Foundation
 import XCTest
 
+/// A fixture that the project copies into the test bundle.
 func widgetEnvelopeFixture(_ name: String) throws -> DesktopWireEnvelopeV1 {
 	let bundle = Bundle(for: WidgetFixtureBundleMarker.self)
-	let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"))
+	let url = try XCTUnwrap(bundle.url(forResource: name, withExtension: "json"), "\(name).json is not a resource of the test bundle")
 	return try decodeDesktopWireEnvelopeV1(Data(contentsOf: url))
 }
 

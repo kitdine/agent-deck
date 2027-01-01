@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { registryProblems } from "./opencode-registry.mjs";
 
 const preview = new URL("../preview.html", import.meta.url);
 const output = new URL("../../docs/topics/opencode-support/ux/prototype/", import.meta.url);
 const check = process.argv.includes("--check");
+// --only <正则>：只跑名称匹配的标本，其余登记图不重写。
+const only = process.argv.includes("--only") ? new RegExp(process.argv[process.argv.indexOf("--only") + 1]) : /./;
 const browser = (args, input) => execFileSync("agent-browser", ["--session", `opencode-specimens-${process.pid}`, ...args], {
   encoding: "utf8", input, timeout: 15_000, stdio: ["pipe", "pipe", "pipe"],
 });
@@ -15,6 +20,7 @@ const count = (selector) => Number(browser(["get", "count", selector]).trim());
 const paired = [["zh", "light"], ["en", "dark"]];
 const captures = [];
 function add(name, query, variants = paired, image = true) {
+  if (!only.test(name)) return;
   for (const [lang, theme] of variants) captures.push({ name, query: { ...query, lang, theme }, image });
 }
 add("menubar", { oc: "current", tab: "breakdown", client: "opencode" }, [...paired, ["zh", "dark"], ["en", "light"]]);
@@ -75,6 +81,9 @@ function inspect({ name, query }) {
     for (const size of ["small", "medium", "large"]) assert.equal(count(`.widget-${size}`), 4);
     if (query.oc === "legacy") assert.equal(count("[data-oc-missing]"), 12);
     else {
+      for (const size of ["small", "large"]) {
+        assert.match(text(`[data-oc-widget="magnitude-${size}"]`), zh ? /230 · 全部消耗\s+会话 · 1/ : /230 · All usage\s+Sessions · 1/);
+      }
       assert.match(text('[data-oc-widget="composition-small"]'), /provider-a[\s\S]*model-x/);
       assert.equal(evaluate(`(() => {
         const small = document.querySelector('[data-oc-widget="composition-small"]');
@@ -114,6 +123,20 @@ function inspect({ name, query }) {
   }
 }
 
+// 同一个页面连续截图，圆角描边也会在两份只差一两个像素的图之间跳。
+// 有一次与已有的图相同就保留它；每次都不同才是画面变了，写入最后一次画的图。
+const scratch = mkdtempSync(join(tmpdir(), "opencode-specimens-"));
+function capture(file) {
+  const kept = existsSync(file) ? readFileSync(file) : null;
+  const shot = join(scratch, "shot.png");
+  for (let tries = 0; tries < (kept ? 10 : 1); tries += 1) {
+    browser(["screenshot", "[data-oc-ready]", shot]);
+    if (kept?.equals(readFileSync(shot))) return false;
+  }
+  writeFileSync(file, readFileSync(shot));
+  return true;
+}
+
 if (!check) mkdirSync(output, { recursive: true });
 let rendered = 0;
 try {
@@ -121,7 +144,7 @@ try {
     const url = new URL(preview);
     url.search = new URLSearchParams(item.query).toString();
     browser(["open", url.href]);
-    browser(["set", "viewport", "1360", "1500"]);
+    browser(["set", "viewport", "1360", "1700"]);
     try {
       browser(["wait", "[data-oc-ready]"]);
     } catch (error) {
@@ -141,7 +164,7 @@ try {
     })()`), "capture is cropped to content and fits the viewport");
     const filename = `${item.name}-${item.query.lang}-${item.query.theme}.png`;
     if (item.image && !check) {
-      browser(["screenshot", "[data-oc-ready]", fileURLToPath(new URL(filename, output))]);
+      if (capture(fileURLToPath(new URL(filename, output)))) console.log(`CHANGED ${filename}`);
       rendered++;
     }
     if (item.name === "menubar-sessions") {
@@ -158,7 +181,12 @@ try {
     }
     console.log(`PASS ${filename.replace(/\.png$/, "")}`);
   }
-  console.log(`${captures.length} targeted browser cases passed; ${rendered} PNGs written.`);
+  console.log(`${captures.length} targeted browser cases passed; ${rendered} PNGs drawn.`);
 } finally {
   browser(["close"]);
+  rmSync(scratch, { recursive: true, force: true });
 }
+const { problems, count: registered } = registryProblems();
+for (const problem of problems) console.log(`FAIL ${problem}`);
+console.log(`${registered} registered images checked, ${problems.length} problems`);
+if (problems.length) process.exitCode = 1;
