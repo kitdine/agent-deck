@@ -25,7 +25,7 @@ updated: 2026-12-20
 | 4. `pipe-client` | [x] | [x] |
 | 5. `read-routing` | [x] | [x] |
 | 6. `refresh-intent` | [x] | [x] |
-| 7. `scan-drain` | [ ] | [ ] |
+| 7. `scan-drain` | [x] | [x] |
 | 8. `app-handoff` | [ ] | [ ] |
 | 9. `update-boundary` | [ ] | [ ] |
 | 10. `load-comparison` | [ ] | [ ] |
