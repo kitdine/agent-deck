@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import AgentDeckShared
+@_spi(DesktopApp) @testable import AgentDeckShared
 
 final class ResidentScanDrainTests: XCTestCase, @unchecked Sendable {
 	@MainActor func testMatchingFinalPublicationSealsProgressAndRejectsLateFrames() async throws {

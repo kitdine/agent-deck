@@ -1501,8 +1501,8 @@ public struct EmbeddedHelperRunner: Sendable {
 				let observation = truncated ? nil : capture.observation(exitStatus: output.exitStatus, stderr: output.stderr)
 				let terminal = truncated ? nil : capture.receivedTerminal
 				if output.exitStatus != 0 {
-					let cancelled = terminal?.wasCancelled == true
-					settlement.resume(.failure(cancelled ? HelperExecutionError.cancelled : .nonZeroExit(output.exitStatus)), observation: observation)
+					let error: HelperExecutionError = terminal?.wasCancelled == true ? .cancelled : .nonZeroExit(output.exitStatus)
+					settlement.resume(.failure(error), observation: observation)
 				} else if let terminal, terminal.domainsCompleted {
 					settlement.resume(.success(.terminal(terminal)), observation: observation)
 				} else {
