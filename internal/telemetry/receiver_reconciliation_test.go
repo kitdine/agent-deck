@@ -11,6 +11,8 @@ import (
 	"github.com/kitdine/agent-deck/internal/store"
 )
 
+// New background usage is counted once after the inventory that the receiver
+// asked for, and a delivery with other counts does not take it back.
 func TestServeReconcilesNewBackgroundUsageAndRetainsItAfterConflictingDelivery(t *testing.T) {
 	database, root := openStore(t)
 	if err := SaveConfig(root, Config{Enabled: true, Port: freePort(t), RetentionDays: 7}); err != nil {
@@ -18,8 +20,10 @@ func TestServeReconcilesNewBackgroundUsageAndRetainsItAfterConflictingDelivery(t
 	}
 	var clock atomic.Int64
 	clock.Store(receivedAt.UnixNano())
-	var inventories atomic.Int32
-	ready, published := make(chan string, 1), make(chan struct{}, 4)
+	inventories := &inventoryRuns{database: database}
+	// Publications before and after the usage is counted.
+	var announced, counted atomic.Int32
+	ready := make(chan string, 1)
 	done := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -27,17 +31,18 @@ func TestServeReconcilesNewBackgroundUsageAndRetainsItAfterConflictingDelivery(t
 		done <- Serve(ctx, ServeOptions{
 			StateRoot: root, Home: t.TempDir(), Store: database,
 			Now: func() time.Time { return time.Unix(0, clock.Load()).UTC() }, SettleEvery: 10 * time.Millisecond,
-			Ready: func(addr string) { ready <- addr }, Published: func() { published <- struct{}{} },
-			Inventory: func(ctx context.Context) error {
-				inventories.Add(1)
-				if err := database.AcceptInventory(ctx, "after-receipt", 1, nil, receivedAt.Add(time.Second)); err != nil {
-					return err
+			Ready: func(addr string) { ready <- addr },
+			Published: func() {
+				var owned int
+				if err := database.DB.QueryRow(`SELECT count(*) FROM telemetry_observations WHERE thread_id='finite-background' AND state='otel_owned'`).Scan(&owned); err != nil {
+					t.Errorf("read at publication: %v", err)
+				} else if owned == 0 {
+					announced.Add(1)
+				} else {
+					counted.Add(1)
 				}
-				if err := database.FinishInventory(ctx, "after-receipt", "complete"); err != nil {
-					return err
-				}
-				return nil
 			},
+			Inventory: inventories.run,
 		})
 	}()
 	t.Cleanup(func() {
@@ -77,26 +82,20 @@ func TestServeReconcilesNewBackgroundUsageAndRetainsItAfterConflictingDelivery(t
 			t.Fatalf("receipt status %d", response.StatusCode)
 		}
 	}
-	waitPublication := func() {
-		t.Helper()
-		select {
-		case <-published:
-		case <-time.After(5 * time.Second):
-			t.Fatal("counted change was not published")
-		}
-	}
 	post("10")
-	// Inventory completion requests a publication before the grace period.
-	// Advance the business clock only after observing that acknowledgement,
-	// so it cannot race the settlement ticker and leave a queued notification.
-	waitPublication()
+	covered := inventories.waitCovered(t, "new usage was not covered by an inventory")
+	// Each completed inventory requests a publication before the grace period;
+	// one that reports an error, even after its coverage was committed, does not.
+	// Advance the business clock only after that, so that it cannot race the
+	// settlement ticker.
+	inventories.waitFor(t, "completed inventory was not published", func() bool {
+		return inventories.returned() == covered && announced.Load() == inventories.completed.Load()
+	})
 	assertOwnership(t, database, "finite-background", ownership{states: map[string]int{"pending": 1}})
 	clock.Store(receivedAt.Add(SettleAfter + time.Second).UnixNano())
-	waitPublication()
+	inventories.waitFor(t, "counted change was not published", func() bool { return counted.Load() > 0 })
 	assertOwnership(t, database, "finite-background", ownership{otelEvents: 1, otelTokens: 1010, usageSessions: 1, markers: 1, states: map[string]int{"otel_owned": 1}})
-	if needed, err := database.TelemetryNeedsInventory(ctx); err != nil || needed || inventories.Load() != 1 {
-		t.Fatalf("finite reconciliation needed=%v calls=%d err=%v", needed, inventories.Load(), err)
-	}
+	inventories.assertFinite(t, covered)
 	index, err := store.OpenSessions(ctx, root)
 	if err != nil {
 		t.Fatal(err)
@@ -107,18 +106,15 @@ func TestServeReconcilesNewBackgroundUsageAndRetainsItAfterConflictingDelivery(t
 		t.Fatalf("background projection=%d err=%v", projected, err)
 	}
 	post("11")
-	deadline := time.Now().Add(5 * time.Second)
-	for ownershipOf(t, database, "finite-background").states["conflict"] != 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("conflicting delivery was not processed")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	inventories.waitFor(t, "conflicting delivery was not processed", func() bool {
+		return ownershipOf(t, database, "finite-background").states["conflict"] > 0
+	})
 	assertOwnership(t, database, "finite-background", ownership{otelEvents: 1, otelTokens: 1010, usageSessions: 1,
 		markers: 1, states: map[string]int{"conflict": 1, "otel_owned": 1}})
 	if err := index.DB.QueryRow(`SELECT count(*) FROM session_sources WHERE substr(source_path,1,5)='otel:'`).Scan(&projected); err != nil || projected != 1 {
 		t.Fatalf("unchanged session projection=%d err=%v", projected, err)
 	}
+	inventories.assertFinite(t, covered)
 }
 
 func TestReconcilerDoesNotProjectConflictingNormalizationWithoutCountedChange(t *testing.T) {
