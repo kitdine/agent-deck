@@ -34,7 +34,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | 8. `quota-widget-presentation` | [x] | [x] |
 | 9. `quota-trigger-acceptance` | [ ] | [ ] |
 | 10. `quota-dual-surface-acceptance` | [ ] | [ ] |
-| 11. `quota-key-reset-withdrawal` | [ ] | [ ] |
+| 11. `quota-key-reset-withdrawal` | [x] | [x] |
 | 12. `quota-desktop-transport` | [x] | [x] |
 | 13. `quota-native-fixture` | [ ] | [ ] |
 
