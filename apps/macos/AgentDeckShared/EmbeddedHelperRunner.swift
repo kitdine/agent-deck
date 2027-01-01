@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Darwin
 import Foundation
@@ -830,6 +831,9 @@ public struct EmbeddedHelperRunner: Sendable {
     private let process: any EmbeddedHelperProcess
     private let environment: [String: String]
     private let ownershipSession: NativeOwnershipSession
+    private let quotaDirectory = OSAllocatedUnfairLock<URL?>(initialState: nil)
+
+    fileprivate var lastQuotaDirectory: URL? { quotaDirectory.withLock { $0 } }
     private let residentReads: IsolatedResidentReads?
     private let residentNow: @Sendable () -> ContinuousClock.Instant
     private let timeout: Duration
@@ -920,11 +924,13 @@ public struct EmbeddedHelperRunner: Sendable {
     }
 
     private func resolveStateRoot(allowStateMigration: Bool, endingAt deadline: ContinuousClock.Instant? = nil) async throws -> URL {
-        try await ownershipSession.resolve(endingAt: deadline, query: { try await stateLocation(timeout: timeout) },
-                                           migrate: {
-                                               guard allowStateMigration else { throw HelperExecutionError.stateBusy }
-                                               try await migrateState(timeout: Self.stateMigrationTimeout)
-                                           })
+        let resolved = try await ownershipSession.resolve(endingAt: deadline, query: { try await stateLocation(timeout: timeout) },
+                                                          migrate: {
+                                                              guard allowStateMigration else { throw HelperExecutionError.stateBusy }
+                                                              try await migrateState(timeout: Self.stateMigrationTimeout)
+                                                          })
+        quotaDirectory.withLock { $0 = resolved }
+        return resolved
     }
 
     private func stateLocation(timeout: Duration, executable: URL? = nil) async throws -> NativeStateLocation {
@@ -1293,7 +1299,7 @@ public struct EmbeddedHelperRunner: Sendable {
 			let migrated = OSAllocatedUnfairLock(initialState: false)
 			// Serialize with bootstrap. Validate every location before allowing
 			// the ownership session to migrate, including its post-upgrade query.
-			_ = try await ownershipSession.resolve(query: {
+			let resolved = try await ownershipSession.resolve(query: {
 				try reads.checkOpen()
 				try reads.validateHome()
 				let budget = try deadline.map { try remaining(before: $0) } ?? timeout
@@ -1312,6 +1318,7 @@ public struct EmbeddedHelperRunner: Sendable {
 			try reads.checkOpen()
 			try reads.validateHome()
 			if let deadline { _ = try remaining(before: deadline) }
+			quotaDirectory.withLock { $0 = resolved }
 			return (executable, migrated.withLock { $0 })
 		} catch {
 			if !(error is CancellationError), error as? HelperExecutionError != .cancelled,
@@ -2013,7 +2020,7 @@ private extension Digest {
 
 @MainActor
 public final class DesktopHost {
-    private let runner: EmbeddedHelperRunner
+    fileprivate let runner: EmbeddedHelperRunner
 
     public init(runner: EmbeddedHelperRunner = EmbeddedHelperRunner()) {
         self.runner = runner
@@ -3243,6 +3250,7 @@ private enum QuotaPublicationMode: Sendable {
 
 private struct QuotaOperationResult: Sendable {
 	let intent: DesktopQuotaRefreshIntent
+	var readOrder: UInt64? = nil
 	let subscription: DesktopSubscriptionSnapshotV1?
 }
 
@@ -3300,6 +3308,558 @@ private struct PendingDesktopFullRefresh {
 	}
 }
 
+/// The helper exports a verified directory identity, not a path. The path
+/// comes from the runner's existing ownership resolution and is checked again
+/// on the descriptor used to read/write the receipt.
+private enum NativeQuotaWithdrawalFile {
+	static let name = "quota-withdrawals-v1.json"
+	static let lockName = "quota-withdrawals-v1.lock"
+	enum ReceiptError: Error { case damaged, unsupported }
+
+	struct Boundary: Codable, Equatable {
+		let generation: Int64
+		var sequence: Int64?
+		var entireGeneration: Bool
+		var operation: UInt64
+
+		func forClient(_ client: String) -> Self {
+			// Existing Antigravity files may contain the obsolete zero
+			// fence. Retain the generation floor when reinterpreting it.
+			guard client == "antigravity" else { return self }
+			return Self(generation: generation, sequence: sequence == 0 ? nil : sequence,
+				entireGeneration: false, operation: operation)
+		}
+
+		func rejects(_ candidateGeneration: Int64, _ candidateSequence: Int64) -> Bool {
+			candidateGeneration < generation || candidateGeneration == generation &&
+				(entireGeneration || candidateSequence <= (sequence ?? -1))
+		}
+
+		mutating func merge(_ other: Self) {
+			if generation < other.generation { self = other }
+			else if generation == other.generation {
+				let strengthens = other.entireGeneration && !entireGeneration ||
+					(other.sequence ?? -1) > (sequence ?? -1)
+				if let value = other.sequence { sequence = max(sequence ?? value, value) }
+				entireGeneration = entireGeneration || other.entireGeneration
+				if strengthens { operation = max(operation, other.operation) }
+			}
+		}
+	}
+
+	struct Receipt: Codable, Equatable {
+		var version = 1
+		let rootInode: UInt64
+		let epoch: Int64
+		var clients: [String: Boundary] = [:]
+	}
+
+	static func identity(_ descriptor: Int32) -> (id: String, inode: UInt64)? {
+		var info = stat()
+		guard fstat(descriptor, &info) == 0, info.st_mode & 0o7777 == 0o700 else { return nil }
+		// Go casts the signed Darwin device field to uint64.
+		let device = UInt64(bitPattern: Int64(info.st_dev))
+		return ("\(device):\(info.st_ino)", UInt64(info.st_ino))
+	}
+
+	static func open(_ url: URL, for root: String) throws -> AppGroupQuotaDirectory {
+		let directory = try AppGroupQuotaDirectory(url)
+		guard identity(directory.descriptor)?.id == root else { throw AppGroupSnapshotByteReadError.unsafeFile }
+		return directory
+	}
+
+	static func load(_ directory: AppGroupQuotaDirectory, epoch: Int64) throws -> Receipt? {
+		let bytes: Data
+		do { bytes = try directory.read(name) }
+		catch AppGroupSnapshotByteReadError.missing { return nil }
+		let receipt = try JSONDecoder().decode(Receipt.self, from: bytes)
+		guard receipt.version == 1 else { throw ReceiptError.unsupported }
+		guard receipt.rootInode == identity(directory.descriptor)?.inode, receipt.epoch == epoch else { return nil }
+		guard receipt.epoch >= 0, receipt.clients.allSatisfy({ client, boundary in
+				DesktopSubscriptionClientV1.supportedClients.contains(client) && boundary.generation >= 0 &&
+					(boundary.sequence ?? 0) >= 0
+			})
+		else { throw ReceiptError.damaged }
+		return receipt
+	}
+
+	/// Writers merge under the root's own lock and publish a complete file.
+	/// Failure is retried with the in-memory denial still in force.
+	static func save(_ boundaries: [String: Boundary], to directory: AppGroupQuotaDirectory, epoch: Int64,
+	                 repairing: Bool) throws {
+		guard let identity = identity(directory.descriptor) else { throw AppGroupSnapshotByteReadError.unsafeFile }
+		let lock = openat(directory.descriptor, lockName, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, mode_t(0o600))
+		guard lock >= 0 else { throw AppGroupSnapshotByteReadError.unreadable }
+		defer { close(lock) }
+		var info = stat()
+		guard fstat(lock, &info) == 0, AppGroupQuotaDirectory.isPrivate(info, S_IFREG), info.st_nlink == 1,
+			flock(lock, LOCK_EX | LOCK_NB) == 0
+		else { throw AppGroupSnapshotByteReadError.unreadable }
+		let previous: Receipt?
+		do { previous = try load(directory, epoch: epoch) }
+		catch is DecodingError where repairing { previous = nil }
+		catch ReceiptError.damaged where repairing { previous = nil }
+		var receipt = previous ?? Receipt(rootInode: identity.inode, epoch: epoch)
+		for (client, boundary) in receipt.clients { receipt.clients[client] = boundary.forClient(client) }
+		receipt.clients.merge(boundaries) { current, next in
+			var merged = current
+			merged.merge(next)
+			return merged
+		}
+		guard receipt != previous else { return }
+		let bytes = try JSONEncoder().encode(receipt)
+		let temporary = ".quota-withdrawals-\(UUID().uuidString)"
+		let fd = openat(directory.descriptor, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+		guard fd >= 0 else { throw AppGroupSnapshotByteReadError.unreadable }
+		defer { close(fd); unlinkat(directory.descriptor, temporary, 0) }
+		try bytes.withUnsafeBytes { buffer in
+			var offset = 0
+			while offset < buffer.count {
+				let count = Darwin.write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+				if count < 0, errno == EINTR { continue }
+				guard count > 0 else { throw AppGroupSnapshotByteReadError.unreadable }
+				offset += count
+			}
+		}
+		guard fchmod(fd, 0o600) == 0, fsync(fd) == 0, renameat(directory.descriptor, temporary, directory.descriptor, name) == 0,
+			fsync(directory.descriptor) == 0, try load(directory, epoch: epoch) == receipt
+		else { throw AppGroupSnapshotByteReadError.unreadable }
+	}
+}
+
+private extension DesktopSubscriptionClientV1 {
+	/// The wire DTO's stored properties are immutable outside DesktopWire.
+	/// Re-project only when withholding evidence, using the existing decoder
+	/// to keep window keys and nullable fields valid.
+	func withholdingQuotaIdentity() -> Self? {
+		changingQuotaFields { fields in
+			Self.removeQuotaIdentity(from: &fields)
+			if var windows = fields["windows"] as? [[String: Any]] {
+				for index in windows.indices {
+					if var display = windows[index]["display"] as? [String: Any] {
+						display["attributed"] = false
+						windows[index]["display"] = display
+					}
+				}
+				fields["windows"] = windows
+			}
+		}
+	}
+
+	func refusingQuota(
+		_ reason: DesktopQuotaWithdrawalV1.Reason, permanent: Bool = false, through: Int64? = nil
+	) -> Self? {
+		guard let delivery else { return nil }
+		return changingQuotaFields { fields in
+			Self.removeQuotaIdentity(from: &fields)
+			for key in ["observed_at", "observed_reset_at", "tightest_window_key", "source", "failure", "failure_detail"] {
+				fields.removeValue(forKey: key)
+			}
+			fields["windows"] = []
+			fields["stale"] = false
+			fields["delivery"] = [
+				"kind": "withdrawal", "reason": reason.rawValue, "permanent": permanent,
+				"generation": delivery.generation, "sequence": delivery.sequence,
+				"rejected_through": through.map { $0 as Any } ?? NSNull(), "partial": false,
+			]
+		}
+	}
+
+	private static func removeQuotaIdentity(from fields: inout [String: Any]) {
+		for key in ["identity", "plan", "plan_display", "credits_reported", "credits_source", "reset_allowance"] {
+			fields.removeValue(forKey: key)
+		}
+		fields["attribution_confirmed"] = false
+	}
+
+	private func changingQuotaFields(_ change: (inout [String: Any]) -> Void) -> Self? {
+		guard let bytes = try? JSONEncoder().encode(self),
+			var fields = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any]
+		else { return nil }
+		change(&fields)
+		guard let updated = try? JSONSerialization.data(withJSONObject: fields) else { return nil }
+		return try? JSONDecoder().decode(Self.self, from: updated)
+	}
+}
+
+/// App-side ordering shares the publisher's interpretation of a receipt
+/// position. Its additional durable floor covers read-time account vetoes
+/// which the database has not committed yet.
+@MainActor
+private final class DesktopQuotaPublicationOrder {
+	struct Binding: Hashable {
+		/// The full wire identity still has to match the open directory.
+		let root: String
+		let epoch: Int64
+
+		static func inode(of root: String) -> String {
+			root.split(separator: ":", maxSplits: 1).last.map(String.init) ?? root
+		}
+
+		var inode: String { Self.inode(of: root) }
+
+		static func == (lhs: Self, rhs: Self) -> Bool { lhs.epoch == rhs.epoch && lhs.inode == rhs.inode }
+
+		func hash(into hasher: inout Hasher) {
+			hasher.combine(inode)
+			hasher.combine(epoch)
+		}
+	}
+
+	struct Decision {
+		let display, widget: DesktopSubscriptionSnapshotV1
+		let withdrawFirst: Bool
+	}
+
+	private struct Client {
+		var entry = AppGroupQuotaReceipts.Entry()
+		var shown: DesktopSubscriptionClientV1?
+	}
+
+	private(set) var binding: Binding?
+	private var observed: UInt64 = 0
+	private var lastFacts: DesktopSubscriptionSnapshotV1?
+	private var clients: [String: Client] = [:]
+	private var durable: [Binding: [String: NativeQuotaWithdrawalFile.Boundary]] = [:]
+	private var pending: Set<Binding> = []
+	private var damagedThrough: UInt64?
+	private var repairingReceipt = false
+	private var latestPosition: AppGroupQuotaReceipts.Position?
+	private var knownReceipts: [String: AppGroupQuotaReceipts.Entry] = [:]
+	private var retired: [Binding: AppGroupQuotaReceipts.Position] = [:]
+
+	var needsRetry: Bool { binding.map(pending.contains) ?? false }
+
+	func retry(using directory: (String) -> URL?) {
+		guard let binding, pending.contains(binding), let url = directory(binding.root),
+			let opened = try? NativeQuotaWithdrawalFile.open(url, for: binding.root)
+		else { return }
+		do {
+			try NativeQuotaWithdrawalFile.save(durable[binding] ?? [:], to: opened, epoch: binding.epoch,
+				repairing: repairingReceipt)
+			pending.remove(binding)
+			if repairingReceipt {
+				repairingReceipt = false
+				damagedThrough = nil
+			}
+		} catch { return }
+	}
+
+	static func position(_ root: String, _ transaction: DesktopQuotaTransactionV1) -> AppGroupQuotaReceipts.Position {
+		func digest(_ value: String) -> String {
+			SHA256.hash(data: Data(value.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+		}
+		return .init(root: digest(root), epoch: transaction.coreEpoch, revision: transaction.revision,
+			boot: transaction.boot.map(digest), mono: transaction.mono)
+	}
+
+	func accept(
+		_ section: DesktopSubscriptionSnapshotV1, operation: UInt64, issuedThrough: UInt64, servingBound: Bool,
+		group: AppGroupSnapshotStore?, directory: (String) -> URL?
+	) -> Decision? {
+		// Preserve observed receipts across a subsequent transient read failure.
+		if let group, let receipts = try? group.quotaState().receipts {
+			knownReceipts.merge(receipts.clients) { old, new in
+				guard old.accepts(new.position) else { return old }
+				if !new.position.changesContext(from: old.position),
+					new.generation < old.generation || new.generation == old.generation && new.sequence < old.sequence {
+					return old
+				}
+				return new
+			}
+		}
+		let suppliedRoot = section.delivery?.root
+		let verifiedRoot: String? = suppliedRoot ?? (section.delivery == nil ? binding.flatMap {
+			guard let url = directory($0.root), (try? NativeQuotaWithdrawalFile.open(url, for: $0.root)) != nil else { return nil }
+			return $0.root
+		} : nil)
+		guard let root = verifiedRoot else {
+			guard operation > observed else { return nil }
+			observed = operation
+			// A failure to verify isn't evidence that the root changed. Keep
+			// this session's vetted copy for when its root is verified again.
+			return unavailable(refuseKnownRoot: true)
+		}
+		guard let transaction = section.delivery?.transaction else {
+			guard operation > observed else { return nil }
+			observed = operation
+			if let old = binding, old.inode != Binding.inode(of: root) {
+				clearContext()
+				binding = nil
+				return Decision(display: .unavailable, widget: section, withdrawFirst: true)
+			}
+			return retainedWithoutIdentity()
+		}
+		let candidate = Binding(root: root, epoch: transaction.coreEpoch)
+		let position = Self.position(root, transaction)
+		let localPosition = Self.position(candidate.inode, transaction)
+		let previous = retired[candidate]
+		if let previous, !localPosition.followsRetirement(previous) { return nil }
+		let opened: AppGroupQuotaDirectory?
+		if let url = directory(root) {
+			guard let verified = try? NativeQuotaWithdrawalFile.open(url, for: root) else {
+				return operation >= observed ? unavailable(refuseKnownRoot: true) : nil
+			}
+			opened = verified
+		} else { opened = nil }
+		let changedContext = binding != nil && candidate != binding
+		if changedContext {
+			guard servingBound || operation >= observed else { return nil }
+			if let latestPosition, localPosition.predates(latestPosition, allowEqual: previous == nil) { return nil }
+			clearContext()
+		}
+		if let old = latestPosition {
+			// A later transaction can finish an earlier-started bootstrap
+			// read. A read ordinal can break a tie, but cannot make an old
+			// transaction new or veto a strictly newer read.
+			guard AppGroupQuotaReceipts.Entry(position: old).accepts(localPosition) else { return nil }
+			let newerRevision = transaction.revision > (old.revision ?? -1)
+			let newerStamp = old.boot != nil && old.boot == localPosition.boot &&
+				(localPosition.mono ?? -1) > (old.mono ?? -1)
+			guard operation >= observed || newerRevision || newerStamp else { return nil }
+		}
+		retired.removeValue(forKey: candidate)
+		binding = candidate
+		latestPosition = localPosition
+		observed = max(observed, operation)
+		var pauseForDamage: Decision?
+		if let opened {
+			do {
+				if let disk = try NativeQuotaWithdrawalFile.load(opened, epoch: candidate.epoch) {
+					for (client, boundary) in disk.clients {
+						let value = boundary.forClient(client)
+						if value != boundary { pending.insert(candidate) }
+						var merged = durable[candidate]?[client] ?? value
+						merged.merge(value)
+						durable[candidate, default: [:]][client] = merged
+					}
+				}
+			} catch {
+				if damagedThrough == nil {
+					damagedThrough = issuedThrough
+					pauseForDamage = unavailable(refuseKnownRoot: true)
+					// Keep known vetoes and transaction watermarks; the
+					// prior display cache cannot repair a damaged receipt.
+					lastFacts = nil
+					for name in clients.keys { clients[name]?.shown = nil }
+				}
+			}
+		}
+		let waitForFreshRead = damagedThrough.map { operation <= $0 } == true
+		guard section.available else {
+			return changedContext ? Decision(display: .unavailable, widget: section, withdrawFirst: true) : retainedWithoutIdentity()
+		}
+
+		var verifiedSnapshot = false
+		var shown: [DesktopSubscriptionClientV1] = []
+		var outgoing: [DesktopSubscriptionClientV1] = []
+		var withdrawal = changedContext
+		var rejectedSettings = false
+		var acceptedAny = false
+		for name in DesktopSubscriptionClientV1.supportedClients {
+			var client = clients[name] ?? Client()
+			let received = section.clients.first { $0.client == name }
+			let reply = section.quotaReturn(for: name)
+			let shared = knownReceipts[name]
+			let sameContext = shared.map {
+				!position.changesContext(from: $0.position) || position.continuesAcrossDeviceChange(from: $0.position)
+			} ?? false
+			let generation: Int64?
+			let sequence: Int64?
+			switch reply {
+			case let .snapshot(record):
+				(generation, sequence) = (record.delivery?.generation, record.delivery?.sequence)
+			case let .withdrawal(proof):
+				generation = proof.generation
+				// A trusted comparison can invalidate the entire generation
+				// independently of the sequence of its last numeric window.
+				sequence = proof.permanent && received?.delivery?.comparison == .different ? nil : proof.sequence
+			case .transportFailure:
+				(generation, sequence) = (nil, nil)
+			}
+			func precedes(_ entry: AppGroupQuotaReceipts.Entry) -> Bool {
+				guard let generation else { return false }
+				if generation != entry.generation { return generation < entry.generation }
+				return sequence.map { $0 < entry.sequence } ?? false
+			}
+			let sharedIsNewer = shared.map { entry in
+				if !entry.accepts(position) || sameContext && precedes(entry) { return true }
+				return false
+			} ?? false
+			let localIsNewer = !client.entry.accepts(localPosition) || precedes(client.entry)
+			if sharedIsNewer || localIsNewer {
+				if let previous = client.shown,
+					!sharedIsNewer || previous.delivery.map({ value in
+						shared.map { $0.allowed && value.generation == $0.generation && value.sequence >= $0.sequence } ?? true
+					}) == true {
+					shown.append(previous)
+				}
+				if case .withdrawal = reply { rejectedSettings = true }
+				continue
+			}
+			let sameSetting = lastFacts?.reading == section.reading && lastFacts?.selectedClients == section.selectedClients
+			let previousReason = client.entry.reason
+			let previousRecord = client.shown
+			client.entry.advance(to: localPosition)
+			acceptedAny = true
+			switch reply {
+			case .transportFailure:
+				if let previous = client.shown?.withholdingQuotaIdentity() {
+					client.shown = previous
+					shown.append(previous)
+					outgoing.append(previous)
+				}
+			case let .withdrawal(proof):
+				guard proof.reason != .routeUnknown, proof.reason != .unrecognized else {
+					if let previous = client.shown?.withholdingQuotaIdentity() {
+						client.shown = previous
+						shown.append(previous)
+						outgoing.append(previous)
+					}
+					clients[name] = client
+					continue
+				}
+				let entireGeneration = name != "antigravity" && proof.permanent && received?.delivery?.comparison == .different
+				if let generation = proof.generation, proof.permanent,
+					[.contextChanged, .signedOut, .identityKeyReset].contains(proof.reason) {
+					let through = max(proof.rejectedThrough ?? -1, proof.sequence ?? -1)
+					record(.init(generation: generation, sequence: name == "antigravity" || through < 0 ? nil : through,
+						entireGeneration: entireGeneration, operation: operation),
+						for: name, binding: candidate)
+				}
+				if let generation = proof.generation, generation != client.entry.generation {
+					client.entry.generation = generation
+					client.entry.sequence = 0
+				}
+				client.entry.reason = proof.reason
+				client.shown = received
+				if let received {
+					shown.append(received)
+					outgoing.append(entireGeneration ?
+						received.refusingQuota(proof.reason, permanent: true, through: .max) ?? received : received)
+				}
+				withdrawal = withdrawal || !sameSetting || previousReason != proof.reason || previousRecord != received
+			case let .snapshot(record):
+				guard let facts = record.delivery else { continue }
+				if waitForFreshRead {
+					clients[name] = client
+					continue
+				}
+				if let sequence = facts.rejectedThrough {
+					self.record(.init(generation: facts.generation, sequence: sequence, entireGeneration: false,
+						operation: operation), for: name, binding: candidate)
+				}
+				let diskRejects = durable[candidate]?[name]?.rejects(facts.generation, facts.sequence) == true
+				let sameGeneration = sameContext && shared?.generation == facts.generation
+				let sharedRejects = sameGeneration && facts.sequence <= (shared?.sequenceFloor(for: name) ?? -1)
+				if diskRejects || sharedRejects {
+					if diskRejects, let denial = durable[candidate]?[name], denial.generation == facts.generation,
+						let refused = record.refusingQuota(.contextChanged, permanent: true,
+							through: denial.entireGeneration ? .max : denial.sequence) {
+						client.shown = refused
+						shown.append(refused)
+						outgoing.append(refused)
+						withdrawal = true
+					}
+					break
+				}
+				verifiedSnapshot = true
+				client.entry.generation = facts.generation
+				client.entry.sequence = facts.sequence
+				client.entry.reason = nil
+				client.shown = record
+				shown.append(record)
+				outgoing.append(record)
+			}
+			clients[name] = client
+		}
+		if damagedThrough != nil, !waitForFreshRead, verifiedSnapshot, !repairingReceipt {
+			repairingReceipt = true
+			pending.insert(candidate)
+		}
+		retry(using: directory)
+		if waitForFreshRead, !withdrawal {
+			return pauseForDamage ?? unavailable(refuseKnownRoot: false)
+		}
+		guard acceptedAny else { return nil }
+		// A stale global setting may not hide a client whose successor was
+		// already observed. Leaving that client out of the Widget transfer
+		// also prevents this frame from attempting to renew its permission.
+		let settings = rejectedSettings ? lastFacts : section
+		let display = waitForFreshRead && section.reading
+			? DesktopSubscriptionSnapshotV1.unavailable : assemble(shown, using: section, settings: settings)
+		let widget = assemble(outgoing, using: section, settings: rejectedSettings ? nil : section)
+		lastFacts = display
+		return Decision(display: display, widget: widget, withdrawFirst: withdrawal)
+	}
+
+	private func clearContext() {
+		if let binding, let latestPosition { retired[binding] = latestPosition }
+		clients.removeAll()
+		lastFacts = nil
+		latestPosition = nil
+		damagedThrough = nil
+		repairingReceipt = false
+	}
+
+	private func record(_ value: NativeQuotaWithdrawalFile.Boundary, for client: String, binding: Binding) {
+		let previous = durable[binding]?[client]
+		var merged = previous ?? value
+		merged.merge(value)
+		if merged != previous {
+			durable[binding, default: [:]][client] = merged
+			pending.insert(binding)
+		}
+	}
+
+	private func assemble(
+		_ clients: [DesktopSubscriptionClientV1], using position: DesktopSubscriptionSnapshotV1,
+		settings: DesktopSubscriptionSnapshotV1?
+	) -> DesktopSubscriptionSnapshotV1 {
+		.init(available: true, reading: settings?.reading ?? true, clients: clients,
+			projection: position.projection, selectedClients: settings?.selectedClients, delivery: position.delivery)
+	}
+
+	private func retainedWithoutIdentity() -> Decision {
+		guard let lastFacts else { return unavailable(refuseKnownRoot: false) }
+		var refusal = false
+		let anonymous = lastFacts.clients.compactMap { record -> DesktopSubscriptionClientV1? in
+			if let binding, let facts = record.delivery, facts.kind == .snapshot,
+				let denial = durable[binding]?[record.client], denial.rejects(facts.generation, facts.sequence) {
+				guard denial.generation == facts.generation else { return nil }
+				refusal = true
+				return record.refusingQuota(.contextChanged, permanent: true,
+					through: denial.entireGeneration ? .max : denial.sequence)
+			}
+			if let receipt = knownReceipts[record.client], let facts = record.delivery,
+				let binding, let transaction = lastFacts.delivery?.transaction {
+				let position = Self.position(binding.root, transaction)
+				// The receipt's sequence fence rejects figures, not the
+				// zero-window withdrawal that installed that fence. A newer
+				// context/transaction can still supersede the old reason.
+				let isWithdrawal = facts.kind == .withdrawal && record.windows.isEmpty
+				guard receipt.accepts(position),
+					position.changesContext(from: receipt.position) ||
+						(facts.generation >= receipt.generation &&
+							(isWithdrawal || facts.sequence > (receipt.sequenceFloor(for: record.client) ?? -1)))
+				else { return nil }
+			}
+			return record.withholdingQuotaIdentity()
+		}
+		let section = assemble(anonymous, using: lastFacts, settings: lastFacts)
+		return Decision(display: section, widget: section, withdrawFirst: refusal)
+	}
+
+	private func unavailable(refuseKnownRoot: Bool) -> Decision {
+		if refuseKnownRoot, let lastFacts {
+			let refusals = lastFacts.clients.compactMap { $0.refusingQuota(.unrecognized) }
+			let section = assemble(refusals, using: lastFacts, settings: lastFacts)
+			return Decision(display: .unavailable, widget: section, withdrawFirst: !refusals.isEmpty)
+		}
+		return Decision(display: .unavailable, widget: .unavailable, withdrawFirst: false)
+	}
+}
+
 @MainActor
 @Observable
 public final class DesktopRefreshCoordinator {
@@ -3328,6 +3888,19 @@ public final class DesktopRefreshCoordinator {
 	private let quotaRefresher: (any DesktopQuotaRefreshing)?
 	private let alertDeliverer: (any QuotaAlertDelivering)?
 	private let snapshotPublisher: WidgetSnapshotPublisher?
+	@ObservationIgnored private let quotaStore: AppGroupSnapshotStore?
+	@ObservationIgnored private let quotaOrder = DesktopQuotaPublicationOrder()
+	@ObservationIgnored private var quotaReadSequence: UInt64 = 0
+	@ObservationIgnored private var ignoredQuotaReadsThrough: UInt64 = 0
+	@ObservationIgnored private var quotaDeliveryPaused = false
+	@ObservationIgnored private var quotaRetry: DesktopRefreshClock.Cancel?
+	@ObservationIgnored private var lastQuotaRetry: ContinuousClock.Instant?
+	@ObservationIgnored private var quotaSleepObservers: [NSObjectProtocol] = []
+	@ObservationIgnored var quotaDirectoryOverride: ((String) -> URL?)?
+	@ObservationIgnored private var quotaForWidget: DesktopSubscriptionSnapshotV1?
+	@ObservationIgnored private var quotaRefusals: [DesktopSubscriptionSnapshotV1] = []
+	@ObservationIgnored private var quotaRecoveryOwed = false
+	@ObservationIgnored private var quotaBeforeFirstEnvelope: DesktopSubscriptionSnapshotV1?
 	@ObservationIgnored private let sessionScopeCollector: WidgetSessionScopeBatchCollector?
 	@ObservationIgnored private let wallNow: @MainActor @Sendable () -> Date
 	@ObservationIgnored private var activeRefresh: Task<Void, Never>?
@@ -3342,6 +3915,10 @@ public final class DesktopRefreshCoordinator {
 	/// would lay the whole surface out again before anything is shown.
 	@ObservationIgnored private var publicationHolds = 0
 	@ObservationIgnored private var heldPublication: DesktopServingSnapshotV2?
+	@ObservationIgnored private var heldQuotaRead: UInt64?
+	@ObservationIgnored private var heldQuotaWasAccepted = false
+	@ObservationIgnored private var heldQuotaPending = false
+	@ObservationIgnored private var acceptedQuotaDecision: DesktopQuotaPublicationOrder.Decision?
 	@ObservationIgnored private var quotaOperations: [QuotaOperationID: Task<QuotaOperationResult, Never>] = [:]
 	@ObservationIgnored private var activePeriodicQuota: DesktopQuotaRefreshIntent?
 	/// Alerts already handed over while any quota operation runs. Another one
@@ -3371,7 +3948,8 @@ public final class DesktopRefreshCoordinator {
 		snapshotStore: AppGroupSnapshotStore? = AppGroupSnapshotStore(),
 		widgetSessionScopeCollector: WidgetSessionScopeBatchCollector? = nil,
 		wallNow: @escaping @MainActor @Sendable () -> Date = Date.init,
-		restoreFirstFallback: Duration = .milliseconds(750)
+		restoreFirstFallback: Duration = .milliseconds(750),
+		widgetPublisher: WidgetSnapshotPublisher? = nil
 	) {
 		self.host = host
 		sessionScopeCollector = widgetSessionScopeCollector
@@ -3379,11 +3957,17 @@ public final class DesktopRefreshCoordinator {
 		self.quotaRefresher = quotaRefresher
 		self.alertDeliverer = alertDeliverer
 		self.wallNow = wallNow
-		snapshotPublisher = snapshotStore.map { WidgetSnapshotPublisher(store: $0) }
+		quotaStore = snapshotStore
+		snapshotPublisher = widgetPublisher ?? snapshotStore.map { WidgetSnapshotPublisher(store: $0) }
+		if snapshotStore?.usesSystemContainer == true, quotaRefresher != nil {
+			observeQuotaSleep()
+		}
 	}
 
 	isolated deinit {
 		deferredRefresh?.cancel()
+		quotaRetry?()
+		removeQuotaSleepObservers()
 		fullRefreshWaiters.values.forEach { $0.resume() }
 	}
 
@@ -3402,6 +3986,8 @@ public final class DesktopRefreshCoordinator {
 		if let bootstrap = host as? any DesktopSnapshotBootstrapping {
 			activeRestore = Task { [weak self] in
 				guard let self else { return }
+				await self.snapshotPublisher?.retryQuotaWithdrawals()
+				let readOrder = self.nextQuotaRead()
 				if let prepared = try? await bootstrap.readServingSnapshot(), !Task.isCancelled {
 					if self.latestSnapshot != nil {
 						// After the startup fallback a partial publication can already
@@ -3415,7 +4001,7 @@ public final class DesktopRefreshCoordinator {
 							DesktopServingGenerationV2.compatibleCoreSchema(stored: current.generation.coreSchema, current: restored.coreSchema)
 						else { return }
 					}
-					self.installServingPublication(prepared)
+					self.installServingPublication(prepared, quotaRead: readOrder)
 				}
 			}
 		}
@@ -3461,6 +4047,9 @@ public final class DesktopRefreshCoordinator {
 
 	public func stopAppWork() {
 		appWorkStopped = true
+		quotaRetry?()
+		quotaRetry = nil
+		removeQuotaSleepObservers()
 		observedUsageRound = nil
 		observedBootstrapRoundIDs.removeAll()
 		activeRestore?.cancel()
@@ -3494,22 +4083,51 @@ public final class DesktopRefreshCoordinator {
 		publicationHolds = max(0, publicationHolds - 1)
 		guard publicationHolds == 0, let prepared = heldPublication else { return }
 		heldPublication = nil
-		installServingPublication(prepared, releasingHold: true)
+		installServingPublication(prepared, quotaRead: heldQuotaRead, releasingHold: true)
 	}
 
-	private func installServingPublication(_ prepared: DesktopServingSnapshotV2, releasingHold: Bool = false) {
+	private func installServingPublication(_ prepared: DesktopServingSnapshotV2, quotaRead: UInt64?, releasingHold: Bool = false) {
 		if publicationHolds > 0, let current = servingHeader?.generation {
 			let new = prepared.header.generation
 			if current.stateIdentity == new.stateIdentity, current.coreEpoch == new.coreEpoch,
 				current.sessionEpoch == new.sessionEpoch, current.coreSchema == new.coreSchema,
 				current.sessionSchema == new.sessionSchema {
 				heldPublication = prepared
+				heldQuotaRead = quotaRead
+				heldQuotaWasAccepted = false
+				let subscription = prepared.payload.data.subscription
+				let mayWithdraw = DesktopSubscriptionClientV1.supportedClients.contains { name in
+					if case .withdrawal = subscription.quotaReturn(for: name) { return true }
+					return false
+				}
+				let visibleWidgetQuota = quotaForWidget
+				if let visible = latestSnapshot, let quotaRead, subscription.delivery != nil, mayWithdraw,
+					let accepted = acceptProtectedQuota(subscription, readOrder: quotaRead) {
+					heldQuotaWasAccepted = true
+					heldQuotaPending = true
+					if acceptedQuotaDecision?.withdrawFirst == true {
+						let updated = visible.replacingSubscription(accepted)
+						showStandaloneQuota(updated)
+						Task { await publishWidgetSnapshot(updated, collectsSessionScope: false) }
+					} else {
+						quotaForWidget = visibleWidgetQuota
+					}
+				}
 				return
 			}
 		}
 		// Anything that reaches install arrived after a held publication and
 		// supersedes it; releasing must never bring back an older identity.
+		// Quota may already have been accepted while checking for a refusal.
+		// Use the latest accepted decision, including a newer standalone
+		// result, instead of passing the held read through ordering twice.
+		let acceptedHeldQuota = releasingHold && heldQuotaPending && !quotaDeliveryPaused &&
+			(heldQuotaRead ?? 0) > ignoredQuotaReadsThrough ? acceptedQuotaDecision : nil
+		let alreadyAccepted = releasingHold && heldQuotaWasAccepted
 		heldPublication = nil
+		heldQuotaRead = nil
+		heldQuotaWasAccepted = false
+		heldQuotaPending = false
 		let installStarted = PerfTrace.begin()
 		if let previous = servingHeader {
 			let old = previous.generation
@@ -3538,7 +4156,14 @@ public final class DesktopRefreshCoordinator {
 			return
 		}
 		update(\.servingHeader, prepared.header)
-		let installed = installSubscription(prepared.payload.data.subscription, into: prepared.payload)
+		if let acceptedHeldQuota { quotaForWidget = acceptedHeldQuota.widget }
+		let installed: DesktopWireEnvelopeV1
+		if alreadyAccepted, let acceptedHeldQuota {
+			installed = prepared.payload.replacingSubscription(acceptedHeldQuota.display)
+		} else {
+			installed = installSubscription(prepared.payload.data.subscription, into: prepared.payload,
+				current: acceptedHeldQuota?.display, quotaRead: quotaRead, servingBound: true)
+		}
 		let subscriptionChanged = latestSnapshot?.data.subscription != installed.data.subscription
 		update(\.latestSnapshot, installed)
 		switch fullAttempt {
@@ -3552,7 +4177,7 @@ public final class DesktopRefreshCoordinator {
 		}
 		let publishFull: Bool
 		if releasingHold, case .succeeded = fullAttempt { publishFull = true } else { publishFull = false }
-		if snapshotPublisher != nil, publishFull || (subscriptionChanged && installed.data.subscription.projection.value != nil) {
+		if snapshotPublisher != nil, publishFull || (subscriptionChanged && (quotaForWidget != nil || installed.data.subscription.projection.value != nil)) {
 			Task {
 				guard latestSnapshot == installed else { return }
 				await publishWidgetSnapshot(installed, collectsSessionScope: publishFull)
@@ -3785,6 +4410,7 @@ public final class DesktopRefreshCoordinator {
 		update(\.scanProgress, .waiting)
 
 		if let bootstrap = host as? any DesktopSnapshotBootstrapping {
+			let readOrder = nextQuotaRead()
 			let quotaTask = Task { [weak self] in await self?.runRoundQuota(request, mode: .standalone) ?? [] }
 			do {
 				let prepared = try await observingUsageRound(usageRound, generation: currentGeneration) {
@@ -3792,13 +4418,13 @@ public final class DesktopRefreshCoordinator {
 						progress: { [weak self] progress in Task { @MainActor in self?.publishProgress(progress, generation: currentGeneration) } },
 						publication: { [weak self] prepared in Task { @MainActor in
 							guard let self, self.generation == currentGeneration else { return }
-							self.installServingPublication(prepared)
+							self.installServingPublication(prepared, quotaRead: readOrder)
 						} }
 					)
 				}
 				guard currentGeneration == generation, !Task.isCancelled else { return }
 				guard let prepared else { throw HelperExecutionError.malformedOutput }
-				installServingPublication(prepared)
+				installServingPublication(prepared, quotaRead: readOrder)
 				// A narrower result may leave a compatible older full snapshot
 				// visible. It cannot stand in for a new-schema terminal result.
 				if let envelope = latestSnapshot, servingHeader?.generation.coreSchema == prepared.header.generation.coreSchema {
@@ -3814,6 +4440,10 @@ public final class DesktopRefreshCoordinator {
 			}
 			for result in await quotaTask.value {
 				guard currentGeneration == generation, !Task.isCancelled else { return }
+				// Standalone failures were already handled when the read
+				// finished. Replaying one after the terminal frame can hide a
+				// sign-in just verified by that frame.
+				guard result.subscription?.available == true else { continue }
 				await publishStandaloneQuota(result, retryEqual: false)
 			}
 			return
@@ -3824,6 +4454,7 @@ public final class DesktopRefreshCoordinator {
 		guard currentGeneration == generation, !Task.isCancelled else { return }
 
 		do {
+			let readOrder = nextQuotaRead()
 			let envelope = try await observingUsageRound(usageRound, generation: currentGeneration) {
 				try await host.refresh(recentLimit: request.recentLimit) { [weak self] progress in
 					Task { @MainActor in
@@ -3832,9 +4463,12 @@ public final class DesktopRefreshCoordinator {
 				}
 			}
 			guard currentGeneration == generation, !Task.isCancelled else { return }
-			var installed = installSubscription(envelope.data.subscription, into: envelope)
+			var installed = installSubscription(envelope.data.subscription, into: envelope, quotaRead: readOrder)
 			for result in quotaResults where quotaIntentIsCurrent(result.intent) {
-				if let candidate = result.subscription, candidate.projection.value != nil {
+				// Protected quota is applied before scanning. Only legacy
+				// projections still need the old post-scan merge here.
+				if let candidate = result.subscription, candidate.delivery == nil,
+					candidate.projection.value != nil {
 					installed = installSubscription(candidate, into: installed, current: installed.data.subscription)
 				}
 			}
@@ -3916,15 +4550,18 @@ public final class DesktopRefreshCoordinator {
 		guard quotaIntentIsCurrent(intent) else { return unavailable }
 		await deliverQuotaAlerts(alerts, acknowledgingTo: quotaRefresher)
 		guard quotaIntentIsCurrent(intent) else { return unavailable }
+		let readOrder = nextQuotaRead()
 		let subscription = await quotaRefresher.fetchSubscription()
 		guard quotaIntentIsCurrent(intent) else { return unavailable }
-		let result = QuotaOperationResult(intent: intent, subscription: subscription)
+		let result = QuotaOperationResult(intent: intent, readOrder: readOrder, subscription: subscription)
 		switch mode {
 		case .standalone: await publishStandaloneQuota(result)
 		case .deferToFull:
 			// Local eligibility and committed invalidation can withdraw an
 			// older card immediately while other sections are still scanning.
-			if let subscription, subscription.projection.value != nil,
+			if subscription?.delivery != nil || quotaOrder.binding != nil {
+				await publishStandaloneQuota(result)
+			} else if let subscription, subscription.projection.value != nil,
 				subscription.clients.contains(where: {
 					$0.client == "antigravity" && (!$0.applicable || $0.quotaContext.value != nil || $0.failure == .probeDisabled)
 				}) || subscription.selectedClients?.contains("antigravity") == false &&
@@ -3948,8 +4585,13 @@ public final class DesktopRefreshCoordinator {
 	}
 
 	private func installSubscription(_ candidate: DesktopSubscriptionSnapshotV1, into envelope: DesktopWireEnvelopeV1,
-	                                 current: DesktopSubscriptionSnapshotV1? = nil) -> DesktopWireEnvelopeV1 {
-		let installed = current ?? latestSnapshot?.data.subscription
+	                                 current: DesktopSubscriptionSnapshotV1? = nil,
+	                                 quotaRead: UInt64? = nil, servingBound: Bool = false) -> DesktopWireEnvelopeV1 {
+		let installed = current ?? latestSnapshot?.data.subscription ?? quotaBeforeFirstEnvelope
+		if candidate.delivery != nil || quotaOrder.binding != nil {
+			let accepted = quotaRead.flatMap { acceptProtectedQuota(candidate, readOrder: $0, servingBound: servingBound) }
+			return envelope.replacingSubscription(accepted ?? installed ?? .unavailable)
+		}
 		let previous = installed?.projection.value
 		let accept: Bool
 		if let key = candidate.projection.value {
@@ -3970,14 +4612,26 @@ public final class DesktopRefreshCoordinator {
 	}
 
 	private func publishStandaloneQuota(_ result: QuotaOperationResult, retryEqual: Bool = true) async {
-		guard quotaIntentIsCurrent(result.intent), let subscription = result.subscription,
-			let baseline = latestSnapshot
-		else { return }
-		let updated = installSubscription(subscription, into: baseline)
+		guard quotaIntentIsCurrent(result.intent), let readOrder = result.readOrder else { return }
+		let subscription = result.subscription ?? .unavailable
+		guard result.subscription != nil || quotaOrder.binding != nil else { return }
+		guard let baseline = latestSnapshot else {
+			// A verified refusal is actionable even before the data scan.
+			if let accepted = acceptProtectedQuota(subscription, readOrder: readOrder) {
+				quotaBeforeFirstEnvelope = accepted
+				if let snapshotPublisher { await sendQuotaRefusals(to: snapshotPublisher) }
+				await scheduleQuotaRetryIfNeeded()
+			}
+			return
+		}
+		let updated = installSubscription(subscription, into: baseline, quotaRead: readOrder)
 		guard updated != baseline else {
 			// A rejected older response isn't a retry. An equal response can
 			// finish a write that failed after the menu data was installed.
-			if retryEqual, subscription == baseline.data.subscription {
+			if readOrder > ignoredQuotaReadsThrough, !quotaRefusals.isEmpty || quotaRecoveryOwed && subscription.available {
+				await publishWidgetSnapshot(baseline, collectsSessionScope: false)
+			} else if retryEqual, (subscription == baseline.data.subscription ||
+				quotaForWidget != nil && readOrder > ignoredQuotaReadsThrough) {
 				switch widgetPublication {
 				case .failedBeforeCommit, .indeterminateAfterCommit:
 					await publishWidgetSnapshot(baseline, collectsSessionScope: false)
@@ -3986,19 +4640,137 @@ public final class DesktopRefreshCoordinator {
 			}
 			return
 		}
-		update(\.latestSnapshot, updated)
-		switch state {
-		case .ready:
-			update(\.state, .ready(updated))
-		case let .degraded(_, issue):
-			update(\.state, .degraded(previous: updated, issue: issue))
-		case .refreshing:
-			update(\.state, .refreshing(previous: updated))
-		case .uninitialized:
-			return
-		}
+		showStandaloneQuota(updated)
 		// A quota-only update keeps the session-scope batch already published.
 		await publishWidgetSnapshot(updated, collectsSessionScope: false)
+	}
+
+	private func showStandaloneQuota(_ envelope: DesktopWireEnvelopeV1) {
+		update(\.latestSnapshot, envelope)
+		switch state {
+		case .ready:
+			update(\.state, .ready(envelope))
+		case let .degraded(_, issue):
+			update(\.state, .degraded(previous: envelope, issue: issue))
+		case .refreshing:
+			update(\.state, .refreshing(previous: envelope))
+		case .uninitialized:
+			break
+		}
+	}
+
+	private func sendQuotaRefusals(to publisher: WidgetSnapshotPublisher) async {
+		while !quotaDeliveryPaused, !appWorkStopped, !Task.isCancelled, !quotaRefusals.isEmpty {
+			await publisher.withdrawQuota(requiredBy: quotaRefusals.removeFirst())
+		}
+	}
+
+	private func nextQuotaRead() -> UInt64 {
+		quotaReadSequence &+= 1
+		return quotaReadSequence
+	}
+
+	private func quotaDirectory(for root: String) -> URL? {
+		if let quotaDirectoryOverride { return quotaDirectoryOverride(root) }
+		let runner = (quotaRefresher as? EmbeddedHelperRunner) ?? (host as? DesktopHost)?.runner
+		return runner?.lastQuotaDirectory
+	}
+
+	private func acceptProtectedQuota(_ section: DesktopSubscriptionSnapshotV1,
+	                                  readOrder: UInt64, servingBound: Bool = false) -> DesktopSubscriptionSnapshotV1? {
+		guard readOrder > ignoredQuotaReadsThrough, !quotaDeliveryPaused, !appWorkStopped, !Task.isCancelled,
+			section.delivery?.transaction?.coreEpoch == nil || servingHeader == nil ||
+				section.delivery?.transaction?.coreEpoch == servingHeader?.generation.coreEpoch,
+			let decision = quotaOrder.accept(section, operation: readOrder, issuedThrough: quotaReadSequence,
+				servingBound: servingBound, group: quotaStore, directory: quotaDirectory(for:))
+		else { return nil }
+		acceptedQuotaDecision = decision
+		quotaForWidget = decision.widget
+		if decision.withdrawFirst { quotaRefusals.append(decision.widget) }
+		return decision.display
+	}
+
+	private func observeQuotaSleep() {
+		let center = NSWorkspace.shared.notificationCenter
+		quotaSleepObservers = [
+			center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+				Task { @MainActor in await self?.pauseQuotaDelivery() }
+			},
+			center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+				Task { @MainActor in await self?.resumeQuotaDelivery() }
+			},
+		]
+	}
+
+	private func removeQuotaSleepObservers() {
+		guard !quotaSleepObservers.isEmpty else { return }
+		let center = NSWorkspace.shared.notificationCenter
+		quotaSleepObservers.forEach { center.removeObserver($0) }
+		quotaSleepObservers.removeAll()
+	}
+
+	func pauseQuotaDelivery() async {
+		guard !appWorkStopped, !quotaDeliveryPaused else { return }
+		quotaDeliveryPaused = true
+		ignoredQuotaReadsThrough = quotaReadSequence
+		quotaRetry?()
+		quotaRetry = nil
+		lastQuotaRetry = nil
+		await snapshotPublisher?.pauseQuotaDelivery()
+	}
+
+	func resumeQuotaDelivery() async {
+		guard !appWorkStopped, quotaDeliveryPaused else { return }
+		ignoredQuotaReadsThrough = quotaReadSequence
+		await snapshotPublisher?.resumeQuotaDelivery()
+		guard !appWorkStopped else { return }
+		quotaRecoveryOwed = true
+		quotaDeliveryPaused = false
+		await scheduleQuotaRetryIfNeeded()
+		await verifyQuotaAfterResume()
+	}
+
+	private func scheduleQuotaRetryIfNeeded() async {
+		guard !appWorkStopped, !quotaDeliveryPaused, quotaRetry == nil else { return }
+		let owed = await snapshotPublisher?.undeliveredQuotaClients ?? []
+		guard !appWorkStopped, !quotaDeliveryPaused, quotaRetry == nil else { return }
+		guard quotaOrder.needsRetry || !owed.isEmpty else {
+			lastQuotaRetry = nil
+			return
+		}
+		let now = refreshClock.now()
+		lastQuotaRetry = lastQuotaRetry ?? now
+		quotaRetry = refreshClock.schedule(now.advanced(by: .seconds(30))) { [weak self] in
+			guard let self else { return nil }
+			self.quotaRetry = nil
+			return Task { await self.retryQuotaDelivery() }
+		}
+	}
+
+	private func retryQuotaDelivery() async {
+		guard !appWorkStopped, !quotaDeliveryPaused else { return }
+		let now = refreshClock.now()
+		let resumed = lastQuotaRetry.map { $0.duration(to: now) > .seconds(90) } == true
+		lastQuotaRetry = now
+		quotaOrder.retry(using: quotaDirectory(for:))
+		if resumed {
+			ignoredQuotaReadsThrough = quotaReadSequence
+			quotaRecoveryOwed = true
+			await snapshotPublisher?.resumeQuotaDelivery()
+		} else {
+			await snapshotPublisher?.retryQuotaWithdrawals()
+		}
+		await scheduleQuotaRetryIfNeeded()
+		if resumed { await verifyQuotaAfterResume() }
+	}
+
+	private func verifyQuotaAfterResume() async {
+		guard let quotaRefresher, !appWorkStopped else { return }
+		let intent = makeQuotaIntent(.localOnly)
+		let readOrder = nextQuotaRead()
+		// No probe or rescan is authorized by this delivery recovery.
+		let subscription = await quotaRefresher.fetchSubscription()
+		await publishStandaloneQuota(.init(intent: intent, readOrder: readOrder, subscription: subscription))
 	}
 
 	private func publishProgress(_ progress: DesktopScanProgress, generation: Int) {
@@ -4035,6 +4807,7 @@ public final class DesktopRefreshCoordinator {
 			return
 		}
 
+		quotaBeforeFirstEnvelope = nil
 		update(\.latestSnapshot, envelope)
 		update(\.scanProgress, nil)
 		update(\.state, .ready(envelope))
@@ -4051,6 +4824,10 @@ public final class DesktopRefreshCoordinator {
 			widgetPublication = .failedBeforeCommit(generation: widgetPublicationGeneration, issue: .storageUnavailable)
 			return
 		}
+		guard !quotaDeliveryPaused, !appWorkStopped, !Task.isCancelled else { return }
+		await sendQuotaRefusals(to: snapshotPublisher)
+		await scheduleQuotaRetryIfNeeded()
+		guard !quotaDeliveryPaused, !appWorkStopped, !Task.isCancelled else { return }
 		let summary = collectsSessionScope
 			? await widgetSessionScopeSummary(for: envelope, publisher: snapshotPublisher)
 			: await snapshotPublisher.lastSessionScopeSummary() ?? .unavailable(AppGroupSessionScopeSummaryReason.summaryUnavailable)
@@ -4062,13 +4839,16 @@ public final class DesktopRefreshCoordinator {
 		else { return }
 		widgetPublicationGeneration &+= 1
 		let publicationGeneration = widgetPublicationGeneration
+		let widgetEnvelope = quotaForWidget.map { current.replacingSubscription($0) } ?? current
 		let result = await snapshotPublisher.publish(
-			AppGroupDesktopSnapshotV1(envelope: current, sessionScopeSummary: summary),
+			AppGroupDesktopSnapshotV1(envelope: widgetEnvelope, sessionScopeSummary: summary, publicationTime: wallNow()),
 			generation: publicationGeneration
 		)
+		await scheduleQuotaRetryIfNeeded()
 		guard publicationGeneration == widgetPublicationGeneration else { return }
 		switch result {
 		case let .published(affectedKinds):
+			if widgetEnvelope.data.subscription.available, affectedKinds.contains(.quota) { quotaRecoveryOwed = false }
 			widgetPublication = .succeeded(generation: publicationGeneration, affectedKinds: affectedKinds)
 		case .superseded:
 			break

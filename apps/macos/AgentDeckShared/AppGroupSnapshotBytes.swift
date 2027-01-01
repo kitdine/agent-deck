@@ -824,6 +824,33 @@ struct AppGroupQuotaReceipts: Codable, Equatable, Sendable {
 			if let root, let previous = old.root, root != previous { return true }
 			return epoch != nil && old.epoch != nil && epoch != old.epoch
 		}
+
+		/// A remembered context can become current again after a new, verified
+		/// read. Its revision cannot roll back, and mono is comparable only
+		/// within a boot. With no comparable stamps, require a newer revision
+		/// or evidence of a different boot.
+		func followsRetirement(_ old: Self) -> Bool {
+			guard let revision, let previous = old.revision, revision >= previous else { return false }
+			if let boot, let prior = old.boot {
+				if boot != prior { return true }
+				if let mono, let last = old.mono { return mono > last }
+			}
+			return revision > previous
+		}
+
+		/// A different device number after a reboot can change the root
+		/// digest without replacing the database. A filesystem restore can
+		/// also preserve the epoch, but its older revision is a new scope.
+		func continuesAcrossDeviceChange(from old: Self) -> Bool {
+			guard let epoch, let revision, let prior = old.revision,
+				let boot, let oldBoot = old.boot else { return false }
+			return epoch == old.epoch && boot != oldBoot && revision >= prior
+		}
+
+		func predates(_ current: Self, allowEqual: Bool) -> Bool {
+			guard let boot, boot == current.boot, let mono, let last = current.mono else { return false }
+			return allowEqual ? mono < last : mono <= last
+		}
 	}
 
 	struct Entry: Codable, Equatable, Sendable {
@@ -845,27 +872,48 @@ struct AppGroupQuotaReceipts: Codable, Equatable, Sendable {
 		var sequence: Int64 = 0
 		var rejectedThrough: Int64?
 
-		func accepts(_ next: Position) -> Bool {
-			if let root = next.root, root != position.root {
-				guard let old = retiredRoots[root]?.position else { return true }
-				guard let epoch = next.epoch else { return false }
-				if let prior = old.epoch, prior != epoch { return epoch > prior }
-				guard let revision = next.revision, revision > (old.revision ?? -1) else { return false }
-				if next.boot == position.boot, let last = position.mono, let mono = next.mono { return mono > last }
-				return true
+		private static func contextKey(_ position: Position) -> String? {
+			guard let root = position.root, let epoch = position.epoch else { return nil }
+			return "\(root):\(epoch)"
+		}
+
+		private func retiredContext(_ next: Position) -> PreviousRoot? {
+			if let key = Self.contextKey(next), let previous = retiredRoots[key] { return previous }
+			if let root = next.root, let previous = retiredRoots[root], previous.position.epoch == next.epoch {
+				return previous
 			}
-			if let epoch = next.epoch, let old = position.epoch, epoch != old { return epoch > old }
+			return nil
+		}
+
+		func accepts(_ next: Position) -> Bool {
+			if next.changesContext(from: position) {
+				let previous = retiredContext(next)
+				guard !next.predates(position, allowEqual: previous == nil) else { return false }
+				return previous.map { next.followsRetirement($0.position) } ?? true
+			}
 			if let revision = next.revision, let old = position.revision, revision != old { return revision > old }
 			if next.boot == position.boot, let mono = next.mono, let old = position.mono { return mono >= old }
 			return true
 		}
 
+		/// Older publishers accidentally fenced sequence zero after a
+		/// committed Antigravity withdrawal. This client has no sequence
+		/// fence at zero. The receipt still denies its original draft.
+		func sequenceFloor(for client: String) -> Int64? {
+			if client == "antigravity", rejectedThrough == 0 { return nil }
+			return rejectedThrough
+		}
+
 		mutating func advance(to next: Position) {
 			if next.changesContext(from: position) {
-				let previous = next.root.flatMap { retiredRoots.removeValue(forKey: $0) }
-				if let old = position.root, old != next.root {
-					retiredRoots[old] = .init(position: position, generation: generation, sequence: sequence, rejectedThrough: rejectedThrough)
+				let previous = retiredContext(next)
+				if let key = Self.contextKey(next) { retiredRoots.removeValue(forKey: key) }
+				if let root = next.root, retiredRoots[root]?.position.epoch == next.epoch {
+					retiredRoots.removeValue(forKey: root)
 				}
+				let old = PreviousRoot(position: position, generation: generation, sequence: sequence, rejectedThrough: rejectedThrough)
+				if let key = Self.contextKey(position) { retiredRoots[key] = old }
+				if let root = position.root, root != next.root { retiredRoots[root] = old }
 				position = next
 				generation = 0
 				sequence = 0
@@ -875,6 +923,14 @@ struct AppGroupQuotaReceipts: Codable, Equatable, Sendable {
 					generation = previous.generation
 					sequence = previous.sequence
 					rejectedThrough = previous.rejectedThrough
+				}
+				if next.continuesAcrossDeviceChange(from: old.position) {
+					if old.generation > generation {
+						(generation, sequence, rejectedThrough) = (old.generation, old.sequence, old.rejectedThrough)
+					} else if old.generation == generation {
+						sequence = max(sequence, old.sequence)
+						reject(through: old.rejectedThrough)
+					}
 				}
 			} else {
 				position.root = next.root ?? position.root

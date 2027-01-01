@@ -498,6 +498,12 @@ public actor WidgetSnapshotPublisher {
 				entry.permanent = false
 				entry.sequence = 0
 			}
+			// Rehabilitate a legacy zero fence only by committing a new,
+			// qualified draft. Nothing reauthorizes the original draft.
+			if entry.rejectedThrough != entry.sequenceFloor(for: client) {
+				guard !record.readableWindows.isEmpty else { continue }
+				entry.rejectedThrough = entry.sequenceFloor(for: client)
+			}
 			entry.reject(through: rejectedThrough)
 			guard sequence >= entry.sequence, sequence > (entry.rejectedThrough ?? -1) else { continue }
 			entry.advance(to: position)

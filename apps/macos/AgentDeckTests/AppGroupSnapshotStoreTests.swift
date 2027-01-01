@@ -1872,7 +1872,14 @@ final class AppGroupSnapshotStoreTestsQuotaAuthorization: XCTestCase {
 
 	func testR3VerifiedNewRootIsDeliveredAfterAnotherWritersUpdate() async throws {
 		let h = try harness()
-		let moved = try snapshot(["claude": Reading(percent: 80)], root: "2:2")
+		let moved = try snapshot(["claude": Reading(percent: 80)], root: "2:2") {
+			// This read happens after the other writer sampled its mono=2,
+			// even though the other writer is still holding the lease.
+			var transaction = $0["transaction"] as! Object
+			transaction["mono"] = 3
+			$0["transaction"] = transaction
+			$0["projection"] = transaction
+		}
 		let second = try await contended(h) { second in
 			let busy = await second.publish(moved, generation: 1)
 			XCTAssertEqual(busy, .superseded)
@@ -1910,7 +1917,9 @@ final class AppGroupSnapshotStoreTestsQuotaAuthorization: XCTestCase {
 		let rebuilt = try snapshot(["claude": Reading(percent: 88, sequence: 1)], epoch: 2) {
 			var transaction = $0["transaction"] as! Object
 			transaction["revision"] = 1
+			transaction["mono"] = 3 // same host boot, sampled after the queued mono=2 read
 			$0["transaction"] = transaction
+			$0["projection"] = transaction
 		}
 		let second = try await contended(h) { second in _ = await second.publish(rebuilt, generation: 1) }
 		XCTAssertEqual(h.percents("claude"), [66, 67])

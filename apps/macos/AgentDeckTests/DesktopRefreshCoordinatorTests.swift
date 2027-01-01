@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import os
 import Observation
 import XCTest
 @_spi(DesktopApp) @testable import AgentDeckShared
@@ -151,9 +153,10 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 
 	private func checkReleaseDuringRunningFullOnlyPublishesChangedSection(disabled: Bool) async throws {
 		let first = try servingCoordinatorFixture(id: "first", full: false)
-		let full = try servingCoordinatorFixture(id: "held", full: true)
-		let newer = try newerQuota(than: full.payload, available: disabled, reading: !disabled)
-		let held = DesktopServingSnapshotV2(header: full.header, payload: full.payload.replacingSubscription(newer))
+		let overlay = try servingCoordinatorFixture(id: "held-quota-overlay", full: false)
+		let full = try servingCoordinatorFixture(id: "final", full: true)
+		let newer = try newerQuota(than: overlay.payload, available: disabled, reading: !disabled)
+		let held = DesktopServingSnapshotV2(header: overlay.header, payload: overlay.payload.replacingSubscription(newer))
 		let host = ControlledServingRefresher(restore: nil, partial: first, final: full)
 		let reader = ScriptedWidgetBatchReader([.failure(.timedOut)])
 		let store = AppGroupSnapshotStore(directoryURL: storeDirectory())
@@ -162,8 +165,8 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		let task = c.startInitialRefresh()
 		await host.waitUntilSuspended()
 		let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-		while (try? store.read()) == nil, ContinuousClock.now < deadline { await Task.yield() }
-		XCTAssertTrue(try store.read().subscription.available)
+		while (try? store.read().subscription.recordsWithFigures.count) != 2, ContinuousClock.now < deadline { await Task.yield() }
+		XCTAssertEqual(Set(try store.read().subscription.recordsWithFigures.keys), ["codex", "claude"])
 		let prior = try WidgetQuotaBaseline(store)
 		c.holdPublications()
 		host.publish(held)
@@ -172,11 +175,23 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		XCTAssertEqual(c.servingHeader?.publicationID, "first")
 		c.releasePublications()
 		let written = ContinuousClock.now.advanced(by: .seconds(3))
-		while c.latestSnapshot?.data.subscription != newer || (disabled && (try? store.read().subscription.reading) != false) {
+		func readingOffWasPublished() -> Bool {
+			let legacy = store.directoryURL.appendingPathComponent(AppGroupSnapshotStore.fileName)
+			guard (try? store.read().subscription.reading) == false,
+				let bytes = try? Data(contentsOf: legacy),
+				let slot = try? JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: bytes) else { return false }
+			return !slot.subscription.reading
+		}
+		while c.servingHeader != held.header || (disabled && !readingOffWasPublished()) {
 			if ContinuousClock.now >= written { break }
 			await Task.yield()
 		}
-		XCTAssertEqual(c.latestSnapshot?.data.subscription, newer)
+		XCTAssertEqual(c.servingHeader, held.header)
+		if disabled {
+			XCTAssertEqual(c.latestSnapshot?.data.subscription, newer)
+		} else {
+			try assertAnonymousQuotaRetention(c.latestSnapshot?.data.subscription, from: first.payload.data.subscription)
+		}
 		try prior.check(store, disabled: disabled)
 		let asks = await reader.deliveryAsks
 		XCTAssertTrue(asks.isEmpty, "held release before full success must not recollect session scope")
@@ -279,17 +294,25 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		let baseline = AppGroupDesktopSnapshotV1(envelope: final.payload, sessionScopeSummary: noSummary)
 		let clock = ContinuousClock()
 		let deadline = clock.now.advanced(by: .seconds(3))
-		while (try? store.read()) != baseline, clock.now < deadline {
+		func fullDataWerePublished() -> Bool {
+			guard let written = try? store.read() else { return false }
+			return written.replacingSubscription(baseline.subscription) == baseline
+				&& Set(written.subscription.recordsWithFigures.keys) == ["codex", "claude"]
+		}
+		while !fullDataWerePublished(), clock.now < deadline {
 			try await Task.sleep(for: .milliseconds(10))
 		}
-		let fullPublishedBeforeQuota = (try? store.read()) == baseline
+		let fullPublishedBeforeQuota = fullDataWerePublished()
 		let prior = try WidgetQuotaBaseline(store)
 		await quota.resume()
 		await initial.value
 		XCTAssertTrue(fullPublishedBeforeQuota, "the fixture must finish full publication before quota")
-		let updated = final.payload.replacingSubscription(subscription)
-		XCTAssertNotEqual(updated, final.payload)
-		XCTAssertEqual(coordinator.latestSnapshot, updated)
+		if disabled {
+			XCTAssertEqual(coordinator.latestSnapshot, final.payload.replacingSubscription(subscription))
+		} else {
+			XCTAssertEqual(coordinator.latestSnapshot?.replacingSubscription(final.payload.data.subscription), final.payload)
+			try assertAnonymousQuotaRetention(coordinator.latestSnapshot?.data.subscription, from: final.payload.data.subscription)
+		}
 		try prior.check(store, disabled: disabled)
 		if case .succeeded = coordinator.widgetPublication {} else { XCTFail("merged widget publication did not succeed") }
 	}
@@ -493,8 +516,8 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 	}
 
 	func testServingPartialPublicationDoesNotWaitForQuotaOrGlobalTerminal() async throws {
-		let partial = try servingCoordinatorFixture(id: "first-partial", full: false)
-		let final = try servingCoordinatorFixture(id: "final-full", full: true)
+		let partial = try servingCoordinatorFixture(id: "first-partial", full: false, quotaUnavailable: true)
+		let final = try servingCoordinatorFixture(id: "final-full", full: true, quotaUnavailable: true)
 		let host = ControlledServingRefresher(restore: nil, partial: partial, final: final)
 		let quota = SuspendingQuotaRefresher(alerts: [])
 		let now = ISO8601DateFormatter().date(from: "2026-08-13T10:00:00Z")!
@@ -2021,9 +2044,10 @@ private struct WidgetQuotaBaseline {
 		let sealed = try XCTUnwrap(reader.seal(candidate) { $0 })
 		let legacy = try Data(contentsOf: store.directoryURL.appendingPathComponent(AppGroupSnapshotStore.fileName))
 		let slot = try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: legacy)
-		XCTAssertEqual(slot.subscription.clients, [])
 		XCTAssertEqual(after.replacingSubscription(snapshot.subscription), snapshot)
 		if disabled {
+			XCTAssertFalse(slot.subscription.reading)
+			XCTAssertTrue(slot.subscription.clients.allSatisfy { $0.windows.isEmpty && $0.identity.value == nil && $0.plan == nil })
 			XCTAssertFalse(current.reading)
 			XCTAssertFalse(after.subscription.reading)
 			XCTAssertTrue(sealed.publications.isEmpty)
@@ -2036,21 +2060,78 @@ private struct WidgetQuotaBaseline {
 			}
 			XCTAssertTrue(sealed.subscription.clients.allSatisfy { $0.windows.isEmpty && $0.identity.value == nil })
 		} else {
-			XCTAssertEqual(current, receipts)
-			XCTAssertEqual(after.subscription, snapshot.subscription)
-			XCTAssertEqual(sealed.subscription, snapshot.subscription)
+			XCTAssertEqual(slot.subscription.clients, [])
+			XCTAssertTrue(current.reading)
+			XCTAssertEqual(current.selectedClients, receipts.selectedClients)
+			for client in ["codex", "claude"] {
+				let old = try XCTUnwrap(receipts.clients[client])
+				let latest = try XCTUnwrap(current.clients[client])
+				XCTAssertTrue(latest.allowed)
+				XCTAssertEqual(latest.withdrawalSequence, old.withdrawalSequence)
+				let record = try XCTUnwrap(after.subscription.recordsWithFigures[client])
+				XCTAssertEqual(record.windows, snapshot.subscription.recordsWithFigures[client]?.windows)
+				XCTAssertNil(record.identity.value)
+				XCTAssertNil(record.plan)
+				if let publication = sealed.publications[client] {
+					XCTAssertEqual(publication.id, latest.publicationID)
+				}
+			}
 		}
 	}
 }
 
+private func assertAnonymousQuotaRetention(
+	_ installed: DesktopSubscriptionSnapshotV1?, from previous: DesktopSubscriptionSnapshotV1,
+	file: StaticString = #filePath, line: UInt = #line
+) throws {
+	let current = try XCTUnwrap(installed, file: file, line: line)
+	XCTAssertTrue(current.available, file: file, line: line)
+	XCTAssertTrue(current.reading, file: file, line: line)
+	XCTAssertEqual(current.selectedClients, previous.selectedClients, file: file, line: line)
+	XCTAssertEqual(current.projection, previous.projection, file: file, line: line)
+	for prior in previous.clients {
+		let record = try XCTUnwrap(current.clients.first { $0.client == prior.client }, file: file, line: line)
+		XCTAssertEqual(record.windows, prior.windows, file: file, line: line)
+		XCTAssertEqual(record.observedAt, prior.observedAt, file: file, line: line)
+		XCTAssertNil(record.identity.value, file: file, line: line)
+		XCTAssertNil(record.displayPlanShortName, file: file, line: line)
+	}
+}
+
 private func newerQuota(than envelope: DesktopWireEnvelopeV1, available: Bool, reading: Bool = true) throws -> DesktopSubscriptionSnapshotV1 {
-	let p = try XCTUnwrap(envelope.data.subscription.projection.value)
-	return .init(available: available, reading: reading, clients: [], projection: .value(.init(coreEpoch: p.coreEpoch, revision: p.revision, boot: p.boot, mono: p.mono + 1)))
+	let current = envelope.data.subscription
+	let p = try XCTUnwrap(current.projection.value)
+	let projection = DesktopQuotaProjectionV1(coreEpoch: p.coreEpoch, revision: p.revision, boot: p.boot, mono: p.mono + 1)
+	// These explicit legacy-coordinator tests exercise the old input path.
+	guard let delivery = current.delivery else {
+		return .init(available: available, reading: reading, clients: [], projection: .value(projection))
+	}
+	// Explicitly disabling reading writes a setting and advances the
+	// projection revision. A second read of the same state only advances mono.
+	let revision = reading ? p.revision : p.revision + 1
+	let transaction = DesktopQuotaTransactionV1(coreEpoch: p.coreEpoch, revision: revision, boot: p.boot, mono: p.mono + 1)
+	let answer = DesktopQuotaDeliveryV1(root: delivery.root, requestID: nil, transaction: transaction)
+	if !available {
+		// A verified root whose settings could not be read keeps the transaction
+		// position, but has neither projection nor client records.
+		return .init(available: false, clients: [], projection: .null, delivery: answer)
+	}
+	if !reading {
+		let bytes = try producerFixtureData("quota-presentation.json")
+		let sections = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self, from: bytes)
+		let off = try XCTUnwrap(sections["reading off"])
+		let clients = off.clients.filter { record in current.selectedClients?.contains(record.client) ?? true }
+		let disabled = DesktopQuotaProjectionV1(coreEpoch: p.coreEpoch, revision: revision, boot: p.boot, mono: p.mono + 1)
+		return .init(available: true, reading: false, clients: clients, projection: .value(disabled),
+			selectedClients: current.selectedClients, delivery: answer)
+	}
+	return .init(available: true, clients: current.clients, projection: .value(projection),
+		selectedClients: current.selectedClients, delivery: answer)
 }
 
 func servingCoordinatorFixture(id: String, full: Bool, generationChanges: [String: Any] = [:],
 	day: String = "2026-08-13", nextDay: String = "2026-08-14", sessionTotal: Int? = nil,
-	time: String = "10:00:00", freshness: String = "stale") throws -> DesktopServingSnapshotV2 {
+	time: String = "10:00:00", freshness: String = "stale", quotaUnavailable: Bool = false) throws -> DesktopServingSnapshotV2 {
 	var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: producerFixtureData("snapshot-complete.json")) as? [String: Any])
 	let generatedAt = "\(day)T\(time)Z"
 	payload["generated_at"] = generatedAt
@@ -2070,11 +2151,23 @@ func servingCoordinatorFixture(id: String, full: Bool, generationChanges: [Strin
 	var generation: [String: Any] = ["state_identity": "fixture-state", "core_epoch": 1, "session_epoch": 2, "core_schema": 31, "session_schema": 2, "usage_revision": 3, "session_revision": 4]
 	generation.merge(generationChanges) { _, new in new }
 	// A valid serving fixture carries the generation of its actual header.
-	if var data = payload["data"] as? [String: Any], var sub = data["subscription"] as? [String: Any],
-		var presentation = sub["presentation"] as? [String: Any], var p = presentation["projection"] as? [String: Any] {
-		p["core_epoch"] = generation["core_epoch"]
-		presentation["projection"] = p
-		sub["presentation"] = presentation; data["subscription"] = sub; payload["data"] = data
+	if var data = payload["data"] as? [String: Any] {
+		if quotaUnavailable {
+			// Usage-round and retry fixtures exercise the other domains when
+			// the helper could not provide a protected quota section.
+			data.removeValue(forKey: "subscription")
+		} else if var sub = data["subscription"] as? [String: Any],
+			var presentation = sub["presentation"] as? [String: Any] {
+			for key in ["projection", "transaction"] {
+				if var position = presentation[key] as? [String: Any] {
+					position["core_epoch"] = generation["core_epoch"]
+					presentation[key] = position
+				}
+			}
+			sub["presentation"] = presentation
+			data["subscription"] = sub
+		}
+		payload["data"] = data
 	}
 	let body: [String: Any] = ["payload": payload, "header": [
 		"format_version": 1, "wire_version": 2, "publication_id": id, "projection_version": 1,
@@ -3153,9 +3246,9 @@ extension XCTestCase {
 extension DesktopRefreshCoordinatorTests {
 	func testUsageRoundStartupRestoresDataWithoutReplayingThePreviousCount() async throws {
 		let saved = try servingCoordinatorFixture(id: "saved-40", full: true,
-			generationChanges: ["core_schema": 40], time: "09:00:00")
+			generationChanges: ["core_schema": 40], time: "09:00:00", quotaUnavailable: true)
 		let current = try servingCoordinatorFixture(id: "current-42", full: true,
-			generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema])
+			generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema], quotaUnavailable: true)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: current.header.generatedAt))
 		let publication = try usageRoundPublication(current)
 		let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -3213,9 +3306,9 @@ extension DesktopRefreshCoordinatorTests {
 
 	func testUsageRoundFailureDoesNotCreateOrRedateSnapshots() async throws {
 		let saved = try servingCoordinatorFixture(id: "restored", full: true,
-			generationChanges: ["core_schema": 40], time: "09:00:00")
+			generationChanges: ["core_schema": 40], time: "09:00:00", quotaUnavailable: true)
 		let fresh = try servingCoordinatorFixture(id: "fresh", full: true, generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema],
-			freshness: "current")
+			freshness: "current", quotaUnavailable: true)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: fresh.header.generatedAt))
 		for scenario in ["empty", "old", "new"] {
 			let failure = usageRoundStream(scan: false, session: "failed", round: "failure")
@@ -3239,8 +3332,8 @@ extension DesktopRefreshCoordinatorTests {
 	}
 
 	func testUsageRoundSupersededBootstrapCannotReplay() async throws {
-		let a = try servingCoordinatorFixture(id: "first", full: true, time: "09:00:00")
-		let b = try servingCoordinatorFixture(id: "second", full: true)
+		let a = try servingCoordinatorFixture(id: "first", full: true, time: "09:00:00", quotaUnavailable: true)
+		let b = try servingCoordinatorFixture(id: "second", full: true, quotaUnavailable: true)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: b.header.generatedAt))
 		let first = try usageRoundPublication(a) + usageRoundStream(scan: false, round: "A")
 		let second = try usageRoundPublication(b) + usageRoundStream(scan: false, count: "1", round: "B")
@@ -3311,7 +3404,8 @@ extension DesktopRefreshCoordinatorTests {
 	}
 
 	func testUsageRoundClearsAtActualStartAndNeverReplays() async throws {
-		let snapshot = try servingCoordinatorFixture(id: "current", full: true, generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema])
+		let snapshot = try servingCoordinatorFixture(id: "current", full: true,
+			generationChanges: ["core_schema": DesktopServingGenerationV2.maximumSupportedCoreSchema], quotaUnavailable: true)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 		let prefix = try usageRoundPublication(snapshot)
 		func success(_ count: String, _ round: String) -> TestHelperBehavior {
@@ -3349,7 +3443,7 @@ extension DesktopRefreshCoordinatorTests {
 	}
 
 	func testUsageRoundEarlyDeliveryIgnoresLateTerminalAndBatch() async throws {
-		let snapshot = try servingCoordinatorFixture(id: "settled", full: true)
+		let snapshot = try servingCoordinatorFixture(id: "settled", full: true, quotaUnavailable: true)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: snapshot.header.generatedAt))
 		let head = try usageRoundPublication(snapshot) + usageRoundStream(scan: false)
 		let batch = Data(#"{"schema_version":2,"command":"desktop.bootstrap","type":"session_scope_batch","data":{}}"#.utf8)
@@ -3401,5 +3495,1336 @@ extension DesktopRefreshCoordinatorTests {
 			XCTAssertEqual(calls.count, scan ? 2 : 1)
 			XCTAssertEqual(calls.first.map { Array($0.prefix { $0 != "--request-id" }) }, ["--format", "ndjson"] + name.components(separatedBy: "."))
 		}
+	}
+}
+
+// MARK: Quota publication order
+
+extension DesktopRefreshCoordinatorTests {
+	func testQuotaPublicationRejectsGAfterCoordinatorObservesSuccessor() async throws {
+		for withdrawal in [false, true] {
+			let rig = try QuotaPublicationRig(directory: storeDirectory())
+			let old = try rig.frame(.reading(37), revision: 20, generation: 0)
+			let next = try rig.frame(.reading(74), revision: 27, generation: 1, sequence: 2)
+			let late = try rig.frame(withdrawal ? .different : .reading(37), revision: 21, generation: 0)
+			let coordinator = rig.coordinator(initial: old)
+			await coordinator.startInitialRefresh().value
+			let original = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"])
+			rig.failWithdrawals.withLock { $0 = true }
+			rig.failApprovals.withLock { $0 = true }
+			await rig.deliver(next, to: coordinator)
+			XCTAssertEqual(rig.visible(coordinator), 74)
+			XCTAssertEqual(try rig.store.quotaState().receipts.clients["claude"], original,
+				"the external receipt has not observed the successor")
+			let deliveries = rig.widgetReloads
+			await rig.deliver(late, to: coordinator)
+			XCTAssertEqual(rig.visible(coordinator), 74)
+			XCTAssertEqual(try rig.store.quotaState().receipts.clients["claude"], original)
+			XCTAssertEqual(rig.widgetReloads, deliveries)
+			XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+			let reads = await rig.source.readCount
+			XCTAssertEqual(reads, 3)
+			coordinator.stopAppWork()
+		}
+	}
+
+	func testQuotaPublicationRejectsGAfterIndependentWidgetReceiptObservesSuccessor() async throws {
+		for withdrawal in [false, true] {
+			let rig = try QuotaPublicationRig(directory: storeDirectory())
+			let old = try rig.frame(withdrawal ? .different : .reading(37), revision: 20, generation: 0)
+			let successor = try rig.frame(.reading(75), revision: 27, generation: 1, sequence: 2)
+			let independent = WidgetSnapshotPublisher(store: rig.store, now: { QuotaPublicationRig.instant })
+			let seeded = await independent.publish(
+				AppGroupDesktopSnapshotV1(envelope: rig.page.replacingSubscription(successor)), generation: 1
+			)
+			guard case .published = seeded else { return XCTFail("independent writer did not publish") }
+			let receipt = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"])
+			let coordinator = rig.coordinator(initial: old)
+			await coordinator.startInitialRefresh().value
+			XCTAssertNil(rig.visible(coordinator), "a cold App must withhold G against the receipt for G+1")
+			XCTAssertEqual(try rig.widgetValue(), 75)
+			XCTAssertEqual(try rig.store.quotaState().receipts.clients["claude"], receipt)
+			XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+			await rig.deliver(successor, to: coordinator)
+			XCTAssertEqual(rig.visible(coordinator), 75)
+			coordinator.stopAppWork()
+		}
+	}
+
+	func testQuotaPublicationAcceptedBoundaryBeforeSuccessorIsObserved() async throws {
+		for withdrawal in [false, true] {
+			let rig = try QuotaPublicationRig(directory: storeDirectory())
+			let initial = try rig.frame(.reading(31), revision: 20, generation: 0)
+			let unseenSuccessor = try rig.frame(.reading(75), revision: 27, generation: 1, sequence: 2)
+			let g = try rig.frame(withdrawal ? .different : .reading(37), revision: 21, generation: 0)
+			let coordinator = rig.coordinator(initial: initial)
+			await coordinator.startInitialRefresh().value
+			await rig.deliver(g, to: coordinator)
+			// Accepted boundary: a producer may already have committed G+1.
+			// Without the reply or an authorization receipt, the App judges G.
+			XCTAssertEqual(rig.visible(coordinator), withdrawal ? nil : 37)
+			XCTAssertEqual(try rig.widgetValue(), withdrawal ? nil : 37)
+			let before = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"])
+			XCTAssertEqual(before.generation, 0)
+			XCTAssertEqual(before.allowed, !withdrawal)
+			await rig.deliver(unseenSuccessor, to: coordinator)
+			XCTAssertEqual(rig.visible(coordinator), 75)
+			XCTAssertEqual(try rig.widgetValue(), 75)
+			let after = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"])
+			XCTAssertEqual(after.generation, 1)
+			XCTAssertTrue(after.allowed)
+			coordinator.stopAppWork()
+		}
+	}
+
+	func testQuotaVetoSurvivesUnreadableComparisonAndRestart() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let old = try rig.frame(.reading(41), revision: 20, generation: 0)
+		let refused = try rig.frame(.different, revision: 21, generation: 0, projection: false)
+		let retryOfG = try rig.frame(.reading(59), revision: 22, generation: 0)
+		let sameRootUnreadable = try rig.frame(.unreadable, revision: 23, generation: 0)
+		var coordinator = rig.coordinator(initial: old)
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(rig.visible(coordinator), 41)
+		await rig.deliver(refused, to: coordinator)
+		XCTAssertNil(rig.visible(coordinator))
+		XCTAssertNil(try rig.widgetValue())
+		let mode = try FileManager.default.attributesOfItem(atPath: rig.vetoFile.path)[.posixPermissions] as? NSNumber
+		XCTAssertEqual(mode?.intValue, 0o600)
+		let receipt = try Data(contentsOf: rig.vetoFile)
+		await rig.deliver(sameRootUnreadable, to: coordinator)
+		await rig.deliver(retryOfG, to: coordinator)
+		XCTAssertNil(rig.visible(coordinator))
+		coordinator.stopAppWork()
+		// Separate Widget storage isolates the private veto from the existing
+		// App Group denial. The new coordinator has to load the file itself.
+		let restartedStore = AppGroupSnapshotStore(directoryURL: storeDirectory())
+		coordinator = rig.coordinator(initial: retryOfG, replacementStore: restartedStore)
+		await coordinator.startInitialRefresh().value
+		XCTAssertNil(rig.visible(coordinator))
+		XCTAssertFalse(try XCTUnwrap(restartedStore.quotaState().receipts.clients["claude"]).allowed)
+		XCTAssertEqual(try Data(contentsOf: rig.vetoFile), receipt)
+		await rig.deliver(try rig.frame(.reading(82), revision: 24, generation: 1), to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator), 82)
+		coordinator.stopAppWork()
+	}
+
+	func testQuotaWarmUnreadableRootAndSameRootSettingsFailureUseDifferentFallbacks() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let source = try rig.frame(.reading(43), revision: 21, generation: 0)
+		let cold = try rig.frame(.unreadable, revision: 20, generation: 0)
+		let warm = try rig.frame(.unreadable, revision: 22, generation: 0)
+		let unverified = try rig.frame(.unverified, revision: 23, generation: 0)
+		let coordinator = rig.coordinator(initial: cold)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(coordinator.latestSnapshot?.data.subscription.available, false)
+		await rig.deliver(source, to: coordinator)
+		let verified = try XCTUnwrap(rig.record(coordinator))
+		XCTAssertEqual(rig.visible(coordinator), 43)
+		XCTAssertNotNil(verified.identity.value)
+		await rig.deliver(warm, to: coordinator)
+		let anonymous = try XCTUnwrap(rig.record(coordinator))
+		XCTAssertEqual(anonymous.windows.first?.usedPercent, 43)
+		XCTAssertEqual(anonymous.windows.first?.observedAt, verified.windows.first?.observedAt)
+		XCTAssertNil(anonymous.identity.value)
+		XCTAssertNil(anonymous.displayPlanShortName)
+		XCTAssertFalse(anonymous.attributionConfirmed)
+		XCTAssertEqual(try rig.widgetValue(), 43)
+		await rig.deliver(unverified, to: coordinator)
+		XCTAssertEqual(coordinator.latestSnapshot?.data.subscription.available, false)
+		XCTAssertNil(try rig.widgetValue())
+		await rig.deliver(try rig.frame(.reading(43), revision: 24, generation: 0), to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator), 43)
+		XCTAssertEqual(try rig.widgetValue(), 43)
+		XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+	}
+
+	func testQuotaRoutePauseCanRecoverWithoutAnAccountVeto() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(44), revision: 20, generation: 0)
+		let coordinator = rig.coordinator(initial: a)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		let readAt = rig.record(coordinator)?.windows.first?.observedAt
+		await rig.deliver(try rig.frame(.routePause, revision: 21, generation: 0), to: coordinator)
+		XCTAssertNil(rig.visible(coordinator))
+		XCTAssertNil(try rig.widgetValue())
+		XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+		await rig.deliver(try rig.frame(.reading(44), revision: 22, generation: 0), to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator), 44)
+		XCTAssertEqual(rig.record(coordinator)?.windows.first?.observedAt, readAt)
+		XCTAssertEqual(try rig.widgetValue(), 44)
+	}
+
+	func testQuotaRecoveryReloadsSameValueOnceWithoutDispatchingAnotherProbe() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(45), revision: 20, generation: 0)
+		let coordinator = rig.coordinator(initial: a)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		let before = rig.widgetReloads
+		await rig.deliver(a, to: coordinator)
+		XCTAssertEqual(rig.widgetReloads, before)
+		await coordinator.pauseQuotaDelivery()
+		await rig.clock.advance(1_200)
+		XCTAssertEqual(rig.widgetReloads, before)
+		XCTAssertEqual(try rig.widgetValue(), 45)
+		let dispatches = await rig.source.refreshCount
+		await coordinator.resumeQuotaDelivery()
+		XCTAssertEqual(rig.widgetReloads, before + 1)
+		let after = await rig.source.refreshCount
+		XCTAssertEqual(after, dispatches)
+		await rig.deliver(a, to: coordinator)
+		XCTAssertEqual(rig.widgetReloads, before + 1)
+	}
+
+	func testQuotaWithdrawalRetriesUseRunningTimeAndStopAtConfirmedRefusal() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(52), revision: 20, generation: 0)
+		let coordinator = rig.coordinator(initial: a)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		let oldEntry = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"])
+		rig.failWithdrawals.withLock { $0 = true }
+		await rig.deliver(try rig.frame(.different, revision: 21, generation: 0), to: coordinator)
+		XCTAssertNil(rig.visible(coordinator))
+		XCTAssertTrue(try rig.store.quotaState().faults.marks(.withdrawalFailing, "claude", oldEntry))
+		for _ in 0 ..< 10 { await rig.clock.advance(30) }
+		await coordinator.pauseQuotaDelivery()
+		await rig.clock.advance(1_200)
+		XCTAssertFalse(try rig.store.quotaState().faults.marks(.expired, "claude", oldEntry))
+		await coordinator.resumeQuotaDelivery()
+		for _ in 0 ..< 9 { await rig.clock.advance(30) }
+		XCTAssertTrue(try rig.store.quotaState().faults.marks(.withdrawalFailing, "claude", oldEntry))
+		await rig.clock.advance(30)
+		XCTAssertTrue(try rig.store.quotaState().faults.marks(.expired, "claude", oldEntry))
+		XCTAssertNil(try rig.widgetValue())
+		rig.failWithdrawals.withLock { $0 = false }
+		await rig.clock.advance(30)
+		XCTAssertEqual(try rig.store.quotaState().receipts.clients["claude"]?.allowed, false)
+		let attempts = rig.withdrawalWrites.withLock { $0 }
+		await rig.clock.advance(30)
+		XCTAssertEqual(rig.withdrawalWrites.withLock { $0 }, attempts)
+	}
+
+	func testQuotaCorruptPrivateReceiptDoesNotManufactureAWithdrawal() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let old = try rig.frame(.reading(41), revision: 20, generation: 0)
+		let corrupt = Data("incomplete".utf8)
+		try corrupt.write(to: rig.vetoFile)
+		try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rig.vetoFile.path)
+		let coordinator = rig.coordinator(initial: old)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(coordinator.latestSnapshot?.data.subscription.available, false)
+		XCTAssertNil(try rig.store.quotaState().receipts.clients["claude"])
+		XCTAssertEqual(try Data(contentsOf: rig.vetoFile), corrupt)
+		// A separate verified read, rather than a cached reply, can
+		// reconstruct the document from the current producer facts.
+		await rig.deliver(try rig.frame(.reading(65), revision: 27, generation: 1, sequence: 2), to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator), 65)
+		XCTAssertEqual(try rig.widgetValue(), 65)
+		XCTAssertNotEqual(try Data(contentsOf: rig.vetoFile), corrupt)
+		let dispatches = await rig.source.refreshCount
+		XCTAssertEqual(dispatches, 2, "one startup and one requested refresh, without a compensating probe")
+	}
+}
+
+@MainActor
+private final class QuotaPublicationRig {
+	typealias Object = [String: Any]
+
+	enum Frame {
+		case reading(Int)
+		case claudeUsageWithoutLocalProof(Int)
+		case different
+		case committedClaudeSwitch
+		case routePause
+		case antigravityUnknown
+		case codexContradiction
+		case codexSignOut
+		case antigravityReading(Int)
+		case antigravityWithdrawal(DesktopQuotaWithdrawalV1.Reason)
+		case unreadable
+		case unverified
+	}
+
+	nonisolated static var instant: Date { Date(timeIntervalSince1970: 1_791_806_400) }
+	let page: DesktopWireEnvelopeV1
+	let store: AppGroupSnapshotStore
+	let source = QuotaPublicationTestSource()
+	let clock = QuotaPublicationTestClock()
+	let root: URL
+	let rootID: String
+	let vetoFile: URL
+	let failWithdrawals = OSAllocatedUnfairLock(initialState: false)
+	let failApprovals = OSAllocatedUnfairLock(initialState: false)
+	let withdrawalWrites = OSAllocatedUnfairLock(initialState: 0)
+	private let reloads = OSAllocatedUnfairLock(initialState: 0)
+	var widgetReloads: Int { reloads.withLock { $0 } }
+	private let fixture: [String: Object]
+
+	init(directory: URL) throws {
+		let state = directory.appendingPathComponent("state")
+		root = state
+		vetoFile = state.appendingPathComponent("quota-withdrawals-v1.json")
+		try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true,
+			attributes: [.posixPermissions: 0o700])
+		var info = stat()
+		guard lstat(state.path, &info) == 0 else { throw CocoaError(.fileNoSuchFile) }
+		rootID = "\(UInt64(bitPattern: Int64(info.st_dev))):\(info.st_ino)"
+		page = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		fixture = try XCTUnwrap(try JSONSerialization.jsonObject(with: desktopFixtureData("quota-presentation.json")) as? [String: Object])
+		let fail = failWithdrawals
+		let writes = withdrawalWrites
+		let approvals = failApprovals
+		store = AppGroupSnapshotStore(directoryURL: directory.appendingPathComponent("widget"),
+			atomicReplace: { source, target in
+				guard Darwin.rename(source.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+			}, beforeQuotaOperation: { operation in
+				switch operation {
+				case .writeReceipts(.withdrawal):
+					writes.withLock { $0 += 1 }
+					if fail.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) }
+				case .removeDraft:
+					if fail.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) }
+				case .writeReceipts(.approval):
+					if approvals.withLock({ $0 }) { throw CocoaError(.fileWriteUnknown) }
+				default: break
+				}
+			})
+	}
+
+	// Field combinations come from TestTask5RepairProductionQuotaShapes.
+	// Revision counts database writes; Claude/Codex sequence counts quota
+	// cycles; Antigravity writes all published windows with sequence zero.
+	// These epoch labels represent distinct randomly generated database IDs.
+	nonisolated static let firstEpoch: Int64 = 6_218_305_927_014_183_531
+	nonisolated static let restoredEpoch: Int64 = 973_615_417_201_403_069
+
+	func frame(_ type: Frame, revision: Int64, generation: Int64, projection: Bool = true,
+	           sequence: Int64 = 1, epoch: Int64 = QuotaPublicationRig.firstEpoch, boot: String? = "test-boot",
+	           mono: Int64 = 52_000, wireRoot: String? = nil) throws -> DesktopSubscriptionSnapshotV1 {
+		let key: String
+		switch type {
+		case .unreadable: key = "unreadable settings"
+		case .unverified: key = "unverified root"
+		case .different, .committedClaudeSwitch, .routePause: key = "rejections"
+		case .reading, .claudeUsageWithoutLocalProof, .antigravityUnknown, .codexContradiction, .codexSignOut,
+		     .antigravityReading, .antigravityWithdrawal: key = "readings"
+		}
+		var frame = try XCTUnwrap(fixture[key])
+		var wire = try XCTUnwrap(frame["presentation"] as? Object)
+		if key != "unverified root" {
+			wire["root"] = wireRoot ?? rootID
+			var stamp: Object = ["core_epoch": epoch, "revision": revision]
+			if let boot {
+				stamp["boot"] = boot
+				stamp["mono"] = mono
+			}
+			wire["transaction"] = stamp
+			wire["projection"] = projection && boot != nil ? stamp as Any : NSNull()
+		}
+		wire["request_id"] = NSNull()
+		var clients = try XCTUnwrap(wire["clients"] as? [Object])
+		if let index = clients.firstIndex(where: { $0["client"] as? String == "claude" }) {
+			var record = clients[index]
+			var delivery = try XCTUnwrap(record["delivery"] as? Object)
+			switch type {
+			case .antigravityReading, .antigravityWithdrawal, .codexContradiction, .codexSignOut:
+				delivery["generation"] = 0
+				delivery["sequence"] = 1
+			default:
+				delivery["generation"] = generation
+				delivery["sequence"] = sequence
+			}
+			delivery["rejected_through"] = NSNull()
+			if key == "readings" {
+				let percent: Int
+				switch type {
+				case let .reading(value), let .claudeUsageWithoutLocalProof(value): percent = value
+				default: percent = 46
+				}
+				var windows = try XCTUnwrap(record["windows"] as? [Object])
+				windows[0]["used_percent"] = percent
+				if case .claudeUsageWithoutLocalProof = type {
+					delivery["comparison"] = "incomparable"
+					record["source"] = "claude_usage_prose"
+					for index in windows.indices { windows[index]["source"] = "claude_usage_prose" }
+					record["attribution_confirmed"] = false
+					record["plan"] = NSNull()
+					record["identity"] = NSNull()
+				} else {
+					record["attribution_confirmed"] = true
+					record["plan"] = "Max"
+					record["identity"] = [
+						"state": "identified", "freshness": "current", "source": "claude_local_config",
+						"email_masked": "a***@example.test", "observed_at": "2026-10-12T11:00:00Z",
+						"current_until": "2026-10-20T00:00:00Z", "quota_association": "confirmed",
+					] as Object
+				}
+				record["windows"] = windows
+			} else if case .different = type {
+				delivery["reason"] = "context_changed"
+				delivery["comparison"] = "different"
+				record["quota_context"] = ["reason": "context_changed", "invalidated_at": "2026-10-12T12:00:00Z"]
+			} else if case .committedClaudeSwitch = type {
+				delivery["reason"] = "context_changed"
+				delivery["comparison"] = NSNull()
+				record["quota_context"] = ["reason": "context_changed", "invalidated_at": "2026-10-12T12:00:00Z"]
+			} else {
+				delivery["reason"] = "not_official"
+				delivery["permanent"] = false
+				delivery["comparison"] = NSNull()
+				record["applicable"] = false
+				record["applicable_reason"] = "not_official"
+				record["quota_context"] = NSNull()
+			}
+			record["delivery"] = delivery
+			clients[index] = record
+		}
+		// Keep peer dispositions independent of the targeted Claude withdrawal.
+		if key == "rejections", let reading = fixture["readings"]?["presentation"] as? Object,
+			let peers = reading["clients"] as? [Object] {
+			clients = clients.filter { $0["client"] as? String == "claude" } +
+				peers.filter { $0["client"] as? String != "claude" }
+		}
+		if case .antigravityUnknown = type, let index = clients.firstIndex(where: { $0["client"] as? String == "antigravity" }) {
+			clients[index]["identity"] = NSNull()
+			clients[index]["plan"] = NSNull()
+			clients[index]["plan_display"] = NSNull()
+			clients[index]["applicable_reason"] = "route_unknown"
+			clients[index]["attribution_confirmed"] = false
+			var windows = try XCTUnwrap(clients[index]["windows"] as? [Object])
+			for i in windows.indices {
+				var display = try XCTUnwrap(windows[i]["display"] as? Object)
+				display["attributed"] = false
+				windows[i]["display"] = display
+			}
+			clients[index]["windows"] = windows
+			wire["projection"] = NSNull()
+		}
+		for index in clients.indices where clients[index]["client"] as? String == "codex" {
+			var facts = try XCTUnwrap(clients[index]["delivery"] as? Object)
+			facts["sequence"] = 1
+			clients[index]["delivery"] = facts
+		}
+		if case .codexContradiction = type, let index = clients.firstIndex(where: { $0["client"] as? String == "codex" }) {
+			var windows = try XCTUnwrap(clients[index]["windows"] as? [Object])
+			windows[0]["used_percent"] = 69
+			clients[index]["windows"] = windows
+			clients[index]["identity"] = NSNull()
+			clients[index]["plan"] = NSNull()
+			clients[index]["plan_display"] = NSNull()
+			clients[index]["attribution_confirmed"] = false
+			var facts = try XCTUnwrap(clients[index]["delivery"] as? Object)
+			facts["sequence"] = 2
+			facts["rejected_through"] = 1
+			clients[index]["delivery"] = facts
+		}
+		if case .codexSignOut = type, let i = clients.firstIndex(where: { $0["client"] as? String == "codex" }) {
+			clients[i] = permanentWithdrawal(clients[i], reason: .signedOut, generation: 0, sequence: 3, rejected: 2)
+		}
+		if let i = clients.firstIndex(where: { $0["client"] as? String == "antigravity" }) {
+			switch type {
+			case let .antigravityWithdrawal(reason):
+				clients[i] = permanentWithdrawal(clients[i], reason: reason, generation: generation, sequence: 0, rejected: nil)
+			case let .antigravityReading(percent):
+				var facts = try XCTUnwrap(clients[i]["delivery"] as? Object)
+				facts["generation"] = generation
+				facts["sequence"] = 0
+				clients[i]["delivery"] = facts
+				var windows = try XCTUnwrap(clients[i]["windows"] as? [Object])
+				windows[0]["used_percent"] = percent
+				clients[i]["windows"] = windows
+			default: break
+			}
+		}
+		wire["clients"] = clients
+		frame["presentation"] = wire
+		return try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self,
+			from: JSONSerialization.data(withJSONObject: frame))
+	}
+
+	private func permanentWithdrawal(
+		_ card: Object, reason: DesktopQuotaWithdrawalV1.Reason, generation: Int64, sequence: Int64, rejected: Int64?
+	) -> Object {
+		var record = card
+		for key in ["identity", "plan", "plan_display", "observed_at", "source", "tightest_window_key",
+		            "observed_reset_at", "failure", "failure_detail", "credits_reported"] {
+			record.removeValue(forKey: key)
+		}
+		record["windows"] = [Object]()
+		record["attribution_confirmed"] = false
+		record["stale"] = false
+		record["quota_context"] = ["reason": reason.rawValue, "invalidated_at": "2026-10-12T12:00:00Z"]
+		record["delivery"] = [
+			"kind": "withdrawal", "reason": reason.rawValue, "permanent": true,
+			"generation": generation, "sequence": sequence,
+			"rejected_through": rejected.map { $0 as Any } ?? NSNull(), "partial": false,
+		] as Object
+		return record
+	}
+
+	func coordinator(initial: DesktopSubscriptionSnapshotV1, following: DesktopSubscriptionSnapshotV1? = nil,
+	                 hostOverride: (any DesktopSnapshotRefreshing)? = nil, replacementStore: AppGroupSnapshotStore? = nil,
+	                 beforeCommit: @escaping @Sendable () async throws -> Void = {},
+	                 didReloadQuota: @escaping @Sendable () -> Void = {}) -> DesktopRefreshCoordinator {
+		let store = replacementStore ?? self.store
+		let reloads = reloads
+		let uptime = clock.uptime
+		let publisher = WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { kinds in
+			if kinds.contains(.quota) {
+				reloads.withLock { $0 += 1 }
+				didReloadQuota()
+			}
+		}, now: { QuotaPublicationRig.instant }, uptime: { uptime.withLock { $0 } }, beforeCommit: beforeCommit)
+		var responses: [ScriptedSnapshotRefresher.Response] = [.snapshot(page.replacingSubscription(initial))]
+		if let following { responses.append(.snapshot(page.replacingSubscription(following))) }
+		let host = hostOverride ?? ScriptedSnapshotRefresher(responses: responses)
+		let coordinator = DesktopRefreshCoordinator(host: host, quotaRefresher: source, snapshotStore: store,
+			wallNow: { QuotaPublicationRig.instant }, widgetPublisher: publisher)
+		coordinator.quotaDirectoryOverride = { [root, rootID] id in id == rootID ? root : nil }
+		coordinator.refreshClock = clock.value
+		return coordinator
+	}
+
+	func deliver(_ frame: DesktopSubscriptionSnapshotV1, to coordinator: DesktopRefreshCoordinator) async {
+		await source.set(frame)
+		await coordinator.requestQuotaRefresh(manual: true)
+	}
+
+	func record(_ coordinator: DesktopRefreshCoordinator, client: String = "claude") -> DesktopSubscriptionClientV1? {
+		coordinator.latestSnapshot?.data.subscription.clients.first { $0.client == client }
+	}
+
+	func visible(_ coordinator: DesktopRefreshCoordinator, client: String = "claude") -> Double? {
+		record(coordinator, client: client)?.windows.first?.usedPercent
+	}
+
+	func widgetValue(_ client: String = "claude") throws -> Double? {
+		try store.read().subscription.clients.first { $0.client == client }?.windows.first?.usedPercent
+	}
+}
+
+private actor QuotaPublicationTestSource: DesktopQuotaRefreshing {
+	private var next: DesktopSubscriptionSnapshotV1?
+	private(set) var readCount = 0
+	private(set) var refreshCount = 0
+	var gate: QuotaPublicationTestGate?
+
+	func holdNextRead(at gate: QuotaPublicationTestGate) { self.gate = gate }
+
+	func set(_ value: DesktopSubscriptionSnapshotV1?) { next = value }
+	func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1] {
+		refreshCount += 1
+		return []
+	}
+	func acknowledgeQuotaAlerts(ids: [String]) async {}
+	func fetchSubscription() async -> DesktopSubscriptionSnapshotV1? {
+		readCount += 1
+		let reply = next
+		let current = gate
+		gate = nil
+		await current?.arrive()
+		return reply
+	}
+}
+
+@MainActor
+private final class QuotaPublicationTestClock {
+	let uptime = OSAllocatedUnfairLock(initialState: TimeInterval(1))
+	private let start = ContinuousClock.now
+	private var seconds = 0
+	private var timer: (id: UUID, deadline: ContinuousClock.Instant, fire: DesktopRefreshClock.Fire)?
+
+	var value: DesktopRefreshClock {
+		DesktopRefreshClock(now: { self.start.advanced(by: .seconds(self.seconds)) }, schedule: { deadline, fire in
+			let id = UUID()
+			self.timer = (id, deadline, fire)
+			return { [weak self] in
+				if self?.timer?.id == id { self?.timer = nil }
+			}
+		})
+	}
+
+	func advance(_ interval: Int) async {
+		seconds += interval
+		uptime.withLock { $0 += TimeInterval(interval) }
+		guard let timer, timer.deadline <= start.advanced(by: .seconds(seconds)) else { return }
+		self.timer = nil
+		_ = await timer.fire()?.value
+	}
+}
+
+extension DesktopRefreshCoordinatorTests {
+	func testQuotaFullRefreshUsesSamePermanentVetoWhenProjectionKeyIsMissing() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(43), revision: 20, generation: 0)
+		let b = try rig.frame(.different, revision: 22, generation: 0, projection: false)
+		let coordinator = rig.coordinator(initial: a, following: b)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(try rig.widgetValue(), 43)
+		await coordinator.requestFullRefresh(trigger: .manual)
+		XCTAssertNil(rig.visible(coordinator))
+		XCTAssertNil(try rig.widgetValue())
+		XCTAssertTrue(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+		let reads = await rig.source.readCount
+		XCTAssertEqual(reads, 2)
+	}
+
+	func testQuotaInterruptionAndTimeoutDoNotDispatchACompensatingRefreshOrVeto() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(45), revision: 20, generation: 0)
+		let coordinator = rig.coordinator(initial: a)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		let gate = QuotaPublicationTestGate()
+		await rig.source.set(try rig.frame(.different, revision: 21, generation: 0))
+		await rig.source.holdNextRead(at: gate)
+		let interrupted = Task { await coordinator.requestQuotaRefresh(manual: true) }
+		await gate.waitForArrival()
+		interrupted.cancel()
+		await gate.release()
+		await interrupted.value
+		XCTAssertEqual(rig.visible(coordinator), 45)
+		XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+		await rig.source.set(nil)
+		await coordinator.requestQuotaRefresh(manual: true)
+		XCTAssertEqual(rig.visible(coordinator), 45)
+		XCTAssertNil(rig.record(coordinator)?.identity.value)
+		await rig.deliver(try rig.frame(.reading(45), revision: 22, generation: 0), to: coordinator)
+		XCTAssertEqual(rig.record(coordinator)?.delivery?.generation, 0)
+		let dispatches = await rig.source.refreshCount
+		let reads = await rig.source.readCount
+		XCTAssertEqual(dispatches, 4)
+		XCTAssertEqual(reads, 4)
+		XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+	}
+
+	func testQuotaContradictoryCodexNumbersAndUnknownAntigravityRouteKeepFiguresUnattributed() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(47), revision: 20, generation: 0)
+		let coordinator = rig.coordinator(initial: a)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		let old = try XCTUnwrap(coordinator.latestSnapshot?.data.subscription.clients.first { $0.client == "antigravity" })
+		await rig.deliver(try rig.frame(.codexContradiction, revision: 21, generation: 0), to: coordinator)
+		let codex = try XCTUnwrap(coordinator.latestSnapshot?.data.subscription.clients.first { $0.client == "codex" })
+		XCTAssertEqual(codex.windows.first?.usedPercent, 69)
+		XCTAssertNil(codex.identity.value)
+		XCTAssertNil(codex.displayPlanShortName)
+		await rig.deliver(try rig.frame(.antigravityUnknown, revision: 22, generation: 0), to: coordinator)
+		let ag = try XCTUnwrap(coordinator.latestSnapshot?.data.subscription.clients.first { $0.client == "antigravity" })
+		XCTAssertEqual(ag.windows.first?.usedPercent, old.windows.first?.usedPercent)
+		XCTAssertEqual(ag.windows.first?.observedAt, old.windows.first?.observedAt)
+		XCTAssertNil(ag.identity.value)
+		XCTAssertFalse(ag.attributionConfirmed)
+		XCTAssertTrue(try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"]).allowed)
+	}
+
+	func testQuotaOrdinaryInterruptedDraftKeepsPreviousAuthorization() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(49), revision: 20, generation: 0)
+		let b = try rig.frame(.reading(83), revision: 21, generation: 0)
+		let failDraft = OSAllocatedUnfairLock(initialState: false)
+		let gate = QuotaPublicationTestGate()
+		let coordinator = rig.coordinator(initial: a, beforeCommit: {
+			if failDraft.withLock({ $0 }) {
+				await gate.arrive()
+				throw CocoaError(.fileWriteUnknown)
+			}
+		})
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		let before = try rig.store.quotaState().receipts.clients["claude"]
+		failDraft.withLock { $0 = true }
+		let pending = Task { await rig.deliver(b, to: coordinator) }
+		await gate.waitForArrival()
+		XCTAssertEqual(try rig.widgetValue(), 49)
+		XCTAssertEqual(try rig.store.quotaState().receipts.clients["claude"], before)
+		await gate.release()
+		await pending.value
+		XCTAssertEqual(try rig.widgetValue(), 49)
+		failDraft.withLock { $0 = false }
+		await rig.deliver(b, to: coordinator)
+		XCTAssertEqual(try rig.widgetValue(), 83)
+		XCTAssertNotEqual(try rig.store.quotaState().receipts.clients["claude"]?.publicationID, before?.publicationID)
+	}
+}
+
+private actor QuotaPublicationTestGate {
+	private var arrived = false
+	private var released = false
+	private var waitForEntry: CheckedContinuation<Void, Never>?
+	private var waitForRelease: CheckedContinuation<Void, Never>?
+
+	func arrive() async {
+		arrived = true
+		waitForEntry?.resume()
+		waitForEntry = nil
+		if !released { await withCheckedContinuation { waitForRelease = $0 } }
+	}
+
+	func waitForArrival() async {
+		if !arrived { await withCheckedContinuation { waitForEntry = $0 } }
+	}
+
+	func release() {
+		released = true
+		waitForRelease?.resume()
+		waitForRelease = nil
+	}
+}
+
+extension DesktopRefreshCoordinatorTests {
+	func testStoppedQuotaWorkDoesNotDispatchOrManufactureAFailure() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(51), revision: 20, generation: 0)
+		let coordinator = rig.coordinator(initial: a)
+		await coordinator.startInitialRefresh().value
+		let old = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"])
+		let dispatched = await rig.source.refreshCount
+		let reads = await rig.source.readCount
+		coordinator.stopAppWork()
+		await rig.source.set(try rig.frame(.different, revision: 21, generation: 0))
+		await coordinator.requestQuotaRefresh(manual: true)
+		await rig.clock.advance(1_200)
+		let afterDispatch = await rig.source.refreshCount
+		let afterRead = await rig.source.readCount
+		XCTAssertEqual(afterDispatch, dispatched)
+		XCTAssertEqual(afterRead, reads)
+		XCTAssertEqual(try rig.widgetValue(), 51)
+		XCTAssertEqual(try rig.store.quotaState().receipts.clients["claude"], old)
+		XCTAssertFalse(try rig.store.quotaState().faults.marks(.withdrawalFailing, "claude", old))
+		XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+	}
+
+	func testQuotaWithdrawalFailureRestartsItsTimerButKeepsAnAlreadyDeliveredLimit() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(52), revision: 20, generation: 0)
+		let b = try rig.frame(.different, revision: 21, generation: 0)
+		var coordinator = rig.coordinator(initial: a)
+		await coordinator.startInitialRefresh().value
+		let old = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"])
+		rig.failWithdrawals.withLock { $0 = true }
+		await rig.deliver(b, to: coordinator)
+		for _ in 0 ..< 19 { await rig.clock.advance(30) }
+		XCTAssertTrue(try rig.store.quotaState().faults.marks(.withdrawalFailing, "claude", old))
+		coordinator.stopAppWork()
+		await rig.clock.advance(3_600)
+		await rig.source.set(nil)
+		coordinator = rig.coordinator(initial: b)
+		await coordinator.startInitialRefresh().value
+		await rig.clock.advance(30)
+		XCTAssertFalse(try rig.store.quotaState().faults.marks(.expired, "claude", old))
+		for _ in 0 ..< 19 { await rig.clock.advance(30) }
+		XCTAssertTrue(try rig.store.quotaState().faults.marks(.expired, "claude", old))
+		coordinator.stopAppWork()
+		coordinator = rig.coordinator(initial: a)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertNil(rig.visible(coordinator))
+		XCTAssertNil(try rig.widgetValue())
+		XCTAssertTrue(try rig.store.quotaState().faults.marks(.expired, "claude", old))
+	}
+}
+
+extension DesktopRefreshCoordinatorTests {
+	func testAntigravityPermanentWithdrawalAdmitsQualifiedSameGenerationZeroSequence() async throws {
+		let reasons: [DesktopQuotaWithdrawalV1.Reason] = [.signedOut, .contextChanged, .identityKeyReset]
+		for reason in reasons {
+			let rig = try QuotaPublicationRig(directory: storeDirectory())
+			let active = try rig.frame(.antigravityReading(35), revision: 21, generation: 0)
+			let veto = try rig.frame(.antigravityWithdrawal(reason), revision: 28, generation: 1,
+				projection: reason != .identityKeyReset)
+			let successor = try rig.frame(.antigravityReading(78), revision: 34, generation: 1)
+			let coordinator = rig.coordinator(initial: active)
+			defer { coordinator.stopAppWork() }
+			await coordinator.startInitialRefresh().value
+			await rig.deliver(veto, to: coordinator)
+			XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
+			XCTAssertNil(try rig.widgetValue("antigravity"))
+			let refused = try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"])
+			XCTAssertEqual(refused.generation, 1)
+			XCTAssertNil(refused.rejectedThrough)
+			await rig.deliver(successor, to: coordinator)
+			XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 78)
+			XCTAssertEqual(try rig.widgetValue("antigravity"), 78)
+			XCTAssertEqual(try rig.store.quotaState().receipts.clients["antigravity"]?.sequence, 0)
+			XCTAssertNotEqual(try rig.store.quotaState().receipts.clients["antigravity"]?.publicationID, refused.publicationID)
+			await rig.deliver(active, to: coordinator)
+			XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 78)
+		}
+	}
+
+	func testAntigravityOldZeroFenceHealsOnlyWithNewQualifiedDraftAfterRestart() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let active = try rig.frame(.antigravityReading(35), revision: 44, generation: 2)
+		let veto = try rig.frame(.antigravityWithdrawal(.identityKeyReset), revision: 49, generation: 3, boot: nil)
+		let successor = try rig.frame(.antigravityReading(76), revision: 54, generation: 3, boot: nil)
+		let original = rig.coordinator(initial: active)
+		await original.startInitialRefresh().value
+		await rig.deliver(veto, to: original)
+		original.stopAppWork()
+
+		// Reproduce the exact old receipt and private fence, without using
+		// the fixed publisher to generate the known-bad status.
+		var receipts = try rig.store.quotaState().receipts
+		var legacy = try XCTUnwrap(receipts.clients["antigravity"])
+		legacy.rejectedThrough = 0
+		receipts.clients["antigravity"] = legacy
+		let receiptURL = rig.store.directoryURL.appendingPathComponent(AppGroupQuotaFile.receipts)
+		try rig.writePrivate(JSONEncoder().encode(receipts), to: receiptURL)
+		var privateReceipt = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: rig.vetoFile)) as? [String: Any])
+		var clients = try XCTUnwrap(privateReceipt["clients"] as? [String: [String: Any]])
+		clients["antigravity"]?["sequence"] = 0
+		privateReceipt["clients"] = clients
+		try rig.writePrivate(JSONSerialization.data(withJSONObject: privateReceipt), to: rig.vetoFile)
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+
+		await rig.source.set(nil)
+		let restored = rig.coordinator(initial: successor)
+		defer { restored.stopAppWork() }
+		await restored.startInitialRefresh().value
+		XCTAssertEqual(rig.visible(restored, client: "antigravity"), 76)
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 76)
+		let approved = try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"])
+		XCTAssertNil(approved.rejectedThrough)
+		XCTAssertTrue(approved.allowed)
+		XCTAssertGreaterThan(approved.publicationID, legacy.publicationID)
+	}
+
+	func testQuotaReplacementCoreAcceptsLowerOpaqueEpochAndRejectsRetiredEpoch() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let old = try rig.frame(.reading(31), revision: 44, generation: 3, sequence: 4, mono: 81_000)
+		let next = try rig.frame(.reading(72), revision: 15, generation: 0, epoch: QuotaPublicationRig.restoredEpoch, mono: 92_000)
+		let coordinator = rig.coordinator(initial: old)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		await rig.deliver(next, to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator), 72)
+		XCTAssertEqual(try rig.widgetValue(), 72)
+		let authorization = try rig.store.quotaState().receipts.clients["claude"]
+		XCTAssertEqual(authorization?.position.epoch, QuotaPublicationRig.restoredEpoch)
+		await rig.deliver(old, to: coordinator)
+		XCTAssertEqual(try rig.store.quotaState().receipts.clients["claude"], authorization)
+		XCTAssertEqual(rig.visible(coordinator), 72)
+	}
+
+	func testQuotaReceiptFromAnotherInodeDoesNotHideCurrentObservations() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		// Simulated copied sidecar from another directory, paired with a
+		// verified current temporary directory and a valid producer frame.
+		let bytes = try JSONSerialization.data(withJSONObject: [
+			"version": 1, "rootInode": 1, "epoch": QuotaPublicationRig.firstEpoch,
+			"clients": ["claude": ["generation": 9, "entireGeneration": true, "operation": 1]]
+		])
+		try rig.writePrivate(bytes, to: rig.vetoFile)
+		let fresh = try rig.frame(.reading(66), revision: 27, generation: 1, sequence: 2)
+		let coordinator = rig.coordinator(initial: fresh)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(rig.visible(coordinator), 66)
+		XCTAssertEqual(try rig.widgetValue(), 66)
+	}
+
+	func testCodexDeviceNumberRoundTripAcceptsSameGenerationAndRevision() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let inode = try XCTUnwrap(rig.rootID.split(separator: ":").last)
+		let normal = try rig.frame(.reading(51), revision: 13, generation: 0, boot: "boot-x", wireRoot: rig.rootID)
+		let remapped = try rig.frame(.reading(51), revision: 13, generation: 0, boot: "boot-y", wireRoot: "0:\(inode)")
+		let returned = try rig.frame(.reading(51), revision: 13, generation: 0, boot: "boot-z", wireRoot: rig.rootID)
+		// Only the helper's verified wire identity is simulated. The
+		// publisher still uses real storage and real authorization checks.
+		for reply in [normal, remapped, returned] {
+			let coordinator = rig.coordinator(initial: reply)
+			await coordinator.startInitialRefresh().value
+			XCTAssertNotNil(rig.visible(coordinator, client: "codex"))
+			XCTAssertNotNil(try rig.widgetValue("codex"))
+			let receipt = try XCTUnwrap(rig.store.quotaState().receipts.clients["codex"])
+			XCTAssertEqual(receipt.generation, 0)
+			XCTAssertTrue(receipt.allowed)
+			coordinator.stopAppWork()
+		}
+	}
+
+	func testCodexSignOutPersistsGreaterOfProducerRejectionAndDeliveredSequence() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.codexContradiction, revision: 21, generation: 0)
+		let coordinator = rig.coordinator(initial: a)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertNotNil(rig.visible(coordinator, client: "codex"))
+		rig.failWithdrawals.withLock { $0 = true }
+		await rig.deliver(try rig.frame(.codexSignOut, revision: 25, generation: 0), to: coordinator)
+		XCTAssertEqual(try rig.storedSequence("codex"), 3)
+		XCTAssertNil(rig.visible(coordinator, client: "codex"))
+		XCTAssertTrue(try XCTUnwrap(rig.store.quotaState().receipts.clients["codex"]).allowed)
+	}
+
+	func testQuotaMergesDatabaseRejectionWithoutAPreexistingPrivateReceipt() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(62), revision: 13, generation: 0)
+		let contradiction = try rig.frame(.codexContradiction, revision: 21, generation: 0)
+		let coordinator = rig.coordinator(initial: a)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+		await rig.deliver(contradiction, to: coordinator)
+		XCTAssertEqual(try rig.storedSequence("codex"), 1)
+		XCTAssertEqual(rig.visible(coordinator, client: "codex"), 69)
+		XCTAssertEqual(try rig.widgetValue("codex"), 69)
+	}
+}
+
+private extension QuotaPublicationRig {
+	func writePrivate(_ contents: Data, to url: URL) throws {
+		try contents.write(to: url, options: .atomic)
+		try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+	}
+
+	func storedSequence(_ name: String) throws -> Int64? {
+		let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: vetoFile)) as? Object)
+		let clients = try XCTUnwrap(file["clients"] as? [String: Object])
+		return (clients[name]?["sequence"] as? NSNumber)?.int64Value
+	}
+}
+
+extension DesktopRefreshCoordinatorTests {
+	func testBootstrapQuotaPrefersNewerTransactionToLaterIssuedStandaloneRead() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let initial = try rig.frame(.reading(43), revision: 15, generation: 0, mono: 51_000)
+		let readEarlier = try rig.frame(.reading(45), revision: 15, generation: 0, mono: 52_000)
+		let readLater = try rig.frame(.different, revision: 15, generation: 0, projection: false, mono: 53_000)
+		let restore = try rig.serving("restore", initial)
+		let final = try rig.serving("final", readLater)
+		let host = ControlledServingRefresher(restore: restore, partial: restore, final: final, publishesFinal: false)
+		let coordinator = rig.coordinator(initial: initial, hostOverride: host)
+		defer { coordinator.stopAppWork() }
+		let run = coordinator.startInitialRefresh()
+		await host.waitUntilSuspended()
+		await rig.deliver(readEarlier, to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator), 45)
+		host.resume()
+		await run.value
+		XCTAssertEqual(host.legacyCalls, 0)
+		XCTAssertEqual(coordinator.servingHeader?.publicationID, "final")
+		XCTAssertNil(rig.visible(coordinator))
+		XCTAssertNil(try rig.widgetValue())
+		XCTAssertTrue(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+	}
+
+	func testBootstrapQuotaRestoreEnforcesPrivateVetoBeforeFirstPublication() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(43), revision: 15, generation: 0, mono: 51_000)
+		let b = try rig.frame(.different, revision: 15, generation: 0, mono: 52_000)
+		let original = rig.coordinator(initial: a)
+		await original.startInitialRefresh().value
+		await rig.deliver(b, to: original)
+		original.stopAppWork()
+		await rig.source.set(nil)
+		let saved = try rig.serving("restore-with-denied-version", a)
+		let host = ControlledServingRefresher(restore: saved, partial: saved, final: saved, publishesFinal: false)
+		let group = AppGroupSnapshotStore(directoryURL: storeDirectory())
+		let restored = rig.coordinator(initial: a, hostOverride: host, replacementStore: group)
+		defer { restored.stopAppWork() }
+		let run = restored.startInitialRefresh()
+		await host.waitUntilSuspended()
+		XCTAssertEqual(restored.servingHeader?.publicationID, "restore-with-denied-version")
+		XCTAssertNil(rig.visible(restored))
+		host.resume()
+		await run.value
+		XCTAssertFalse(try XCTUnwrap(group.quotaState().receipts.clients["claude"]).allowed)
+	}
+
+	func testBootstrapQuotaWithdrawalPublishesWhileScreenHoldsDataFrame() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.frame(.reading(45), revision: 15, generation: 0, mono: 51_000)
+		let b = try rig.frame(.different, revision: 15, generation: 0, projection: false, mono: 52_000)
+		// Establish the exact pre-switch draft before starting the
+		// bootstrap. Joining a coalesced quota call does not mean that
+		// call's particular Widget candidate won the publication race.
+		let original = rig.coordinator(initial: a)
+		await original.startInitialRefresh().value
+		XCTAssertEqual(try rig.widgetValue(), 45)
+		original.stopAppWork()
+		let restore = try rig.serving("visible-in-hold", a)
+		let mid = try rig.serving("mid-with-refusal", b)
+		let host = ControlledServingRefresher(restore: restore, partial: restore, final: mid, publishesFinal: false)
+		let event = AsyncStream<Void>.makeStream()
+		let armed = OSAllocatedUnfairLock(initialState: false)
+		let store = rig.store
+		let coordinator = rig.coordinator(initial: a, hostOverride: host, didReloadQuota: {
+			if armed.withLock({ $0 }),
+				(try? store.quotaState().receipts.clients["claude"]?.allowed) == false {
+				event.continuation.yield(())
+			}
+		})
+		defer {
+			event.continuation.finish()
+			coordinator.stopAppWork()
+		}
+		let run = coordinator.startInitialRefresh()
+		await host.waitUntilSuspended()
+		XCTAssertEqual(try rig.widgetValue(), 45)
+		coordinator.holdPublications()
+		armed.withLock { $0 = true }
+		host.publish(mid)
+		let withdrawn = await quotaTestReceivedEvent(event.stream)
+		XCTAssertTrue(withdrawn, "the retained draft was revoked during the hold")
+		XCTAssertEqual(coordinator.servingHeader?.publicationID, "visible-in-hold")
+		XCTAssertNil(rig.visible(coordinator))
+		XCTAssertNil(try rig.widgetValue())
+		coordinator.releasePublications()
+		host.resume()
+		await run.value
+	}
+
+	func testQuotaRecoveryConcurrentFullAndStandaloneReloadOnlyOnce() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let same = try rig.frame(.reading(50), revision: 15, generation: 0)
+		let arm = OSAllocatedUnfairLock(initialState: false)
+		let gate = QuotaPublicationTestGate()
+		let coordinator = rig.coordinator(initial: same, following: same, beforeCommit: {
+			let takesGate = arm.withLock { armed in
+				defer { armed = false }
+				return armed
+			}
+			if takesGate { await gate.arrive() }
+		})
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		let before = rig.widgetReloads
+		await coordinator.pauseQuotaDelivery()
+		await rig.source.set(same)
+		arm.withLock { $0 = true }
+		let wake = Task { await coordinator.resumeQuotaDelivery() }
+		await gate.waitForArrival()
+		await coordinator.requestFullRefresh(trigger: .manual)
+		await gate.release()
+		await wake.value
+		XCTAssertEqual(rig.widgetReloads, before + 1)
+		XCTAssertEqual(try rig.widgetValue(), 50)
+	}
+
+	func testQuotaUnnotifiedLongGapDoesNotCountAsWithdrawalFailureTime() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let initial = try rig.frame(.reading(51), revision: 15, generation: 0, mono: 51_000)
+		let coordinator = rig.coordinator(initial: initial)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		let old = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"])
+		rig.failWithdrawals.withLock { $0 = true }
+		await rig.deliver(try rig.frame(.different, revision: 15, generation: 0, mono: 52_000), to: coordinator)
+		for _ in 0 ..< 5 { await rig.clock.advance(30) }
+		let readCount = await rig.source.readCount
+		let refreshCount = await rig.source.refreshCount
+		await rig.clock.advance(1_200)
+		let afterReads = await rig.source.readCount
+		let afterRefresh = await rig.source.refreshCount
+		XCTAssertEqual(afterReads, readCount + 1)
+		XCTAssertEqual(afterRefresh, refreshCount)
+		XCTAssertTrue(try rig.store.quotaState().faults.marks(.withdrawalFailing, "claude", old))
+		XCTAssertFalse(try rig.store.quotaState().faults.marks(.expired, "claude", old))
+	}
+}
+
+private extension QuotaPublicationRig {
+	func serving(_ id: String, _ subscription: DesktopSubscriptionSnapshotV1) throws -> DesktopServingSnapshotV2 {
+		let prepared = try servingCoordinatorFixture(id: id, full: true,
+			generationChanges: ["core_epoch": Self.firstEpoch], day: "2026-10-12", nextDay: "2026-10-13")
+		return DesktopServingSnapshotV2(header: prepared.header, payload: prepared.payload.replacingSubscription(subscription))
+	}
+}
+
+extension DesktopRefreshCoordinatorTests {
+	func testAntigravityAcceptedBoundaryAllowsReverifiedSameGenerationAfterReadTimeKeyReset() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let same = try rig.frame(.antigravityReading(71), revision: 54, generation: 3, boot: nil)
+		let veto = try rig.frame(.antigravityWithdrawal(.identityKeyReset), revision: 54, generation: 3, boot: nil)
+		let coordinator = rig.coordinator(initial: same)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		await rig.deliver(veto, to: coordinator)
+		XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+		let withdrawn = try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"])
+		// The previous key can reappear before the database commits a new
+		// generation. The wire cannot distinguish this accepted boundary
+		// from a qualified same-generation successor after a committed reset.
+		await rig.deliver(same, to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 71)
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 71)
+		XCTAssertNotEqual(try rig.store.quotaState().receipts.clients["antigravity"]?.publicationID, withdrawn.publicationID)
+	}
+}
+
+// MARK: Root re-entry and ordered delivery during recovery
+
+extension DesktopRefreshCoordinatorTests {
+	func testVerifiedQuotaRootCanReturnWithSameOrDifferentEpochAfterRestart() async throws {
+		for otherEpoch in [QuotaPublicationRig.firstEpoch, QuotaPublicationRig.restoredEpoch] {
+			let a = try QuotaPublicationRig(directory: storeDirectory())
+			let b = try QuotaPublicationRig(directory: storeDirectory())
+			let first = try a.frame(.reading(40), revision: 15, generation: 0, mono: 51_000)
+			let away = try b.frame(.reading(65), revision: 27, generation: 1,
+				sequence: 2, epoch: otherEpoch, mono: 52_000)
+			let returning = try a.frame(.reading(40), revision: 15, generation: 0, mono: 53_000)
+			let awayAgain = try b.frame(.reading(65), revision: 27, generation: 1,
+				sequence: 2, epoch: otherEpoch, mono: 54_000)
+			let afterRestart = try a.frame(.reading(40), revision: 15, generation: 0, mono: 55_000)
+			let directories = [a.rootID: a.root, b.rootID: b.root]
+
+			let live = a.coordinator(initial: first)
+			live.quotaDirectoryOverride = { directories[$0] }
+			await live.startInitialRefresh().value
+			await a.deliver(away, to: live)
+			await a.deliver(first, to: live)
+			XCTAssertEqual(a.visible(live), 65, "a delayed reply must not reselect A")
+			XCTAssertEqual(try a.widgetValue(), 65)
+			await a.deliver(returning, to: live)
+			XCTAssertEqual(a.visible(live), 40, "new verification, same root and revision")
+			XCTAssertEqual(try a.widgetValue(), 40)
+			await a.deliver(awayAgain, to: live)
+			XCTAssertEqual(a.visible(live), 65)
+			live.stopAppWork()
+
+			await a.source.set(nil)
+			let restarted = a.coordinator(initial: afterRestart)
+			defer { restarted.stopAppWork() }
+			restarted.quotaDirectoryOverride = { directories[$0] }
+			await restarted.startInitialRefresh().value
+			XCTAssertEqual(a.visible(restarted), 40)
+			XCTAssertEqual(try a.widgetValue(), 40, "an earlier authorization of A is not a permanent blacklist")
+			await a.deliver(awayAgain, to: restarted)
+			let delayedWriter = WidgetSnapshotPublisher(store: a.store, now: { QuotaPublicationRig.instant })
+			_ = await delayedWriter.publish(AppGroupDesktopSnapshotV1(envelope: a.page.replacingSubscription(awayAgain)), generation: 1)
+			XCTAssertEqual(a.visible(restarted), 40)
+			XCTAssertEqual(try a.widgetValue(), 40, "the delayed B position loses even at the Widget writer")
+		}
+	}
+
+	func testNewDirectoryAfterFilesystemRollbackDoesNotInheritPriorBootWatermark() async throws {
+		let active = try QuotaPublicationRig(directory: storeDirectory())
+		let restored = try QuotaPublicationRig(directory: storeDirectory())
+		// The filesystem-restore Go probe retained the database epoch,
+		// changed the verified directory inode, and read revision 15 at
+		// G=0/seq=1 after revision 27 at G=1/seq=2. A boot change leaves
+		// both revisions and the copied epoch intact.
+		let newer = try active.frame(.reading(65), revision: 27, generation: 1,
+			sequence: 2, boot: "before-restore", mono: 52_000)
+		let copy = try restored.frame(.reading(40), revision: 15, generation: 0,
+			boot: "after-restore", mono: 25)
+		let original = active.coordinator(initial: newer)
+		await original.startInitialRefresh().value
+		XCTAssertEqual(try active.widgetValue(), 65)
+		original.stopAppWork()
+
+		let afterBoot = restored.coordinator(initial: copy, replacementStore: active.store)
+		defer { afterBoot.stopAppWork() }
+		await afterBoot.startInitialRefresh().value
+		XCTAssertEqual(restored.visible(afterBoot), 40)
+		XCTAssertEqual(try active.widgetValue(), 40)
+		let receipt = try XCTUnwrap(active.store.quotaState().receipts.clients["claude"])
+		XCTAssertEqual(receipt.generation, 0)
+		XCTAssertEqual(receipt.sequence, 1)
+		XCTAssertEqual(receipt.position.revision, 15)
+	}
+
+	func testBootstrapQuotaDoesNotReplayEarlierFailedReadAfterVerifiedSignIn() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let a = try rig.withVerifiedClaudeWindows(rig.frame(.reading(40), revision: 15, generation: 0, mono: 51_000))
+		let verified = try rig.withVerifiedClaudeWindows(rig.frame(.reading(42), revision: 27, generation: 0, sequence: 2, mono: 53_000))
+		let original = rig.coordinator(initial: a)
+		await original.startInitialRefresh().value
+		XCTAssertNotNil(try rig.widgetClaude().identity.value?.emailMasked.value)
+		original.stopAppWork()
+
+		let restore = try rig.serving("restore-before-failed-read", a)
+		let final = try rig.serving("verified-terminal", verified)
+		let host = ControlledServingRefresher(restore: restore, partial: restore, final: final, publishesFinal: false)
+		let observedFailure = AsyncStream<Void>.makeStream()
+		let store = rig.store
+		let coordinator = rig.coordinator(initial: a, hostOverride: host, didReloadQuota: {
+			if let client = (try? store.read())?.subscription.clients.first(where: { $0.client == "claude" }),
+				client.windows.first?.usedPercent == 40, client.identity.value?.emailMasked.value == nil {
+				observedFailure.continuation.yield(())
+			}
+		})
+		defer {
+			observedFailure.continuation.finish()
+			coordinator.stopAppWork()
+		}
+		await rig.source.set(nil)
+		let run = coordinator.startInitialRefresh()
+		await host.waitUntilSuspended()
+		let publishedFailure = await quotaTestReceivedEvent(observedFailure.stream)
+		XCTAssertTrue(publishedFailure, "the standalone read really published its failure before terminal release")
+		XCTAssertNil(rig.record(coordinator)?.identity.value)
+		host.resume()
+		await run.value
+
+		XCTAssertEqual(rig.visible(coordinator), 42)
+		XCTAssertEqual(rig.record(coordinator)?.identity.value?.emailMasked.value, "a***@example.test")
+		XCTAssertEqual(rig.record(coordinator)?.plan, "Max")
+		XCTAssertEqual(try rig.widgetClaude().identity.value?.emailMasked.value, "a***@example.test")
+		XCTAssertEqual(try rig.widgetClaude().plan, "Max")
+	}
+
+	func testBootstrapQuotaReleaseUsesAlreadyAcceptedHeldReadingWithoutReadOrderReplay() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		// The unselected peers make the hold inspect the protected quota
+		// section. Repeating that existing denial does not itself publish.
+		let a = try rig.claudeOnly(rig.frame(.reading(40), revision: 15, generation: 0, mono: 51_000))
+		let independent = try rig.claudeOnly(rig.frame(.reading(41), revision: 27, generation: 0, sequence: 2, mono: 52_000))
+		let held = try rig.claudeOnly(rig.frame(.reading(43), revision: 34, generation: 0, sequence: 3, mono: 53_000))
+		let restore = try rig.serving("hold-base", a)
+		let final = try rig.serving("hold-terminal", held)
+		let host = ControlledServingRefresher(restore: restore, partial: restore, final: final, publishesFinal: false)
+		let publishedOnRelease = AsyncStream<Void>.makeStream()
+		let store = rig.store
+		let coordinator = rig.coordinator(initial: a, hostOverride: host, didReloadQuota: {
+			if (try? store.read())?.subscription.clients.first(where: { $0.client == "claude" })?.windows.first?.usedPercent == 43 {
+				publishedOnRelease.continuation.yield(())
+			}
+		})
+		defer {
+			publishedOnRelease.continuation.finish()
+			coordinator.stopAppWork()
+		}
+		let run = coordinator.startInitialRefresh()
+		await host.waitUntilSuspended()
+		await rig.deliver(independent, to: coordinator)
+		coordinator.holdPublications()
+		host.resume()
+		await run.value
+		XCTAssertEqual(coordinator.servingHeader?.publicationID, "hold-base")
+		XCTAssertEqual(rig.visible(coordinator), 41)
+		XCTAssertEqual(try rig.widgetValue(), 41)
+		coordinator.releasePublications()
+		XCTAssertEqual(coordinator.servingHeader?.publicationID, "hold-terminal")
+		XCTAssertEqual(rig.visible(coordinator), 43)
+		let reloaded = await quotaTestReceivedEvent(publishedOnRelease.stream)
+		XCTAssertTrue(reloaded, "the accepted reading must not be lost to its earlier request ordinal")
+		XCTAssertEqual(try rig.widgetValue(), 43)
+	}
+
+	func testQuotaRecoveryRevokesFirstDifferentAccountBeforeWidgetPreparesReplacement() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let old = try rig.frame(.reading(40), revision: 15, generation: 0, mono: 51_000)
+		let different = try rig.frame(.different, revision: 15, generation: 0, mono: 52_000)
+		let allowCheck = OSAllocatedUnfairLock(initialState: false)
+		let deniedBeforePrepare = OSAllocatedUnfairLock(initialState: false)
+		let store = rig.store
+		let coordinator = rig.coordinator(initial: old, beforeCommit: {
+			if allowCheck.withLock({ $0 }),
+				try store.quotaState().receipts.clients["claude"]?.allowed == false {
+				deniedBeforePrepare.withLock { $0 = true }
+			}
+		})
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(try rig.widgetValue(), 40)
+		await coordinator.pauseQuotaDelivery()
+		await rig.source.set(different)
+		let dispatches = await rig.source.refreshCount
+		let reads = await rig.source.readCount
+		allowCheck.withLock { $0 = true }
+		await coordinator.resumeQuotaDelivery()
+		XCTAssertTrue(deniedBeforePrepare.withLock { $0 })
+		XCTAssertNil(rig.visible(coordinator))
+		XCTAssertNil(try rig.widgetValue())
+		XCTAssertFalse(try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"]).allowed)
+		XCTAssertNotNil(try rig.storedSequence("claude"))
+		let afterDispatches = await rig.source.refreshCount
+		let afterReads = await rig.source.readCount
+		XCTAssertEqual(afterDispatches, dispatches)
+		XCTAssertEqual(afterReads, reads + 1)
+	}
+}
+
+private extension QuotaPublicationRig {
+	/// The standalone confirmed Claude reply attributes every returned window.
+	/// The generic fixture intentionally also supports anonymous cards.
+	func withVerifiedClaudeWindows(_ frame: DesktopSubscriptionSnapshotV1) throws -> DesktopSubscriptionSnapshotV1 {
+		var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(frame)) as? Object)
+		var presentation = try XCTUnwrap(object["presentation"] as? Object)
+		var clients = try XCTUnwrap(presentation["clients"] as? [Object])
+		let index = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == "claude" })
+		var windows = try XCTUnwrap(clients[index]["windows"] as? [Object])
+		for i in windows.indices {
+			var display = try XCTUnwrap(windows[i]["display"] as? Object)
+			display["attributed"] = true
+			windows[i]["display"] = display
+		}
+		clients[index]["windows"] = windows
+		presentation["clients"] = clients
+		object["presentation"] = presentation
+		return try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: object))
+	}
+
+	func widgetClaude() throws -> AppGroupQuotaClient {
+		try XCTUnwrap(store.read().subscription.clients.first { $0.client == "claude" })
+	}
+
+	func claudeOnly(_ frame: DesktopSubscriptionSnapshotV1) -> DesktopSubscriptionSnapshotV1 {
+		.init(available: frame.available, reading: frame.reading,
+			clients: frame.clients.filter { $0.client == "claude" }, projection: frame.projection,
+			selectedClients: ["claude"], delivery: frame.delivery)
+	}
+}
+
+private func quotaTestReceivedEvent(_ stream: AsyncStream<Void>) async -> Bool {
+	await withTaskGroup(of: Bool.self) { group in
+		group.addTask {
+			var iterator = stream.makeAsyncIterator()
+			return await iterator.next() != nil
+		}
+		group.addTask {
+			// Liveness limit only. Ordering comes from the actual storage event.
+			try? await Task.sleep(for: .seconds(5))
+			return false
+		}
+		let received = await group.next() ?? false
+		group.cancelAll()
+		return received
+	}
+}
+
+extension DesktopRefreshCoordinatorTests {
+	func testQuotaUnavailableFullSnapshotRetainsCommittedClaudeWithdrawalReason() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		// The Go hosted switch probe commits the successor generation even
+		// when that account's usage read fails. The zero-window record carries
+		// the committed context, not a read-time "different" comparison.
+		let initial = try rig.frame(.claudeUsageWithoutLocalProof(80), revision: 29, generation: 0, mono: 51_000)
+		let switched = try rig.frame(.committedClaudeSwitch, revision: 36, generation: 1,
+			sequence: 2, mono: 52_000)
+		let coordinator = rig.coordinator(initial: initial, following: .unavailable)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(try rig.widgetValue(), 80)
+
+		await rig.source.set(switched)
+		await coordinator.requestFullRefresh(trigger: .keyboardRefresh)
+
+		let record = try XCTUnwrap(rig.record(coordinator))
+		XCTAssertEqual(record.quotaContext.value?.reason, .contextChanged)
+		XCTAssertTrue(record.windows.isEmpty)
+		XCTAssertEqual(try rig.widgetClaude().quotaContext.value?.reason, .contextChanged)
+		XCTAssertNil(try rig.widgetValue())
+		let receipt = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"])
+		XCTAssertFalse(receipt.allowed)
+		XCTAssertEqual(receipt.generation, 1)
+		XCTAssertEqual(receipt.rejectedThrough, 2)
+
+		let firstSuccess = try rig.frame(.claudeUsageWithoutLocalProof(20), revision: 57,
+			generation: 1, sequence: 3, mono: 53_000)
+		await rig.deliver(firstSuccess, to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator), 20)
+		XCTAssertEqual(try rig.widgetValue(), 20)
 	}
 }

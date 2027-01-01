@@ -945,6 +945,7 @@ extension AppGroupSnapshotStore {
 			}
 			for (client, entry) in entries {
 				let current = receipts.clients[client] ?? .init()
+				let currentFloor = current.sequenceFloor(for: client) ?? -1
 				guard !faults.marks(.expired, client, current), !faults.marks(.withdrawalFailing, client, current),
 					try pendingOrder(client, in: directory) == nil,
 					entry.publicationID > current.publicationID, entry.withdrawalSequence == current.withdrawalSequence,
@@ -952,9 +953,9 @@ extension AppGroupSnapshotStore {
 					!entry.position.changesContext(from: current.position),
 					entry.retiredRoots == current.retiredRoots,
 					entry.generation >= current.generation,
-					entry.generation > current.generation || (entry.rejectedThrough ?? -1) >= (current.rejectedThrough ?? -1),
+					entry.generation > current.generation || (entry.rejectedThrough ?? -1) >= currentFloor,
 					entry.generation > current.generation || entry.sequence >= current.sequence,
-					entry.generation > current.generation || entry.sequence > (current.rejectedThrough ?? -1),
+					entry.generation > current.generation || entry.sequence > currentFloor,
 					entry.sequence > (entry.rejectedThrough ?? -1),
 					let data = bytes[client], (try? directory.read(AppGroupQuotaFile.draft(client, entry.publicationID))) == data,
 					AppGroupQuotaDraft.decode(data, client: client, entry: entry) != nil else { continue }
@@ -1052,7 +1053,14 @@ extension AppGroupSnapshotStore {
 					entry.reject(through: order.rejectedThrough)
 					if order.permanent {
 						entry.permanent = true
-						entry.reject(through: entry.sequence)
+						// The order refuses the old draft immediately. For
+						// Antigravity its generation is the acceptance floor:
+						// a qualified successor can reuse sequence zero.
+						if client == "antigravity", entry.sequence == 0 {
+							entry.rejectedThrough = entry.sequenceFloor(for: client)
+						} else {
+							entry.reject(through: entry.sequence)
+						}
 					}
 					receipts.clients[client] = entry
 					outcomes[client] = .refused
