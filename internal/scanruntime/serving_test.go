@@ -919,7 +919,8 @@ func TestFinalServingPublicationSurvivesAGenerationConflict(t *testing.T) {
 			home := t.TempDir()
 			now := time.Date(2026, time.October, 20, 12, 0, 0, 0, time.Local)
 			writeServingSource(t, home, now.UTC().Format("2006/01/02"), now.Add(-time.Minute), 27)
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			// Seeding a fresh database pair can take longer under race instrumentation.
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			clock := func() time.Time { return now }
 			root, _, err := prepareStateRoot(filepath.Join(home, ".agentdeck"))

@@ -230,7 +230,9 @@ func TestAppFinalPublicationUnknownWhenReceiptWriteFailsAfterPublishing(t *testi
 	worker.finish(t)
 
 	service := desktop.Service{StateRoot: root, Home: home, Now: func() time.Time { return now }}
-	snapshot, err := service.ReadServingSnapshot(t.Context())
+	// Verify the installed publication independently of the startup identity deadline.
+	readCtx := store.WithServingIdentityBudget(t.Context(), time.Minute)
+	snapshot, err := service.ReadServingSnapshot(readCtx)
 	if err != nil || !delivered.SessionPrepared || delivered.PublicationID == "" || snapshot.Header.PublicationID != delivered.PublicationID {
 		t.Fatalf("final publication was not installed and delivered before receipt failure: %v", err)
 	}
