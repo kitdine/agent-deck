@@ -3321,13 +3321,17 @@ private enum NativeQuotaWithdrawalFile {
 		var sequence: Int64?
 		var entireGeneration: Bool
 		var operation: UInt64
+		var keyResetAt: String? = nil
+		var keyResetRevision: Int64? = nil
+		var keyResetWriteCovered: Bool? = nil
 
 		func forClient(_ client: String) -> Self {
 			// Existing Antigravity files may contain the obsolete zero
 			// fence. Retain the generation floor when reinterpreting it.
 			guard client == "antigravity" else { return self }
 			return Self(generation: generation, sequence: sequence == 0 ? nil : sequence,
-				entireGeneration: false, operation: operation)
+				entireGeneration: false, operation: operation, keyResetAt: keyResetAt,
+				keyResetRevision: keyResetRevision, keyResetWriteCovered: keyResetWriteCovered)
 		}
 
 		func rejects(_ candidateGeneration: Int64, _ candidateSequence: Int64) -> Bool {
@@ -3338,10 +3342,19 @@ private enum NativeQuotaWithdrawalFile {
 		mutating func merge(_ other: Self) {
 			if generation < other.generation { self = other }
 			else if generation == other.generation {
+				let advancesReset = other.keyResetAt != nil && (keyResetAt == nil ||
+					(other.keyResetRevision ?? -1) > (keyResetRevision ?? -1) ||
+					other.keyResetRevision == keyResetRevision && other.keyResetWriteCovered == true && keyResetWriteCovered != true)
 				let strengthens = other.entireGeneration && !entireGeneration ||
-					(other.sequence ?? -1) > (sequence ?? -1)
+					(other.sequence ?? -1) > (sequence ?? -1) ||
+					advancesReset
 				if let value = other.sequence { sequence = max(sequence ?? value, value) }
 				entireGeneration = entireGeneration || other.entireGeneration
+				if advancesReset {
+					keyResetAt = other.keyResetAt
+					keyResetRevision = other.keyResetRevision
+					keyResetWriteCovered = other.keyResetWriteCovered
+				}
 				if strengthens { operation = max(operation, other.operation) }
 			}
 		}
@@ -3377,7 +3390,7 @@ private enum NativeQuotaWithdrawalFile {
 		guard receipt.rootInode == identity(directory.descriptor)?.inode, receipt.epoch == epoch else { return nil }
 		guard receipt.epoch >= 0, receipt.clients.allSatisfy({ client, boundary in
 				DesktopSubscriptionClientV1.supportedClients.contains(client) && boundary.generation >= 0 &&
-					(boundary.sequence ?? 0) >= 0
+					(boundary.sequence ?? 0) >= 0 && (boundary.keyResetRevision ?? 0) >= 0
 			})
 		else { throw ReceiptError.damaged }
 		return receipt
@@ -3431,10 +3444,32 @@ private extension DesktopSubscriptionClientV1 {
 	/// The wire DTO's stored properties are immutable outside DesktopWire.
 	/// Re-project only when withholding evidence, using the existing decoder
 	/// to keep window keys and nullable fields valid.
-	func withholdingQuotaIdentity() -> Self? {
-		changingQuotaFields { fields in
+	func withholdingQuotaIdentity(retainingReadingsFrom previous: Self? = nil) -> Self? {
+		let retained: [DesktopSubscriptionWindowV1]
+		if let previous {
+			guard previous.delivery?.kind == .snapshot, previous.delivery?.generation == delivery?.generation else { return nil }
+			// Compare observations alone. A plan or display mark can change
+			// while a window still carries the same admitted reading.
+			retained = windows.filter { window in
+				window.observedAt != nil && window.source != nil && previous.windows.contains {
+					$0.key == window.key && $0.source == window.source && $0.observedAt == window.observedAt &&
+						$0.usedPercent == window.usedPercent && $0.remainingAmount == window.remainingAmount &&
+						$0.resetsAt == window.resetsAt && $0.windowMinutes == window.windowMinutes &&
+						$0.poolKey == window.poolKey && $0.precisionPP == window.precisionPP
+				}
+			}
+			guard !retained.isEmpty else { return nil }
+		} else {
+			retained = windows
+		}
+		let hidesWindows = retained.count != windows.count
+		let retainedKeys = Set(retained.map(\.key))
+		return changingQuotaFields { fields in
 			Self.removeQuotaIdentity(from: &fields)
 			if var windows = fields["windows"] as? [[String: Any]] {
+				if hidesWindows {
+					windows = windows.filter { ($0["key"] as? String).map(retainedKeys.contains) == true }
+				}
 				for index in windows.indices {
 					if var display = windows[index]["display"] as? [String: Any] {
 						display["attributed"] = false
@@ -3443,11 +3478,27 @@ private extension DesktopSubscriptionClientV1 {
 				}
 				fields["windows"] = windows
 			}
+			if hidesWindows {
+				// The withheld sibling must not set the card's last read,
+				// tightest window, or expiry summary.
+				let latest = retained.max {
+					($0.observedAt.flatMap(AppGroupQuotaClient.timestamp) ?? .distantPast) <
+						($1.observedAt.flatMap(AppGroupQuotaClient.timestamp) ?? .distantPast)
+				}
+				let tightest = retained.filter { $0.usedPercent != nil && !$0.displayFacts.previousPeriod }
+					.max { ($0.usedPercent ?? 0) < ($1.usedPercent ?? 0) }
+				fields["observed_at"] = latest?.observedAt
+				fields["source"] = latest?.source?.rawValue
+				fields["tightest_window_key"] = tightest?.key
+				fields["observed_reset_at"] = previous?.windows.count == retained.count ? previous?.observedResetAt : nil
+				fields["stale"] = retained.contains { $0.displayFacts.expired }
+			}
 		}
 	}
 
 	func refusingQuota(
-		_ reason: DesktopQuotaWithdrawalV1.Reason, permanent: Bool = false, through: Int64? = nil
+		_ reason: DesktopQuotaWithdrawalV1.Reason, permanent: Bool = false, through: Int64? = nil,
+		keyResetAt: String? = nil
 	) -> Self? {
 		guard let delivery else { return nil }
 		return changingQuotaFields { fields in
@@ -3457,6 +3508,9 @@ private extension DesktopSubscriptionClientV1 {
 			}
 			fields["windows"] = []
 			fields["stale"] = false
+			if let keyResetAt {
+				fields["quota_context"] = ["reason": reason.rawValue, "invalidated_at": keyResetAt]
+			}
 			fields["delivery"] = [
 				"kind": "withdrawal", "reason": reason.rawValue, "permanent": permanent,
 				"generation": delivery.generation, "sequence": delivery.sequence,
@@ -3591,6 +3645,10 @@ private final class DesktopQuotaPublicationOrder {
 			return retainedWithoutIdentity()
 		}
 		let candidate = Binding(root: root, epoch: transaction.coreEpoch)
+		let projectsTransaction = section.projection.value.map {
+			$0.coreEpoch == transaction.coreEpoch && $0.revision == transaction.revision &&
+				$0.boot == transaction.boot && $0.mono == transaction.mono
+		} == true
 		let position = Self.position(root, transaction)
 		let localPosition = Self.position(candidate.inode, transaction)
 		let previous = retired[candidate]
@@ -3602,6 +3660,11 @@ private final class DesktopQuotaPublicationOrder {
 			}
 			opened = verified
 		} else { opened = nil }
+		if case let .withdrawal(proof) = section.quotaReturn(for: "antigravity"), proof.reason == .identityKeyReset {
+			// The transaction orders the withdrawal even without a projection.
+			// Only an answered request under the verified directory can install it.
+			guard proof.permanent, section.delivery?.requestID == nil, opened != nil else { return nil }
+		}
 		let changedContext = binding != nil && candidate != binding
 		if changedContext {
 			guard servingBound || operation >= observed else { return nil }
@@ -3664,6 +3727,7 @@ private final class DesktopQuotaPublicationOrder {
 			let sameContext = shared.map {
 				!position.changesContext(from: $0.position) || position.continuesAcrossDeviceChange(from: $0.position)
 			} ?? false
+			var olderKeyReset = false
 			let generation: Int64?
 			let sequence: Int64?
 			switch reply {
@@ -3671,6 +3735,10 @@ private final class DesktopQuotaPublicationOrder {
 				(generation, sequence) = (record.delivery?.generation, record.delivery?.sequence)
 			case let .withdrawal(proof):
 				generation = proof.generation
+				if name == "antigravity", proof.reason == .identityKeyReset, let generation,
+					let denial = durable[candidate]?[name] {
+					olderKeyReset = generation < denial.generation
+				}
 				// A trusted comparison can invalidate the entire generation
 				// independently of the sequence of its last numeric window.
 				sequence = proof.permanent && received?.delivery?.comparison == .different ? nil : proof.sequence
@@ -3686,7 +3754,7 @@ private final class DesktopQuotaPublicationOrder {
 				if !entry.accepts(position) || sameContext && precedes(entry) { return true }
 				return false
 			} ?? false
-			let localIsNewer = !client.entry.accepts(localPosition) || precedes(client.entry)
+			let localIsNewer = olderKeyReset || !client.entry.accepts(localPosition) || precedes(client.entry)
 			if sharedIsNewer || localIsNewer {
 				if let previous = client.shown,
 					!sharedIsNewer || previous.delivery.map({ value in
@@ -3723,8 +3791,13 @@ private final class DesktopQuotaPublicationOrder {
 				if let generation = proof.generation, proof.permanent,
 					[.contextChanged, .signedOut, .identityKeyReset].contains(proof.reason) {
 					let through = max(proof.rejectedThrough ?? -1, proof.sequence ?? -1)
+					let keyResetAt = name == "antigravity" && proof.reason == .identityKeyReset
+						? received?.quotaContext.value?.invalidatedAt : nil
 					record(.init(generation: generation, sequence: name == "antigravity" || through < 0 ? nil : through,
-						entireGeneration: entireGeneration, operation: operation),
+						entireGeneration: entireGeneration, operation: operation,
+						keyResetAt: keyResetAt, keyResetRevision: keyResetAt == nil ? nil : transaction.revision,
+						// The producer always withholds projection on read-time key resets.
+						keyResetWriteCovered: keyResetAt == nil ? nil : projectsTransaction),
 						for: name, binding: candidate)
 				}
 				if let generation = proof.generation, generation != client.entry.generation {
@@ -3749,11 +3822,13 @@ private final class DesktopQuotaPublicationOrder {
 					self.record(.init(generation: facts.generation, sequence: sequence, entireGeneration: false,
 						operation: operation), for: name, binding: candidate)
 				}
-				let diskRejects = durable[candidate]?[name]?.rejects(facts.generation, facts.sequence) == true
+				// The current reply can be the first one to carry the database's fence.
+				let denial = durable[candidate]?[name]
+				let diskRejects = denial?.rejects(facts.generation, facts.sequence) == true
 				let sameGeneration = sameContext && shared?.generation == facts.generation
 				let sharedRejects = sameGeneration && facts.sequence <= (shared?.sequenceFloor(for: name) ?? -1)
 				if diskRejects || sharedRejects {
-					if diskRejects, let denial = durable[candidate]?[name], denial.generation == facts.generation,
+					if diskRejects, let denial, denial.generation == facts.generation,
 						let refused = record.refusingQuota(.contextChanged, permanent: true,
 							through: denial.entireGeneration ? .max : denial.sequence) {
 						client.shown = refused
@@ -3763,9 +3838,33 @@ private final class DesktopQuotaPublicationOrder {
 					}
 					break
 				}
-				verifiedSnapshot = true
 				client.entry.generation = facts.generation
 				client.entry.sequence = facts.sequence
+				if let denial, let keyResetAt = denial.keyResetAt {
+					let comparable = facts.comparison == nil || facts.comparison == .same
+					if denial.keyResetWriteCovered != true || !comparable {
+						// A changed revision, generation, or key readability cannot
+						// by itself distinguish a new reading from a carried old one.
+						if denial.keyResetWriteCovered == true, let previousRecord,
+							let retained = record.withholdingQuotaIdentity(retainingReadingsFrom: previousRecord) {
+							client.entry.reason = nil
+							client.shown = retained
+							shown.append(retained)
+							outgoing.append(retained)
+						} else {
+							let refused = record.refusingQuota(.identityKeyReset, permanent: true, keyResetAt: keyResetAt)
+							client.entry.reason = .identityKeyReset
+							client.shown = refused
+							if let refused {
+								shown.append(refused)
+								outgoing.append(refused)
+								withdrawal = withdrawal || previousReason != .identityKeyReset || previousRecord != refused
+							}
+						}
+						break
+					}
+				}
+				verifiedSnapshot = true
 				client.entry.reason = nil
 				client.shown = record
 				shown.append(record)

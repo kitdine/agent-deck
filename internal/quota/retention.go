@@ -522,27 +522,30 @@ const (
 	KeyReplaced
 )
 
-func compareDisplayKey(root string, c Client, id string) KeyComparison {
-	if id == "" || root == "" {
-		return KeyUnknown
+func displayKeyID(root string, c Client) string {
+	if root == "" {
+		return ""
 	}
-	var live string
 	if c == ClientClaude {
 		if current := existingClaudeComparison(root, "", ""); current != nil {
-			live = hex.EncodeToString(current.keyID[:])
+			return hex.EncodeToString(current.keyID[:])
 		}
 	} else if c == ClientAntigravity {
 		guarded, err := platform.GuardStateRoot(root)
 		if err != nil {
-			return KeyUnknown
+			return ""
 		}
 		dir, err := openClaudeIdentityDir(guarded)
 		if err != nil {
-			return KeyUnknown
+			return ""
 		}
 		defer dir.Close()
-		live = localAntigravityKeyID(int(dir.Fd()))
+		return localAntigravityKeyID(int(dir.Fd()))
 	}
+	return ""
+}
+
+func compareDisplayKey(live, id string) KeyComparison {
 	if live == "" || len(id) != len(live) {
 		return KeyUnknown
 	}
@@ -684,20 +687,30 @@ func (r *SnapshotReader) DesktopRetention(ctx context.Context, root string, c Cl
 	var codexConfirmed, resumed bool
 	var saved suspendedDisplay
 	if c != ClientCodex {
-		var id string
+		var id, savedID string
 		err = r.tx.QueryRowContext(ctx, "SELECT baseline_key_id FROM quota_identities WHERE client=?", c).Scan(&id)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return out, err
 		}
-		out.KeyState = compareDisplayKey(root, c, id)
 		if modern {
-			var saved string
-			err = r.tx.QueryRowContext(ctx, "SELECT baseline_key_id FROM quota_display_state WHERE client=? AND epoch=? AND successor_generation=? AND suspended_windows IS NOT NULL", c, r.version.CoreEpoch, state.Generation).Scan(&saved)
+			err = r.tx.QueryRowContext(ctx, "SELECT baseline_key_id FROM quota_display_state WHERE client=? AND epoch=? AND successor_generation=? AND suspended_windows IS NOT NULL", c, r.version.CoreEpoch, state.Generation).Scan(&savedID)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return out, err
 			}
-			if saved != "" && compareDisplayKey(root, c, saved) == KeyReplaced {
+		}
+		if id != "" || savedID != "" {
+			live := displayKeyID(root, c)
+			out.KeyState = compareDisplayKey(live, id)
+			savedKey := compareDisplayKey(live, savedID)
+			if savedKey == KeyReplaced {
 				out.KeyState = KeyReplaced
+			}
+			if c == ClientAntigravity && out.KeyState != KeyReplaced &&
+				(id != "" && out.KeyState == KeyUnknown || savedID != "" && savedKey == KeyUnknown) {
+				// The account binding cannot be compared if its key is unavailable.
+				// Keep the anonymous reading eligible unless the consumer already
+				// observed a reset of this generation.
+				out.Comparison = AccountIncomparable
 			}
 		}
 		if c == ClientClaude {

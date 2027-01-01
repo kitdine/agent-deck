@@ -104,6 +104,15 @@ func (s Service) DesktopSubscription(ctx context.Context, root *quota.ReadRoot, 
 			err = ErrSubscriptionUnread
 			break
 		}
+		if tx, facts := out.Transaction, client.Presentation; out.Projection == nil && tx != nil &&
+			tx.Boot != nil && tx.Mono != nil && client.Client == string(quota.ClientAntigravity) &&
+			facts != nil && facts.Withdrawn && facts.Invalidation == quota.InvalidatedIdentityKeyReset &&
+			facts.KeyState != quota.KeyReplaced && client.QuotaContext != nil {
+			// This transaction contains the writer's withdrawal. The
+			// live route or a peer's unreadable settings can withhold an
+			// ordinary projection, but they do not change this receipt.
+			out.Projection = &SubscriptionProjection{tx.CoreEpoch, tx.Revision, *tx.Boot, *tx.Mono}
+		}
 		out.Clients = append(out.Clients, deliverSubscriptionClient(client))
 	}
 	if section.Reading {

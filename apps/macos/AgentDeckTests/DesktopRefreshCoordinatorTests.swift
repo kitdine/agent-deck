@@ -3501,6 +3501,419 @@ extension DesktopRefreshCoordinatorTests {
 // MARK: Quota publication order
 
 extension DesktopRefreshCoordinatorTests {
+	func testQuotaKeyResetWithdrawsWarmState() async throws {
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let warm = try rig.keyResetFrame("warm", from: frames)
+		let reset = try rig.keyResetFrame("reset", from: frames)
+		let missing = try rig.keyResetFrame("missing", from: frames)
+		let same = try rig.keyResetFrame("reverified", from: frames)
+		let successor = try rig.keyResetFrame("successor", from: frames)
+		let coordinator = rig.coordinator(initial: warm)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 38)
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 38)
+		XCTAssertNotNil(rig.record(coordinator, client: "antigravity")?.identity.value)
+		let codex = try XCTUnwrap(rig.record(coordinator, client: "codex"))
+		let claude = try XCTUnwrap(rig.record(coordinator))
+
+		await rig.deliver(try rig.keyResetFrame("unknown", from: frames), to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 38)
+		XCTAssertNil(rig.record(coordinator, client: "antigravity")?.identity.value)
+		let foreign = try QuotaPublicationRig(directory: storeDirectory())
+		await rig.deliver(try rig.keyResetFrame("reset", from: frames, root: foreign.rootID), to: coordinator)
+		await rig.deliver(try rig.keyResetFrame("reset", from: frames, answer: false), to: coordinator)
+		XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 38)
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 38)
+		XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+
+		XCTAssertNil(reset.projection.value)
+		XCTAssertEqual(reset.delivery?.transaction?.revision, warm.delivery?.transaction?.revision)
+		await rig.deliver(reset, to: coordinator)
+		XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
+		XCTAssertNil(rig.record(coordinator, client: "antigravity")?.identity.value)
+		XCTAssertEqual(rig.record(coordinator, client: "antigravity")?.quotaContext.value?.reason, .identityKeyReset)
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+		XCTAssertEqual(rig.record(coordinator, client: "codex"), codex)
+		XCTAssertEqual(rig.record(coordinator), claude)
+		XCTAssertEqual(try rig.widgetValue("codex"), 26)
+		XCTAssertEqual(try rig.widgetValue("claude"), 46)
+		let receipt = try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"])
+		XCTAssertFalse(receipt.allowed)
+		XCTAssertNil(receipt.rejectedThrough)
+		let savedVeto = try Data(contentsOf: rig.vetoFile)
+
+		await rig.deliver(warm, to: coordinator)
+		await rig.deliver(missing, to: coordinator)
+		XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+		coordinator.stopAppWork()
+
+		// Start with a fresh Widget store so only the private file carries the
+		// prior denial. The producer still reports the same database revision.
+		let restartedStore = AppGroupSnapshotStore(directoryURL: storeDirectory())
+		await rig.source.set(nil)
+		let restarted = rig.coordinator(initial: missing, replacementStore: restartedStore)
+		defer { restarted.stopAppWork() }
+		await restarted.startInitialRefresh().value
+		XCTAssertNil(rig.visible(restarted, client: "antigravity"))
+		let originalContext = try XCTUnwrap(reset.clients.first { $0.client == "antigravity" }?.quotaContext.value)
+		XCTAssertEqual(rig.record(restarted, client: "antigravity")?.quotaContext.value, originalContext)
+		XCTAssertEqual(try Data(contentsOf: rig.vetoFile), savedVeto)
+		XCTAssertEqual(rig.visible(restarted, client: "codex"), 26)
+		XCTAssertEqual(rig.visible(restarted), 46)
+		XCTAssertFalse(try XCTUnwrap(restartedStore.quotaState().receipts.clients["antigravity"]).allowed)
+
+		await rig.deliver(same, to: restarted)
+		XCTAssertNil(rig.visible(restarted, client: "antigravity"))
+		XCTAssertEqual(try Data(contentsOf: rig.vetoFile), savedVeto)
+		await rig.deliver(try rig.keyResetFrame("committed", from: frames), to: restarted)
+		XCTAssertNil(rig.visible(restarted, client: "antigravity"))
+		await rig.deliver(successor, to: restarted)
+		XCTAssertEqual(rig.visible(restarted, client: "antigravity"), 73)
+		await rig.deliver(reset, to: restarted)
+		XCTAssertEqual(rig.visible(restarted, client: "antigravity"), 73)
+		XCTAssertEqual(try restartedStore.read().subscription.clients.first { $0.client == "antigravity" }?.windows.first?.usedPercent, 73)
+		restarted.stopAppWork()
+
+		// Even without the Widget receipt, the observed committed reset has
+		// left a higher generation in the same root's private file.
+		await rig.source.set(nil)
+		let cold = rig.coordinator(initial: reset, replacementStore: AppGroupSnapshotStore(directoryURL: storeDirectory()))
+		defer { cold.stopAppWork() }
+		await cold.startInitialRefresh().value
+		XCTAssertNil(rig.record(cold, client: "antigravity"))
+		XCTAssertEqual(rig.visible(cold, client: "codex"), 26)
+	}
+
+	func testQuotaKeyResetOnFirstReadBackFromPausedRoute() async throws {
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let warm = try rig.keyResetFrame("before pause", from: frames)
+		let paused = try rig.keyResetFrame("paused", from: frames)
+		let reset = try rig.keyResetFrame("reset on return", from: frames)
+		let coordinator = rig.coordinator(initial: warm, following: reset)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 38)
+		await rig.deliver(paused, to: coordinator)
+		XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
+		XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+
+		await rig.source.set(nil)
+		await coordinator.requestFullRefresh(trigger: .manual)
+		XCTAssertEqual(rig.record(coordinator, client: "antigravity")?.quotaContext.value?.reason, .identityKeyReset)
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+		XCTAssertEqual(try rig.widgetValue("claude"), 46)
+		XCTAssertEqual(try rig.widgetValue("codex"), 26)
+		XCTAssertTrue(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+		await rig.deliver(warm, to: coordinator)
+		XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
+	}
+
+	func testQuotaKeyResetKeepsCarriedAntigravityWindowWithdrawnAfterPause() async throws {
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let warm = try rig.keyResetFrame("carry warm", from: frames)
+		let reset = try rig.keyResetFrame("carry reset", from: frames)
+		let paused = try rig.keyResetFrame("carry pause", from: frames)
+		let resumed = try rig.keyResetFrame("carry resumed", from: frames)
+		let committed = try rig.keyResetFrame("carry committed", from: frames)
+		let successor = try rig.keyResetFrame("carry successor", from: frames)
+		let successorMissing = try rig.keyResetFrame("carry successor missing", from: frames)
+		let resetContext = try XCTUnwrap(reset.clients.first { $0.client == "antigravity" }?.quotaContext.value)
+		let resumedRecord = try XCTUnwrap(resumed.clients.first { $0.client == "antigravity" })
+		XCTAssertEqual(resumedRecord.delivery?.comparison, .incomparable)
+		XCTAssertEqual(resumedRecord.windows.first?.usedPercent, 38)
+
+		let coordinator = rig.coordinator(initial: warm)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 38)
+		await rig.deliver(reset, to: coordinator)
+		let savedVeto = try Data(contentsOf: rig.vetoFile)
+		await rig.deliver(paused, to: coordinator)
+		await rig.deliver(resumed, to: coordinator)
+		XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+		XCTAssertEqual(rig.record(coordinator, client: "antigravity")?.quotaContext.value, resetContext)
+		XCTAssertEqual(try Data(contentsOf: rig.vetoFile), savedVeto,
+			"route recovery with a missing key is not a new permanent generation fence")
+		XCTAssertEqual(try rig.widgetValue("codex"), 26)
+		XCTAssertEqual(try rig.widgetValue("claude"), 46)
+		coordinator.stopAppWork()
+
+		// Cold installation must enforce the veto without a Widget receipt.
+		await rig.source.set(nil)
+		let group = AppGroupSnapshotStore(directoryURL: storeDirectory())
+		let restarted = rig.coordinator(initial: resumed, replacementStore: group)
+		defer { restarted.stopAppWork() }
+		await restarted.startInitialRefresh().value
+		XCTAssertNil(rig.visible(restarted, client: "antigravity"))
+		XCTAssertEqual(rig.record(restarted, client: "antigravity")?.quotaContext.value, resetContext)
+		XCTAssertFalse(try XCTUnwrap(group.quotaState().receipts.clients["antigravity"]).allowed)
+		await rig.deliver(committed, to: restarted)
+		await rig.deliver(successor, to: restarted)
+		XCTAssertEqual(rig.visible(restarted, client: "antigravity"), 73)
+		XCTAssertTrue(try XCTUnwrap(group.quotaState().receipts.clients["antigravity"]).allowed)
+		await rig.deliver(successorMissing, to: restarted)
+		XCTAssertEqual(rig.visible(restarted, client: "antigravity"), 73)
+		XCTAssertNil(rig.record(restarted, client: "antigravity")?.identity.value)
+		restarted.stopAppWork()
+
+		// A cold launch cannot inherit the previous process's admission.
+		await rig.source.set(nil)
+		let nextGroup = AppGroupSnapshotStore(directoryURL: storeDirectory())
+		let recovered = rig.coordinator(initial: successorMissing, replacementStore: nextGroup)
+		defer { recovered.stopAppWork() }
+		await recovered.startInitialRefresh().value
+		XCTAssertNil(rig.visible(recovered, client: "antigravity"))
+		XCTAssertNil(rig.record(recovered, client: "antigravity")?.identity.value)
+		XCTAssertFalse(try XCTUnwrap(nextGroup.quotaState().receipts.clients["antigravity"]).allowed)
+
+		let withoutVeto = try QuotaPublicationRig(directory: storeDirectory())
+		let ordinary = withoutVeto.coordinator(initial: try withoutVeto.keyResetFrame("carry resumed", from: frames))
+		defer { ordinary.stopAppWork() }
+		await ordinary.startInitialRefresh().value
+		XCTAssertEqual(withoutVeto.visible(ordinary, client: "antigravity"), 38)
+		XCTAssertNil(withoutVeto.record(ordinary, client: "antigravity")?.identity.value)
+	}
+
+	func testAntigravityKeepsAdmittedSameGenerationReadingOnlyWhileWarm() async throws {
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let warm = try rig.keyResetFrame("warm", from: frames)
+		let committed = try rig.keyResetFrame("committed", from: frames)
+		let successor = try rig.keyResetFrame("successor", from: frames)
+		let missing = try rig.keyResetFrame("successor missing", from: frames)
+		let malformed = try rig.keyResetFrame("successor invalid", from: frames)
+		let recovered = try rig.keyResetFrame("successor recovered", from: frames)
+		let coordinator = rig.coordinator(initial: warm)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		await rig.deliver(try rig.keyResetFrame("reset", from: frames), to: coordinator)
+		await rig.deliver(committed, to: coordinator)
+		await rig.deliver(successor, to: coordinator)
+		let admitted = try XCTUnwrap(rig.record(coordinator, client: "antigravity"))
+		let observedAt = try XCTUnwrap(admitted.windows.first?.observedAt)
+		XCTAssertEqual(admitted.delivery?.generation, committed.clients.first { $0.client == "antigravity" }?.delivery?.generation)
+		XCTAssertTrue(admitted.attributionConfirmed)
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 73)
+		for candidate in [missing, malformed] {
+			await rig.deliver(candidate, to: coordinator)
+			let kept = try XCTUnwrap(rig.record(coordinator, client: "antigravity"))
+			let widget = try XCTUnwrap(rig.store.read().subscription.clients.first { $0.client == "antigravity" })
+			XCTAssertEqual(kept.windows.first?.usedPercent, 73)
+			XCTAssertEqual(kept.windows.first?.observedAt, observedAt)
+			XCTAssertNil(kept.identity.value)
+			XCTAssertNil(kept.planDisplay.value)
+			XCTAssertFalse(kept.attributionConfirmed)
+			XCTAssertEqual(widget.windows.first?.usedPercent, 73)
+			XCTAssertEqual(widget.windows.first?.observedAt, observedAt)
+			XCTAssertNil(widget.identity.value)
+			XCTAssertNil(widget.planDisplay.value)
+			XCTAssertFalse(widget.attributionConfirmed)
+			XCTAssertTrue(try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"]).allowed)
+		}
+		let veto = try Data(contentsOf: rig.vetoFile)
+		coordinator.stopAppWork()
+
+		await rig.source.set(nil)
+		let restarted = rig.coordinator(initial: malformed)
+		defer { restarted.stopAppWork() }
+		await restarted.startInitialRefresh().value
+		XCTAssertNil(rig.visible(restarted, client: "antigravity"))
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+		let cold = try XCTUnwrap(rig.record(restarted, client: "antigravity"))
+		XCTAssertEqual(cold.quotaContext.value?.reason, .identityKeyReset)
+		XCTAssertEqual(try rig.store.read().subscription.clients.first { $0.client == "antigravity" }?.quotaContext.value?.reason,
+			.identityKeyReset)
+		XCTAssertEqual(try Data(contentsOf: rig.vetoFile), veto)
+		XCTAssertEqual(try rig.widgetValue("codex"), 26)
+		XCTAssertEqual(try rig.widgetValue("claude"), 46)
+
+		await rig.deliver(recovered, to: restarted)
+		let next = try XCTUnwrap(rig.record(restarted, client: "antigravity"))
+		XCTAssertEqual(next.windows.first?.usedPercent, 81)
+		XCTAssertNotEqual(next.windows.first?.observedAt, observedAt)
+		XCTAssertTrue(next.attributionConfirmed)
+		XCTAssertNotNil(next.identity.value)
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 81)
+		await rig.deliver(try rig.keyResetFrame("successor second reset", from: frames), to: restarted)
+		await rig.deliver(try rig.keyResetFrame("successor second return", from: frames), to: restarted)
+		XCTAssertNil(rig.visible(restarted, client: "antigravity"))
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+	}
+
+	func testAntigravityMissingKeyKeepsOnlyAdmittedMatchingWindows() async throws {
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let warm = try rig.keyResetFrame("partial key loss warm", from: frames)
+		let coordinator = rig.coordinator(initial: warm)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		for name in ["read time", "committed", "successor"] {
+			await rig.deliver(try rig.keyResetFrame("partial key loss " + name, from: frames), to: coordinator)
+		}
+		let before = try XCTUnwrap(rig.record(coordinator, client: "antigravity"))
+		let reading = try XCTUnwrap(before.windows.first)
+		let observedAt = try XCTUnwrap(reading.observedAt)
+		XCTAssertEqual(reading.usedPercent, 73)
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 73)
+		let veto = try Data(contentsOf: rig.vetoFile)
+		for (phase, sibling) in [("new sibling", 21.0), ("changed sibling", 91.0)] {
+			if phase == "changed sibling" {
+				let both = try rig.keyResetFrame("partial key loss admitted sibling", from: frames)
+				await rig.deliver(both, to: coordinator)
+				XCTAssertEqual(rig.record(coordinator, client: "antigravity")?.windows.compactMap(\.usedPercent), [73, 21])
+			}
+			let frame = try rig.keyResetFrame("partial key loss " + phase, from: frames)
+			let incoming = try XCTUnwrap(frame.clients.first { $0.client == "antigravity" })
+			XCTAssertEqual(incoming.delivery?.comparison, .incomparable)
+			XCTAssertEqual(incoming.windows.compactMap(\.usedPercent), [73, sibling])
+			XCTAssertNotEqual(incoming.observedAt, observedAt)
+			await rig.deliver(frame, to: coordinator)
+
+			let menu = try XCTUnwrap(rig.record(coordinator, client: "antigravity"))
+			let widget = try XCTUnwrap(rig.store.read().subscription.clients.first { $0.client == "antigravity" })
+			XCTAssertEqual(menu.windows.map(\.key), [reading.key])
+			XCTAssertEqual(widget.windows.map(\.key), [reading.key])
+			XCTAssertEqual(menu.windows.first?.usedPercent, 73)
+			XCTAssertEqual(widget.windows.first?.usedPercent, 73)
+			XCTAssertEqual(menu.windows.first?.observedAt, observedAt)
+			XCTAssertEqual(widget.windows.first?.observedAt, observedAt)
+			XCTAssertEqual(menu.observedAt, observedAt)
+			XCTAssertEqual(widget.observedAt, observedAt)
+			XCTAssertEqual(menu.tightestWindowKey, reading.key)
+			XCTAssertEqual(widget.tightestWindowKey, reading.key)
+			XCTAssertNil(menu.identity.value)
+			XCTAssertNil(widget.identity.value)
+			XCTAssertFalse(menu.attributionConfirmed)
+			XCTAssertFalse(widget.attributionConfirmed)
+			XCTAssertTrue(try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"]).allowed)
+			XCTAssertEqual(try Data(contentsOf: rig.vetoFile), veto)
+		}
+	}
+
+	func testAntigravityObservesCommittedResetWhileRouteIsUnknown() async throws {
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let active = try rig.keyResetFrame("unknown route reset warm", from: frames)
+		let reset = try rig.keyResetFrame("unknown route reset read time", from: frames)
+		let committed = try rig.keyResetFrame("unknown route reset committed", from: frames)
+		let unstamped = try rig.keyResetFrame("unknown route reset unstamped", from: frames)
+		let successor = try rig.keyResetFrame("unknown route reset successor", from: frames)
+		let coordinator = rig.coordinator(initial: active)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 38)
+		await rig.deliver(reset, to: coordinator)
+		XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
+		XCTAssertNil(reset.projection.value)
+		XCTAssertNotNil(committed.projection.value)
+		await rig.deliver(committed, to: coordinator)
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+		let veto = try Data(contentsOf: rig.vetoFile)
+		XCTAssertNil(unstamped.projection.value)
+		await rig.deliver(unstamped, to: coordinator)
+		XCTAssertEqual(try Data(contentsOf: rig.vetoFile), veto)
+		let unreadablePeer = try rig.keyResetFrame("unknown route reset unknown peer", from: frames)
+		XCTAssertNotNil(unreadablePeer.projection.value)
+		await rig.deliver(unreadablePeer, to: coordinator)
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+		XCTAssertEqual(try rig.widgetValue("claude"), 46)
+		XCTAssertNil(rig.record(coordinator)?.identity.value)
+
+		await rig.deliver(successor, to: coordinator)
+		let activeSuccessor = try XCTUnwrap(rig.record(coordinator, client: "antigravity"))
+		XCTAssertEqual(activeSuccessor.delivery?.generation, 1)
+		XCTAssertEqual(activeSuccessor.windows.first?.usedPercent, 73)
+		XCTAssertTrue(activeSuccessor.attributionConfirmed)
+		XCTAssertNotNil(activeSuccessor.identity.value)
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 73)
+		XCTAssertEqual(try rig.widgetValue("claude"), 46)
+		XCTAssertEqual(try rig.widgetValue("codex"), 26)
+	}
+
+	func testAntigravityIdenticalWireRequiresObservedWriterCoverage() async throws {
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		for (history, sawCoverage) in [("collision carried", false), ("collision fresh", false), ("collision fresh", true)] {
+			let rig = try QuotaPublicationRig(directory: storeDirectory())
+			let warm = try rig.keyResetFrame(history + " warm", from: frames)
+			let reset = try rig.keyResetFrame(history + " reset", from: frames)
+			let comparable = try rig.keyResetFrame(history + " comparable", from: frames)
+			let missing = try rig.keyResetFrame(history + " missing", from: frames)
+			let coordinator = rig.coordinator(initial: warm)
+			defer { coordinator.stopAppWork() }
+			await coordinator.startInitialRefresh().value
+			XCTAssertEqual(try rig.widgetValue("antigravity"), 38)
+			await rig.deliver(reset, to: coordinator)
+			if sawCoverage {
+				await rig.deliver(try rig.keyResetFrame(history + " committed", from: frames), to: coordinator)
+			}
+			let veto = try Data(contentsOf: rig.vetoFile)
+			for frame in [comparable, missing] {
+				await rig.deliver(frame, to: coordinator)
+				let expected: Double? = sawCoverage ? 38 : nil
+				XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), expected)
+				XCTAssertEqual(try rig.widgetValue("antigravity"), expected)
+				XCTAssertNil(rig.record(coordinator, client: "antigravity")?.identity.value)
+				XCTAssertEqual(try Data(contentsOf: rig.vetoFile), veto)
+			}
+			coordinator.stopAppWork()
+			await rig.source.set(nil)
+			let restarted = rig.coordinator(initial: missing)
+			defer { restarted.stopAppWork() }
+			await restarted.startInitialRefresh().value
+			XCTAssertNil(rig.visible(restarted, client: "antigravity"))
+			XCTAssertNil(try rig.widgetValue("antigravity"))
+			XCTAssertFalse(try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"]).allowed)
+		}
+	}
+
+	func testCodexFirstDatabaseFenceWithdrawsWidgetBeforeFirstSnapshot() async throws {
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let warm = try rig.keyResetFrame("codex before fence", from: frames)
+		let fenced = try rig.keyResetFrame("codex first fence", from: frames)
+		let original = rig.coordinator(initial: warm)
+		await original.startInitialRefresh().value
+		let before = try XCTUnwrap(rig.store.quotaState().receipts.clients["codex"])
+		XCTAssertTrue(before.allowed)
+		XCTAssertNil(before.rejectedThrough)
+		XCTAssertEqual(try rig.widgetValue("codex"), 26)
+		XCTAssertFalse(FileManager.default.fileExists(atPath: rig.vetoFile.path))
+		original.stopAppWork()
+
+		let host = ControlledSnapshotRefresher(responses: [rig.page.replacingSubscription(fenced)])
+		let coordinator = rig.coordinator(initial: warm, hostOverride: host)
+		defer {
+			host.resumeCall(1)
+			coordinator.stopAppWork()
+		}
+		await rig.source.set(fenced)
+		let run = coordinator.startInitialRefresh()
+		await host.waitForCall(1)
+		XCTAssertNil(coordinator.latestSnapshot)
+		let refused = try XCTUnwrap(rig.store.quotaState().receipts.clients["codex"])
+		XCTAssertFalse(refused.allowed)
+		XCTAssertEqual(refused.reason, .contextChanged)
+		XCTAssertEqual(refused.rejectedThrough, before.sequence)
+		XCTAssertNil(try rig.widgetValue("codex"))
+		XCTAssertEqual(try rig.widgetValue("claude"), 46)
+		host.resumeCall(1)
+		await run.value
+	}
+
 	func testQuotaPublicationRejectsGAfterCoordinatorObservesSuccessor() async throws {
 		for withdrawal in [false, true] {
 			let rig = try QuotaPublicationRig(directory: storeDirectory())
@@ -3802,6 +4215,19 @@ private final class QuotaPublicationRig {
 	// These epoch labels represent distinct randomly generated database IDs.
 	nonisolated static let firstEpoch: Int64 = 6_218_305_927_014_183_531
 	nonisolated static let restoredEpoch: Int64 = 973_615_417_201_403_069
+
+	func keyResetFrame(_ name: String, from frames: [String: DesktopSubscriptionSnapshotV1],
+	                   root: String? = nil, answer: Bool = true) throws -> DesktopSubscriptionSnapshotV1 {
+		let frame = try XCTUnwrap(frames[name])
+		let delivery = try XCTUnwrap(frame.delivery)
+		let request = try XCTUnwrap(delivery.requestID)
+		// The receiving test directory has its own device and inode. Leave
+		// the producer's epoch, revision, time, and per-client evidence intact.
+		let bound = DesktopSubscriptionSnapshotV1(available: frame.available, reading: frame.reading, clients: frame.clients,
+			projection: frame.projection, selectedClients: frame.selectedClients,
+			delivery: .init(root: root ?? rootID, requestID: request, transaction: delivery.transaction))
+		return answer ? bound.answering(request) : bound
+	}
 
 	func frame(_ type: Frame, revision: Int64, generation: Int64, projection: Bool = true,
 	           sequence: Int64 = 1, epoch: Int64 = QuotaPublicationRig.firstEpoch, boot: String? = "test-boot",
@@ -4235,12 +4661,18 @@ extension DesktopRefreshCoordinatorTests {
 extension DesktopRefreshCoordinatorTests {
 	func testAntigravityPermanentWithdrawalAdmitsQualifiedSameGenerationZeroSequence() async throws {
 		let reasons: [DesktopQuotaWithdrawalV1.Reason] = [.signedOut, .contextChanged, .identityKeyReset]
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
 		for reason in reasons {
 			let rig = try QuotaPublicationRig(directory: storeDirectory())
-			let active = try rig.frame(.antigravityReading(35), revision: 21, generation: 0)
-			let veto = try rig.frame(.antigravityWithdrawal(reason), revision: 28, generation: 1,
-				projection: reason != .identityKeyReset)
-			let successor = try rig.frame(.antigravityReading(78), revision: 34, generation: 1)
+			let keyReset = reason == .identityKeyReset
+			let active = try (keyReset ? rig.keyResetFrame("warm", from: frames)
+				: rig.frame(.antigravityReading(35), revision: 21, generation: 0))
+			let veto = try (keyReset ? rig.keyResetFrame("committed", from: frames)
+				: rig.frame(.antigravityWithdrawal(reason), revision: 28, generation: 1))
+			let successor = try (keyReset ? rig.keyResetFrame("successor", from: frames)
+				: rig.frame(.antigravityReading(78), revision: 34, generation: 1))
+			let expected: Double = keyReset ? 73 : 78
 			let coordinator = rig.coordinator(initial: active)
 			defer { coordinator.stopAppWork() }
 			await coordinator.startInitialRefresh().value
@@ -4251,20 +4683,22 @@ extension DesktopRefreshCoordinatorTests {
 			XCTAssertEqual(refused.generation, 1)
 			XCTAssertNil(refused.rejectedThrough)
 			await rig.deliver(successor, to: coordinator)
-			XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 78)
-			XCTAssertEqual(try rig.widgetValue("antigravity"), 78)
+			XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), expected)
+			XCTAssertEqual(try rig.widgetValue("antigravity"), expected)
 			XCTAssertEqual(try rig.store.quotaState().receipts.clients["antigravity"]?.sequence, 0)
 			XCTAssertNotEqual(try rig.store.quotaState().receipts.clients["antigravity"]?.publicationID, refused.publicationID)
 			await rig.deliver(active, to: coordinator)
-			XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 78)
+			XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), expected)
 		}
 	}
 
 	func testAntigravityOldZeroFenceHealsOnlyWithNewQualifiedDraftAfterRestart() async throws {
 		let rig = try QuotaPublicationRig(directory: storeDirectory())
-		let active = try rig.frame(.antigravityReading(35), revision: 44, generation: 2)
-		let veto = try rig.frame(.antigravityWithdrawal(.identityKeyReset), revision: 49, generation: 3, boot: nil)
-		let successor = try rig.frame(.antigravityReading(76), revision: 54, generation: 3, boot: nil)
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		let active = try rig.keyResetFrame("warm", from: frames)
+		let veto = try rig.keyResetFrame("committed", from: frames)
+		let successor = try rig.keyResetFrame("successor", from: frames)
 		let original = rig.coordinator(initial: active)
 		await original.startInitialRefresh().value
 		await rig.deliver(veto, to: original)
@@ -4280,7 +4714,12 @@ extension DesktopRefreshCoordinatorTests {
 		try rig.writePrivate(JSONEncoder().encode(receipts), to: receiptURL)
 		var privateReceipt = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: rig.vetoFile)) as? [String: Any])
 		var clients = try XCTUnwrap(privateReceipt["clients"] as? [String: [String: Any]])
-		clients["antigravity"]?["sequence"] = 0
+		var legacyBoundary = try XCTUnwrap(clients["antigravity"])
+		for field in ["keyResetAt", "keyResetRevision", "keyResetWriteCovered"] {
+			legacyBoundary.removeValue(forKey: field)
+		}
+		legacyBoundary["sequence"] = 0
+		clients["antigravity"] = legacyBoundary
 		privateReceipt["clients"] = clients
 		try rig.writePrivate(JSONSerialization.data(withJSONObject: privateReceipt), to: rig.vetoFile)
 		XCTAssertNil(try rig.widgetValue("antigravity"))
@@ -4289,8 +4728,8 @@ extension DesktopRefreshCoordinatorTests {
 		let restored = rig.coordinator(initial: successor)
 		defer { restored.stopAppWork() }
 		await restored.startInitialRefresh().value
-		XCTAssertEqual(rig.visible(restored, client: "antigravity"), 76)
-		XCTAssertEqual(try rig.widgetValue("antigravity"), 76)
+		XCTAssertEqual(rig.visible(restored, client: "antigravity"), 73)
+		XCTAssertEqual(try rig.widgetValue("antigravity"), 73)
 		let approved = try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"])
 		XCTAssertNil(approved.rejectedThrough)
 		XCTAssertTrue(approved.allowed)
@@ -4541,24 +4980,26 @@ private extension QuotaPublicationRig {
 }
 
 extension DesktopRefreshCoordinatorTests {
-	func testAntigravityAcceptedBoundaryAllowsReverifiedSameGenerationAfterReadTimeKeyReset() async throws {
+	func testAntigravityOriginalKeyReturnDoesNotUndoReadTimeKeyReset() async throws {
 		let rig = try QuotaPublicationRig(directory: storeDirectory())
-		let same = try rig.frame(.antigravityReading(71), revision: 54, generation: 3, boot: nil)
-		let veto = try rig.frame(.antigravityWithdrawal(.identityKeyReset), revision: 54, generation: 3, boot: nil)
-		let coordinator = rig.coordinator(initial: same)
+		let frames = try JSONDecoder().decode([String: DesktopSubscriptionSnapshotV1].self,
+			from: producerFixtureData("quota-key-reset.json"))
+		let warm = try rig.keyResetFrame("warm", from: frames)
+		let same = try rig.keyResetFrame("reverified", from: frames)
+		let veto = try rig.keyResetFrame("reset", from: frames)
+		let coordinator = rig.coordinator(initial: warm)
 		defer { coordinator.stopAppWork() }
 		await coordinator.startInitialRefresh().value
 		await rig.deliver(veto, to: coordinator)
 		XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
 		XCTAssertNil(try rig.widgetValue("antigravity"))
 		let withdrawn = try XCTUnwrap(rig.store.quotaState().receipts.clients["antigravity"])
-		// The previous key can reappear before the database commits a new
-		// generation. The wire cannot distinguish this accepted boundary
-		// from a qualified same-generation successor after a committed reset.
+		// Returning the same key re-exposes the old window in Go. The
+		// coordinator retains the denial until a writer actually covers it.
 		await rig.deliver(same, to: coordinator)
-		XCTAssertEqual(rig.visible(coordinator, client: "antigravity"), 71)
-		XCTAssertEqual(try rig.widgetValue("antigravity"), 71)
-		XCTAssertNotEqual(try rig.store.quotaState().receipts.clients["antigravity"]?.publicationID, withdrawn.publicationID)
+		XCTAssertNil(rig.visible(coordinator, client: "antigravity"))
+		XCTAssertNil(try rig.widgetValue("antigravity"))
+		XCTAssertEqual(try rig.store.quotaState().receipts.clients["antigravity"]?.publicationID, withdrawn.publicationID)
 	}
 }
 

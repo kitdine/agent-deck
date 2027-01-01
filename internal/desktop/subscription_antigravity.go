@@ -8,8 +8,9 @@ import (
 	"github.com/kitdine/agent-deck/internal/quota"
 )
 
-func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.SnapshotReader, tx *sql.Tx, settings quota.Settings, now time.Time) (SubscriptionClient, bool, error) {
+func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.SnapshotReader, tx *sql.Tx, settings quota.Settings, reading quota.ObservationClock, projectRetention bool) (SubscriptionClient, bool, error) {
 	const client = quota.ClientAntigravity
+	now := reading.Wall
 	out := SubscriptionClient{
 		Client: string(client), Applicable: true, Windows: []SubscriptionWindow{},
 		PlanReason: reasonText(quota.ReasonNotReported), ResetAllowanceReason: reasonText(quota.ReasonNotReported),
@@ -24,6 +25,22 @@ func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.Snap
 		return out, false, err
 	}
 	transient := gate != usage.Envelope.ApplicableReason
+	currentKey := false
+	if projectRetention {
+		facts, err := reader.DesktopRetention(ctx, s.StateRoot, client, reading, settings.ProbeInterval)
+		if err != nil {
+			return out, false, err
+		}
+		out.Presentation = &facts
+		if facts.KeyState == quota.KeyReplaced {
+			// Even a blocked or unreadable route can have a suspended account
+			// binding. Withdraw it before considering the route disposition.
+			out.QuotaContext = &SubscriptionContext{now.UTC().Format(time.RFC3339Nano), string(quota.InvalidatedIdentityKeyReset)}
+			return out, true, nil
+		}
+		currentKey = facts.KeyState == quota.KeyMatched
+		transient = transient || facts.Comparison == quota.AccountIncomparable
+	}
 	// The invalidation stays on record until a new observation is published,
 	// and the quota command reports it until then. The desktop already shows
 	// the readings from before the pause again, and keeps them while the route
@@ -51,14 +68,17 @@ func (s Service) subscriptionAntigravity(ctx context.Context, reader *quota.Snap
 	if err := projectSubscriptionFacts(ctx, &out, reader, tx, client, usage, now, settings.ProbeInterval); err != nil {
 		return out, false, err
 	}
-	currentKey, replacedKey, err := reader.AntigravityKeyState(ctx, s.StateRoot)
-	if err != nil {
-		return out, false, err
-	}
-	if replacedKey {
-		out.Identity = nil
-		out.QuotaContext = &SubscriptionContext{now.UTC().Format(time.RFC3339Nano), string(quota.InvalidatedIdentityKeyReset)}
-		return out, true, nil
+	if !projectRetention {
+		var replacedKey bool
+		currentKey, replacedKey, err = reader.AntigravityKeyState(ctx, s.StateRoot)
+		if err != nil {
+			return out, false, err
+		}
+		if replacedKey {
+			out.Identity = nil
+			out.QuotaContext = &SubscriptionContext{now.UTC().Format(time.RFC3339Nano), string(quota.InvalidatedIdentityKeyReset)}
+			return out, true, nil
+		}
 	}
 	if !currentKey && out.Identity != nil && out.Identity.State == string(quota.IdentityIdentified) {
 		out.Identity.Freshness = "last_read"

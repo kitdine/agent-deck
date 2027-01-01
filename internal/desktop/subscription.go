@@ -215,17 +215,24 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 	if err != nil {
 		return unread, err
 	}
+	projectRetention := desktop && settings.ProbeEnabled && version.Schema >= 36
+	reading := quota.ObservationClock{Wall: now}
+	if stamp != nil {
+		reading.Stamp = *stamp
+	}
 	project := func(entry *SubscriptionClient, client quota.Client, unknown bool) error {
-		if !desktop || !settings.ProbeEnabled || version.Schema < 36 {
+		if !projectRetention {
 			return nil
 		}
-		reading := quota.ObservationClock{Wall: now}
-		if stamp != nil {
-			reading.Stamp = *stamp
-		}
-		facts, err := reader.DesktopRetention(ctx, s.StateRoot, client, reading, settings.ProbeInterval)
-		if err != nil {
-			return err
+		var facts quota.RetentionProjection
+		if entry.Presentation != nil {
+			facts = *entry.Presentation
+		} else {
+			var err error
+			facts, err = reader.DesktopRetention(ctx, s.StateRoot, client, reading, settings.ProbeInterval)
+			if err != nil {
+				return err
+			}
 		}
 		if client == quota.ClientClaude && entry.Applicable {
 			home := s.Home
@@ -263,7 +270,7 @@ func (s Service) buildSubscription(ctx context.Context, core *store.Store, now t
 	clients := make([]SubscriptionClient, 0, len(settings.ProbeClients))
 	for _, client := range settings.ProbeClients {
 		if client == quota.ClientAntigravity {
-			entry, transient, err := s.subscriptionAntigravity(ctx, reader, tx, settings, now)
+			entry, transient, err := s.subscriptionAntigravity(ctx, reader, tx, settings, reading, projectRetention)
 			if err != nil {
 				return unread, err
 			}
