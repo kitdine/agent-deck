@@ -175,7 +175,7 @@ Codex 现有 [同轮比较](../../../internal/quota/codex_identity.go#L284-L335)
 - **沿用期写回前按端修订与进程内暂存。** 写回尚未决定端的旧记录前，发布器按该端本次快照结果只减不加地修订旧记录既有字段，不改共享文件格式版本，不改变原数字、原读时与重置时间，且单端修订不影响其他健康端：
   - **账号无法确认**：出现实际核验失败、应答无法解析、账号不可比（含 Claude 明确不可比）、身份非已登录、已登录但无可用脱敏邮箱、不再当前的上次登录邮箱与旧记录不同、当前登录有邮箱而旧记录旁无邮箱可比、生产端扣下身份（Codex／Claude 缺身份字段；Antigravity 空身份无法区分「从未报过」与「扣下」，按无证据处理）、路线读不出（`route_unknown`），或新窗口本身无归属且首稿写失败时，去掉套餐并将归属改为未确认。有旧窗记录去名后仍将脱敏邮箱留在旧额度段，仅用于识别后续明确换号（掩码仍非唯一账号标识），任何尺寸都不显示；无旧窗的独立旧登录则同时清除脱敏邮箱。去名后同账号仅重新核验通过而尚无新窗时不恢复署名，须等待该端带可读窗口且可核验直接关联的首次受保护发布。整段不可用、从未核验（`never_probed`）、同账号确认（含同号上次登录）、仅额度更新失败及停运均不撤旧署名。
   - **有效当前套餐变更**：同账号未失确认时，套餐变更判定仍以额度侧优先（与小组件一致；额度侧冲突或不可识别即清旧套餐并阻断回退；旧文件缺 `plan_display` 时沿用原始 `plan` 对照；未报套餐不判变化）。仅在额度侧未报套餐而回退身份侧时，要求身份侧为已识别且当前有效（`identified`/`current`、具备可解析的原观察时刻与有效截止时刻且尚未到期）并通过旧记录同号核验；若旧套餐来自额度侧，该身份观察还须严格晚于旧额度观察时刻（旧套餐本就来自身份侧时不以旧额度观察时刻排除当前身份变化）。确认变化时只去掉旧套餐名，不写入新套餐；`last_read`、已过期或早于／等于旧额度观察的历史身份套餐均不触发撤套餐。
-  - **沿用期更新结果**：将本次更新结果同步写入旧记录既有 `failure` 字段——额度更新失败或应答无法解析时写入失败原因，更新成功但无可读窗口时清除提示，旧数字与原读时不变；提示出现和消失各触发一次 `reloadTimelines`。整段不可用、从未核验、路线读不出与停运不新增也不清除提示（关闭读取则走明确拒绝直接结束旧记录）。该端首次带可读窗口的受保护发布（或被明确拒绝）结束旧记录及其旧提示，之后是否显示失败提示由新授权稿自身的失败状态决定（新稿使用已重验合格存量观察时仍可携带独立失败状态），与「无窗更新成功清除旧提示」相区分。旧版已写下的失败提示遵循同一规则。
+  - **沿用期更新结果**：将本次更新结果同步写入旧记录既有 `failure` 字段——额度更新失败或应答无法解析时写入失败原因，更新成功但无可读窗口时清除提示，旧数字与原读时不变；提示出现和消失各触发一次 `reloadTimelines`。整段不可用、从未核验、路线读不出与停运不新增也不清除提示（关闭读取则走明确拒绝直接结束旧记录）。该端首次带可读窗口的受保护发布（或被明确拒绝）结束旧记录及其旧提示，之后是否显示失败提示由新授权稿自身的失败状态决定（新稿使用已重验合格存量观察时仍可携带独立失败状态），与「无窗更新成功清除旧提示」相区分。旧版已写下的失败提示遵循同一规则。无窗成功实测见[升级成功空窗对照](#升级成功空窗对照)。
   - **争用与写失败的进程内暂存及后继隔离**：当另一合法写者持有写租约导致本次发布以争用退出（仅在现有收据的根、epoch、revision、boot/mono 接受该报告发表位置时接收）、或主快照准备／提交失败、或同 actor 发布被抢先时，上述按端修订暂存在发布器进程内存中；账号／套餐损失单向保留（不被较轻结果覆盖），更新结果取较晚收到的非空状态。每端暂存绑定当时旧记录的整组窗口与脱敏账号，下一次取得租约写回前先重选仍未决定端的旧记录，仅在窗口与脱敏账号完全匹配时应用，不影响已被后继授权稿或拒绝决定的状态，也不作用于异窗或异号旧记录。主快照写成功后立即清空内存暂存，防止过时暂存覆盖后来已写入的更新成功或新状态；写租约争用下的暂存仅在当前发布器进程内生效，进程在下次可写提交前退出则无落盘凭证，写成后跨重启与停运持久可见。
 - `WidgetSnapshotPublisher` actor 独占写入。暂存前和提交前重验根、epoch、代际、操作次序及各端撤回序号。**普通同号更新**要求同根同代、未发生暂停或撤回、没有待拒绝的旧发布。保持已允许的快照 A 及其收据不动，使用新的发布号独立写入候选 B 并回读。持授权独占锁复核后原子替换允许记录指向 B，作为换稿提交点；完成前 Widget 只用 A，完成后只用 B。中断重启按已提交收据选择完整组合，不拼接两稿，不按最新文件时间挑稿。仅在提交后才可回收不再被引用的 A。纯同值核验无需心跳或重取。
 - **暂停或撤回**按受影响端优先处理，包括准备普通候选期间新出现的暂停或否决。立即撤下菜单栏对应内容，持独占锁先提交拒绝并回读，再尝试替换。禁止用普通换稿保留已拒绝的旧稿；拒绝写失败而替换成功时，受影响旧稿不再匹配允许。恢复须用未被否决的新发布号及精确匹配的新允许。其他端仍按各自的完整组合读取。缺少有效组合时按[不显示清单](requirements.md#不显示清单)处理。
@@ -204,7 +204,7 @@ App Group 仅携带安全展示字段、原读时、既定计划、重置、标�
 | **仅拒绝写失败** | 换稿后旧允许号失配，按清单等待新允许。已成功撤回的端不能因另一端故障恢复。 |
 | **拒绝与替换都失败** | 通过独立故障槽核对同一进程运行十分钟前、到点、之后。未到限即重启，新进程重新计时。到限后新封装零旧窗。独立槽也完全无法送达时单列全通道故障，不推断 App 状态。 |
 | **停运与恢复** | 验证停运超过十分钟仍有原署名、套餐和比例。停运期间用户在客户端切号，Widget 仍显示最后发布的前账号完整内容，直到 App 恢复核对并重新发布。恢复首发同值也重取一次。 |
-| **普通失败** | 更新失败与账号复核失败分别发布；升级后仍沿用旧数字的端同样按首发后规则发布更新失败（与账号未确认分别表达；无窗更新成功清除旧提示，被明确拒绝随旧记录结束，首次带可读窗口的受保护发布结束旧提示并由新授权稿按自身失败状态接管呈现）。没有待送撤回就不启动故障计时，原数字与读取时间保留。 |
+| **普通失败** | 更新失败与账号复核失败分别发布；升级后仍沿用旧数字的端同样按首发后规则发布更新失败（与账号未确认分别表达；无窗更新成功清除旧提示，被明确拒绝随旧记录结束，首次带可读窗口的受保护发布结束旧提示并由新授权稿按自身失败状态接管呈现）。没有待送撤回就不启动故障计时，原数字与读取时间保留。[升级成功空窗对照](#升级成功空窗对照) |
 
 ## 刷新权限及 T4、T5 交接（F7）
 
@@ -233,3 +233,75 @@ App Group 仅携带安全展示字段、原读时、既定计划、重置、标�
 | `.claude.json` 本地重验 `--local-only` 或内部只读投影 | 合格时 `1 / 0 / 0 / 0`。纯展示查读与调度分别记账，全程 0 外部命令。禁用时两者不读客户端文件。 |
 
 T4 的已通过「刷新权限与发布」接管不可变动作 ID、关联端、周期／身份代、剩余 50 秒预算以及按物理根与客户端预检、实际探测范围内的查询标记。Claude 的身份与额度分别计数，调用归属同一合格动作；不得把同端在途的请求延到标记释放后补查。三端独立，一个忙不得吞掉另一个合格动作。同类周期只共享结果。测试从隔离 helper 假客户端出口采集命令次数及动作 ID，Swift 模式替身补入口映射并校验本地持锁反例。T7 的只读复核与 Widget 授权锁不消耗探测权限。T5 沿用已通过的 420 pt、顶部 Provider 和右下 Health；普通 AppKit action 属旧手动，指针及 VoiceOver 按钮的现行权限仍以合成激活验证。按任务指定唯一写者整合共享文件。 [手册](../../specs/cli-manual.md#antigravity-额度) · [任务分工](tasks.md#共享文件顺序)
+
+## A8 专用夹具的运行前提
+
+- 授权的原生时段由一位操作者在单一登录会话内使用。准备包和验收运行分开，宿主、扩展和带 `quotaacceptance` 构建标签的内嵌 helper 来自同一次精确候选构建。每次准备包分配独立的 App、extension、App Group 和 Widget kind。签名团队的正式容器存在、测试组已存在、注册路径冲突或不能人工进入 Widget 编辑器时停止，记录未验。准备包只修改新的 Debug 副本。
+- 除脚本安排的动作外，运行期间不改动 fixture、运行目录、测试组、已登记的根或测试进程。测试组只供本次签名宿主和扩展使用。退出按登记的 PID、进程版本和执行路径核对宿主，注销按本次包的唯一注册路径。收尾保留运行目录和专用组，避免与 WidgetKit 自行管理的容器内容争用。
+- `start` 校验签名和候选包摘要后登记私有 HOME、状态根和源发布目录。GUI 启动保留 `/tmp` 拼写，Go helper 使用物理路径。读写使用隔离 SQLite、受限 PATH 和合成输入。合成时间线的墙钟仅用于读数、重置和展示。撤回故障期限使用发布进程实际运行时钟。
+- Widget 桥在目的组授权锁内传递源快照、拒绝或允许收据、未决拒绝及独立故障槽的原始字节。桥分别记录动作、每通道源摘要与目的摘要、回读时刻和注入失败。单份收据同时包含拒绝和允许变化而其中一个通道被阻断时，保留原目的收据并记未送达。Bridge 不生成新的收据或修改原读时。
+- `step` 驱动 A8 指定顺序。常规步骤分别记生产投影与受信库修订、菜单栏模型、Widget 目的组和 provider 样本。人工步骤使用 `observe` 记录尺寸、旧画面或新画面、可观察区间及指定截图。编辑器放置、实际合盖、重绘和真实受控账号的切换由人员完成。真实旧版安装和跨版本混装也需要版本验收单独授权与证据。
+
+### A8 观测限制
+
+- provider 的封装与异步返回分开记录。已有允许稿的封装线性点只从同进程最终授权锁内取得。I1、I2 冷态若目标组回读确认没有允许稿，可用 provider 的 request、seal、return 与显式零窗证明该次回退。已经证实的晚封装旧值保留在失败清单，即使没有返回记录。handoff 的暂停样本沿用请求发起步号，释放步各用两个 provider 的新请求 ID 取证。常规观察限于步骤开始后 180 秒并截止于下一步骤。WidgetKit 交付与重绘依赖操作者观察，provider 记录只证明被采样条目，可能遗漏未留记录的封装以及两次采样之间的请求。
+- App 读到失效与 Widget 拒绝送达之间可有延迟。脚本在步骤或采集时读取桥接状态，独立故障槽到达只在记录的目的组回读后成立。没有回读只表示未观测到送达。一个下界或事后截图不足以判断十分钟是否达标。双时钟、同一 PID、源故障槽与目的组回读均应保留。
+- 发布者的 `elapsed` 与同一 PID 和会话的 `checked_at`、ACK `CLOCK_UPTIME_RAW` 一起校验。累计增长不得超过观测间的运行时钟差值。到限仍须从首次故障观测到本次检查及目的回读满足规定区间。发布器可因暂停或超过检查间隔少累计，运行时钟差值仅约束累计的上界。二十分钟停运取已验证的原进程退出与新进程启动的 `CLOCK_MONOTONIC_RAW` 差值，要求同一 boot 且与停运台账一致。
+- 退出与挂起的十分钟从核实退出／挂起到复核同一进程身份的静默回读计算；合盖用同 PID、同会话睡眠与唤醒通知的连续时钟差值减 uptime 差值。日志读回区间不保证系统交付。实际采到的时长不足或与台账矛盾记失败，缺时间端点或未能匹配进程记缺失。
+- 活跃步骤独立核对 App 的 ACK。启动还须核对脚本记录的 launch 和同 PID 回执，升级冷步要求完成完整刷新并拿到 envelope。仍能读到隔离旧稿的 Widget 记录不能补足缺席的 App 回执。未启动、主动退出、挂起或故意中断时，以各自的隔离基准、停止或中断记录取证。
+- 暂停点最多等待 30 秒。屏幕画面或某一 provider 在这段内未响应时记缺失。模拟暂停与真实合盖分别记。脚本对输出只列填写的失败和缺失，实测结论由验收人员签署。历史坏帧、真实账号切换和系统交付区间缺失时保留该缺口。
+
+### 准备签包与录入升级前基线
+
+在获准的原生时段，从干净候选使用一个新的构建目录。构建成功后生成 unsigned build receipt，绑定同一 HEAD 下宿主、扩展与 Go helper 的三个摘要，以及整个未签包摘要。签包前逐项核查收据，复制后在改签前再次比较，避免把旧 Swift 产物与新 helper 混用。签名身份来自已有的授权，使用 `AGENTDECK_QUOTA_FIXTURE_SIGN_IDENTITY` 指定。每次 `prepare` 分配独立 App、extension、Widget kind 和测试组。
+
+```bash
+candidate=$(git rev-parse HEAD)
+slot=$(mktemp -d /private/tmp/agentdeck-quota-build.XXXXXXXX)
+AGENTDECK_MACOS_BUILD_DIR="$slot/build" \
+AGENTDECK_APP_CONFIGURATION=Debug AGENTDECK_GO_TAGS=quotaacceptance \
+AGENTDECK_QUOTA_FIXTURE_BUILD_RECEIPT="$slot/build-receipt.json" \
+  bash scripts/build-macos-app.sh
+mkdir "$slot/signed"
+bash scripts/run-quota-stability-acceptance.sh prepare --candidate "$candidate" \
+  --debug-app "$slot/build/DerivedData/Build/Products/Debug/AgentDeck.app" \
+  --build-receipt "$slot/build-receipt.json" --team "$fixture_team" \
+  --out "$slot/signed/AgentDeck.app" > "$slot/prepared.json"
+export AGENTDECK_QUOTA_FIXTURE_APP=$(jq -r .app "$slot/prepared.json")
+export AGENTDECK_QUOTA_FIXTURE_SHA256=$(jq -r .sha256 "$slot/prepared.json")
+t7_run=$(bash scripts/run-quota-stability-acceptance.sh start --candidate "$candidate" --case i1)
+```
+
+I1、I2 的冷启与 Codex 首步显式请求一次完整桌面刷新。I1 暖步、I2 匿名 usage 步及 Codex 第一份匹配数据，须先有 App envelope，且桥读回的允许稿与两个 Widget provider 的实际封装和返回相符。推进与采集共用该步开始后 180 秒的窗口。在首次带窗步骤显式使用 `--sample-widget`，再通过系统观察专用 Widget。
+
+`section-unavailable` 的 `unknown-route → third-party → official-route` 改动 Antigravity 的合成路线配置。依次核对保数去名、第三方撤回与官方路线恢复本端窗口资格。Claude 和 Codex 的原读数和目的组授权应保持。非法设置与物理根掉线另外观察区段状态。
+
+实际旧版安装与截图只在获准的原生时段操作。旧版运行能够证明自己使用签名验收 App、extension 和同一专用测试组时，才可用 `export-old` 录入来源。旧画面先放在这个私有旧运行的 `events` 目录，权限为 0600。导出记录绑定候选、整包摘要、身份、物理根、旧稿和采集时刻，并要求旧稿已通过本轮桥向其自己的测试组回读。升级的新版 `start` 此时只建立独立运行，仍未登记和启动。
+
+```bash
+old_receipt=$(bash scripts/run-quota-stability-acceptance.sh export-old --run "$old_run")
+t7_run=$(bash scripts/run-quota-stability-acceptance.sh start --candidate "$candidate" --case upgrade)
+bash scripts/run-quota-stability-acceptance.sh observe --run "$t7_run" --surface small \
+  --view last-delivered --result matches --from-ns "$from_wall_ns" --to-ns "$to_wall_ns" \
+  --screenshot "$old_run/events/old-small.png" --old-revision "$old_commit" --old-sha256 "$old_package_sha" \
+  --old-read-time "$old_read_time" --old-run "$old_run" --old-receipt "$old_receipt"
+bash scripts/run-quota-stability-acceptance.sh step --run "$t7_run" --name old
+bash scripts/run-quota-stability-acceptance.sh step --run "$t7_run" --name cold
+```
+
+在执行 `old` 前，以同一旧版凭据分别录入其余尺寸。旧稿应含三个合成客户端的窗口、原读时与可核验的旧署名，Codex 旧稿使用夹具的合成账号 A。来源核验通过后，先把精确旧稿写入私有 `events/000-legacy-snapshot.json`，再送入尚未启动的新版源目录和专用组。收集以核验凭据中的摘要验证此存档，并将每端目的组读回和新 provider 结果与其比较，直到该端自己的允许或拒绝生效。无法证明旧隔离来源时使用 `observe --view unknown --result unknown` 录入缺失。新版只在 `cold` 登记并启动，旧画面和新版 provider 取样分别记录。
+
+### 升级成功空窗对照
+
+按 2027-01-01 用户裁定，沿用期更新结果及普通失败所述「更新成功但无可读窗口」只在 Codex 做 A8 对照。按时间线在 `failed` 后运行 `codex-failed`，确认同一合成账号的旧提示出现，再运行 `no-windows`。后一步经真实 Codex RPC 解析及写者事务处理显式空 `rateLimitsByLimitId: {}`。目的组旧快照和两个 provider 应清除该端旧提示，保留旧数字、原读时和旧署名。提示消失在记录区间内应有一次绑定目的组读回的生产重取。
+
+```bash
+bash scripts/run-quota-stability-acceptance.sh step --run "$t7_run" --name codex-failed --sample-widget
+bash scripts/run-quota-stability-acceptance.sh step --run "$t7_run" --name no-windows --sample-widget
+```
+
+Claude 的主动读取、本地缓存和 StatusLine 成功路径均须接受窗口。Antigravity 官方 usage 至少需要一条有已知比例的窗口，StatusLine 至少须接受一条未禁用的窗口才会清除失败，启用但比例未知的占位仍是 Widget 窗口。因此这项对照在这两端不适用。 [Codex 空桶解析](../../../internal/quota/codex.go#L318) · [Claude 主动／本地成功条件](../../../internal/quota/refresh_schedule.go#L618) · [Claude StatusLine 窗口写入](../../../internal/quota/identity_reconfirmation.go#L249) · [Antigravity usage 解码](../../../internal/quota/antigravity_exec.go#L330) · [Antigravity StatusLine](../../../internal/quota/antigravity_capture.go#L610) · [Widget 可读窗口](../../../apps/macos/AgentDeckShared/AppGroupSnapshotBytes.swift#L487)
+
+### 采集生产重取与取样
+
+生产请求和取样请求分别记录。只有生产 publisher 意图绑定的收据、独立故障槽、快照及获准稿在目的组完成字节匹配回读后，才转发实际的测试 kind 重取。旧稿独自写回时允许收据明确缺席，源与目的均须回读为缺席。精确次数与「未观测到重取」取自同一 PID 和启动会话中已关闭的日志区间，源尝试计数须与日志相符。停运可另用本轮已核对宿主退出或挂起的现场区间。区间外的请求不能由该次观测排除，仍留出人工观察系统交付的步骤。纯取样使用 `--sample-widget`，handoff 暂停与释放也可能自动生成取样请求。显示证据使用 `--result matches|contradicts|unknown`，没有截图或无法确认来源时记缺失。

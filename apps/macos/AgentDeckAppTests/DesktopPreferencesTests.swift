@@ -3,10 +3,30 @@ import Darwin
 import ServiceManagement
 import XCTest
 @testable import AgentDeck
-import AgentDeckShared
+@_spi(DesktopApp) import AgentDeckShared
 
 @MainActor
 final class DesktopPreferencesTests: XCTestCase {
+	#if DEBUG && !AGENTDECK_PERF
+	func testQuotaNativeFixtureKeepsFaultChannelsIndependent() {
+		XCTAssertTrue(QuotaNativeFixtureHost.blocks(.denyWrite, fault: "all-writes", action: "switch"))
+		XCTAssertTrue(QuotaNativeFixtureHost.blocks(.draftRemove, fault: "all-writes", action: "switch"))
+		XCTAssertFalse(QuotaNativeFixtureHost.blocks(.faultWrite, fault: "all-writes", action: "switch"))
+		XCTAssertTrue(QuotaNativeFixtureHost.blocks(.faultWrite, fault: "all-channels", action: "switch"))
+		XCTAssertFalse(QuotaNativeFixtureHost.blocks(.denyWrite, fault: "none", action: "deny-readback"))
+		XCTAssertTrue(QuotaNativeFixtureHost.blocks(.denyReadBack, fault: "none", action: "deny-readback"))
+		XCTAssertFalse(QuotaNativeFixtureHost.blocks(.approvalReadBack, fault: "none", action: "deny-readback"))
+	}
+
+	func testQuotaNativeFixtureRefusesOrdinaryHostWithFixtureEnvironment() {
+		XCTAssertNil(try QuotaNativeFixtureHost.open(environment: [:]))
+		XCTAssertThrowsError(try QuotaNativeFixtureHost.open(environment: [
+			"AGENTDECK_QUOTA_FIXTURE_RUN": "deadbeef1234",
+			"HOME": "/private/tmp/agentdeck-menubar-acceptance.deadbeef1234/home",
+		]))
+	}
+	#endif
+
 	func testDebugXCTestHostDisablesAutomaticRefreshAndRejectsUnsafeAcceptanceHome() throws {
 		XCTAssertFalse(debugAutomaticRefreshEnabled(
 			environment: ["XCTestConfigurationFilePath": "/private/tmp/test.xctestconfiguration"],

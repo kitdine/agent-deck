@@ -78,6 +78,15 @@ public actor WidgetSnapshotPublisher {
 	private let uptime: @Sendable () -> TimeInterval
 	private var undelivered = [String: Undelivered]()
 	private var deliveryPaused = false
+	#if DEBUG && !AGENTDECK_PERF
+	/// Reports the production counter without advancing it or synthesizing sleep.
+	@_spi(DesktopApp) public func quotaNativeFixtureTiming() -> [String: [String: TimeInterval]] {
+		undelivered.mapValues { pending in
+			["elapsed": pending.elapsed, "checked_at": pending.checkedAt ?? 0,
+			 "signalled": TimeInterval(pending.signalled.rawValue), "paused": deliveryPaused ? 1 : 0]
+		}
+	}
+	#endif
 	/// Counts withdrawals per client. A publication prepared before one of
 	/// them no longer speaks for that client.
 	private var withdrawalCounts = [String: Int]()

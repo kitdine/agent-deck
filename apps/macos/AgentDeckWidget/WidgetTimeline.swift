@@ -1,4 +1,7 @@
 import AppIntents
+#if DEBUG && !AGENTDECK_PERF
+import Darwin
+#endif
 import Foundation
 import WidgetKit
 
@@ -79,6 +82,9 @@ struct WidgetQuotaLoader: Sendable {
 	/// Called between the last read of the figures and that check. An isolated
 	/// run stops here to let the App withdraw or replace what was read.
 	var beforeFinalCheck: @Sendable () -> Void = {}
+	#if DEBUG && !AGENTDECK_PERF
+	var afterFinalCheck: @Sendable (QuotaNativeWidgetSampler.Authorization?) -> Void = { _ in }
+	#endif
 
 	/// Calls `build` with the current publication and returns what it built
 	/// before the lock is released, so `build` must not wait. A candidate that
@@ -88,7 +94,13 @@ struct WidgetQuotaLoader: Sendable {
 	/// has published or refused that client; `build` is told whose they are.
 	func sealed<T>(_ build: (AppGroupSubscriptionV1?, _ carriedOver: Set<String>) -> T) -> T {
 		var overtaken: T?
+		#if DEBUG && !AGENTDECK_PERF
+		var overtakenSample: QuotaNativeWidgetSampler.Authorization?
+		#endif
 		for _ in 0 ..< Self.attempts {
+			#if DEBUG && !AGENTDECK_PERF
+			overtakenSample = nil
+			#endif
 			overtaken = nil
 			let candidate = reader.candidate()
 			let old = candidate?.decidesAll == true ? nil : oldQuota()
@@ -99,13 +111,29 @@ struct WidgetQuotaLoader: Sendable {
 				let left = old?.leftOver(by: decided)
 				return build(left, Set(left?.clients.map(\.client) ?? []))
 			}
+			#if DEBUG && !AGENTDECK_PERF
+			guard let (built, isCurrent, sample) = reader.seal(candidate, { authorized in
+				let (subscription, carriedOver) = authorized.carrying(old)
+				let built = build(subscription, carriedOver)
+				return (built, authorized.isCurrent, QuotaNativeWidgetSampler.Authorization(
+					publications: authorized.publications, wall: Date().timeIntervalSince1970,
+					uptime: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+				))
+			}) else { continue }
+			if isCurrent { afterFinalCheck(sample) }
+			overtakenSample = sample
+			#else
 			guard let (built, isCurrent) = reader.seal(candidate, { authorized in
 				let (subscription, carriedOver) = authorized.carrying(old)
 				return (build(subscription, carriedOver), authorized.isCurrent)
 			}) else { continue }
+			#endif
 			if isCurrent { return built }
 			overtaken = built
 		}
+		#if DEBUG && !AGENTDECK_PERF
+		afterFinalCheck(overtakenSample)
+		#endif
 		return overtaken ?? build(nil, [])
 	}
 }
@@ -137,6 +165,21 @@ struct WidgetSnapshotLoader: Sendable {
 			}
 		}
 	}
+
+	#if DEBUG && !AGENTDECK_PERF
+	init(reader: WidgetSnapshotReader, beforeFinalQuotaCheck: @escaping @Sendable () -> Void,
+		 afterFinalQuotaCheck: @escaping @Sendable (QuotaNativeWidgetSampler.Authorization?) -> Void) {
+		clockDirectory = reader.directoryURL
+		quota = WidgetQuotaLoader(reader: .init(directoryURL: reader.directoryURL),
+			oldQuota: { try? reader.readWithOldQuota().subscription },
+			beforeFinalCheck: beforeFinalQuotaCheck, afterFinalCheck: afterFinalQuotaCheck)
+		loadOutcome = {
+			do { return .loaded(try reader.read()) }
+			catch let failure as WidgetLoadFailure { return .failed(failure) }
+			catch { return .failed(.unreadable(category: .io)) }
+		}
+	}
+	#endif
 
 	init(readSnapshot: @escaping @Sendable () throws -> WidgetDesktopSnapshotV1) {
 		quota = nil
@@ -366,11 +409,31 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 	}
 
 	func snapshot(for configuration: QuotaWidgetIntent, in context: Context) async -> AgentDeckWidgetEntry {
-		entry(configuration: configuration)
+		#if DEBUG && !AGENTDECK_PERF
+		if QuotaNativeWidgetSampler.isDedicatedIdentity {
+			guard let sampler = QuotaNativeWidgetSampler() else {
+				return QuotaTimelineProvider(loader: .init(reader: nil)).entry(configuration: configuration)
+			}
+			return sampler.sample("snapshot", family: context.family) { loader in
+				QuotaTimelineProvider(loader: loader).entry(configuration: configuration)
+			} entries: { [$0] }
+		}
+		#endif
+		return entry(configuration: configuration)
 	}
 
 	func timeline(for configuration: QuotaWidgetIntent, in context: Context) async -> Timeline<AgentDeckWidgetEntry> {
-		timeline(configuration: configuration, family: context.family)
+		#if DEBUG && !AGENTDECK_PERF
+		if QuotaNativeWidgetSampler.isDedicatedIdentity {
+			guard let sampler = QuotaNativeWidgetSampler() else {
+				return QuotaTimelineProvider(loader: .init(reader: nil)).timeline(configuration: configuration, family: context.family)
+			}
+			return sampler.sample("timeline", family: context.family) { loader in
+				QuotaTimelineProvider(loader: loader).timeline(configuration: configuration, family: context.family)
+			} entries: { $0.entries }
+		}
+		#endif
+		return timeline(configuration: configuration, family: context.family)
 	}
 
 	/// All entries come from one publication and are built under its final check.
@@ -380,7 +443,16 @@ struct QuotaTimelineProvider: AppIntentTimelineProvider {
 		let selection = selection(configuration.$client.valueState, configuration.$secondClient.valueState)
 		return loader.quota(selection, now: now(), placeholder: false) { entry in
 			let refresh = WidgetTimelinePolicy.refreshDate(suggestedAt: entry.snapshot?.nextRefreshAt, now: entry.date)
-			return Timeline(entries: [entry] + entry.surfaceModel.quotaChanges(family: family).map(entry.at), policy: .after(refresh))
+			let transitions = entry.surfaceModel.quotaChanges(family: family).map { next in
+				let item = entry.at(next)
+				#if DEBUG && !AGENTDECK_PERF
+				if QuotaNativeWidgetSampler.isDedicatedIdentity, let fixtureNow = entry.acceptanceInstant {
+					return item.withClock(fixtureNow.addingTimeInterval(next.timeIntervalSince(entry.date)))
+				}
+				#endif
+				return item
+			}
+			return Timeline(entries: [entry] + transitions, policy: .after(refresh))
 		}
 	}
 }

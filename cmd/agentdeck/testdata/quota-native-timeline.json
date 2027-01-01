@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "anchor": "2026-10-12T10:35:00Z",
+  "cases": {
+    "i1": [
+      ["cold", 0, "interval-5"], ["warm", 0, "claude-a"],
+      ["unchanged-1", 60, "claude-repeat"], ["unchanged-2", 120, "claude-repeat"],
+      ["unchanged-3", 180, "claude-repeat"], ["unchanged-4", 240, "claude-repeat"],
+      ["unchanged-5", 300, "claude-repeat"], ["unchanged-6", 360, "claude-repeat"],
+      ["idle-40", 2400, "observe"], ["unchanged-7", 2460, "claude-repeat"],
+      ["unchanged-8", 2520, "claude-repeat"], ["idle-60", 3600, "observe"], ["missed-round", 9800, "observe"],
+      ["fail", 9900, "claude-fail"], ["offline", 10100, "claude-fail"],
+      ["reset", 14400, "observe"], ["partial", 14700, "claude-partial"],
+      ["same-generation-recovered", 15000, "claude-a"], ["identity-expiry", 16200, "claude-unreadable"],
+      ["switch", 16500, "claude-b"], ["late", 16500, "late"], ["signout", 16800, "claude-signout"]
+    ],
+    "i2": [
+      ["cold", 0, "observe"], ["anonymous-usage", 0, "agy-usage"], ["warm", 60, "agy-a"], ["expiry", 600, "observe"],
+      ["partial", 900, "agy-partial"], ["fail", 1200, "agy-fail"],
+      ["same-generation-recovered", 1500, "agy-a"], ["switch", 1800, "agy-b"],
+      ["late", 1800, "late"], ["signout", 2100, "agy-signout"]
+    ],
+    "codex": [
+      ["matched", 0, "codex-matched"], ["identity-only", 300, "codex-identity"],
+      ["usage-only", 600, "codex-usage"], ["failed", 900, "codex-fail"],
+      ["matched", 1200, "codex-matched"], ["conflict", 1500, "codex-conflict"],
+      ["switch", 1800, "codex-b"], ["late", 1800, "late"], ["signout", 2100, "codex-signout"]
+    ],
+    "key-reset": [
+      ["warm", 0, "all"], ["file-b", 300, "agy-key-reset"], ["file-unreadable", 301, "agy-key-missing"],
+      ["restart", 302, "restart"], ["writer-confirms", 600, "agy-b"], ["late", 600, "late"]
+    ],
+    "claude-file-veto": [
+      ["warm", 0, "all"], ["file-b", 300, "claude-file-b"], ["file-unreadable", 301, "claude-unreadable"],
+      ["restart", 302, "restart"], ["writer-confirms", 600, "claude-b"], ["late", 600, "late"]
+    ],
+    "handoff-race": [
+      ["warm", 0, "all"], ["snapshot-before-lock", 300, "pause-snapshot-before-lock"],
+      ["withdraw", 301, "claude-file-b"], ["release-snapshot", 302, "release-widget"],
+      ["restore", 600, "claude-a"], ["timeline-before-lock", 601, "pause-timeline-before-lock"],
+      ["withdraw", 602, "claude-file-b"], ["release-timeline", 603, "release-widget"],
+      ["restore", 900, "claude-a"], ["snapshot-after-lock", 901, "pause-snapshot-after-lock"],
+      ["withdraw", 902, "claude-file-b"], ["release-snapshot", 903, "release-widget"],
+      ["restore", 1200, "claude-a"], ["timeline-after-lock", 1201, "pause-timeline-after-lock"],
+      ["withdraw", 1202, "claude-file-b"], ["release-timeline", 1203, "release-widget"]
+    ],
+    "healthy-cadence": [
+      ["initial-interval", -600, "interval-5"], ["five-minute", -600, "all"],
+      ["unchanged-1", -570, "claude-repeat"], ["unchanged-2", -540, "claude-repeat"],
+      ["unchanged-3", -510, "claude-repeat"], ["unchanged-4", -480, "claude-repeat"],
+      ["unchanged-5", -450, "claude-repeat"], ["unchanged-6", -420, "claude-repeat"],
+      ["unchanged-7", -390, "claude-repeat"], ["unchanged-8", -370, "claude-repeat"],
+      ["reset", 300, "claude-reset-clock"], ["weekly-expiry", 600, "observe"],
+      ["fifteen-minute", 900, "interval-15"],
+      ["thirty-minute", 1800, "interval-30"], ["priming", 1860, "claude-repeat"],
+      ["unchanged-1", 1920, "claude-repeat"], ["idle-double", 1980, "claude-repeat"],
+      ["due", 5580, "observe"], ["due-plus-interval", 9180, "observe"],
+      ["clock-back", 240, "observe"], ["healthy-partial", 9300, "claude-partial"],
+      ["fail", 9600, "claude-fail"], ["recovery-partial", 9900, "claude-partial"]
+    ],
+    "read-failure": [
+      ["warm", 0, "all"], ["fail", 300, "claude-fail"], ["long-failure", 7200, "observe"],
+      ["identity-failure", 7500, "claude-unreadable"], ["comparison-timeout", 7800, "comparison-timeout"]
+    ],
+    "stopped": [
+      ["warm", 0, "all"], ["quit", 1, "quit"], ["after-quit", 660, "manual"],
+      ["resume-same", 661, "restart"], ["close-lid", 662, "manual"], ["after-lid", 1322, "manual"],
+      ["suspend", 1323, "suspend"], ["after-suspend", 1983, "manual"], ["past-reset", 1983, "observe"],
+      ["past-identity-cutoff", 3600, "observe"], ["switch-stopped", 3601, "claude-file-b"],
+      ["widget-first", 3602, "manual"], ["resume-different", 3603, "restart"],
+      ["unconfirmed", 3900, "claude-unreadable"], ["app-first", 3901, "restart"]
+    ],
+    "section-unavailable": [
+      ["warm", 0, "all"], ["wal-uncommitted", 300, "wal-uncommitted"],
+      ["invalid-settings", 600, "invalid-settings"], ["verified-root", 601, "observe"],
+      ["root-unavailable", 900, "root-unavailable"], ["root-restored", 901, "root-restored"],
+      ["cold", 1200, "restart"], ["unknown-route", 1500, "unknown-route"],
+      ["third-party", 1800, "third-party"], ["official-route", 2100, "official-route"]
+    ],
+    "same-account-interrupt": [
+      ["warm", 0, "all"], ["interrupt", 300, "interrupt-approval"],
+      ["before-restart", 301, "manual"], ["restart", 302, "restart"],
+      ["commit", 600, "claude-partial"], ["withdraw", 900, "claude-file-b"]
+    ],
+    "withdrawal-failure": [
+      ["warm", 0, "all"], ["switch", 300, "claude-file-b"], ["readback-failure", 301, "deny-readback"],
+      ["before-sleep", 870, "retry"], ["sleep", 871, "observe"], ["after-sleep", 874, "retry"],
+      ["before-limit", 899, "retry"], ["at-limit", 900, "retry"], ["after-limit", 901, "retry"],
+      ["recover", 904, "recover"], ["confirm", 1200, "claude-b"]
+    ],
+    "withdrawal-restart": [
+      ["warm", 0, "all"], ["switch", 300, "claude-file-b"], ["before-restart", 890, "retry"],
+      ["stop-before-limit", 890, "quit"], ["restart-after-20m", 2090, "restart"], ["after-restart", 2091, "retry"],
+      ["restart-limit", 2690, "retry"], ["recover", 2691, "recover"], ["confirm", 3000, "claude-b"]
+    ],
+    "upgrade": [
+      ["old", 0, "old-release"], ["cold", 1, "restart"], ["offline", 300, "claude-unreadable"],
+      ["unattempted", 301, "observe"], ["failed", 600, "claude-fail"],
+      ["codex-failed", 601, "codex-fail"], ["no-windows", 900, "codex-empty"], ["lease-held", 1200, "lease-held"],
+      ["lease-released", 1201, "lease-released"], ["one-client", 1500, "codex-matched"],
+      ["same-account", 1800, "claude-file-a"], ["first-allowed", 2100, "claude-a"],
+      ["replace-account", 2400, "claude-file-b"], ["disable", 2700, "disabled"]
+    ]
+  }
+}

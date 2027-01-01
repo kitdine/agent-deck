@@ -148,7 +148,7 @@ def registration(before=False):
         env=dict(os.environ, AGENTDECK_PLUGINKIT=PLUGIN))
 
 
-def hosts():
+def hosts(bundle_id=HOST_ID):
     # Ask LaunchServices by bundle ID. Process names alone cannot prove ownership.
     script = """ObjC.import('AppKit')
     const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('%s')
@@ -156,7 +156,7 @@ def hosts():
     for (let i = 0; i < apps.count; i++) {
       paths.push(ObjC.unwrap(apps.objectAtIndex(i).bundleURL.path))
     }
-    JSON.stringify(paths)""" % HOST_ID
+    JSON.stringify(paths)""" % bundle_id
     return json.loads(run("/usr/bin/osascript", "-l", "JavaScript", "-e", script,
                           capture_output=True, text=True).stdout)
 
@@ -164,6 +164,16 @@ def hosts():
 def exclusive():
     registration()
     require(hosts() == [str(APP)], "Expected only the isolated Debug host. Check running applications.")
+
+
+def verified_signature(bundle, *, environment=None, deep=False):
+    flags = ["--deep"] if deep else []
+    run("codesign", "--verify", "--strict", *flags, bundle, env=environment, capture_output=True)
+    details = run("codesign", "-dv", bundle, env=environment, capture_output=True, text=True)
+    team = next((line.removeprefix("TeamIdentifier=") for line in details.stderr.splitlines()
+                 if line.startswith("TeamIdentifier=")), "")
+    actual = run("codesign", "-d", "--entitlements", ":-", bundle, env=environment, capture_output=True)
+    return team, plistlib.loads(actual.stdout)
 
 
 def sign_copy(home):
@@ -209,11 +219,9 @@ def sign_copy(home):
         file.write_bytes(plistlib.dumps(expected))
         run(*sign, "--entitlements", file, bundle)
         file.unlink()
-        run("codesign", "--verify", "--strict", bundle)
-        details = run("codesign", "-dv", bundle, capture_output=True, text=True)
-        require("TeamIdentifier=" + group.split(".")[0] in details.stderr.splitlines(), "Wrong signing team")
-        actual = run("codesign", "-d", "--entitlements", ":-", bundle, capture_output=True)
-        require(plistlib.loads(actual.stdout) == expected, "Signed entitlements changed")
+        team, actual = verified_signature(bundle)
+        require(team == group.split(".")[0], "Wrong signing team")
+        require(actual == expected, "Signed entitlements changed")
     run("bash", SCRIPTS / "check-widget-sandbox.sh")
     print(f"Verified Debug team and group: {group}", flush=True)
     return group

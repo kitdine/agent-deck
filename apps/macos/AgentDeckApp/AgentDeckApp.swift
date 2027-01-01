@@ -318,6 +318,11 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	private var quotaSchedule: Task<Void, Never>?
 	private var wakeObserver: NSObjectProtocol?
 	private var acceptanceWindow: NSWindow?
+	#if DEBUG && !AGENTDECK_PERF
+	private let quotaFixture: QuotaNativeFixtureHost?
+	private let quotaFixturePublisher: WidgetSnapshotPublisher?
+	private var quotaFixtureDriver: Task<Void, Never>?
+	#endif
 	private let sourceHome: URL
 	private let helperRunner: EmbeddedHelperRunner
 	private var sourceMonitor: DesktopSourceChangeMonitor?
@@ -334,6 +339,17 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		var automaticRefreshEnabled = true
 		let sourceHome: URL
 		var acceptanceInstant: Date?
+		var fixturePublisher: WidgetSnapshotPublisher?
+		var fixtureNow: (@Sendable () -> Date)?
+		#if DEBUG && !AGENTDECK_PERF
+		let activeQuotaFixture: QuotaNativeFixtureHost?
+		do {
+			activeQuotaFixture = try QuotaNativeFixtureHost.open(environment: ProcessInfo.processInfo.environment)
+		} catch {
+			preconditionFailure("Invalid isolated quota fixture identity or root")
+		}
+		self.quotaFixture = activeQuotaFixture
+		#endif
 		#if DEBUG || AGENTDECK_PERF
 		// AgentDeckAppTests is a hosted XCTest target: starting the test bundle
 		// starts this application delegate, including its initial helper refresh.
@@ -386,12 +402,24 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 				isolatedEnvironment["TZ"] = ProcessInfo.processInfo.environment["TZ"] ?? "America/New_York"
 				isolatedEnvironment["TMPDIR"] = ProcessInfo.processInfo.environment["TMPDIR"] ?? NSTemporaryDirectory()
 			}
+			#if DEBUG && !AGENTDECK_PERF
+			if let quotaFixture = activeQuotaFixture {
+				do { isolatedEnvironment = try quotaFixture.helperEnvironment() }
+				catch { preconditionFailure("Quota fixture helper root changed") }
+				let store = quotaFixture.store()
+				fixturePublisher = quotaFixture.publisher(store: store)
+				fixtureNow = { quotaFixture.now() }
+				automaticRefreshEnabled = false
+				snapshotStore = store
+			} else {
+				snapshotStore = AppGroupSnapshotStore(directoryURL: testHome.appendingPathComponent("app-group", isDirectory: true))
+			}
+			#else
+			snapshotStore = AppGroupSnapshotStore(directoryURL: testHome.appendingPathComponent("app-group", isDirectory: true))
+			#endif
 			runner = EmbeddedHelperRunner(
 				appBundleURL: Bundle.main.bundleURL,
 				environment: isolatedEnvironment
-			)
-			snapshotStore = AppGroupSnapshotStore(
-				directoryURL: testHome.appendingPathComponent("app-group", isDirectory: true)
 			)
 		#if DEBUG && !AGENTDECK_PERF
 		case .missingRealStateOptIn:
@@ -413,17 +441,32 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		defaults = .standard
 		snapshotStore = AppGroupSnapshotStore()
 		#endif
+		#if DEBUG && !AGENTDECK_PERF
+		quotaFixturePublisher = fixturePublisher
+		#endif
 		let preferences = DesktopPreferences(defaults: defaults)
 		let notifications = SystemUserNotifications()
-		let now: @Sendable () -> Date = { [acceptanceInstant] in acceptanceInstant ?? Date() }
+		let acceptanceNow: @Sendable () -> Date = { [acceptanceInstant] in acceptanceInstant ?? Date() }
+		let now = fixtureNow ?? acceptanceNow
+		let quotaTransport: any DesktopQuotaRefreshing
+		#if DEBUG && !AGENTDECK_PERF
+		if let quotaFixture = activeQuotaFixture {
+			quotaTransport = QuotaNativeFixtureTransport(runner: runner, host: quotaFixture)
+		} else {
+			quotaTransport = runner
+		}
+		#else
+		quotaTransport = runner
+		#endif
 		let coordinator = DesktopRefreshCoordinator(
 			host: DesktopHost(runner: runner),
-			quotaRefresher: runner,
+			quotaRefresher: quotaTransport,
 			alertDeliverer: QuotaAlertNotifier(permission: notifications, poster: notifications,
 			                                  stateRoot: { [runner] in try await runner.resolveStateRoot() }),
 			snapshotStore: snapshotStore,
 			widgetSessionScopeCollector: WidgetSessionScopeBatchCollector(reader: runner),
-			wallNow: now
+			wallNow: now,
+			widgetPublisher: fixturePublisher
 		)
 		let switchController = SwitchController(transport: runner, refreshCoordinator: coordinator)
 		let quotaSettings = QuotaSettingsController(
@@ -514,7 +557,18 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			}
 		}
 		#endif
+		#if DEBUG && !AGENTDECK_PERF
+		if let quotaFixture, let quotaFixturePublisher {
+			quotaFixtureDriver = Task { [weak self] in
+				guard let self else { return }
+				await quotaFixture.run(coordinator: refreshCoordinator, model: model, publisher: quotaFixturePublisher)
+			}
+		} else {
+			appUpdater = AppUpdater()
+		}
+		#else
 		appUpdater = AppUpdater()
+		#endif
 		installMainMenu()
 		itemController = MenuBarItemController(model: model) { [weak self] in
 			self?.settingsController.show()
@@ -571,6 +625,9 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			refreshCoordinator.stopAppWork()
 			telemetrySettings.stop()
 			PerfTrace.flush()
+		#if DEBUG && !AGENTDECK_PERF
+		quotaFixtureDriver?.cancel()
+		#endif
 		quotaSchedule?.cancel()
 		periodicDriver.cancel()
 		claudeQuotaWatcher?.setEnabled(false)

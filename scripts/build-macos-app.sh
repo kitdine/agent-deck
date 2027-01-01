@@ -92,6 +92,21 @@ if [[ -n $go_tags && $configuration != Debug ]]; then
   exit 2
 fi
 
+quota_receipt=${AGENTDECK_QUOTA_FIXTURE_BUILD_RECEIPT:-}
+if [[ -n $quota_receipt ]]; then
+  if [[ $configuration != Debug || $go_tags != quotaacceptance || -n $resident_evidence ||
+        $quota_receipt != /* || -e $quota_receipt || -L $quota_receipt ||
+        -e $derived_data || -L $derived_data ]]; then
+    echo "A quota fixture receipt requires a fresh Debug build directory, the quotaacceptance tag and a new receipt path." >&2
+    exit 2
+  fi
+  quota_revision=$(git -C "$repo_root" rev-parse HEAD)
+  if [[ -n $(git -C "$repo_root" status --porcelain) ]]; then
+    echo "A quota fixture receipt requires a clean candidate before building." >&2
+    exit 2
+  fi
+fi
+
 if [[ -n $build_number && ! $build_number =~ ^[1-9][0-9]*$ ]]; then
   echo "AGENTDECK_APP_BUILD_NUMBER must be a positive integer: $build_number" >&2
   exit 2
@@ -157,6 +172,14 @@ if [[ $configuration == Release ]]; then
       echo "missing release helper build: $source_binary (run \`make build-all\` first)" >&2
       exit 1
     fi
+    helper_build=$("${go_runner[@]}" version -m "$source_binary")
+    helper_tags=$(awk -F '\t' '$2 == "build" && $3 ~ /^-tags=/ { sub(/^-tags=/, "", $3); gsub(/ /, ",", $3); print $3 }' <<< "$helper_build")
+    case ",$helper_tags," in
+      *,quotaacceptance,*|*,pricingacceptance,*)
+        echo "Release helper contains an acceptance build tag: $source_binary" >&2
+        exit 1
+        ;;
+    esac
   done
   lipo -create -output "$helper" "$arm64_helper" "$amd64_helper"
   chmod 0755 "$helper"
@@ -252,4 +275,8 @@ if [[ $configuration == Release ]]; then
 fi
 
 macos_child bash "$repo_root/scripts/check-macos-widget-intents.sh" "$app"
+if [[ -n $quota_receipt ]]; then
+  bash "$repo_root/scripts/run-quota-stability-acceptance.sh" record-build \
+    --candidate "$quota_revision" --debug-app "$app" --out "$quota_receipt"
+fi
 printf '%s\n' "Unsigned $configuration AgentDeck.app built at $app"
