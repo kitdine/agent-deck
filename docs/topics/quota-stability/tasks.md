@@ -28,7 +28,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | 2. `claude-quota-replay` | [x] | [x] |
 | 3. `antigravity-quota-replay` | [x] | [x] |
 | 4. `quota-wire-compatibility` | [x] | [x] |
-| 5. `quota-publication-order` | [ ] | [ ] |
+| 5. `quota-publication-order` | [x] | [x] |
 | 6. `quota-widget-storage` | [x] | [x] |
 | 7. `quota-menubar-presentation` | [ ] | [ ] |
 | 8. `quota-widget-presentation` | [x] | [x] |
@@ -87,7 +87,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 ### 5. `quota-publication-order`
 
 - 依赖 4、6、12 和 T4 操作 ID。独占 `apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift` 和 `AgentDeckTests/DesktopRefreshCoordinatorTests.swift`。完整与独立刷新均使用[不显示清单](requirements.md#不显示清单)。持久化每根 `quota-withdrawals-v1.json`；启动时与库内否决合并，拒绝旧操作。按端处理可逆暂停及永久失效，不以未完成请求替代否决。
-- L2，`t7_swift 'DesktopRefreshCoordinatorTests'`。接真实隔离发布器与时钟，核对同根会话库／设置读取失败保数去名、冷启无来源及暖态根不可验证时显示原因，原根重新核实后恢复。中断、未派发、超时、损坏记录、重启及同号恢复均不发升代请求；独立写者先提交 G+1 时拒绝迟到 G。明确 B 且否决落盘后文件不可读、重启和旧回复不能恢复 A。覆盖 Codex 矛盾轮新数、Antigravity 路线未知与 Provider 切回。
+- L2，`t7_swift 'DesktopRefreshCoordinatorTests'`。接真实隔离发布器与时钟，核对同根会话库／设置读取失败保数去名、冷启无来源及暖态根不可验证时显示原因，原根重新核实后恢复。中断、未派发、超时、损坏记录、重启及同号恢复均不发升代请求；独立写者先提交 G+1、且本端观察到 G+1 之后，拒绝迟到 G。明确 B 且否决落盘后文件不可读、重启和旧回复不能恢复 A。覆盖 Codex 矛盾轮新数、Antigravity 路线未知与 Provider 切回。
 - App 退出、睡眠、挂起不产生故障。恢复先核对，确认异号优先撤回。区分正常同值核验零重取、恢复首发同值也重取一次、失败待重试与并发去重。接入 6 的失败标记、运行时累计与恢复确认。同进程内重试不重新计时，进程重启从零计，已送达的拒绝或到限不被重启解除。普通同号更新中断仍使用上一组完整发布。
 
 ### 6. `quota-widget-storage`
