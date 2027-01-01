@@ -26,7 +26,7 @@ updated: 2026-12-20
 | 5. `read-routing` | [x] | [x] |
 | 6. `refresh-intent` | [x] | [x] |
 | 7. `scan-drain` | [x] | [x] |
-| 8. `app-handoff` | [ ] | [ ] |
+| 8. `app-handoff` | [x] | [x] |
 | 9. `update-boundary` | [ ] | [ ] |
 | 10. `load-comparison` | [ ] | [ ] |
 | 11. `resident-default` | [ ] | [ ] |
@@ -168,6 +168,8 @@ resident 与 routing 两组测试在 `scripts/resident-xcode-harness.py` 生成�
 ### 8. `app-handoff`
 
 依赖 1、6、7。L3。运行 `bash scripts/test-resident-xcode.sh AgentDeckAppTests/ResidentAppDrainTests`。含工程注册。AgentDeckApp/AgentDeckApp.swift、Shared/{DesktopRefreshScheduler,EmbeddedHelperRunner,WidgetSnapshotPublisher}.swift 及 scripts/test-resident.sh lifecycle。运行 `bash scripts/test-resident.sh lifecycle`。验证用户普通退出、模拟 NSRunningApplication.terminate() 和 SIGTERM 均进入 H1 幂等异步排空。核对只读子进程清池先于解锁，App 回收子进程、完成原子发布后才关闭所有权会话并退出。用可控连续时钟验证 stop 后 2 秒请求终止、5 秒仅强杀并回收本次仍存活的只读子进程，H1 起算 25 秒排空预算包含睡眠，超时不提前解锁或退出。隔离实机逐一在未启动、运行、退出中及退出后、崩溃、睡眠唤醒和模拟升级时执行 CLI 读取、扫描、维护。记录 PID 树、锁持有区间、终态、退出时长和实际双端显示，验证关面板、自动开关、保留 CLI、无重放与单写者。模拟电源事件与真实睡眠分列。
+
+实机段待做：代码、脚本和替身自测已通过评审与托管验证，见[评审记录](reviews/app-handoff.md)。隔离实机的 `bash scripts/test-resident.sh lifecycle`（含真实睡眠）按用户决定不在本任务内运行，在装配候选上与 A8 同一次本机隔离身份会话里运行一次，调用方式与运行前提见[架构](architecture.md)。
 
 ### 9. `update-boundary`
 
