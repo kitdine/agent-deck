@@ -32,7 +32,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | 6. `quota-widget-storage` | [x] | [x] |
 | 7. `quota-menubar-presentation` | [x] | [x] |
 | 8. `quota-widget-presentation` | [x] | [x] |
-| 9. `quota-trigger-acceptance` | [ ] | [ ] |
+| 9. `quota-trigger-acceptance` | [x] | [x] |
 | 10. `quota-dual-surface-acceptance` | [ ] | [ ] |
 | 11. `quota-key-reset-withdrawal` | [x] | [x] |
 | 12. `quota-desktop-transport` | [x] | [x] |
@@ -111,6 +111,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 
 - 与 10 合并执行，计数夹具依赖 1、2、3、5、11、13 和 T4/T5 权限接口。文件限 `apps/macos/AgentDeckTests/{DesktopRefreshSchedulerTests,DesktopRefreshCoordinatorTests}.swift`、`cmd/agentdeck` 的隔离命令计数夹具与专题验收记录。验证路线暂停比较、根暂不可验与仅 Widget 改择窗均不额外探测，按三端入口表逐项验证后，再按正反顺序重叠周期、⌘R、Provider 切换、合成按钮和本地重验。三端分别检查 T4 同端在途的跳过／忙碌与单纯根锁等待。记录 Codex 身份及额度同轮和分轮次数、Claude 初始本地读、额度调用后本地回读、`auth status --json`、`/usage` 次数及 AGY 版本、usage、旧版 /quota、Credits 次数。
 - L3，`t7_swift 'DesktopRefreshSchedulerTests|DesktopRefreshCoordinatorTests'` 核对入口与动作归属。复用 T4 在同候选下采集的 helper 下游计数，缺项则运行隔离替身用例 `bash scripts/run-go-test.sh ./cmd/agentdeck -run '^TestDesktopQuotaActualCallCounts$'`。覆盖 Codex 单侧到期、仅时钟变化零调用，Claude 可比新鲜／到期、不可比时 auth 与额度独立到期、仅本地及只读端点零主动命令。用动作 ID 关联实际调用和双端发布编号。仅 Swift 模式替身不算客户端调用验收。 [Claude 计数表](architecture.md#claude-调用计数r2-f5)
+- 已完成。范围有四处调整：计数夹具也写在 `internal/quota` 的测试文件里，生产代码加一个未导出的观测点，Widget 择窗用例加在 `AgentDeckWidgetTests/WidgetPresentationTests.swift`，动作 ID 与实际调用的端到端贯通移到任务 10。期望与实测次数表、任务 10 交接见 [评审记录](reviews/quota-trigger-acceptance.md)。
 
 ### 10. `quota-dual-surface-acceptance`
 
