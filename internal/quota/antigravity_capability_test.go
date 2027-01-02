@@ -108,6 +108,15 @@ func (f *antigravityCommandFixture) cycle(trigger Trigger, want Reason, calls ..
 		got = strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
 	}
 	if reason != want || !slices.Equal(got, calls) {
+		// Keep the exact comparison above, but do not echo arbitrary
+		// arguments from a malformed invocation to hosted logs.
+		for i, call := range got {
+			switch call {
+			case "--version", "usage --json", "-p /quota --output-format json", "-p /credits --output-format json":
+			default:
+				got[i] = "unexpected-command"
+			}
+		}
 		f.t.Fatalf("trigger %d = %q with %v, want %q with %v", trigger, reason, got, want, calls)
 	}
 }

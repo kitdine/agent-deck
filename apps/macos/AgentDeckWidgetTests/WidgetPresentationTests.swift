@@ -2722,6 +2722,39 @@ extension WidgetPresentationTests {
 		}
 	}
 
+	@MainActor
+	func testSmallReselectsAfterResetFromOnePublicationWithoutReload() async throws {
+		let group = try QuotaWidgetGroup(self)
+		let clients: [String: QuotaClientSpecimen] = ["codex": .init(windows: [
+			.init(key: "short", used: 95, readAt: -1, resets: 6, attributed: false, expectedAt: 1, interval: 2),
+			.init(key: "weekly", minutes: 10080, used: 48, readAt: -1, resets: 60, attributed: false),
+		])]
+		_ = await group.app().publish(try group.snapshot(clients), generation: 1)
+		let provider = group.provider()
+		let configuration = quotaIntent(.codex, .none)
+		let first = provider.entry(configuration: configuration)
+		let bytes = try group.files()
+		let reloads = group.quotaReloads
+		XCTAssertEqual(try readouts(first, "codex", .systemSmall).map(\.id), ["short"])
+
+		group.pass(minutes: 4)
+		let expired = provider.entry(configuration: configuration)
+		XCTAssertEqual(try readouts(expired, "codex", .systemSmall).map(\.id), ["short"])
+		let expiredModel = expired.surfaceModel
+		let expiredSlot = try presented(expiredModel, "codex", .systemSmall)
+		let short = try XCTUnwrap(expiredSlot.windows.first { $0.key == "short" })
+		XCTAssertEqual(expiredSlot.record?.state(of: short, now: expiredModel.now), .expired)
+
+		group.pass(minutes: 3)
+		let reset = provider.entry(configuration: configuration)
+		let resetModel = reset.surfaceModel
+		let resetSlot = try presented(resetModel, "codex", .systemSmall)
+		XCTAssertEqual(resetSlot.record?.state(of: short, now: resetModel.now), .pending)
+		XCTAssertEqual(try readouts(reset, "codex", .systemSmall).map(\.id), ["weekly"])
+		XCTAssertTrue(try group.files() == bytes, "provider reads must leave the stored publication untouched")
+		XCTAssertEqual(group.quotaReloads, reloads)
+	}
+
 	/// The stopped App's sign-in and plan stay on a Small card whose periods
 	/// have all ended since.
 	@MainActor

@@ -920,6 +920,47 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		XCTAssertEqual(calls, [.periodic, .periodic, .periodic, .periodic, .legacy, .legacy, .legacy, .explicit])
 	}
 
+	func testHelperRepliesAndPendingResponseDoNotReplayQuotaRequests() async throws {
+		let page = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
+		for situation in QuotaAdmissionReply.allCases {
+			let directory = storeDirectory()
+			let bundle = try makeEmbeddedHelperBundle(in: directory)
+			let process = QuotaAdmissionReplyProcess(situation: situation)
+			let home = directory.resolvingSymlinksInPath()
+			let runner = EmbeddedHelperRunner(appBundleURL: bundle, process: process, environment: ["HOME": home.path],
+				ownershipSession: NativeOwnershipSession(accountHome: { home }))
+			let host = ScriptedSnapshotRefresher(responses: [.snapshot(page)])
+			let coordinator = DesktopRefreshCoordinator(host: host, quotaRefresher: runner, snapshotStore: nil)
+			defer { coordinator.stopAppWork() }
+			let action = Task {
+				if situation == .periodicSkip {
+					await coordinator.requestQuotaRefresh(manual: false)
+				} else {
+					await coordinator.requestExplicitManualRefresh()
+				}
+			}
+			if situation == .rootWait {
+				let deadline = ContinuousClock.now + .seconds(3)
+				while !(await process.isWaiting), ContinuousClock.now < deadline {
+					try? await Task.sleep(for: .milliseconds(5))
+				}
+				let waiting = await process.isWaiting
+				let before = await process.calls
+				XCTAssertTrue(waiting)
+				XCTAssertEqual(before.map(\.command), ["quota-refresh"])
+				XCTAssertEqual(host.callCount, 0)
+				await process.release()
+			}
+			await action.value
+			let calls = await process.calls
+			XCTAssertEqual(calls.map(\.command), ["quota-refresh", "quota-snapshot"])
+			XCTAssertEqual(calls.first?.flag, situation == .periodicSkip ? nil : "--manual")
+			XCTAssertNotNil(calls.first?.action)
+			XCTAssertNil(calls.last?.action)
+			XCTAssertEqual(host.callCount, situation == .periodicSkip ? 0 : 1)
+		}
+	}
+
 	func testUserRefreshRequestsManualQuotaBeforeReadingTheSnapshot() async throws {
 		let complete = try decodeDesktopWireEnvelopeV1(desktopFixtureData("snapshot-complete.json"))
 		let quotaRefresher = RecordingQuotaRefresher()
@@ -4070,6 +4111,68 @@ extension DesktopRefreshCoordinatorTests {
 		XCTAssertEqual(try rig.widgetValue(), 44)
 	}
 
+	func testQuotaPauseUnverifiedRootAndClockOnlyReadsDoNotProbeAgain() async throws {
+		let rig = try QuotaPublicationRig(directory: storeDirectory())
+		let initial = try rig.frame(.reading(45), revision: 20, generation: 0)
+		let coordinator = rig.coordinator(initial: initial)
+		defer { coordinator.stopAppWork() }
+		await coordinator.startInitialRefresh().value
+		let before = await rig.source.refreshCount
+
+		await rig.deliver(try rig.frame(.routePause, revision: 21, generation: 0), to: coordinator)
+		let afterPause = await rig.source.refreshCount
+		XCTAssertEqual(afterPause, before + 1)
+		XCTAssertNil(try rig.widgetValue())
+		await rig.deliver(try rig.frame(.unverified, revision: 22, generation: 0), to: coordinator)
+		let afterUnverified = await rig.source.refreshCount
+		XCTAssertEqual(afterUnverified, afterPause + 1)
+		XCTAssertNil(try rig.widgetValue())
+
+		let timely = try rig.frame(.reading(45), revision: 23, generation: 0, clockFlags: (false, false))
+		await rig.deliver(timely, to: coordinator)
+		XCTAssertEqual(try rig.widgetValue(), 45)
+		let window = try XCTUnwrap(rig.record(coordinator)?.windows.first)
+		let display = try XCTUnwrap(window.display)
+		let expected = try XCTUnwrap(display.expectedUpdateAt.flatMap(DesktopTimestamp.date))
+		let interval = try XCTUnwrap(display.effectiveIntervalSeconds)
+		let expires = expected.addingTimeInterval(TimeInterval(interval))
+		let reset = try XCTUnwrap(window.resetsAt.flatMap(DesktopTimestamp.date))
+		XCTAssertFalse(display.expired)
+		XCTAssertFalse(display.previousPeriod)
+		XCTAssertLessThan(rig.clock.wallNow, expires)
+		XCTAssertLessThan(expires, reset)
+
+		let beforeClock = await rig.source.refreshCount
+		let publication = try XCTUnwrap(rig.store.quotaState().receipts.clients["claude"]?.publicationID)
+		rig.clock.advanceWall(by: 11 * 60)
+		XCTAssertGreaterThan(rig.clock.wallNow, expires)
+		XCTAssertLessThan(rig.clock.wallNow, reset)
+		XCTAssertEqual(try rig.store.quotaState().receipts.clients["claude"]?.publicationID, publication)
+
+		// Recovery actively fetches the read-only projection. The fake
+		// helper returns the time state that the Go producer projects.
+		for (index, previous) in [false, true].enumerated() {
+			if previous {
+				rig.clock.advanceWall(by: 50 * 60)
+				XCTAssertGreaterThan(rig.clock.wallNow, reset)
+			}
+			let frame = try rig.frame(.reading(45), revision: 24 + Int64(index), generation: 0,
+				mono: 53_000 + Int64(index), clockFlags: (!previous, previous))
+			await rig.source.set(frame)
+			let beforeRead = await rig.source.readCount
+			await coordinator.pauseQuotaDelivery()
+			await coordinator.resumeQuotaDelivery()
+			let afterRead = await rig.source.readCount
+			let afterRefresh = await rig.source.refreshCount
+			XCTAssertEqual(afterRead, beforeRead + 1)
+			XCTAssertEqual(afterRefresh, beforeClock)
+			let applied = try XCTUnwrap(rig.record(coordinator)?.windows.first?.display)
+			XCTAssertEqual(applied.expired, !previous)
+			XCTAssertEqual(applied.previousPeriod, previous)
+			XCTAssertEqual(rig.visible(coordinator), 45)
+		}
+	}
+
 	func testQuotaRecoveryReloadsSameValueOnceWithoutDispatchingAnotherProbe() async throws {
 		let rig = try QuotaPublicationRig(directory: storeDirectory())
 		let a = try rig.frame(.reading(45), revision: 20, generation: 0)
@@ -4231,7 +4334,8 @@ private final class QuotaPublicationRig {
 
 	func frame(_ type: Frame, revision: Int64, generation: Int64, projection: Bool = true,
 	           sequence: Int64 = 1, epoch: Int64 = QuotaPublicationRig.firstEpoch, boot: String? = "test-boot",
-	           mono: Int64 = 52_000, wireRoot: String? = nil) throws -> DesktopSubscriptionSnapshotV1 {
+	           mono: Int64 = 52_000, wireRoot: String? = nil,
+	           clockFlags: (expired: Bool, previous: Bool)? = nil) throws -> DesktopSubscriptionSnapshotV1 {
 		let key: String
 		switch type {
 		case .unreadable: key = "unreadable settings"
@@ -4274,6 +4378,16 @@ private final class QuotaPublicationRig {
 				}
 				var windows = try XCTUnwrap(record["windows"] as? [Object])
 				windows[0]["used_percent"] = percent
+				if let clockFlags {
+					var display = try XCTUnwrap(windows[0]["display"] as? Object)
+					display["expected_update_at"] = "2026-10-12T12:05:00Z"
+					display["effective_interval_seconds"] = 300
+					display["expired"] = clockFlags.expired
+					display["previous_period"] = clockFlags.previous
+					windows[0]["display"] = display
+					windows[0]["observed_at"] = "2026-10-12T12:00:00Z"
+					record["observed_at"] = windows[0]["observed_at"]
+				}
 				if case .claudeUsageWithoutLocalProof = type {
 					delivery["comparison"] = "incomparable"
 					record["source"] = "claude_usage_prose"
@@ -4400,17 +4514,18 @@ private final class QuotaPublicationRig {
 		let store = replacementStore ?? self.store
 		let reloads = reloads
 		let uptime = clock.uptime
+		let wall = clock.wall
 		let publisher = WidgetSnapshotPublisher(store: store, reloader: WidgetTimelineReloader { kinds in
 			if kinds.contains(.quota) {
 				reloads.withLock { $0 += 1 }
 				didReloadQuota()
 			}
-		}, now: { QuotaPublicationRig.instant }, uptime: { uptime.withLock { $0 } }, beforeCommit: beforeCommit)
+		}, now: { wall.withLock { $0 } }, uptime: { uptime.withLock { $0 } }, beforeCommit: beforeCommit)
 		var responses: [ScriptedSnapshotRefresher.Response] = [.snapshot(page.replacingSubscription(initial))]
 		if let following { responses.append(.snapshot(page.replacingSubscription(following))) }
 		let host = hostOverride ?? ScriptedSnapshotRefresher(responses: responses)
 		let coordinator = DesktopRefreshCoordinator(host: host, quotaRefresher: source, snapshotStore: store,
-			wallNow: { QuotaPublicationRig.instant }, widgetPublisher: publisher)
+			wallNow: { wall.withLock { $0 } }, widgetPublisher: publisher)
 		coordinator.quotaDirectoryOverride = { [root, rootID] id in id == rootID ? root : nil }
 		coordinator.refreshClock = clock.value
 		return coordinator
@@ -4431,6 +4546,63 @@ private final class QuotaPublicationRig {
 
 	func widgetValue(_ client: String = "claude") throws -> Double? {
 		try store.read().subscription.clients.first { $0.client == client }?.windows.first?.usedPercent
+	}
+}
+
+private enum QuotaAdmissionReply: CaseIterable, Sendable {
+	case periodicSkip, manualBusy, rootWait
+}
+
+/// Replays Go reply data and can hold one response. App behavior here is
+/// about dispatch and readback; TestQuotaActualCallAdmission proves the
+/// per-client marker and root-lock decisions.
+private actor QuotaAdmissionReplyProcess: EmbeddedHelperProcess {
+	struct Call: Sendable {
+		let command: String
+		let flag: String?
+		let action: String?
+	}
+
+	let situation: QuotaAdmissionReply
+	private(set) var calls: [Call] = []
+	private var resumeReply: CheckedContinuation<Void, Never>?
+	private var released = false
+	var isWaiting: Bool { resumeReply != nil }
+
+	init(situation: QuotaAdmissionReply) {
+		self.situation = situation
+	}
+
+	func release() {
+		released = true
+		resumeReply?.resume()
+		resumeReply = nil
+	}
+
+	func run(executableURL _: URL, arguments: [String], environment: [String: String], timeout _: Duration) async throws -> HelperProcessOutput {
+		if arguments == ["desktop", "state-location", "--format", "json"] {
+			return try fixtureStateLocation(root: try XCTUnwrap(environment["HOME"]) + "/state")
+		}
+		let command = arguments.dropFirst(3).first ?? "unexpected"
+		calls.append(.init(command: command, flag: arguments.dropFirst(4).first, action: environment["AGENTDECK_QUOTA_ACTION_ID"]))
+		switch command {
+		case "quota-refresh":
+			if situation == .rootWait && !released {
+				await withCheckedContinuation { resumeReply = $0 }
+			}
+			// Captured from TestDesktopQuotaActualCallCounts/swift-admission-replies.
+			let payload: String = switch situation {
+			case .periodicSkip: #"{"gate_reasons":{"antigravity":"probe_disabled","claude":"probe_disabled","codex":"probe_disabled"},"alerts":[]}"#
+			case .manualBusy: #"{"gate_reasons":{"antigravity":"probe_disabled","claude":"probe_disabled","codex":"busy"},"alerts":[]}"#
+			case .rootWait: #"{"gate_reasons":{"antigravity":"probe_disabled","claude":"probe_disabled","codex":null},"alerts":[]}"#
+			}
+			return .init(exitStatus: 0, stdout: Data("{\"data\":\(payload)}".utf8))
+		case "quota-snapshot":
+			// An unreadable section must not prompt another active request.
+			return .init(exitStatus: 0, stdout: Data())
+		default:
+			throw HelperExecutionError.launchFailed
+		}
 	}
 }
 
@@ -4460,6 +4632,13 @@ private actor QuotaPublicationTestSource: DesktopQuotaRefreshing {
 
 @MainActor
 private final class QuotaPublicationTestClock {
+	let wall = OSAllocatedUnfairLock(initialState: QuotaPublicationRig.instant)
+	var wallNow: Date { wall.withLock { $0 } }
+
+	func advanceWall(by seconds: TimeInterval) {
+		wall.withLock { $0 = $0.addingTimeInterval(seconds) }
+	}
+
 	let uptime = OSAllocatedUnfairLock(initialState: TimeInterval(1))
 	private let start = ContinuousClock.now
 	private var seconds = 0

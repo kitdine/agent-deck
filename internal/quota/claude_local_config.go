@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -77,6 +78,16 @@ type claudeConfigCache struct {
 
 var claudeConfigProcessCache claudeConfigCache
 
+// Acceptance tests observe invocations, including metadata-cache hits. The
+// account-only comparison and the cache reader keep their own file handling.
+var claudeLocalReadObserver atomic.Pointer[func(home string, force bool)]
+
+func observeClaudeLocalRead(home string, force bool) {
+	if observe := claudeLocalReadObserver.Load(); observe != nil {
+		(*observe)(home, force)
+	}
+}
+
 func readClaudeLocalConfig(home string) (*claudeLocalConfig, error) {
 	return claudeConfigProcessCache.read(home, false)
 }
@@ -108,6 +119,7 @@ func openClaudeConfig(home string) (*os.File, os.FileInfo, error) {
 }
 
 func (c *claudeConfigCache) read(home string, force bool) (*claudeLocalConfig, error) {
+	observeClaudeLocalRead(home, force)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	file, info, err := openClaudeConfig(home)
@@ -145,6 +157,7 @@ type StatusLineAccountEvidence struct {
 // ReadStatusLineAccountEvidence reads only the session's account and the
 // existing identity key. It never creates a missing key or state directory.
 func ReadStatusLineAccountEvidence(home, stateRoot string) StatusLineAccountEvidence {
+	observeClaudeLocalRead(home, false)
 	file, info, err := openClaudeConfig(home)
 	if err != nil {
 		return StatusLineAccountEvidence{}

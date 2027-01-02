@@ -179,6 +179,36 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		XCTAssertEqual(quota.modes.suffix(3), [.manual, .manual, .manual])
 	}
 
+	func testQuotaEntryActionsKeepTheirIntentWhileFirstActionIsInFlight() async {
+		let forward: [QuotaScheduleEntry] = [.periodic, .keyboard, .provider, .button, .local]
+		for entries in [forward, Array(forward.reversed())] {
+			let entered = expectation(description: "first quota action entered transport")
+			let quota = ModeRecordingQuotaRefresher(firstRequest: entered)
+			let coordinator = DesktopRefreshCoordinator(
+				host: UnusedQuotaScheduleHost(), quotaRefresher: quota, snapshotStore: nil
+			)
+			defer {
+				quota.releaseFirst()
+				coordinator.stopAppWork()
+			}
+			var requests: [Task<Void, Never>] = []
+			for (index, entry) in entries.enumerated() {
+				requests.append(Task { await entry.request(on: coordinator) })
+				if index == 0 { await waitForQuotaRequest(entered) }
+				await waitForQuotaModes(quota, count: index + 1)
+			}
+			let expected = entries.map(\.source)
+			let inFlight = quota.intents.map(\.actionID)
+			XCTAssertEqual(quota.intents.map(\.source), expected)
+			XCTAssertEqual(Set(inFlight).count, entries.count)
+			XCTAssertTrue(quota.isFirstSuspended)
+			quota.releaseFirst()
+			for request in requests { await request.value }
+			XCTAssertEqual(quota.intents.map(\.source), expected)
+			XCTAssertEqual(quota.intents.map(\.actionID), inFlight, "completion must not replay or replace an action")
+		}
+	}
+
 	func testAntigravityEventsAdmitOnlyNativeSourcesAndStaticQuotaPaths() {
 		let home = "/private/tmp/fixture-home"
 		for root in ["antigravity-cli", "antigravity", "antigravity-ide"] {
@@ -712,16 +742,52 @@ private final class ClaudeWatcherTestClock {
 	}
 }
 
+private enum QuotaScheduleEntry {
+	case periodic, keyboard, provider, button, local
+
+	var source: DesktopQuotaRefreshIntent.Source {
+		switch self {
+		case .periodic: .periodic
+		case .keyboard, .provider: .legacyManual
+		case .button: .explicitManual
+		case .local: .localOnly
+		}
+	}
+
+	@MainActor
+	func request(on coordinator: DesktopRefreshCoordinator) async {
+		switch self {
+		case .periodic: await coordinator.requestQuotaRefresh(manual: false)
+		case .keyboard: await coordinator.requestFullRefresh(trigger: .keyboardRefresh)
+		case .provider: await coordinator.requestFullRefresh(trigger: .providerSwitch)
+		case .button: await coordinator.requestExplicitManualRefresh()
+		case .local: await coordinator.requestLocalQuotaRefresh()
+		}
+	}
+}
+
 @MainActor
 private final class ModeRecordingQuotaRefresher: DesktopQuotaRefreshing {
 	enum Mode { case local, periodic, manual, explicit }
 
 	private(set) var modes = [Mode]()
+	private(set) var intents: [DesktopQuotaRefreshIntent] = []
+	var isFirstSuspended: Bool { firstContinuation != nil }
 	private let firstRequest: XCTestExpectation
 	private var firstContinuation: CheckedContinuation<Void, Never>?
 
 	init(firstRequest: XCTestExpectation) {
 		self.firstRequest = firstRequest
+	}
+
+	func refreshQuota(intent: DesktopQuotaRefreshIntent) async -> [DesktopQuotaAlertV1] {
+		intents.append(intent)
+		return switch intent.source {
+		case .periodic: await refreshQuota(manual: false)
+		case .legacyManual: await refreshQuota(manual: true)
+		case .explicitManual: await refreshExplicitQuota()
+		case .localOnly: await refreshLocalQuota()
+		}
 	}
 
 	func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1] {
