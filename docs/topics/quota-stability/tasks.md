@@ -30,7 +30,7 @@ CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX
 | 4. `quota-wire-compatibility` | [x] | [x] |
 | 5. `quota-publication-order` | [x] | [x] |
 | 6. `quota-widget-storage` | [x] | [x] |
-| 7. `quota-menubar-presentation` | [ ] | [ ] |
+| 7. `quota-menubar-presentation` | [x] | [x] |
 | 8. `quota-widget-presentation` | [x] | [x] |
 | 9. `quota-trigger-acceptance` | [ ] | [ ] |
 | 10. `quota-dual-surface-acceptance` | [ ] | [ ] |
