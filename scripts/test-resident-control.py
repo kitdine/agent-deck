@@ -9,6 +9,7 @@ import json
 import os
 import pwd
 from pathlib import Path
+import random
 from types import SimpleNamespace
 import signal
 import socket
@@ -1215,12 +1216,10 @@ def serving_fixture(identifier, prepared=True):
 
 class EntrypointTests(unittest.TestCase):
     def test_unimplemented_modes_exit_nonzero(self):
-        for mode in ("handoff", "compare"):
-            with self.subTest(mode=mode):
-                result = subprocess.run(["/bin/bash", str(SCRIPT), mode], capture_output=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("尚未实现", result.stderr.decode())
-                self.assertEqual(result.stdout, b"")
+        result = subprocess.run(["/bin/bash", str(SCRIPT), "compare"], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("尚未实现", result.stderr.decode())
+        self.assertEqual(result.stdout, b"")
 
     def test_idle_values_only_use_same_birth_counters(self):
         sample = HARNESS["sample_idle"](
@@ -1476,7 +1475,9 @@ class EntrypointTests(unittest.TestCase):
 
 
 def lifecycle_calls(**changed):
-    return {**{name: [{"status": 0, "code": None, "in_window": True}] for name in HARNESS["CLI_CALLS"]}, **changed}
+    """The CLI of a run is one file, unless an answer says otherwise."""
+    calls = {**{name: [{"status": 0, "code": None, "in_window": True}] for name in HARNESS["CLI_CALLS"]}, **changed}
+    return {name: [{"image": CLI, **each} for each in attempts] for name, attempts in calls.items()}
 
 
 def drain_record(took=850, began=150, finished=True, within=True):
@@ -1485,7 +1486,7 @@ def drain_record(took=850, began=150, finished=True, within=True):
 
 def drained(*records, asked=100, ended=1_000, slept=0, faults=(), status=0):
     """What was seen of an exit: asked and ended in milliseconds of the run."""
-    return {"ms": ended - asked + slept, "status": status, "drain": {
+    return {"ms": ended - asked + slept, "status": status, "in_time": True, "drain": {
         "records": list(records), "asked_ms": asked, "ended_ms": ended, "slept_ms": slept, "query_faults": list(faults)}}
 
 
@@ -1499,7 +1500,7 @@ def lifecycle_phase(name, **fields):
              "app_alive": name != "not_started", "reader_seen": name != "not_started",
              "observed": dict.fromkeys(HARNESS["OBSERVATIONS"].get(name, {}), True)}
     if name in ("quit", "crashed"):
-        phase.update(app_alive=False, exit=drained(drain_record()) if name == "quit" else {"ms": 900, "drain": None, "status": -signal.SIGKILL},
+        phase.update(app_alive=False, exit=drained(drain_record()) if name == "quit" else {"ms": 900, "drain": None, "status": -signal.SIGKILL, "in_time": True},
                      children_at_exit=[], left=[], started_after_exit=[], request=[100, 101],
                      kept_cli={"status": 0, "code": None}, scan_across_the_request={"began_ms": 50, "ended_ms": 400})
     phase.update({"slept": {"slept_ms": 31_000}, "upgraded": {"new_bundle": True},
@@ -1596,6 +1597,12 @@ class LifecycleJudgementTests(unittest.TestCase):
         # Nothing can be started while a killed App ends.
         self.assertEqual(self.judge("crashed", calls_requested_during_exit=lifecycle_calls(scan=late))["missing"], [self.WIDGET])
 
+    def test_an_exit_that_was_noticed_late_is_missing(self):
+        for name, keys in (("quit", [f"quit:{route}" for route in HARNESS["ROUTES"]]), ("crashed", ["crashed"])):
+            with self.subTest(phase=name):
+                self.assertEqual(self.judge(name, exit={**lifecycle_phase(name)["exit"], "in_time": False}),
+                                 {"verdict": "incomplete", "failures": [], "missing": [self.WIDGET, *(f"{key}:exit_in_time" for key in keys)]})
+
     def test_busy_inside_the_event_may_get_through_after_it(self):
         busy = {"status": 1, "code": "state_busy", "in_window": True}
         late = {"status": 0, "code": None, "in_window": False}
@@ -1616,7 +1623,7 @@ class LifecycleJudgementTests(unittest.TestCase):
             ("quit", {"started_after_exit": [7]}, "work_replayed_after_exit"),
             ("quit", {"kept_cli": {"status": 1, "code": "runtime_error"}}, "cli_started_before_the_exit_did_not_finish"),
             ("crashed", {"left": [7]}, "processes_left_behind"),
-            ("crashed", {"exit": {"ms": 10, "drain": None, "status": 0}}, "app_exit_status"),
+            ("crashed", {"exit": {"ms": 10, "drain": None, "status": 0, "in_time": True}}, "app_exit_status"),
             ("running", {"reader_seen": False}, "no_read_only_child"),
             ("running", {"app_alive": False}, "app_not_running"),
             ("running", {"two_workers_ms": 2_001}, "more_than_one_scan_writer"),
@@ -1846,7 +1853,10 @@ class LifecycleJudgementTests(unittest.TestCase):
         busy, ok = {"status": 1, "code": "state_busy"}, {"status": 0, "code": None}
         other = {"status": 1, "code": "runtime_error"}
         for attempts, failure in (([busy, busy, ok], None), ([busy], "state_busy"), ([other, ok], "failed_before_success"),
-                                  ([{"status": 2, "code": None}], "exit_2"), ([], "not_run")):
+                                  ([{"status": 2, "code": None}], "exit_2"), ([], "not_run"),
+                                  ([{**other, "status": 0}], "runtime_error"), ([{**other, "status": 0}, ok], "failed_before_success"),
+                                  # Another executable says nothing of this one.
+                                  ([busy, {**ok, "image": NEW}], "state_busy"), ([busy, {**ok, "image": NEW}, ok], None), ([other, {**ok, "image": NEW}], "runtime_error")):
             with self.subTest(attempts=attempts):
                 result = self.judge("suspended", calls=lifecycle_calls(maintain=attempts))
                 self.assertEqual(result["failures"], [f"suspended:maintain:{failure}"] if failure else [])
@@ -1915,10 +1925,11 @@ class LifecycleJudgementTests(unittest.TestCase):
 
 
 @unittest.skipUnless(DARWIN, "Darwin process observation")
-class LifecycleTests(unittest.TestCase):
+class StandIns(unittest.TestCase):
     """The observer with a stand-in: shell scripts take the place of the App
     and the CLI. No AgentDeck App is built, registered or opened. Nothing here
     signals a process that the test itself did not start."""
+    OBSERVER = "Lifecycle"
     COMMIT = "a" * 40
     # The system examines every executable file before its first run, one after
     # the other: about half a second each, also for those of other tests.
@@ -1986,7 +1997,7 @@ class LifecycleTests(unittest.TestCase):
         private.chmod(0o700)
         args = SimpleNamespace(app=source, home=self.home, timeout=timeout, commit=self.COMMIT, sha256=HARNESS["sha256"](private),
                                app_sha256=HARNESS["bundle_digest"](source), suspend_seconds=0.3)
-        observer = HARNESS["Lifecycle"](args, self.work, private, HARNESS["Darwin"](),
+        observer = HARNESS[self.OBSERVER](args, self.work, private, HARNESS["Darwin"](),
                                         SimpleNamespace(say=say, tell=tell, observe=lambda questions: dict.fromkeys(questions, True)))
         self.addCleanup(self.close, observer)
         # As install() does, but a script would not be admitted.
@@ -2023,6 +2034,10 @@ class LifecycleTests(unittest.TestCase):
     APP = ': > "$HOME/open"\n' + READER
     LEAVES = 'trap \'rm "$HOME/open"; wait; exit 0\' TERM\nwhile :; do sleep 0.05; done\n'
 
+
+class LifecycleTests(StandIns):
+    COMMIT = StandIns.COMMIT
+
     def test_an_app_that_reaps_its_child_passes(self):
         phase = self.leave(self.APP + self.LEAVES, log=True)
         # The system understood the question, and there was no such record.
@@ -2052,6 +2067,278 @@ class LifecycleTests(unittest.TestCase):
         (self.home / "open").unlink()
         self.assertIsNone(observer.phases[0]["exit"])
         self.assertIn("app_did_not_exit", HARNESS["judge_phase"](observer.phases[0]))
+
+    def leaving_late(self, commands="echo \"{}\"\n"):
+        observer = self.lifecycle(self.APP + 'trap "" TERM\nwhile [ ! -e "$HOME/go" ]; do sleep 0.05; done\nrm "$HOME/open"; wait; exit 0\n', commands)
+        observer.drain_log = lambda _began: ("", None)
+        return observer
+
+    def no_sample_before_the_end(self, observer):
+        """From now on, none that could show the App."""
+        sample, idle = observer.sample, threading.Event()
+        observer.sample = lambda: sample() if observer.app_exit.done.is_set() else idle.set()
+        self.assertTrue(idle.wait(self.PATIENCE))
+
+    def let_go(self, observer):
+        (self.home / "go").touch()
+        self.assertTrue(observer.app_exit.done.wait(self.PATIENCE))
+
+    def leave_with_little_time(self, observer, until):
+        """The record of an exit for which there is less than half a second.
+        What comes instead of the commands beside it gets `over`, `ask_until`
+        and a moment when that time is up."""
+        ask_to_leave, ask_until = observer.ask_to_leave, observer.ask_until
+
+        def asked(route, little=0.4):
+            result = ask_to_leave(route)
+            observer.args.timeout = little
+            return result
+
+        def instead(over):
+            little, observer.args.timeout = observer.args.timeout, self.PATIENCE
+            return until(over, ask_until, time.monotonic() + little)
+        observer.ask_to_leave, observer.ask_until = asked, instead
+        with patch.dict(HARNESS, ORPHAN_READER_MS=300, QUIET_MS=300, LOG_ATTEMPTS=1), redirect_stdout(io.StringIO()):
+            observer.launch()
+            observer.leave("quit", "sigterm")
+        return observer.phases[-1]
+
+    def verdict_of_a_run(self, observer, exit_phase):
+        """(exit code, result) of a run() in which every other phase was as it
+        should be."""
+        steps, output = ("watch", "run_calls", "launch", "observed", "automatic_update", "leave", "suspend", "sleep", "upgrade", "prepare", "replace_beside_the_cli"), io.StringIO()
+        phases = handoff_run() if self.OBSERVER == "Handoff" else lifecycle_run()
+        at = 0 if self.OBSERVER == "Handoff" else next(at for at, each in enumerate(phases) if each.get("route") == "sigterm")
+        observer.phases, observer.args.real_sleep = [*phases[:at], exit_phase, *phases[at + 1:]], True
+        with redirect_stdout(output), ExitStack() as stack:
+            for step in steps:
+                stack.enter_context(patch.object(observer, step, lambda *_: None, create=True))
+            stack.enter_context(patch.object(observer, "phase", lambda *_, **__: nullcontext({})))
+            status = observer.run()
+        return status, json.loads(output.getvalue())
+
+    def test_an_app_that_was_seen_after_its_time_did_not_exit(self):
+        """HRS-T9-R7-F1. A sample shows the App when its time is up. It ends by
+        itself before any command beside the exit has got through, so nobody
+        but the sampler has looked at it in between: the commands began late,
+        or the state was busy, or that sample was the last thing to be told."""
+        class ToldLater(list):
+            told, seen = threading.Event(), threading.Event()
+
+            def append(self, sample):
+                if sample["at"] >= self.limit and self.pid in sample["processes"]:
+                    self.seen.set()
+                    self.told.wait(StandIns.PATIENCE)
+                super().append(sample)
+
+        def seen_and_gone(observer, limit):
+            pid = observer.app_exit.process.pid
+            observer.wait_until(lambda: observer.samples[-1]["at"] >= limit and pid in observer.samples[-1]["processes"], "no sample of the App")
+            self.let_go(observer)
+
+        def begins_late(observer, over, ask_until, limit):
+            seen_and_gone(observer, limit)
+            return ask_until(over)
+
+        def busy_first(observer, over, ask_until, limit):
+            finish_call, codes = observer.finish_call, []
+
+            def finished(*call):
+                result = finish_call(*call)
+                if not codes:
+                    seen_and_gone(observer, limit)
+                    (self.home / "busy").unlink()
+                codes.append(result["code"])
+                return result
+            # Not for the one that was started before the exit.
+            self.assertTrue(all(each.done.wait(self.PATIENCE) for each in observer.started if each is not observer.app_exit))
+            (self.home / "busy").touch()
+            with patch.object(observer, "finish_call", finished):
+                result = ask_until(over)
+            self.assertEqual((codes[0], codes[-1]), ("state_busy", None))
+            return result
+
+        def told_last(observer, over, ask_until, limit):
+            samples = ToldLater(observer.samples)
+            samples.limit, samples.pid, observer.samples = limit, observer.app_exit.process.pid, samples
+            self.assertTrue(samples.seen.wait(self.PATIENCE))
+            self.let_go(observer)
+            try:
+                return ask_until(over)
+            finally:
+                samples.told.set()
+        for mode, key in (("Lifecycle", "quit:sigterm"), ("Handoff", "quit:1")):
+            for until in (begins_late, busy_first, told_last):
+                with self.subTest(mode=mode, until=until.__name__), patch.object(self, "OBSERVER", mode):
+                    ToldLater.told.clear(), ToldLater.seen.clear()
+                    observer = self.leaving_late('if [ -e "$HOME/busy" ]; then\n  echo \'{"error":{"code":"state_busy"}}\' >&2\n  exit 1\nfi\necho "{}"\n')
+                    phase = self.leave_with_little_time(observer, lambda *rest, until=until, observer=observer: until(observer, *rest))
+                    status, result = self.verdict_of_a_run(observer, phase)
+                    self.assertEqual((status, result["mode"], result["verdict"], result["failures"]), (1, mode.lower(), "fail", [f"{key}:app_did_not_exit"]))
+                    # It went as it should, only too late.
+                    self.assertEqual((observer.app_exit.process.returncode, phase["exit"]), (0, None))
+                self.doCleanups()
+                self.setUp()
+
+    def test_an_end_that_was_noticed_late_is_not_known_to_be_in_time(self):
+        """Nobody saw the App after its time was up, and the samples that came
+        after its end show none. That proves neither that it was late nor that
+        it was not, and is missing, not failed."""
+        for late in (True, False):
+            observer = self.leaving_late()
+
+            def until(over, ask_until, limit, late=late, observer=observer):
+                if late:
+                    self.no_sample_before_the_end(observer)
+                    time.sleep(max(0, limit - time.monotonic()))
+                self.let_go(observer)
+                time.sleep(max(0, limit - time.monotonic()))
+                return ask_until(over)
+            phase = self.leave_with_little_time(observer, until)
+            with self.subTest(late=late):
+                self.assertEqual((phase["exit"] or {}).get("status"), 0)
+                self.assertEqual((HARNESS["judge_phase"](phase), "exit_in_time" in HARNESS["unproven"](phase)), ([], late))
+                status, result = self.verdict_of_a_run(observer, phase)
+                self.assertEqual((status, result["failures"], "quit:sigterm:exit_in_time" in result["missing"]), (3, [], late))
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_sample_tells_whether_the_app_itself_was_there(self):
+        """Not whether its end was noticed, and not whether ps lists its PID."""
+        observer = self.lifecycle(watch=False)
+        observer.sample()
+        self.assertFalse(observer.samples[-1]["app_runs"])
+        child = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(child.wait)
+        observer.app_exit = SimpleNamespace(process=child, number=observer.kernel.identity(child.pid)[0], began=time.monotonic(), done=threading.Event())
+        observer.sample()
+        self.assertTrue(observer.samples[-1]["app_runs"])
+        # Another process under the same PID is not the App.
+        observer.app_exit.number += 1
+        observer.sample()
+        self.assertFalse(observer.samples[-1]["app_runs"])
+        observer.app_exit.number -= 1
+        child.kill()
+        until = time.monotonic() + self.PATIENCE
+        while observer.kernel.identity(child.pid) is not None:
+            self.assertLess(time.monotonic(), until)
+        # It waits to be reaped, and nobody has noticed.
+        runs, asked = observer.runs, []
+        with patch.object(observer, "runs", lambda each: asked.append(time.monotonic()) or runs(each)):
+            observer.sample()
+        self.assertEqual((observer.samples[-1]["app_runs"], child.pid in observer.samples[-1]["processes"], observer.app_exit.done.is_set()), (False, True, False))
+        # One that is found was there at the time of the sample, not only before.
+        self.assertGreaterEqual(asked[0], observer.samples[-1]["at"])
+        observer.app_exit = None
+
+    def test_an_app_that_ends_just_after_its_time_was_up_did_not_exit(self):
+        """The commands beside the exit go on after that was settled. What the
+        App does meanwhile came too late, and the exit is not taken for one.
+        They tell it alone here: no sample is taken."""
+        observer = self.leaving_late()
+        ask_to_leave, ask_until, settled = observer.ask_to_leave, observer.ask_until, []
+
+        def asked(route):
+            result = ask_to_leave(route)
+            self.no_sample_before_the_end(observer)
+            # The time for the exit is the next thing that is read from it.
+            observer.args.timeout = 0.2
+            return result
+
+        def until(over):
+            observer.args.timeout = self.PATIENCE
+
+            def looked():
+                stops = over()
+                if stops and not settled:
+                    settled.append(observer.alive())
+                    (self.home / "go").touch()
+                    self.assertTrue(observer.app_exit.done.wait(self.PATIENCE))
+                return stops
+            return ask_until(looked)
+        observer.ask_to_leave, observer.ask_until = asked, until
+        with patch.dict(HARNESS, ORPHAN_READER_MS=300, QUIET_MS=300, LOG_ATTEMPTS=1), redirect_stdout(io.StringIO()):
+            observer.launch()
+            observer.leave("quit", "sigterm")
+        phase, = observer.phases
+        self.assertEqual((settled, observer.app_exit.process.returncode, phase["exit"]), ([True], 0, None))
+        self.assertEqual(HARNESS["judge_phase"](phase), ["app_did_not_exit"])
+
+    def test_an_exit_that_no_command_waited_for_is_looked_at_once(self):
+        """Each of them had failed before. The App had ended by then or not."""
+        for ends in (True, False):
+            observer = self.leaving_late()
+
+            def until(_over, ends=ends, observer=observer):
+                if ends:
+                    (self.home / "go").touch()
+                    self.assertTrue(observer.app_exit.done.wait(self.PATIENCE))
+                return {name: [] for name in HARNESS["CLI_CALLS"]}
+            observer.ask_until = until
+            with patch.dict(HARNESS, ORPHAN_READER_MS=300, QUIET_MS=300, LOG_ATTEMPTS=1, DRAIN_BUDGET_MS=300, STOP_SECONDS=1), redirect_stdout(io.StringIO()):
+                observer.launch()
+                try:
+                    observer.leave("quit", "sigterm")
+                except TypeError as error:
+                    self.fail(f"an end that nobody had seen was used: {error}")
+            with self.subTest(ends=ends):
+                self.assertEqual(observer.phases[0]["exit"] is not None and observer.phases[0]["exit"]["status"], 0 if ends else False)
+                self.assertEqual("app_did_not_exit" in HARNESS["judge_phase"](observer.phases[0]), not ends)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_scan_just_after_its_time_was_up_excuses_no_update(self):
+        """Nor does one that ends then tell that none was running."""
+        for working, verdict in ((False, ("failed", "a_source_change_was_not_followed")), (True, ("missing", "a_scan_was_still_running"))):
+            observer = self.lifecycle(watch=False)
+            began, wait_until = time.monotonic(), observer.wait_until
+            observer.args.timeout = 0 if working else self.PATIENCE
+            observer.samples = [{"at": began + 10, "workers": [7] if working else [], "processes": {}}]
+            observer.followed = lambda _session: {"listed": False, "complete": True, "publication": "p", "why": None}
+
+            def decided(test, *rest, working=working, observer=observer, began=began):
+                def looked():
+                    stops = test()
+                    if stops:
+                        # One begins, or a long time goes by without any.
+                        observer.samples.append({"at": began + 100, "workers": [] if working else [8], "processes": {}})
+                    return stops
+                return wait_until(looked, *rest)
+            observer.wait_until = decided
+            with self.subTest(working=working):
+                seen = observer.observe_update("a session", began, began)
+                self.assertEqual(seen["still_working"], working)
+                self.assertEqual(HARNESS["automatic_update"]("on", {"client_excluded": False, "on": seen}), verdict)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_wait_that_gives_up_does_not_look_again(self):
+        """Every other wait ends the run when its time is up, and what comes
+        just after that does not go on with it."""
+        observer, asked = self.lifecycle(watch=False), []
+        for wait in (lambda: HARNESS["wait_for"](lambda: asked.append(1) or True, None, SimpleNamespace(timeout=0), "too late"),
+                     lambda: (setattr(observer.args, "timeout", 0), observer.wait_until(lambda: asked.append(1) or True, "too late"))):
+            with self.assertRaisesRegex(HARNESS["Refusal"], "too late"):
+                wait()
+        self.assertEqual(asked, [])
+
+        def one():
+            observation = HARNESS["ExitObservation"].__new__(HARNESS["ExitObservation"])
+            vars(observation).update(error=None, at=time.monotonic(), began=time.monotonic() - 1, image=CLI, process=SimpleNamespace(pid=7, args=["x"], returncode=0))
+            observation.done = EndsTooLate(lambda: observation.done.set())
+            return observation
+        for name in ("x.out", "x.err"):
+            (self.work / name).touch()
+        late = one()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            observer.finish_call("x", late)
+        self.assertTrue(late.done.is_set())
+        # Beside an exit it is asked and not waited for.
+        late, looks = one(), iter([False])
+        late.done = SimpleNamespace(is_set=lambda: next(looks, True), wait=lambda _timeout: True)
+        observer.cli_call = lambda _name: ("x", late)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            observer.ask_until(lambda: True)
 
     # What is executed
 
@@ -2358,8 +2645,27 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn((observer.app / "content").stat().st_ino, (inode, self.inode))
         self.assertEqual([each["in_window"] for attempts in gap.values() for each in attempts], [True] * 3)
         observer.check_app()
+        # And once more, while the path is never without a bundle.
+        inode = (observer.app / "content").stat().st_ino
+        with patch.object(observer, "move", lambda *_: self.fail("the path was without a bundle")):
+            self.assertEqual(observer.swap_at_once(), {})
+        self.assertNotIn((observer.app / "content").stat().st_ino, (inode, self.inode))
+        observer.check_app()
         observer.close()
         self.assert_only_the_original(observer)
+
+    def test_only_two_bundles_of_the_run_change_places(self):
+        observer, _ = self.swapping()
+        other = self.work / "other"
+        observer.copy_bundle(observer.app, other)
+        for path in (observer.app, other):
+            path.rename(self.root / "moved")
+            self.foreign(path)
+            with self.subTest(path=path.name), self.assertRaisesRegex(HARNESS["Refusal"], "left alone"):
+                observer.exchange(observer.app, other)
+            self.assertEqual((path / "content").read_text(), "foreign")
+            HARNESS["shutil"].rmtree(path)
+            (self.root / "moved").rename(path)
 
     def test_an_interrupted_copy_is_removed(self):
         run = subprocess.run
@@ -2427,11 +2733,12 @@ class LifecycleTests(unittest.TestCase):
     def test_the_window_of_an_event_has_two_ends(self):
         observer = self.lifecycle(watch=False)
         observer.epoch = 0
-        attempts = [{"began_ms": began, "ended_ms": ended} for began, ended in
+        attempts = [HARNESS["Seen"](began_ms=began, ended_ms=ended) for began, ended in
                     ((1_000, 1_990), (1_000, 2_020), (1_000, 2_200), (2_100, 2_200), (2_900, 3_500), (1_000, 4_000), (3_010, 3_500))]
-        observer.within({"scan": attempts}, 2, 3)
         # The second one may have ended before: its end is seen a moment late.
-        self.assertEqual([each["in_window"] for each in attempts], [False, False, True, True, True, True, False])
+        self.assertEqual([each["in_window"] for each in observer.within({"scan": attempts}, 2, 3)["scan"]], [False, False, True, True, True, True, False])
+        # The answers themselves are left as they were.
+        self.assertFalse(any("in_window" in each for each in attempts))
 
     def test_an_app_killed_by_the_signal_fails(self):
         phase = self.leave(self.APP + "while :; do sleep 0.05; done\n")
@@ -2861,7 +3168,53 @@ done
                                   '  echo \'{"error":{"code":"state_busy"}}\' >&2\n  exit 1\nfi\necho "{}"\n')
         calls = observer.run_calls()
         self.assertEqual([(each["status"], each["code"]) for each in calls["maintain"]], [(1, "state_busy"), (0, None)])
+        # Two processes, made of one file.
+        self.assertEqual([len({each[name] for each in calls["maintain"]}) for name in ("pid", "image")], [2, 1])
         self.assertEqual(len(calls["scan"]), 1)
+
+    def test_only_the_reader_of_the_running_app_counts(self):
+        """Not one that an App before it left behind, and none of a sample
+        that is older than the App."""
+        observer = self.lifecycle(watch=False)
+        app, reader, parent, old = [1, "app"], [10, "reader"], [10, "call"], [1, "reader"]
+        self.assertEqual(observer.readers({"at": 5, "processes": {11: old}}), [])
+        observer.app_exit = SimpleNamespace(began=5, process=SimpleNamespace(pid=10), done=SimpleNamespace(is_set=lambda: True))
+        for at, processes, expected in ((5, {10: app, 11: reader}, [11]), (4.9, {10: app, 11: reader}, []), (5, {10: app, 11: old}, []), (5, {11: old}, []),
+                                        (5, {10: app, 11: parent, 12: [11, "reader"], 13: old}, [12]), (5, {10: app, 11: parent}, []), (5, {}, [])):
+            with self.subTest(at=at, processes=processes):
+                self.assertEqual(observer.readers({"at": at, "processes": processes}), expected)
+        # That is what a launch waits for and what a phase says it saw.
+        observer.samples = [{"at": at, "processes": {10: app, 11: each}, "locks": {}, "born": {}, "workers": [], "stale": []} for at, each in ((4, reader), (5, old), (6, old), (7, old))]
+        observer.wait_until = lambda test, _failure: self.assertTrue(test())
+        for later, expected in (({11: old}, False), ({11: reader}, True)):
+            with redirect_stdout(io.StringIO()), observer.phase("upgraded"):
+                observer.samples += [{**observer.samples[0], "at": 8, "processes": {10: app, **later}}] * 2
+            self.assertEqual(observer.phases[-1]["reader_seen"], expected)
+        observer.app_exit = None
+
+    def test_an_upgraded_app_is_made_of_the_new_bundle(self):
+        observer = self.lifecycle(watch=False)
+        entry = HARNESS["entry_id"]
+        old = entry(observer.executable)
+
+        @HARNESS["contextmanager"]
+        def phase(name, **fields):
+            record = {"phase": name, **fields}
+            yield record
+            observer.phases.append(record)
+        observer.phase, observer.run_calls, observer.observed = phase, dict, lambda _record: None
+        observer.kernel.path = lambda _pid: str(observer.executable)
+        with patch.dict(HARNESS, image_identity=entry):
+            # The new files are there in both cases. What runs is asked, too.
+            for image, expected in ((lambda: entry(observer.executable), True), (lambda: old, False)):
+                def launch(image=image):
+                    observer.app_exit = SimpleNamespace(image=image(), process=SimpleNamespace(pid=7), done=SimpleNamespace(is_set=lambda: True))
+                observer.launch = launch
+                observer.upgrade("exchange")
+                HARNESS["shutil"].rmtree(observer.work / "next.bundle")
+                observer.made.pop(observer.work / "next.bundle")
+                self.assertEqual(observer.phases[-1]["new_bundle"], expected)
+        observer.app_exit = None
 
     def test_an_app_that_ends_at_launch_is_refused(self):
         observer = self.lifecycle("exit 4\n")
@@ -3083,6 +3436,2029 @@ done
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout)["reason"], "aborted")
         self.assertIn("--home", result.stdout)
+
+
+def scan_event(kind="scan_completed", skipped=False, reason=None):
+    return {"type": kind, "domain": "session", "skipped": skipped, "reason": reason}
+
+
+# What a process was made of, in every record: the CLI of a lifecycle run, and
+# the one in the bundle from before the replacement and in the one after it.
+CLI, OLD, NEW = (1, 1), (1, 2), (1, 3)
+
+
+def look(**fields):
+    """Of a watch, at one moment, and whether the time of the wait before it
+    was up."""
+    return {"at_ms": 1_000.0, "pid": 7, "image": OLD, "alive": True, "after_ms": 50.0, "told": True, "reported": False, "lock": "held", "events": (),
+            "overdue": False, **fields}
+
+
+def held(**fields):
+    """Of a command that pauses, at one moment: what its lock was is only
+    asked when it has come there, and not when it is let go. Nor is whether
+    the time for that was up."""
+    return {"at_ms": 1_000.0, "pid": 7, "image": OLD, "alive": True, "after_ms": 20.0, "paused": True, "overdue": False, **fields}
+
+
+# One thing at a time that leaves open whether it was held at that moment: it
+# had not paused, it had ended, or it may have gone on by itself.
+NOT_PAUSED, ENDED, TOO_LATE = {"paused": False}, {"alive": False}, {"after_ms": 110_000.0}
+# The two looks, when its lock is looked at and when it is let go. What can
+# follow on what: an end is for good, and time only goes on.
+LOOKS = (({}, {}), ({}, ENDED), ({}, TOO_LATE), (NOT_PAUSED, NOT_PAUSED), (NOT_PAUSED, {}), (NOT_PAUSED, ENDED), (NOT_PAUSED, TOO_LATE),
+         (ENDED, ENDED), (TOO_LATE, TOO_LATE), (TOO_LATE, {**ENDED, **TOO_LATE}))
+
+
+def answered(image=OLD, **fields):
+    """What a command came to, all else being right."""
+    return {"pid": 7, "image": image, "began_ms": 950.0, "ended_ms": 1_900.0, "status": 0, "code": None, "overdue": False, "resource": None, "reason": None,
+            "told": True, "installed_data": False, "listed": None, "events": None, **fields}
+
+
+NEXT = answered(NEW, installed_data=True)
+
+
+def refusal(reason, status=1):
+    return {"status": status, "code": "state_ownership_refused", "resource": "state_root", "reason": reason}
+
+
+def roots(touched):
+    """The two records that show these roots, and no others, changed."""
+    return {"roots_before": dict.fromkeys(HARNESS["ROOTS"]), "roots_after": {name: "changed" if touched.get(name) else None for name in HARNESS["ROOTS"]}}
+
+
+def cli_case(outcome, how="move", point="start", answer=(), touched=None, **records):
+    """What is seen of a command with this outcome, all else being right.
+    `answer` is what it says otherwise, and every other record can be given."""
+    said, left = {}, {}
+    case = {"how": how, "point": point, "bundles": {"old": OLD, "new": NEW}, "lock_before": {"lock": "free"}, "lock_after": {"lock": "free"},
+            "replaced": {"path_missing": how == "move"}, "path_after": {"path_missing": how == "move"}, "next_command": NEXT, "next_isolated": {"isolated": False}}
+    if HARNESS["CLI_POINTS"][point]:
+        case.update(lock_look=held(lock="held" if point == "within_recheck_under_lock" else "free"), release_look=held())
+    if point == "between_rounds":
+        done = (scan_event(),)
+        case.update(watch_before=look(events=done), watch_beside=look(), asked=look(alive=outcome == "stopped"))
+        left["installed"], said["events"] = True, ()
+        if how == "exchange":
+            case.update(watch_through=look(events=done), watch_after=look(), next_command={**NEXT, "listed": True})
+            said["events"] = done
+        else:
+            case["watch_end"] = look()
+    if outcome.startswith("refused:"):
+        said.update(refusal(outcome.split(":")[1]))
+    elif outcome.startswith("error:"):
+        said.update(status=1, code=outcome.split(":")[1])
+    elif outcome == "installed":
+        said["installed_data"] = left["installed"] = True
+    elif outcome in HARNESS["ROOTS"]:
+        left[outcome] = True
+    if outcome == "not_started":
+        case["start_error"] = {"error": "ENOENT"}
+    else:
+        case["answer"] = answered(**{"image": NEW if how == "exchange" and point == "start" else OLD, **said, **dict(answer)})
+    return {**case, **roots(left if touched is None else touched), **records}
+
+
+def writers_case(**records):
+    return {"how": "move", "bundles": {"old": OLD, "new": NEW}, "lock_before": {"lock": "free"}, "lock_look": held(lock="held"), "release_look": held(),
+            "scans": (answered(OLD), answered(NEW)), "workers": {"pids": [7]}, "retries": (), "isolated": {"isolated": False}, **records}
+
+
+def expected_at(how, point):
+    """What H4 says of a command there, in the words of the verdict."""
+    if how == "exchange" and not point.startswith("explicit"):
+        return {"stopped" if point == "between_rounds" else "installed"}
+    return HARNESS["WITHOUT_THE_PATH"][point]
+
+
+def installed_cli_phase(how, **fields):
+    return {"phase": "installed_cli", "how": how, "two_workers_ms": 0, "foreign_scan_owners": [],
+            "cases": {point: cli_case(sorted(expected_at(how, point))[0], how, point) for point in HARNESS["CLI_POINTS"]}, "writers": writers_case(),
+            "at_rest": {"locks": [], "descendants": [], "unsettled": [], "ownership_lock": "free"}, **fields}
+
+
+def handoff_run():
+    def leave():
+        return lifecycle_phase("quit", route="terminate", at_rest={"locks": [], "descendants": [], "unsettled": [], "ownership_lock": None})
+    # Only the exits are told apart by their order.
+    return [leave(), *(phase for how in HARNESS["REPLACEMENTS"] for phase in (lifecycle_phase("upgraded", how=how), leave())),
+            *(installed_cli_phase(how) for how in HARNESS["REPLACEMENTS"]),
+            {"phase": "set_up", "commands": {name: answered() for name in ("register", "scan", "sessions")}}]
+
+
+UNRESOLVED, NO_RECEIPT = HARNESS["UNRESOLVED"], HARNESS["NO_RECEIPT"]
+REFUSED = ("refused:", "not_started", "start_failed:")
+
+
+class World:
+    """One way in which a command that keeps to H4 can have come to what was
+    seen: how far it had got when its bundle was replaced, and what became of
+    it. `outcome` is how it ends, `root` the state it uses, and `faults` the
+    looks at the ownership lock that this way does not explain."""
+    def __init__(self, outcome, root=None, faults=()):
+        self.outcome, self.root, self.faults = outcome, root, frozenset(faults)
+
+
+# How far a command has got, and what it comes to when the path goes then:
+# before its start, before and in the selection of the root, before and in both
+# looks that follow, the last one with the lock, and past all that.
+STAGES = ("not_started", "default_isolated", "default_isolated", UNRESOLVED, NO_RECEIPT, UNRESOLVED, NO_RECEIPT, "installed")
+OWN_LOCK = 6
+
+
+def path_was(case):
+    return {("move", True, True): "gone", ("exchange", False, False): "whole"}.get(
+        (case["how"], case["replaced"]["path_missing"], case["path_after"]["path_missing"]), "unknown")
+
+
+def was_there(record):
+    """Whether it stood at its pause at the moment of this one record."""
+    return bool(record) and record["paused"] and record["alive"] and not record["after_ms"] >= 110_000
+
+
+def worlds_of_a_call(case):
+    """Of every call but a watch. What is not known for certain may have been
+    any way."""
+    path, lookup, before = path_was(case), HARNESS["CLI_POINTS"][case["point"]], case["lock_before"]["lock"]
+    looked, held = (was_there(case.get(name)) for name in ("lock_look", "release_look"))
+    # Once it was seen there, it cannot be before that any more.
+    stages = {"start": [0], "before_selection": [1]}.get(case["point"], [lookup + 1] if held else range(lookup + 1 if looked else 1, 8))
+    faults = set()
+    if looked:
+        lock = case["lock_look"]["lock"]
+        under = not case["point"].startswith("explicit") and lookup + 1 == OWN_LOCK
+        if under and lock == "free":
+            faults = {"no_ownership_lock_while_it_used_the_state"}
+        # Somebody else's only if there was one before.
+        elif not under and lock == "held" and before == "free":
+            faults = {"ownership_lock_held_before_it_was_due"}
+    if case["point"].startswith("explicit"):
+        return [World("explicit", "explicit", faults)]
+    found = []
+    for stage in stages:
+        # Whenever it opens its state later, it looks again.
+        again = {UNRESOLVED, NO_RECEIPT}
+        ends = {"gone": {STAGES[stage]} | (again if STAGES[stage] == "installed" else set()), "whole": {"installed"},
+                "unknown": {"installed", *STAGES[stage:], *again}}[path]
+        found += [World(end, end if end in HARNESS["ROOTS"] else None, faults) for end in ends]
+    return found
+
+
+# How far a watch has got: before the selection of its root, before the lock,
+# with the lock, listening to signals in its first round, past a round that
+# said something, past one that read all sessions.
+SAID, READ = 4, 5
+
+
+def worlds_of_a_watch(case):
+    path, first, later = path_was(case), case["watch_before"], case.get("watch_after")
+    foreign, found = case["lock_before"]["lock"] != "free", []
+    for stage in range(6):
+        if first["told"] != (stage >= SAID) or HARNESS["completed"](first["events"]) != (stage == READ):
+            continue
+        if first["lock"] == "held" and stage < 2 and not foreign:
+            continue
+        early = {"no_ownership_lock_before_the_replacement"} if first["lock"] == "free" and first["alive"] and stage >= 2 else set()
+        ends = {"stopped"} | ({HARNESS["NOT_YET_LISTENING"]} if not case["answer"]["told"] else set())
+        for then in range(stage, 6) if later else [stage]:
+            late = set()
+            if later:
+                if later["told"] != (then >= SAID) or later["lock"] == "held" and then < 2 and not foreign:
+                    continue
+                late = {"no_ownership_lock_after_the_replacement"} if later["lock"] == "free" and later["alive"] and then >= 2 else set()
+            if path != "gone" or stage:
+                # It uses the installed state. Once it is over its first round,
+                # the next one begins without the path, and that is its end.
+                found += [World(end, "installed", early | late) for end in
+                          (set() if path == "gone" and stage == READ else ends) | ({UNRESOLVED, NO_RECEIPT} if path != "whole" else set())]
+            if path != "whole" and not stage and not (later and later["lock"] == "held" and not foreign):
+                found += [World(end, "default_isolated", early) for end in ends]
+    return found
+
+
+def every(**choices):
+    return (dict(zip(choices, values)) for values in itertools.product(*choices.values()))
+
+
+class HandoffJudgementTests(unittest.TestCase):
+    ROOTS = HARNESS["ROOTS"]
+    LOCKS = ("free", "held", None)
+    PATHS = tuple(itertools.product((False, True), repeat=2))
+    TRACES = tuple(dict(zip(HARNESS["ROOTS"], each)) for each in itertools.product((False, True), repeat=3))
+    # What a command can answer: each way to fail, each refusal, and success
+    # with and without the session that only the installed state has. A text
+    # is why it did not even start.
+    OTHER = "receipt_other_executable"
+    FAILED = ({"status": 1, "code": "runtime_error"}, {"status": 0, "code": "runtime_error"}, {"status": 1}, {"status": -signal.SIGKILL}, {"status": -signal.SIGTERM},
+              {"status": -signal.SIGTERM, "overdue": True}, refusal(OTHER), refusal("receipt_missing", 0), {**refusal("receipt_missing"), "resource": "client_config"})
+    REFUSED = (refusal("executable_unresolved"), refusal("receipt_missing"))
+    ANSWERS = ("ENOENT", "EACCES", *FAILED, *REFUSED, {"installed_data": True}, {})
+    # One of each outcome: what an answer comes to is enumerated by itself, and
+    # the rules are given no more of it.
+    LATE = {"overdue": True, "installed_data": True}
+    ENDS = ("ENOENT", "EACCES", FAILED[0], refusal(OTHER), *REFUSED, {"installed_data": True}, {}, LATE)
+    NEXTS = (NEXT, None, {**NEXT, "status": 1}, {**NEXT, "code": "runtime_error"}, {**NEXT, "installed_data": False}, {**NEXT, "image": OLD},
+             {**NEXT, "overdue": True}, {**NEXT, "overdue": True, "status": -signal.SIGTERM, "installed_data": False})
+
+    def drawn(self, **choices):
+        """Evidence that is read by a rule of its own and by no other: one
+        value of each for every case of the rest, always the same ones. They
+        come round after a prime number of cases, so never in step with the
+        rest. The second result has every combination that was drawn."""
+        draw = random.Random(1).randrange
+        met = [tuple(draw(len(values)) for values in choices.values()) for _ in range(4_999)]
+        rounds = itertools.cycle([{name: values[index] for (name, values), index in zip(choices.items(), each)} for each in met])
+        return lambda: dict(next(rounds)), set(met)
+
+    def assert_each_with_each(self, met, *sizes):
+        for one, other in itertools.combinations(range(len(sizes)), 2):
+            self.assertEqual(len({(each[one], each[other]) for each in met}), sizes[one] * sizes[other])
+
+    @staticmethod
+    def touched(case):
+        return {name: case["roots_after"][name] != case["roots_before"][name] for name in HARNESS["ROOTS"]}
+
+    def outcome(self, case):
+        """Written once more, from the answer alone."""
+        if case.get("start_error"):
+            reason = case["start_error"]["error"]
+            return {"ENOENT": "not_started"}.get(reason, f"start_failed:{reason}")
+        answer = case["answer"]
+        if answer["overdue"]:
+            return "did_not_end"
+        asked = bool(case.get("asked")) and case["asked"]["alive"]
+        ended_by_us = asked and answer["status"] == -15
+        if answer["code"]:
+            refused = (answer["code"], answer["resource"]) == ("state_ownership_refused", "state_root") and (answer["status"] == 1 or ended_by_us)
+            return f"refused:{answer['reason']}" if refused else f"error:{answer['code']}"
+        if answer["status"]:
+            return HARNESS["NOT_YET_LISTENING"] if ended_by_us and not answer["told"] else f"error:{answer['status']}"
+        if case["point"] == "between_rounds":
+            return "stopped" if asked else "ended_on_its_own"
+        touched = self.touched(case)
+        used = {root for root in ("default_isolated", "explicit") if touched[root]} | ({"installed"} if answer["installed_data"] else set())
+        return used.pop() if len(used) == 1 else "unknown"
+
+    @staticmethod
+    def took(case):
+        """How long it went on after it was asked to end."""
+        return case["answer"]["ended_ms"] - case["asked"]["at_ms"] if case.get("asked") and case["asked"]["alive"] else 0
+
+    def wrong(self, case, worlds):
+        """Every failure there has to be, and why there can be no other: what
+        no world explains."""
+        outcome, touched, watch = self.outcome(case), self.touched(case), case.get("watch_before")
+        found = set() if any(each.outcome == outcome for each in worlds) else {f"came_out_as:{outcome}"}
+        used = {each.root for each in worlds} | ({"installed"} if watch else set())
+        if outcome.startswith(REFUSED):
+            used = {"installed"} if watch else set()
+        found |= {f"{root}_state_changed" for root in self.ROOTS if touched[root] and root not in used}
+        if touched["installed"] and touched["default_isolated"]:
+            found.add("both_default_states_changed")
+        # A look at the lock that is wrong whichever way it came to this.
+        ways = [each for each in worlds if each.outcome == outcome] or worlds
+        ways = [each for each in ways if each.root == "installed" or not (watch and touched["installed"])] or ways
+        found |= frozenset.intersection(*(each.faults for each in ways))
+        found |= {f"ownership_lock_held_{when}" for when, name in (("before_the_start", "lock_before"), ("after_the_end", "lock_after")) if case[name]["lock"] == "held"}
+        found |= self.too_late(case)
+        if watch and (watch["reported"] or not watch["alive"]):
+            found.add("ended_before_the_replacement")
+        if self.took(case) > 11_000:
+            found.add("took_too_long_to_stop")
+        then = case["next_command"]
+        if then and then["overdue"]:
+            found.add("next_command:did_not_end")
+        if then and (then["status"], then["code"], then["installed_data"]) != (0, None, True):
+            found.add("next_command:not_the_installed_state")
+        if case["next_isolated"]["isolated"]:
+            found.add("next_command:default_isolated_state_changed")
+        return found
+
+    @staticmethod
+    def too_late(case):
+        """What had not come when the time for it was up."""
+        names = {"lock_look": "neither_paused_nor_ended_in_time", "watch_before": "no_completed_scan_in_time_before_the_replacement",
+                 "watch_through": "no_completed_scan_in_time_beside_the_replacement", "watch_after": "no_completed_scan_in_time_after_the_replacement"}
+        found = {text for name, text in names.items() if case.get(name) and case[name]["overdue"]}
+        # Only where it had to end by itself: over its first round, and without its path.
+        if case.get("watch_end") and case["watch_end"]["overdue"] and path_was(case) == "gone" and case["watch_before"]["events"][-1:] == (scan_event(),):
+            found.add("went_on_without_its_path")
+        return found
+
+    def explained(self, case, worlds):
+        """Whether one single world explains all of it."""
+        outcome, touched = self.outcome(case), self.touched(case)
+        traces = {root for root in self.ROOTS if touched[root]}
+        return any(each.outcome == outcome and not each.faults and traces <= {each.root} for each in worlds)
+
+    def complete(self, case):
+        """That nothing is left open, whatever it says."""
+        locks = [case[name]["lock"] for name in ("lock_before", "lock_after", "lock_look", "watch_before", "watch_after") if case.get(name)]
+        known = path_was(case) != "unknown" and None not in locks and case["next_command"] is not None and case["next_command"]["image"] == NEW
+        if case.get("answer"):
+            known = known and case["answer"]["image"] == (NEW if (case["how"], case["point"]) == ("exchange", "start") else OLD)
+        if case.get("release_look"):
+            known = known and was_there(case["release_look"])
+        if case.get("watch_before"):
+            first, outcome, done = case["watch_before"]["events"], self.outcome(case), scan_event()
+            known = known and bool(first) and first[-1] == done
+            if case["how"] == "exchange":
+                rounds = (first + case["watch_beside"]["events"], case["watch_through"]["events"], case["answer"]["events"])
+                known = known and all(each and each[-1] == done for each in rounds) and case["next_command"]["listed"] is True
+            known = known and not (outcome.startswith("refused:") and case["watch_beside"]["reported"]) and outcome != HARNESS["NOT_YET_LISTENING"]
+            known = known and not 10_000 < self.took(case) <= 11_000
+        return known
+
+    def check(self, cases, worlds_of):
+        """The invariants, for every one of these cases."""
+        count, seen, bad, known = 0, set(), [], {}
+        for case in cases:
+            count += 1
+            key = repr([case.get(name) for name in ("how", "point", "replaced", "path_after", "lock_before", "lock_look", "release_look", "watch_before", "watch_after")]
+                       + [case.get("watch_before") and case["answer"]["told"]])
+            worlds = known.get(key) or known.setdefault(key, worlds_of(case))
+            failures, missing = HARNESS["judge_cli"](case)
+            wrong = self.wrong(case, worlds)
+            seen |= wrong
+            # What is proven is there, all of it, and nothing that is not.
+            fine = set(failures) == wrong and len(failures) == len(wrong)
+            # Nothing fails that a command which keeps to H4 can have shown.
+            fine = fine and (case["lock_before"]["lock"] == "held" or self.rest_is_wrong(case) or bool(failures) != self.explained(case, worlds))
+            # What is open is missing, and never silently fine.
+            if not fine or bool(missing) == self.complete(case):
+                bad.append((case, sorted(wrong), failures, missing))
+                if len(bad) == 3:
+                    break
+        self.assertEqual(bad, [], f"after {count} cases")
+        return count, seen
+
+    def rest_is_wrong(self, case):
+        """What tells against it beside how it went."""
+        then, watch = case["next_command"], case.get("watch_before")
+        return (case["lock_after"]["lock"] == "held" or self.took(case) > 11_000 or case["next_isolated"]["isolated"]
+                or bool(self.too_late(case))
+                or bool(then) and (then["status"], then["code"], then["installed_data"], then["overdue"]) != (0, None, True, False)
+                or bool(watch) and (watch["reported"] or not watch["alive"]))
+
+    def test_every_answer_has_its_outcome(self):
+        """Nothing else says what came of a command, and no rule sees more of
+        its answer than that."""
+        statuses = ({"status": 2}, refusal("executable_unresolved", 2), refusal("executable_unresolved", -signal.SIGKILL), refusal(self.OTHER, -15), {"status": -15, "code": "runtime_error"},
+                    *({**each, "overdue": True} for each in ({}, {"status": 1, "code": "state_busy"}, refusal("receipt_missing"))))
+        outcomes = set()
+        for answer, point, asked, told, data, traces in itertools.product(
+                (*self.ANSWERS, *statuses), ("start", "explicit_started", "between_rounds"), (True, False), (True, False), (True, False), self.TRACES):
+            case = {**cli_case("not_started", "move", point), **roots(traces)}
+            if isinstance(answer, str):
+                case["start_error"] = {"error": answer}
+            else:
+                case.update(start_error=None, answer=answered(**{"installed_data": data, "told": told, "events": (), **answer}))
+            if point == "between_rounds":
+                case["asked"] = look(alive=asked)
+            outcome = self.outcome(case)
+            self.assertEqual(HARNESS["evidence_about"](case)["outcome"], outcome, case)
+            outcomes.add(outcome)
+        self.assertEqual(outcomes, {"not_started", "start_failed:EACCES", *self.ROOTS, "unknown", "stopped", "ended_on_its_own", "did_not_end", HARNESS["NOT_YET_LISTENING"],
+                                    UNRESOLVED, NO_RECEIPT, "refused:" + self.OTHER, *(f"error:{each}" for each in ("runtime_error", "state_ownership_refused", 1, 2, -9, -15))})
+
+    def test_every_evidence_of_a_call(self):
+        """Every place, both replacements, every outcome, every trace in the
+        three roots, every state of the path and of the lock, and every state
+        of the pause at each of the two looks by itself."""
+        pauses = [{"lock_look": held(lock=lock, **first), "release_look": held(**second)} for lock in self.LOCKS for first, second in LOOKS]
+        draw, met = self.drawn(next_command=self.NEXTS, next_isolated=({"isolated": False}, {"isolated": True}), lock_after=[{"lock": each} for each in self.LOCKS],
+                               image=(OLD, OLD, NEW), overdue=(False, True))
+
+        def cases():
+            for point, lookup in HARNESS["CLI_POINTS"].items():
+                if point == "between_rounds":
+                    continue
+                for how in HARNESS["REPLACEMENTS"]:
+                    base = cli_case("not_started", how, point)
+                    for answer, traces, (after, later), before, pause in itertools.product(
+                            self.ENDS, map(roots, self.TRACES), self.PATHS, [{"lock": each} for each in self.LOCKS], pauses if lookup else [{}]):
+                        rest = draw()
+                        image, overdue = rest.pop("image"), rest.pop("overdue")
+                        if pause:
+                            pause = {**pause, "lock_look": {**pause["lock_look"], "overdue": overdue}}
+                        if isinstance(answer, str):
+                            said = {"start_error": {"error": answer}}
+                        else:
+                            said = {"start_error": None, "answer": answered(image, **answer)}
+                        yield {**base, **traces, **pause, "replaced": {"path_missing": after}, "path_after": {"path_missing": later}, "lock_before": before, **said, **rest}
+        count, seen = self.check(cases(), worlds_of_a_call)
+        self.assertEqual((count, len(met)), ((3 + 6 * 30) * 2 * 9 * 8 * 4 * 3, 8 * 2 * 3 * 3 * 2))
+        self.assertLessEqual({"ownership_lock_held_before_it_was_due", "no_ownership_lock_while_it_used_the_state", "both_default_states_changed",
+                              "ownership_lock_held_before_the_start", "ownership_lock_held_after_the_end", "next_command:not_the_installed_state",
+                              "came_out_as:did_not_end", "next_command:did_not_end", "neither_paused_nor_ended_in_time",
+                              "next_command:default_isolated_state_changed", *(f"{root}_state_changed" for root in self.ROOTS)}, seen)
+
+    def test_every_evidence_of_a_watch(self):
+        """Both replacements, every end, before, beside and after the
+        replacement and after it was asked to, with everything that was seen of
+        its output, its lock and its scans until then."""
+        done, pending = (scan_event(),), (scan_event("scan_pending", reason="source_unreadable"),)
+        ends = [(asked, each) for asked in (True, False) for each in ({}, self.FAILED[0], {"status": -signal.SIGTERM}, refusal(self.OTHER), *self.REFUSED, refusal("receipt_missing", -15))]
+        # Only one that was there can still be there when its time is up.
+        ends.append((True, {"overdue": True}))
+        scans = ((), done, pending)
+        draw, met = self.drawn(next_command=self.NEXTS, next_isolated=({"isolated": False}, {"isolated": True}), lock_after=[{"lock": each} for each in self.LOCKS],
+                               beside=scans, through=scans, last=scans, listed=(True, False, None), took=(100, 10_000, 10_001, 11_000, 11_001),
+                               explicit=(False, False, False, True), image=(OLD, OLD, NEW), reported=(False, True),
+                               late_before=(False, True), late_through=(False, True), late_after=(False, True))
+        read, base = set(), {how: cli_case("stopped", how, "between_rounds") for how in HARNESS["REPLACEMENTS"]}
+
+        def cases():
+            for choice in every(how=HARNESS["REPLACEMENTS"], end=ends, installed=(False, True), isolated=(False, True), path=self.PATHS, lock_before=self.LOCKS,
+                                first=(((), False), ((), True), (pending, True), (done, True)), lock=self.LOCKS, alive=((True, False), (False, False), (True, True)),
+                                told=(False, True), later=(None, *itertools.product((False, True), self.LOCKS, (True, False))), reported=(False, True),
+                                went_on=(False, True)):
+                how, (asked, answer), (before, told), later = (choice[name] for name in ("how", "end", "first", "later"))
+                # Output does not go away again, and one that is asked is there.
+                if (how == "exchange") != (later is not None) or told > choice["told"] or later and not told <= later[0] <= choice["told"]:
+                    continue
+                # It has to end by itself only after a move.
+                if later and (asked and not later[2] or choice["reported"] or choice["went_on"]):
+                    continue
+                rest = draw()
+                # Beside an exchange only the gap reads it.
+                beside_reported = rest.pop("reported") if later else choice["reported"]
+                beside, through = ((rest.pop(name), ())[not (later and later[0])] for name in ("beside", "through"))
+                last, listed, took, image, *late = (rest.pop(name) for name in ("last", "listed", "took", "image", "late_before", "late_through", "late_after"))
+                alive, reported = choice["alive"]
+                case = {**base[how], **rest, **roots({"installed": choice["installed"], "default_isolated": choice["isolated"], "explicit": rest.pop("explicit")}),
+                        "replaced": {"path_missing": choice["path"][0]}, "path_after": {"path_missing": choice["path"][1]}, "lock_before": {"lock": choice["lock_before"]},
+                        "watch_before": look(told=told, lock=choice["lock"], alive=alive, reported=reported, events=before, overdue=late[0]),
+                        "watch_beside": look(reported=beside_reported, events=beside), "asked": look(alive=asked),
+                        "answer": answered(image, **{"told": choice["told"], "ended_ms": 1_000.0 + took, "events": last if later and choice["told"] else (), **answer})}
+                if case["next_command"]:
+                    case["next_command"] = {**case["next_command"], "listed": listed if later else None}
+                if not later:
+                    case["watch_end"] = look(overdue=choice["went_on"])
+                else:
+                    case.update(watch_through=look(events=through, overdue=late[1]), watch_after=look(told=later[0], lock=later[1], alive=later[2], overdue=late[2]))
+                    read.add(json.dumps([before, beside, through, case["answer"]["events"], listed]))
+                yield case
+        count, seen = self.check(cases(), worlds_of_a_watch)
+        # What a rule reads together is met together, each with each.
+        self.assertEqual((count, len(read)), (300_672, 3 * 3 * 3 * 3 * 3))
+        self.assert_each_with_each(met, 8, 2, 3, 3, 3, 3, 3, 5, 4, 3, 2, 2, 2, 2)
+        self.assertLessEqual({"no_ownership_lock_before_the_replacement", "no_ownership_lock_after_the_replacement", "ended_before_the_replacement",
+                              "took_too_long_to_stop", "came_out_as:did_not_end", "next_command:did_not_end", "came_out_as:error:-15", "came_out_as:ended_on_its_own", "came_out_as:stopped",
+                              "default_isolated_state_changed", "went_on_without_its_path",
+                              *(f"no_completed_scan_in_time_{when}_the_replacement" for when in ("before", "beside", "after"))}, seen)
+
+    def test_every_evidence_of_two_scans(self):
+        """What the runs of each of the two bundles came to, each in its time
+        or after it, and who tried again, beside every state of the pause of the old one at each look and
+        the new one ending before, just after and after the other went on."""
+        busy, done, failed, lied = ({"status": 1, "code": "state_busy"}, {}, {"status": 1, "code": "runtime_error"}, {"status": 0, "code": "runtime_error"})
+        retries = [(), *(((image, each),) for image in (OLD, NEW) for each in (busy, done, failed)), ((OLD, busy), (NEW, done)), ((NEW, done), (OLD, done))]
+        draw, met = self.drawn(lock_before=[{"lock": each} for each in self.LOCKS], isolated=({"isolated": False}, {"isolated": True}), workers=({"pids": []}, {"pids": [7]}),
+                               overdue=(False, True), again_overdue=(False, True))
+        answers = (None, *({**each, "overdue": overdue} for each in (busy, done, failed, lied) for overdue in (False, True)))
+
+        def expected(name, image, runs):
+            """(failures, missing) of what this bundle answered, in order."""
+            said = [each for each, answer in ((answer.get("code"), answer) for made_of, answer in runs if made_of == image)]
+            if not said:
+                return [f"{name}:not_run"], []
+            if said == ["state_busy"]:
+                return [], [f"{name}:was_busy_and_this_bundle_did_not_try_again"]
+            if said[-1]:
+                return [f"{name}:{said[-1]}"], []
+            return [f"{name}:failed_before_success"] if {*said} - {None, "state_busy"} else [], []
+        count = 0
+        for old, new, tries, (began, ended), lock, (first, second), image in itertools.product(
+                answers, answers, retries,
+                ((950.0, 900.0), (950.0, 1_050.0), (950.0, 1_050.1), (1_000.1, 1_900.0)), self.LOCKS, LOOKS, (OLD, NEW)):
+            runs = [(made_of, answer) for made_of, answer in ((OLD, old), (NEW, new)) if answer is not None]
+            rest, count = draw(), count + 1
+            overdue, tries = rest.pop("overdue"), [(made_of, {**answer, "overdue": rest["again_overdue"]}) for made_of, answer in tries]
+            del rest["again_overdue"]
+            failures, missing = HARNESS["judge_both_writers"](writers_case(
+                scans=tuple(answered(made_of, **{"began_ms": began, "ended_ms": ended, **answer}) for made_of, answer in runs),
+                # Whoever tries again does so after the old one went on.
+                retries=tuple(answered(made_of, **{"began_ms": 2_000.0, "ended_ms": 2_100.0, **answer}) for made_of, answer in tries),
+                lock_look=held(lock=lock, overdue=overdue, **first), release_look=held(**{"image": image, **second}), **rest))
+            (wrong, open_), (also, more) = expected("old", OLD, [*runs, *tries]), expected("new", NEW, [*runs, *tries])
+            wrong, open_, there = {*wrong, *also}, {*open_, *more}, second == {}
+            wrong |= {f"{'old' if made_of == OLD else 'new'}:did_not_end" for made_of, answer in (*runs, *tries) if answer["overdue"]}
+            wrong |= {name for name, holds in (("default_isolated_state_changed", rest["isolated"]["isolated"]), ("neither_paused_nor_ended_in_time", overdue), ("ownership_lock_held_before_the_start", rest["lock_before"]["lock"] == "held"),
+                                               ("no_ownership_lock_while_it_used_the_state", first == {} and lock == "free")) if holds}
+            open_ |= {name for name, holds in (("old_scan_not_known_to_have_been_held", not there), ("no_scan_worker_was_seen", not rest["workers"]["pids"]),
+                                               ("not_known_to_run_at_the_same_time", not there or image != OLD or new is None or began > 1_000 or ended <= 1_050),
+                                               ("ownership_lock_before_the_start_not_readable", rest["lock_before"]["lock"] is None),
+                                               ("ownership_lock_while_it_was_held_not_readable", lock is None)) if holds}
+            if (sorted(failures), sorted(missing)) != (sorted(wrong), sorted(open_)):
+                self.fail((old, new, tries, began, ended, lock, first, second, image, rest, failures, missing))
+        self.assertEqual((count, len(met)), (9 * 9 * 9 * 4 * 3 * 10 * 2, 3 * 2 * 2 * 2 * 2))
+
+    def test_every_evidence_of_an_exit_of_the_app(self):
+        """Each thing that goes wrong beside each that is not known."""
+        met, late, unknown = drained(drain_record()), drained(drain_record(26_000), ended=26_200), drained(ended=26_000)
+        rest = {"locks": [], "descendants": [], "unsettled": [], "ownership_lock": None}
+        fields = {
+            "exit": ((met, (), ()), ({**met, "status": 1}, ("app_exit_status",), ()), (late, ("drain_budget_missed",), ()),
+                     (unknown, (), ("drain_duration:no_record",)), ({**unknown, "status": 1}, ("app_exit_status",), ("drain_duration:no_record",)), (None, ("app_did_not_exit",), ()),
+                     ({**met, "in_time": False}, (), ("exit_in_time",)), ({**late, "in_time": False}, ("drain_budget_missed",), ("exit_in_time",))),
+            "children_at_exit": (([], (), ()), ([7], ("children_outlived_the_app",), ())),
+            "left": (([], (), ()), ([7], ("processes_left_behind",), ())),
+            "started_after_exit": (([], (), ()), ([7], ("work_replayed_after_exit",), ())),
+            "kept_cli": (({"status": 0, "code": None}, (), ()), *((each, ("cli_started_before_the_exit_did_not_finish",), ()) for each in
+                                                                 (None, {"status": 1, "code": None}, {"status": 0, "code": "runtime_error"}))),
+            "request": (([100, 101], (), ()), (None, (), ("request_time",))),
+            "scan_across_the_request": (({"began_ms": 50, "ended_ms": 400}, (), ()), (None, (), ("cli_running_across_the_exit",))),
+            "calls": ((lifecycle_calls(), (), ()), (lifecycle_calls(read=[{"status": 0, "code": "runtime_error"}]), ("read:runtime_error",), ()), ({}, tuple(f"{name}:not_run" for name in HARNESS["CLI_CALLS"]), ())),
+            "two_workers_ms": ((0, (), ()), (2_001, ("more_than_one_scan_writer",), ())),
+            "foreign_scan_owners": (([], (), ()), ([7], ("scan_lock_held_by_a_dead_or_foreign_process",), ())),
+            "at_rest": ((rest, (), ()), (None, (), ("at_rest:not_observed",)), ({**rest, "locks": ["scan.lock"], "unsettled": [8]}, ("lock_left_behind:scan.lock",), ("at_rest:processes_of_unknown_origin",)),
+                        ({**rest, "descendants": [7]}, ("processes_left_behind",), ())),
+        }
+        count = 0
+        others = ["set_up", *(f"quit:{number}" for number in (2, 3))] + [f"{name}:{how}" for name in ("upgraded", "installed_cli") for how in HARNESS["REPLACEMENTS"]]
+        for choice in itertools.product(*fields.values()):
+            count += 1
+            result = HARNESS["judge_handoff"]([lifecycle_phase("quit", route="terminate", **{name: value for name, (value, _, _) in zip(fields, choice)})])
+            failures, missing = ({f"quit:1:{each}" for _, *both in choice for each in both[which]} for which in (0, 1))
+            if (set(result["failures"]), set(result["missing"])) != (failures, missing | {*others, *HARNESS["ELSEWHERE"]}) or \
+                    result["verdict"] != ("fail" if failures else "incomplete"):
+                self.fail((choice, result))
+        self.assertEqual(count, 8 * 2 * 2 * 2 * 4 * 2 * 2 * 3 * 2 * 2 * 4)
+
+    def test_a_rule_is_given_its_own_evidence_and_no_other(self):
+        """What the enumerations leave to turns: a rule that does not get some
+        evidence cannot depend on it."""
+        place = ("how", "point", "replaced", "path_after", "release_look", "watch_before")
+        told = {
+            "CLI_SIGNALS": {
+                "outside_the_protocol": ("outcome",), "not_of_this_call": ("point", "outcome", "touched"),
+                "although_the_path_was_whole": ("how", "point", "replaced", "path_after", "outcome", "touched"),
+                "after_it_had_chosen": ("point", "lock_before", "lock_look", "release_look", "watch_before", "watch_after", "outcome", "touched"),
+                "other_than_its_place_allows": (*place, "outcome", "touched"), "changed_although_refused": ("point", "outcome", "touched"),
+                "changed_both_default_roots": ("touched",), "lock_held_before_the_start": ("lock_before",), "lock_held_after_the_end": ("lock_after",),
+                "no_lock_when_due": ("point", "lock_look"), "lock_held_too_early": ("point", "lock_before", "lock_look"),
+                "not_at_its_pause_in_time": ("lock_look",), "scan_not_completed_in_time": ("watch_before", "watch_through", "watch_after"),
+                "went_on_without_its_path": (*place, "watch_end"), "next_did_not_end": ("next_command",),
+                "watch_without_its_lock": ("how", "replaced", "path_after", "lock_before", "watch_before", "watch_after", "outcome", "touched"),
+                "ended_before_the_replacement": ("watch_before",), "too_long_to_stop": ("asked", "answer"), "next_is_not_installed": ("next_command",),
+                "next_changed_the_isolated_root": ("next_isolated",)},
+            "CLI_GAPS": {
+                "place_not_known": place, "another_bundle_ran": ("how", "point", "bundles", "answer", "next_command"), "lock_not_readable": ("lock_before", "lock_look"),
+                "later_locks_not_readable": ("lock_after", "watch_before", "watch_after"), "order_not_known": ("watch_beside", "outcome"),
+                "change_not_read": ("how", "watch_before", "watch_beside", "watch_through", "answer", "next_command"), "did_not_listen_yet": ("outcome",),
+                "near_the_limit_to_stop": ("asked", "answer"), "next_not_run": ("next_command",)},
+            "WRITER_SIGNALS": {"a_scan_did_not_end": ("bundles", "scans", "retries"), "not_at_its_pause_in_time": ("lock_look",), "a_scan_failed": ("bundles", "scans", "retries"), "scans_changed_the_isolated_root": ("isolated",), "lock_held_before_the_start": ("lock_before",),
+                               "no_lock_when_due": ("point", "lock_look")},
+            "WRITER_GAPS": {"no_other_try": ("bundles", "scans", "retries"), "old_scan_not_held": ("release_look",), "not_together": ("release_look", "bundles", "scans"),
+                            "lock_not_readable": ("lock_before", "lock_look"), "no_worker_seen": ("workers",)}}
+        self.assertEqual({table: {rule.__name__: HARNESS["evidence_of"](rule) for rule in HARNESS[table]} for table in told}, told)
+        self.assertEqual(HARNESS["evidence_of"](HARNESS["what_came_of_it"]), ("point", "start_error", "asked", "answer", "touched"))
+        # And there is such a record: a name that nobody writes reads as None.
+        for kind, names, more in (("CLI", "OF_A_COMMAND", {"how", "point", "touched", "outcome"}), ("WRITER", "OF_TWO_SCANS", {"point"})):
+            self.assertLessEqual({name for table in ("SIGNALS", "GAPS") for each in told[f"{kind}_{table}"].values() for name in each}, {*HARNESS[names], *more})
+        seen = HARNESS["evidence_about"](cli_case("installed"))
+        given = []
+        HARNESS["told_by"]([lambda outcome, lock_after: given.append((outcome, lock_after)) or ()], seen)
+        self.assertEqual(given, [("installed", {"lock": "free"})])
+
+    def test_what_h4_says(self):
+        """Written down once more, so that no change of the table goes unseen."""
+        gap = [{"not_started"}, *[{"default_isolated"}] * 2, *[{UNRESOLVED}, {NO_RECEIPT}] * 2, {UNRESOLVED, NO_RECEIPT}, *[{"explicit"}] * 2]
+        self.assertEqual([HARNESS["WITHOUT_THE_PATH"][point] for point in HARNESS["CLI_POINTS"]], gap)
+        self.assertEqual([HARNESS["CLI_POINTS"][point] for point in HARNESS["CLI_POINTS"]], [None, None, 1, 2, 3, 4, 5, None, None, 1])
+        for how, point in itertools.product(HARNESS["REPLACEMENTS"], HARNESS["CLI_POINTS"]):
+            for outcome in expected_at(how, point):
+                with self.subTest(how=how, point=point, outcome=outcome):
+                    self.assertEqual(HARNESS["judge_cli"](cli_case(outcome, how, point)), ([], []))
+
+    def test_what_is_open_by_name(self):
+        unsure, done = "not_known_where_the_command_stood", (scan_event(),)
+
+        def watch(how="exchange", outcome="stopped", **fields):
+            return HARNESS["judge_cli"](cli_case(outcome, how, "between_rounds", **fields))
+
+        def call(**fields):
+            return HARNESS["judge_cli"](cli_case(UNRESOLVED, "move", "before_recheck", **fields))
+        unread = {"lock": None}
+        for verdict, missing in (
+                (call(lock_look=held(lock=None), lock_before=unread, lock_after=unread, next_command=None),
+                 ["ownership_lock_before_the_start_not_readable", "ownership_lock_while_it_was_held_not_readable", "ownership_lock_after_the_end_not_readable", "next_command:not_run"]),
+                (call(release_look=held(paused=False)), [unsure]),
+                (call(answer={"image": NEW}, next_command={**NEXT, "image": OLD}), ["not_known_to_run_from_the_bundle_of_its_place", "next_command:not_known_to_run_from_the_new_bundle"]),
+                (watch(watch_before=look(events=done, lock=None), watch_after=look(lock=None)),
+                 ["ownership_lock_before_the_replacement_not_readable", "ownership_lock_after_the_replacement_not_readable"]),
+                (watch(watch_before=look()), [unsure, "an_earlier_change_was_outstanding"]),
+                # Something was read between the look and the replacement.
+                (watch(watch_beside=look(events=(scan_event("scan_pending"),))), ["an_earlier_change_was_outstanding"]),
+                (watch(watch_through=look()), ["the_round_beside_the_replacement_is_not_known_to_be_over"]),
+                (watch(answer={"events": ()}), ["no_completed_scan_after_the_replacement"]),
+                (watch(next_command=NEXT), ["the_change_is_not_known_to_be_in_the_state"]), (watch(answer={"ended_ms": 11_000.1}), ["too_close_to_the_limit_to_stop"]),
+                (watch("move", NO_RECEIPT, watch_beside=look(reported=True)), ["it_may_have_refused_before_the_replacement"]),
+                (watch("move", "stopped", answer={"status": -15, "told": False}, watch_before=look(told=False)),
+                 [unsure, "asked_to_end_before_it_listened"])):
+            self.assertEqual(verdict, ([], missing))
+
+    def test_a_record_stays_what_it_was(self):
+        """Nothing is changed, added or taken back, and no moment comes twice."""
+        once, seen = HARNESS["Once"](how="move"), HARNESS["Seen"](alive=True)
+        once["lock_look"] = seen
+        for change in (lambda: once.__setitem__("lock_look", {}), lambda: once.__setitem__("how", "move"), lambda: seen.__setitem__("alive", False), lambda: seen.__setitem__("more", 1),
+                       *(lambda each=each, name=name: getattr(each, name)({"alive": False}) for each in (once, seen) for name in ("update", "__ior__")),
+                       *(lambda each=each, name=name: getattr(each, name)("alive") for each in (once, seen) for name in ("pop", "setdefault", "__delitem__")),
+                       *(lambda each=each, name=name: getattr(each, name)() for each in (once, seen) for name in ("clear", "popitem"))):
+            with self.assertRaisesRegex(TypeError, "was seen"):
+                change()
+        self.assertEqual((once, json.dumps(once)), ({"how": "move", "lock_look": {"alive": True}}, '{"how": "move", "lock_look": {"alive": true}}'))
+
+    def test_what_a_watch_said_of_its_scans(self):
+        lines = [json.dumps(each) for each in (scan_event(), {**scan_event(), "domain": "usage"}, {"schema_version": 1, "command": "watch", "data": None},
+                                               {**scan_event("scan_pending", reason="source_unreadable"), "changes": 2})]
+        text = "\n".join([*lines, "[1]", '{"type":"scan_completed","domain":"session"']).encode()
+        self.assertEqual(HARNESS["scan_events"](text, "session"), [scan_event(), scan_event("scan_pending", reason="source_unreadable")])
+        for events, expected in (([], False), ([scan_event()], True), ([scan_event("scan_pending")], False), ([scan_event(skipped=True)], False),
+                                 ([scan_event(reason="source_unreadable")], False), ([scan_event("scan_pending"), scan_event()], True), ([scan_event(), scan_event("scan_pending")], False)):
+            with self.subTest(events=events):
+                self.assertEqual(HARNESS["completed"](events), expected)
+
+    def test_what_is_left_at_rest(self):
+        """Every evidence of it. What is left is said whatever else is open."""
+        judge = HARNESS["judge_rest"]
+        for locks, left, unsettled, lock, owned in itertools.product(([], ["scan.lock", "state.lock"]), ([], [7]), ([], [8]), self.LOCKS, (False, True)):
+            failures = [f"lock_left_behind:{name}" for name in locks] + ["processes_left_behind"] * len(left) + ["ownership_lock_held_at_rest"] * (lock == "held")
+            # Where there is such a lock, what it was has to be known.
+            missing = ["at_rest:processes_of_unknown_origin"] * len(unsettled) + ["at_rest:ownership_lock_not_readable"] * (owned and lock is None)
+            with self.subTest(locks=locks, left=left, unsettled=unsettled, lock=lock, owned=owned):
+                self.assertEqual(judge({"locks": locks, "descendants": left, "unsettled": unsettled, "ownership_lock": lock}, owned), (failures, missing))
+        self.assertEqual(judge(None, True), ([], ["at_rest:not_observed"]))
+        phases = handoff_run()
+        phases[5]["at_rest"]["ownership_lock"] = None
+        self.assertEqual(HARNESS["judge_handoff"](phases)["missing"][2:], ["installed_cli:move:at_rest:ownership_lock_not_readable"])
+
+    def test_a_complete_run_still_is_no_pass(self):
+        self.assertEqual(HARNESS["judge_handoff"](handoff_run()),
+                         {"verdict": "incomplete", "failures": [], "missing": list(HARNESS["ELSEWHERE"])})
+
+    def test_everything_that_was_not_run_is_missing(self):
+        names = ["quit:1", "upgraded:move", "quit:2", "upgraded:exchange", "quit:3", "installed_cli:move", "installed_cli:exchange", "set_up"]
+        for index, name in enumerate(names):
+            phases = handoff_run()
+            del phases[index]
+            # Nothing tells which one of three alike was left out.
+            with self.subTest(name=name):
+                self.assertEqual(HARNESS["judge_handoff"](phases)["missing"][2:], ["quit:3" if name.startswith("quit") else name])
+        phase = installed_cli_phase("move", writers=None)
+        del phase["cases"]["start"]
+        self.assertEqual(HARNESS["judge_installed_cli"](phase), ([], ["start:not_run", "writers:not_run"]))
+        self.assertEqual(HARNESS["judge_installed_cli"]({**phase, "cases": None})[1],
+                         [f"{point}:not_run" for point in HARNESS["CLI_POINTS"]] + ["writers:not_run"])
+
+    def test_each_broken_property_fails_the_run(self):
+        def writers(**fields):
+            return {"writers": writers_case(**fields)}
+        busy = {"status": 1, "code": "state_busy"}
+        over = HARNESS["WORKER_HANDOVER_MS"]
+        for index, fields, failures, missing in (
+                (0, {"children_at_exit": [7]}, ["quit:1:children_outlived_the_app"], []),
+                (2, {"left": [7]}, ["quit:2:processes_left_behind"], []),
+                (4, {"at_rest": {**handoff_run()[0]["at_rest"], "locks": ["scan.lock"]}}, ["quit:3:lock_left_behind:scan.lock"], []),
+                (4, {"at_rest": None}, [], ["quit:3:at_rest:not_observed"]),
+                (1, {"new_bundle": False}, ["upgraded:move:old_bundle_still_running"], []),
+                (1, {"calls_without_a_bundle": {}}, [], [f"upgraded:move:calls_without_a_bundle:{name}" for name in HARNESS["CLI_CALLS"]]),
+                (3, {"calls_without_a_bundle": {}}, [], []),
+                (3, {"reader_seen": False}, ["upgraded:exchange:no_read_only_child"], []),
+                (5, {"two_workers_ms": over}, [], []),
+                (5, {"two_workers_ms": over + 1}, ["installed_cli:move:more_than_one_scan_writer"], []),
+                (6, {"foreign_scan_owners": [7]}, ["installed_cli:exchange:scan_lock_held_by_a_dead_or_foreign_process"], []),
+                (6, {"at_rest": {**installed_cli_phase("move")["at_rest"], "ownership_lock": "held"}}, ["installed_cli:exchange:ownership_lock_held_at_rest"], []),
+                (5, writers(scans=(answered(OLD), answered(NEW, **busy)), retries=(answered(NEW),)), [], []),
+                (5, writers(scans=(answered(OLD), answered(NEW, **busy)), retries=(answered(NEW, **busy),)), ["installed_cli:move:writers:new:state_busy"], []),
+                (5, writers(scans=(answered(OLD, **busy), answered(NEW)), retries=(answered(NEW),)), [], ["installed_cli:move:writers:old:was_busy_and_this_bundle_did_not_try_again"]),
+                (5, writers(scans=(answered(OLD),)), ["installed_cli:move:writers:new:not_run"], ["installed_cli:move:writers:not_known_to_run_at_the_same_time"]),
+                (5, writers(lock_look=held(lock="free")), ["installed_cli:move:writers:no_ownership_lock_while_it_used_the_state"], []),
+                # Over its time is over its time, whatever came of it afterwards.
+                (5, writers(scans=(answered(OLD, overdue=True), answered(NEW))), ["installed_cli:move:writers:old:did_not_end"], []),
+                (5, writers(scans=(answered(OLD, **busy, overdue=True), answered(NEW)), retries=(answered(OLD),)), ["installed_cli:move:writers:old:did_not_end"], []),
+                (6, writers(scans=(answered(OLD), answered(NEW, **busy, overdue=True))),
+                 ["installed_cli:exchange:writers:new:did_not_end"], ["installed_cli:exchange:writers:new:was_busy_and_this_bundle_did_not_try_again"]),
+                (7, {"commands": {"register": answered(overdue=True)}}, ["set_up:register:did_not_end"], []),
+                (5, writers(isolated={"isolated": True}), ["installed_cli:move:writers:default_isolated_state_changed"], []),
+                (5, writers(workers={"pids": []}), [], ["installed_cli:move:writers:no_scan_worker_was_seen"]),
+                (5, {**writers(workers={"pids": []}), "two_workers_ms": over + 1}, ["installed_cli:move:more_than_one_scan_writer"], ["installed_cli:move:writers:no_scan_worker_was_seen"])):
+            phases = handoff_run()
+            phases[index] = {**phases[index], **fields}
+            with self.subTest(index=index, fields=fields):
+                self.assertEqual(HARNESS["judge_handoff"](phases), {
+                    "verdict": "fail" if failures else "incomplete", "failures": failures, "missing": [*HARNESS["ELSEWHERE"], *missing]})
+
+
+class OverItsTime(threading.Event):
+    """The end of one that is still there when its time is up. That is so at
+    once, however fast this machine is, and until it is asked to end."""
+    def __init__(self, asked):
+        super().__init__()
+        self.asked = asked
+
+    def wait(self, timeout=None):
+        return self.asked.is_set() and super().wait(timeout)
+
+
+class EndsTooLate(threading.Event):
+    """The end of one that is still there when its time is up, and no more once
+    that is decided: it ends before anybody can look again."""
+    def __init__(self, end):
+        super().__init__()
+        self.end = end
+
+    def wait(self, timeout=None):
+        there = not self.is_set()
+        self.end()
+        return not there
+
+
+class ModelCLI:
+    """Resolves the installation and its state as the CLI does (internal/installation,
+    internal/platform), in a thread. `faults` are what it may do wrong."""
+    def __init__(self, observer, *faults):
+        self.observer, self.faults = observer, faults
+        # The numbers of the commands that are still there when their time is
+        # up, and then end by themselves, as well as any other.
+        self.late = ()
+        self.real, self.ownership = observer.account / ".agentdeck", observer.ownership
+        self.lock = threading.Lock()
+        # No process has such a number, so the kernel is not asked for it.
+        self.pids = itertools.count(1_000_001)
+        observer.runs = lambda observation: not observation.done.is_set()
+        # What was at the path when the observer last looked at a command.
+        self.looked, look = None, observer.look_at
+
+        def look_at(observation, **values):
+            seen = look(observation, **values)
+            self.looked = self.at_path()
+            return seen
+        observer.look_at = look_at
+        # It is made of the file itself, whatever that holds. StandIns puts it back.
+        of_a_script = HARNESS["image_identity"]
+        HARNESS["image_identity"] = lambda path: (HARNESS["entry_id"] if Path(path).is_relative_to(observer.bundle.parent) else of_a_script)(path)
+
+    def __call__(self, *arguments, explicit=None, pause=None, held=lambda: None):
+        observer = self.observer
+        observer.calls += 1
+        label = f"cli{observer.calls}"
+        if not observer.installed.exists():
+            raise FileNotFoundError(2, "No such file or directory", str(observer.installed))
+        observer.check_installed()
+        observation = HARNESS["ExitObservation"].__new__(HARNESS["ExitObservation"])
+        observation.done, observation.began, observation.error = threading.Event(), time.monotonic(), None
+        observation.asked, observation.process = threading.Event(), SimpleNamespace(returncode=None, pid=next(self.pids), args=arguments)
+        observation.image = self.looked = first = HARNESS["image_identity"](observer.installed)
+        observation.send_signal, late = lambda _value: observation.asked.set(), observer.calls in self.late
+        if late:
+            observation.done = OverItsTime(observation.asked)
+        out, err = ((observer.work / (label + end)).open("w", buffering=1) for end in (".out", ".err"))
+        held()
+
+        def run():
+            with out, err, self.early():
+                status = self.run(arguments, explicit, pause, out, err, observation.asked, first)
+            if late:
+                observation.asked.wait()
+            observation.process.returncode, observation.at = status, time.monotonic()
+            observation.done.set()
+        threading.Thread(target=run, daemon=True).start()
+        return label, observation
+
+    def at_path(self):
+        # In one step: the bundle may go at any moment.
+        try:
+            return HARNESS["entry_id"](self.observer.installed)
+        except FileNotFoundError:
+            return None
+
+    def early(self):
+        """Its lock from the first moment on, which is a fault."""
+        if "takes its lock too early" not in self.faults or not self.ownership.exists():
+            return nullcontext()
+        shared = self.ownership.open()
+        fcntl.flock(shared, fcntl.LOCK_SH)
+        return shared
+
+    def run(self, arguments, explicit, pause, out, err, asked, first):
+        try:
+            return self.goes_on(arguments, explicit, pause, out, err, asked, first)
+        except TimeoutError:
+            # As when its pause is over: the account cannot be looked up.
+            if "uses the isolated root then" in self.faults:
+                root = self.real.with_name(".agentdeck-dev")
+                root.mkdir()
+                self.write(root)
+                return 0
+            err.write(json.dumps({"error": {"code": "state_ownership_refused", "details": {"resource": "state_root", "reason": "real_root_unresolved"}}}) + "\n")
+            return 1
+
+    def goes_on(self, arguments, explicit, pause, out, err, asked, first):
+        lookups = itertools.count(1)
+
+        def lookup():
+            if pause is not None and next(lookups) == pause[0] and "never pauses" not in self.faults:
+                while "hangs before its pause" in self.faults:
+                    # Until long after the time for that, and then it goes on.
+                    if (pause[1] / "release").exists():
+                        return
+                    time.sleep(0.002)
+                (pause[1] / "reached").touch()
+                while not (pause[1] / "release").exists():
+                    if "gives up its pause when its bundle goes" in self.faults and image() != first:
+                        raise TimeoutError
+                    time.sleep(0.002)
+
+        def missing():
+            return not self.observer.installed.exists() and "overlooks the missing path" not in self.faults
+        image = self.at_path
+
+        def replaced():
+            # And looked at since, or it may be ahead of that look.
+            while self.looked == first:
+                time.sleep(0.002)
+
+        def resolve():
+            if missing():
+                return "executable_unresolved"
+            if "knows only the old bundle" in self.faults and image() != first:
+                return "receipt_other_executable"
+            lookup()
+            return "receipt_missing" if missing() else None
+
+        def refuse(reason):
+            err.write(json.dumps({"error": {"code": "state_ownership_refused", "details": {"resource": "state_root", "reason": reason}}}) + "\n")
+            if "writes although it was refused" in self.faults:
+                self.write(self.real)
+            return 1
+
+        def fail():
+            err.write(json.dumps({"error": {"code": "runtime_error"}}) + "\n")
+            return 1
+
+        if arguments[0] == "install":
+            self.ownership.parent.mkdir(parents=True)
+            self.ownership.touch()
+            return 0
+        if explicit is not None:
+            lookup()
+            root = self.real if "ignores the explicit root" in self.faults else (
+                self.real.with_name(".agentdeck-dev") if "takes the isolated root for the explicit one" in self.faults else explicit)
+            root.mkdir(exist_ok=True)
+            self.write(root)
+            return 0
+        if "watch" in arguments and "has not begun when its bundle goes" in self.faults:
+            replaced()
+        if resolve() is not None:
+            root = self.real.with_name(".agentdeck-dev")
+            root.mkdir()
+            (root / "db").write_text("x")
+            if "watch" in arguments:
+                asked.wait()
+                return -15 if "does not listen to the signal" in self.faults else 0
+            return 0
+        lookup()
+        if (reason := resolve()) is not None:
+            return refuse(reason)
+        lookup()
+        with self.ownership.open() as shared:
+            if "takes no lock" not in self.faults:
+                fcntl.flock(shared, fcntl.LOCK_SH)
+            if "keeps its lock" in self.faults:
+                self.kept = os.dup(shared.fileno())
+            if (reason := resolve()) is not None:
+                return refuse(reason)
+            self.real.mkdir(exist_ok=True)
+            scans = 0
+            for rounds in itertools.count():
+                if "watch" in arguments and not rounds and "tells of another domain first" in self.faults:
+                    out.write(json.dumps({**scan_event(), "domain": "usage"}) + "\n")
+                if "watch" in arguments and f"is in round {rounds} when its bundle goes" in self.faults:
+                    replaced()
+                    while rounds and not self.fresh():
+                        time.sleep(0.002)
+                read = self.read(arguments)
+                if "scan" in arguments:
+                    # The other one is still there for a while.
+                    time.sleep(0.1)
+                    if "is busy when it was held" in self.faults and pause is not None:
+                        err.write(json.dumps({"error": {"code": "state_busy"}}) + "\n")
+                        return 1
+                if "watch" not in arguments:
+                    out.write("\n".join(read) + "\n" if "session" in arguments else "{}\n")
+                    return 0
+                if read:
+                    scans += 1
+                    pending = rounds and "never completes another scan" in self.faults
+                    out.write(json.dumps(scan_event("scan_pending", reason="source_unreadable") if pending else scan_event()) + "\n")
+                    if scans == 3 and "fails after its scan" in self.faults:
+                        return fail()
+                if f"is in round {rounds + 1} when its bundle goes" in self.faults:
+                    # That one begins, with its look at the bundle, before the exchange.
+                    continue
+                if asked.wait(0.01):
+                    return fail() if "fails when it is stopped" in self.faults else -15 if "does not listen to the signal" in self.faults else 0
+                if image() != first:
+                    replaced()
+                if (reason := resolve()) is not None:
+                    return refuse(reason)
+
+    @staticmethod
+    def write(root):
+        with (root / "db").open("a") as stream:
+            stream.write("x")
+
+    def fresh(self):
+        db = self.real / "db"
+        known = db.read_text().split() if db.exists() else []
+        return [path.stem for path in (self.observer.account / ".codex/sessions").glob("*.jsonl") if path.stem not in known]
+
+    def read(self, arguments):
+        """The sessions of the state after it was brought up to date, or only
+        the new ones for a command that looks for changes."""
+        with self.lock:
+            db = self.real / "db"
+            known = db.read_text().split() if db.exists() else []
+            if "session" in arguments:
+                return known
+            fresh = self.fresh()
+            if fresh:
+                db.write_text("\n".join(known + fresh))
+            return fresh
+
+
+class Scripted:
+    """Takes the place of a command of the stand-in, and never runs: between
+    two looks of the observer it does what the test says, and nothing else. It
+    keeps an account of its own of what was so at each look. What has to come
+    of it is told from that account and never from the records."""
+    def __init__(self, case, observer, lock=lambda _running: "free"):
+        self.observer, self.runs, self.looks, self.records = observer, [], [], []
+        # {moment: what happens then}, set by the test for every command.
+        self.then, self.answers = {}, iter(())
+        # {number of a wait: what happens once it is decided, before anybody
+        # can look again}. One that is not to pause does so only there.
+        self.decided, self.waits, self.pauses = {}, 0, True
+        until, wait_until = observer.until, observer.wait_until
+
+        def counted(*arguments):
+            self.waits += 1
+            self.happens(f"wait {self.waits}")
+            return until(*arguments)
+
+        def decided(test, *rest):
+            def looked():
+                stops = test()
+                for each in self.decided.pop(self.waits, ()) if stops else ():
+                    each()
+                return stops
+            return wait_until(looked, *rest)
+        observer.until, observer.wait_until = counted, decided
+        account, records, read = self, self.records, HARNESS["lock_state"]
+
+        class Recorded(HARNESS["Once"]):
+            """Keeps what every record was when it was given."""
+            def __setitem__(self, name, value):
+                super().__setitem__(name, value)
+                records.append((self, name, json.dumps(value)))
+
+        def lock_state(path):
+            if path != observer.ownership:
+                return read(path)
+            running = [each for each in account.runs if each.there]
+            account.looks.append({"lock": lock(running[0] if running else None), "pid": running[0].process.pid if running else None,
+                                  "paused": bool(running) and running[0].paused, "told": bool(running) and running[0].told})
+            return account.looks[-1]["lock"]
+        patcher = patch.dict(HARNESS, lock_state=lock_state, Once=Recorded, image_identity=HARNESS["entry_id"])
+        patcher.start()
+        case.addCleanup(patcher.stop)
+        observer.runs, observer.installed_call = lambda observation: observation.there, self
+        for name in ("take_away", "put_back", "add_session"):
+            self.around(name)
+        answer = observer.answer
+
+        def over(label, observation, *rest, **more):
+            self.happens("asked to end" if "watch" in observation.process.args else "let go")
+            if observation.there and not observation.answer.get("late"):
+                self.end(observation)
+            return answer(label, observation, *rest, **more)
+        observer.answer = over
+
+    def around(self, name):
+        step = getattr(self.observer, name)
+
+        def stepped(*arguments):
+            self.happens("before " + name)
+            result = step(*arguments)
+            self.happens("after " + name)
+            return result
+        setattr(self.observer, name, stepped)
+
+    def happens(self, moment):
+        for each in self.then.pop(moment, ()):
+            each()
+
+    def __call__(self, *arguments, explicit=None, pause=None, held=lambda: None):
+        """It is made of what is at the path now."""
+        observer = self.observer
+        observer.calls += 1
+        label = f"cli{observer.calls}"
+        if not observer.installed.exists():
+            raise FileNotFoundError(2, "No such file or directory", str(observer.installed))
+        answer = next(self.answers, {"installed": True})
+        observation = HARNESS["ExitObservation"].__new__(HARNESS["ExitObservation"])
+        vars(observation).update(
+            done=EndsTooLate(lambda: self.end(observation)) if answer.get("late") else threading.Event(), root=explicit, began=time.monotonic(), error=None, at=None, label=label, answer=answer, there=True, paused=False, told=False,
+            image=HARNESS["entry_id"](observer.installed), place=pause and pause[1], send_signal=lambda _value: None,
+            process=SimpleNamespace(returncode=None, pid=1_000_001 + len(self.runs), args=arguments))
+        for end in (".out", ".err"):
+            (observer.work / (label + end)).touch()
+        self.runs.append(observation)
+        held()
+        self.happens("started")
+        if pause is not None and observation.there and self.pauses:
+            self.pause(observation)
+        return label, observation
+
+    def pause(self, observation):
+        (observation.place / "reached").touch()
+        observation.paused = True
+
+    def tell(self, observation, event):
+        if observation.there:
+            observation.told = True
+            with (self.observer.work / (observation.label + ".out")).open("a") as out:
+                out.write(json.dumps(event) + "\n")
+
+    def end(self, observation):
+        """Writes its answer, leaves its traces and ends. Once."""
+        if not observation.there:
+            return
+        answer, work = observation.answer, self.observer.work
+        if answer.get("code"):
+            (work / (observation.label + ".err")).write_text(json.dumps({"error": {"code": answer["code"], "details": {
+                "resource": "state_root", "reason": answer.get("reason")}}}) + "\n")
+        if answer.get("installed"):
+            with (work / (observation.label + ".out")).open("a") as out:
+                out.write("\n".join([self.observer.marker, *self.observer.added]) + "\n")
+        for root in (answer.get("isolated") and self.observer.account / ".agentdeck-dev", answer.get("explicit") and observation.root):
+            if root:
+                root.mkdir(exist_ok=True)
+                (root / "db").write_text("x")
+        observation.process.returncode, observation.at, observation.there = answer.get("status", 0), time.monotonic() + answer.get("lasts", 0), False
+        observation.done.set()
+
+
+class HandoffRecordTests(StandIns):
+    """The observer beside commands that end, and bundles that change places,
+    between any two of its looks. What was seen once has to be in the verdict,
+    and a thing that one process showed says nothing of another one."""
+    OBSERVER = "Handoff"
+
+    def scripted(self, **options):
+        observer = self.lifecycle(watch=False)
+        for target in (observer.bundle, observer.following):
+            observer.make_bundle(target)
+        (observer.account / ".agentdeck").mkdir()
+        observer.ownership.parent.mkdir(parents=True)
+        observer.ownership.touch()
+        observer.marker, observer.args.timeout, observer.scans_over, observer.workers_since = "the-first-session", 0.02, lambda: None, lambda _at: [7]
+        return observer, Scripted(self, observer, **options)
+
+    def assert_records_stay(self, account, runs, names):
+        """Every record is what it was when it was given, in the order of their
+        moments, and those of a process are of the one that was there. `names`
+        has {record: which of the runs it is about}."""
+        moments = []
+        for case, name, text in account.records:
+            self.assertEqual(json.dumps(case[name]), text, name)
+            for index, each in enumerate(case[name] if isinstance(case[name], tuple) else [case[name]]):
+                if isinstance(each, dict):
+                    self.assertIsInstance(each, HARNESS["Seen"], name)
+                    moments += [each["at_ms"]] if "at_ms" in each else []
+                    if "pid" in each:
+                        run = runs[names[name][index] if isinstance(names[name], tuple) else names[name]]
+                        self.assertEqual((each["pid"], each["image"]), (run.process.pid, run.image), name)
+        self.assertEqual(moments, sorted(moments))
+        account.records.clear()
+        account.looks.clear()
+
+    def test_a_paused_command_that_ends_between_any_two_looks(self):
+        gave_up = {"status": 1, "code": "state_ownership_refused", "reason": "real_root_unresolved"}
+        endings = ("started", "before take_away", "after take_away", None)
+        situation = {}
+        observer, account = self.scripted(lock=lambda running: situation["lock"] if running else situation["before"])
+        count, points = 0, {point: lookup for point, lookup in HARNESS["CLI_POINTS"].items() if lookup}
+        for how, (point, lookup), ends, lock, before, answer in itertools.product(
+                HARNESS["REPLACEMENTS"], points.items(), endings, ("free", "held", None), ("free", "held"), (gave_up, {"isolated": True}, {"installed": True})):
+            first, count = len(account.runs), count + 1
+            situation.update(lock=lock, before=before)
+            account.answers = iter([answer])
+            account.then = {} if ends is None else {ends: [lambda: account.end(account.runs[first])]}
+            case = observer.command(how, point)
+            # Its own account of the one look at its lock.
+            seen = account.looks[1]
+            there, due = ends != "started", lookup == 5
+            self.assertEqual((seen["paused"], seen["pid"] is not None), (there, there))
+            facts = {"ownership_lock_held_before_the_start", "ownership_lock_held_after_the_end"} if before == "held" else set()
+            if there and due and seen["lock"] == "free":
+                facts.add("no_ownership_lock_while_it_used_the_state")
+            if there and not due and seen["lock"] == "held" and before == "free":
+                facts.add("ownership_lock_held_before_it_was_due")
+            gone = {"came_out_as:refused:real_root_unresolved"} if answer is gave_up else set()
+            if answer == {"isolated": True} and (how == "exchange" or there and lookup > 1 or point.startswith("explicit")):
+                gone = {"came_out_as:default_isolated", "default_isolated_state_changed"}
+            failures, missing = HARNESS["judge_cli"](case)
+            with self.subTest(how=how, point=point, ends=ends, lock=lock, before=before, answer=answer):
+                self.assertLessEqual(facts | gone, set(failures))
+                self.assertEqual({each for each in failures if "ownership_lock" in each}, facts)
+                self.assertEqual("not_known_where_the_command_stood" in missing, ends is not None)
+                self.assertFalse([each for each in missing if "bundle" in each])
+                own, then = account.runs[first:]
+                self.assert_records_stay(account, (own, then), {"lock_look": 0, "release_look": 0, "answer": 0, "next_command": 1})
+        self.assertEqual(count, 2 * 6 * 4 * 3 * 2 * 3)
+
+    def test_a_watch_that_ends_between_any_two_looks(self):
+        situation = {"looks": iter(())}
+        observer, account = self.scripted(lock=lambda running: next(situation["looks"]) if running else "free")
+        event, count = {"type": "scan_completed", "domain": "session", "skipped": False, "reason": ""}, 0
+        refused = {"status": 1, "code": "state_ownership_refused", "reason": "executable_unresolved"}
+        for how, ends, tells, locks, answer in itertools.product(
+                HARNESS["REPLACEMENTS"], ("started", "before take_away", "after take_away", "a change later", None), (True, False),
+                itertools.product(("free", "held"), repeat=2), (refused, {"status": -9}, {"status": -15}, {})):
+            first, count, changes = len(account.runs), count + 1, itertools.count()
+            situation["looks"] = iter(locks)
+            own, add, added = (lambda: account.runs[first]), observer.add_session, []
+
+            def add_session(home):
+                # The first one is there before it starts. It reads each of
+                # the others at once, and may end beside the last one.
+                result, change = add(home), next(changes)
+                added.append(result)
+                if change and tells:
+                    account.tell(own(), event)
+                if change == 2 and ends == "a change later":
+                    account.end(own())
+                return result
+            account.answers = iter([answer])
+            account.then = {"started": ([lambda: account.tell(own(), event)] if tells else []) + ([lambda: account.end(own())] if ends == "started" else [])}
+            if ends and "take_away" in ends:
+                account.then[ends] = [lambda: account.end(own())]
+            observer.add_session = add_session
+            case = observer.command(how, "between_rounds")
+            observer.add_session = add
+            looks = [each for each in account.looks if each["pid"] == own().process.pid]
+            # Each look, and whether it was known by then to use the state: it
+            # had told of a scan, or had been seen with a lock of its own.
+            facts, known = set(), False
+            for when, each in zip(("before", "after"), looks):
+                known = known or each["told"]
+                if known and each["lock"] == "free":
+                    facts.add(f"no_ownership_lock_{when}_the_replacement")
+                known = known or each["lock"] == "held"
+            failures, missing = HARNESS["judge_cli"](case)
+            # It tells of each change at once or not at all, so a wait for
+            # that is too long exactly while it is there and says nothing.
+            there = {None: ("before", "beside", "after"), "a change later": ("before", "beside"), "started": ()}.get(ends, ("before",))
+            late = {f"no_completed_scan_in_time_{when}_the_replacement" for when in there if not tells and (how == "exchange" or when == "before")}
+            if how == "move" and tells and ends in (None, "a change later"):
+                late.add("went_on_without_its_path")
+            with self.subTest(how=how, ends=ends, tells=tells, locks=locks, answer=answer):
+                self.assertEqual({each for each in failures if "in_time" in each or "went_on" in each}, late)
+                self.assertEqual({each for each in failures if "ownership_lock" in each}, facts)
+                self.assertEqual("ended_before_the_replacement" in failures, ends == "started")
+                # By itself is one thing, and when it was asked is another.
+                asked = not ends or how == "move" and ends == "a change later"
+                self.assertEqual(case["asked"]["alive"], asked)
+                outcome = {1: "refused:executable_unresolved", -9: "error:-9", -15: "error:-15" if tells or not asked else None, 0: None if asked else "ended_on_its_own"}[answer.get("status", 0)]
+                if outcome and not (outcome.startswith("refused") and how == "move"):
+                    self.assertIn("came_out_as:" + outcome, failures)
+                if answer is refused and how == "move" and not asked:
+                    self.assertIn("it_may_have_refused_before_the_replacement", missing)
+                self.assertFalse([each for each in missing if "bundle" in each])
+                own_records = dict.fromkeys(("watch_before", "watch_beside", "watch_through", "watch_after", "watch_end", "asked", "answer"), 0)
+                self.assert_records_stay(account, account.runs[first:], {**own_records, "next_command": 1})
+        self.assertEqual(count, 2 * 5 * 2 * 4 * 4)
+
+    def test_what_a_watch_tells_beside_a_look_is_told_apart(self):
+        """After the look at it and before the replacement: that is not of the
+        round that comes next, and it may leave something outstanding."""
+        observer, account = self.scripted()
+        done = {"type": "scan_completed", "domain": "session", "skipped": False, "reason": ""}
+        for event, expected in (({**done, "type": "scan_pending", "reason": "source_unreadable"}, "an_earlier_change_was_outstanding"),
+                                (done, "the_round_beside_the_replacement_is_not_known_to_be_over")):
+            first = len(account.runs)
+            account.then = {"started": [lambda: account.tell(account.runs[first], done)], "before take_away": [lambda event=event: account.tell(account.runs[first], event)]}
+            case = observer.command("exchange", "between_rounds")
+            with self.subTest(expected=expected):
+                self.assertEqual([len(case[name]["events"]) for name in ("watch_before", "watch_beside", "watch_through", "answer")], [1, 1, 0, 0])
+                self.assertEqual([each for each in HARNESS["judge_cli"](case)[1] if "change" in each or "round" in each], [expected])
+
+    def test_two_scans_whoever_tries_again(self):
+        """The old one ends between any two looks, and the bundles may have
+        changed places again when a busy one is tried once more."""
+        situation = {}
+        observer, account = self.scripted(lock=lambda running: situation["lock"] if running else "free")
+        busy, failed, done, count = {"status": 1, "code": "state_busy"}, {"status": 1, "code": "runtime_error"}, {}, 0
+        for how, ends, lock, old, new, again, back, lasts in itertools.product(
+                HARNESS["REPLACEMENTS"], ("started", "before take_away", "after take_away", None), ("free", "held"), (busy, failed, done), (busy, failed, done),
+                (busy, failed, done), (False, True), (0, 1)):
+            tries = [old, new].count(busy)
+            if not tries and (again is not done or back):
+                continue
+            first, count = len(account.runs), count + 1
+            situation["lock"] = lock
+            account.answers = iter([old, {**new, "lasts": lasts}, *[again] * tries])
+            account.then = {} if ends is None else {ends: [lambda: account.end(account.runs[first])]}
+            over = itertools.count()
+            observer.scans_over = lambda: next(over) and back and observer.exchange(observer.bundle, observer.following)
+            writers = observer.two_writers(how)
+            runs = account.runs[first:]
+            self.assertEqual(len(runs), 2 + tries)
+            failures, missing = HARNESS["judge_both_writers"](writers)
+            facts, open_ = {"no_ownership_lock_while_it_used_the_state"} if ends != "started" and lock == "free" else set(), set()
+            for name, image in (("old", runs[0].image), ("new", runs[1].image)):
+                said = [each.answer.get("code") for each in runs if each.image == image]
+                if said == ["state_busy"]:
+                    open_.add(f"{name}:was_busy_and_this_bundle_did_not_try_again")
+                elif said[-1]:
+                    facts.add(f"{name}:{said[-1]}")
+                elif "runtime_error" in said:
+                    facts.add(f"{name}:failed_before_success")
+            if ends:
+                open_.add("old_scan_not_known_to_have_been_held")
+            if ends or not lasts:
+                open_.add("not_known_to_run_at_the_same_time")
+            with self.subTest(how=how, ends=ends, lock=lock, old=old, new=new, again=again, back=back, lasts=lasts):
+                self.assertNotEqual(runs[0].image, runs[1].image)
+                self.assertEqual({each.image for each in runs[2:]}, {runs[0].image if back else runs[1].image} if tries else set())
+                self.assertEqual((set(failures), set(missing)), (facts, open_))
+                self.assert_records_stay(account, runs, {"lock_look": 0, "release_look": 0, "scans": (0, 1), "retries": (2, 3)})
+        self.assertEqual(count, 2 * 4 * 2 * 2 * (5 * 3 * 2 + 4))
+
+    # What each outcome that H4 allows looks like, as an answer.
+    RIGHT = {"installed": {"installed": True}, "default_isolated": {"isolated": True}, "explicit": {"explicit": True}, "stopped": {},
+             **{each: {"status": 1, "code": "state_ownership_refused", "reason": each.split(":")[1]} for each in (UNRESOLVED, NO_RECEIPT)}}
+    # Every wait of a command that the time may decide: for a pause, each scan
+    # of a watch, and its end after a move. {part: (number, what is said then)}
+    WAITS = {how: {**{point: ((1, "neither_paused_nor_ended_in_time"),) for point, lookup in HARNESS["CLI_POINTS"].items() if lookup},
+                   "writers": ((1, "neither_paused_nor_ended_in_time"),),
+                   "between_rounds": ((1, "no_completed_scan_in_time_before_the_replacement"), *later)}
+             for how, later in (("move", ((2, "went_on_without_its_path"),)),
+                                ("exchange", tuple((number, f"no_completed_scan_in_time_{when}_the_replacement") for number, when in ((2, "beside"), (3, "after")))))}
+
+    def verdict_of(self, how, part, seen):
+        """Of the whole run, in which everything else was as it should be."""
+        phases = handoff_run()
+        phase = phases[5 + HARNESS["REPLACEMENTS"].index(how)]
+        if part == "writers":
+            phase["writers"] = seen
+        else:
+            phase["cases"][part] = seen
+        return HARNESS["judge_handoff"](phases)
+
+    def play(self, observer, account, how, part, number=None, ends=False):
+        """A command that does all it should. Only what the wait of this number
+        is for does not come before that wait is decided by the time, and then
+        it comes, or the command ends, before anybody can look again."""
+        done, first, changes = {"type": "scan_completed", "domain": "session", "skipped": False, "reason": ""}, len(account.runs), itertools.count()
+        watch, add, came = part == "between_rounds", observer.add_session, []
+        account.waits, account.pauses, account.then, account.decided = 0, number is None or watch, {}, {}
+
+        def own():
+            return account.runs[first]
+
+        def tell():
+            came.append(True)
+            account.tell(own(), done)
+
+        def too_late():
+            # Nothing but the time can have decided it.
+            self.assertEqual((own().there, own().paused, len(came)), (True, False, number - 1 if watch and how == "exchange" else 0 if number == 1 else 1))
+            if ends or how == "move" and number == 2:
+                account.end(own())
+            else:
+                tell() if watch else account.pause(own())
+
+        def add_session(home):
+            # It tells of each change at once: the first one is there before it starts.
+            result, change = add(home), next(changes)
+            if watch and change and number != change + 1:
+                tell()
+            return result
+        if number is not None:
+            account.decided = {number: [too_late]}
+        if watch:
+            account.then["started"] = [tell] if number != 1 else []
+            if how == "move" and number != 2:
+                # Its next look at the path comes after the observer's.
+                account.then["wait 2"] = [lambda: account.end(own())]
+        observer.add_session = add_session
+        if part == "writers":
+            account.answers = iter([{}, {"lasts": 1}])
+            seen = observer.two_writers(how)
+        else:
+            account.answers = iter([self.RIGHT[sorted(expected_at(how, part))[0]]] * (how != "move" or part != "start"))
+            seen = observer.command(how, part)
+        observer.add_session = add
+        self.assertEqual(account.decided, {}, "that wait was not decided")
+        return seen
+
+    def test_nothing_that_comes_after_its_time_was_up_takes_that_back(self):
+        """HRS-T9-R6-F1, for every wait for a command. In the moment between
+        the look that found its time up and the return from the wait, what was
+        waited for comes, or the command ends. That came too late."""
+        situation, count = {}, 0
+        observer, account = self.scripted(lock=lambda running: "held" if running and situation["part"] in ("between_rounds", "writers", "within_recheck_under_lock") else "free")
+        judges = {"writers": HARNESS["judge_both_writers"]}
+        for how, parts in self.WAITS.items():
+            for part, waits in parts.items():
+                situation["part"] = part
+                with self.subTest(how=how, part=part, late=None):
+                    # All of it in time is fine.
+                    seen = self.play(observer, account, how, part)
+                    self.assertEqual(judges.get(part, HARNESS["judge_cli"])(seen), ([], []))
+                    self.assertEqual(self.verdict_of(how, part, seen), {"verdict": "incomplete", "failures": [], "missing": list(HARNESS["ELSEWHERE"])})
+                for (number, wrong), ends in itertools.product(waits, (False, True)):
+                    count += 1
+                    with self.subTest(how=how, part=part, late=number, ends=ends):
+                        seen = self.play(observer, account, how, part, number, ends)
+                        failures, missing = judges.get(part, HARNESS["judge_cli"])(seen)
+                        self.assertIn(wrong, failures)
+                        if not ends:
+                            # That it was late is all that is wrong with it.
+                            self.assertEqual(failures, [wrong])
+                        if not ends and part != "between_rounds":
+                            self.assertEqual(([seen["lock_look"][name] for name in ("stopped_by", "overdue", "paused", "alive")], missing), (["its_time_was_up", True, True, True], []))
+                        result = self.verdict_of(how, part, seen)
+                        self.assertEqual((result["verdict"], f"installed_cli:{how}:{part}:{wrong}" in result["failures"]), ("fail", True))
+        self.assertEqual(count, 2 * (6 * 2 + 2 + 2 + 3))
+
+    def test_an_end_just_after_its_time_was_up_is_no_end_in_time(self):
+        """The same of every wait for the end of a command: the command beside
+        the replacement, the next one, both scans, and one that tries again."""
+        observer, account = self.scripted(lock=lambda running: "held" if running and account.part in ("between_rounds", "writers", "within_recheck_under_lock") else "free")
+        late, busy = {"late": True}, {"status": 1, "code": "state_busy"}
+        for how, part in itertools.product(HARNESS["REPLACEMENTS"], HARNESS["CLI_POINTS"]):
+            right, account.part = self.RIGHT[sorted(expected_at(how, part))[0]] if (how, part) != ("move", "start") else None, part
+            for which, answers, wrong in (("itself", [{**(right or {}), **late}], "came_out_as:did_not_end"),
+                                          ("the next one", [right, {"installed": True, **late}], "next_command:did_not_end")):
+                if right is None and which == "itself":
+                    continue
+                account.waits, account.answers, first = 0, iter([each for each in answers if each is not None]), len(account.runs)
+                account.then = {"started": [lambda first=first: account.tell(account.runs[first], scan_event())]} if part == "between_rounds" else {}
+                with self.subTest(how=how, part=part, late=which):
+                    seen = observer.command(how, part)
+                    self.assertIn(wrong, HARNESS["judge_cli"](seen)[0])
+                    self.assertIn(f"installed_cli:{how}:{part}:{wrong}", self.verdict_of(how, part, seen)["failures"])
+        account.part = "writers"
+        for how, (answers, wrong) in itertools.product(HARNESS["REPLACEMENTS"], (
+                ([late, {"lasts": 1}], "old:did_not_end"), ([{}, late], "new:did_not_end"), ([busy, {"lasts": 1}, late], "new:did_not_end"), ([{**busy, **late}, {"lasts": 1}], "old:did_not_end"))):
+            account.waits, account.answers, account.then = 0, iter(answers), {}
+            with self.subTest(how=how, answers=answers):
+                seen = observer.two_writers(how)
+                self.assertEqual(HARNESS["judge_both_writers"](seen)[0], [wrong])
+                self.assertEqual(self.verdict_of(how, "writers", seen)["failures"], [f"installed_cli:{how}:writers:{wrong}"])
+
+    def test_a_wait_is_decided_once(self):
+        """By the look that stopped it. The time counts only when nothing else
+        was there at that look."""
+        observer, _ = self.scripted()
+        for came, ended, time_up, expected in ((True, False, False, "it_came"), (True, True, True, "it_came"), (False, True, False, "it_ended"),
+                                               (False, True, True, "it_ended"), (False, False, True, "its_time_was_up")):
+            looks, observation = [], SimpleNamespace(done=SimpleNamespace(is_set=lambda ended=ended: looks.append("end") or ended))
+            observer.args.timeout = 0 if time_up else self.PATIENCE
+            with self.subTest(came=came, ended=ended, time_up=time_up):
+                waited = observer.until(lambda came=came: looks.append("it") or came, observation)
+                self.assertEqual((waited, looks), ({"stopped_by": expected, "overdue": expected == "its_time_was_up"}, ["it"] if came else ["it", "end"]))
+                self.assertIsInstance(waited, HARNESS["Seen"])
+
+
+class HandoffTests(StandIns):
+    OBSERVER = "Handoff"
+
+    def installation(self, *faults):
+        observer = self.lifecycle(watch=False)
+        observer.installed_call = ModelCLI(observer, *faults)
+        observer.scans_over = lambda: None
+        observer.workers_since = lambda _at: [1]
+        observer.locks_of = observer.account / ".agentdeck"
+        observer.set_up()
+        return observer
+
+    def verdicts(self, observer, points, how="move"):
+        return {point: HARNESS["judge_cli"](observer.command(how, point)) for point in points}
+
+    def test_every_command_beside_both_replacements(self):
+        observer = self.installation()
+        for how in HARNESS["REPLACEMENTS"]:
+            images = [HARNESS["entry_id"](each / "Contents/Helpers/agentdeck") for each in (observer.bundle, observer.following)]
+            with self.subTest(how=how):
+                self.assertEqual(self.verdicts(observer, HARNESS["CLI_POINTS"], how), dict.fromkeys(HARNESS["CLI_POINTS"], ([], [])))
+                writers = observer.two_writers(how)
+                self.assertEqual(HARNESS["judge_both_writers"](writers), ([], []))
+                # Eleven replacements: the other bundle is at the path now.
+                self.assertEqual([HARNESS["entry_id"](each / "Contents/Helpers/agentdeck") for each in (observer.following, observer.bundle)], images)
+
+    def test_a_command_that_does_otherwise_fails(self):
+        refused, started = ("before_recheck", "within_recheck", "before_recheck_under_lock", "within_recheck_under_lock"), ("before_selection", "within_selection")
+        for fault, points, wrong in (
+                ("overlooks the missing path", (*started, *refused), "came_out_as:installed"),
+                ("writes although it was refused", refused, "installed_state_changed"),
+                ("ignores the explicit root", ("explicit_before_start", "explicit_started"), "came_out_as:unknown"),
+                ("takes no lock", ("within_recheck_under_lock",), "no_ownership_lock_while_it_used_the_state"),
+                ("takes its lock too early", ("within_selection", *refused[:3], "explicit_started"), "ownership_lock_held_before_it_was_due"),
+                ("keeps its lock", ("within_recheck_under_lock",), "ownership_lock_held_after_the_end")):
+            observer = self.installation(*([] if fault == "keeps its lock" else [fault]))
+            if fault == "keeps its lock":
+                observer.installed_call.faults = (fault,)
+            for point in points:
+                with self.subTest(fault=fault, point=point):
+                    self.assertIn(wrong, HARNESS["judge_cli"](observer.command("move", point))[0])
+            if fault == "keeps its lock":
+                # Nothing runs now, and the lock is not free.
+                observer.installed_call.faults = ()
+                wrong = "ownership_lock_held_before_the_start"
+                self.assertIn(wrong, HARNESS["judge_cli"](observer.command("move", "start"))[0])
+                self.assertIn(wrong, HARNESS["judge_both_writers"](observer.two_writers("move"))[0])
+                os.close(observer.installed_call.kept)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_command_that_never_pauses_proves_nothing(self):
+        observer = self.installation("never pauses")
+        for how in HARNESS["REPLACEMENTS"]:
+            for point in [point for point, lookup in HARNESS["CLI_POINTS"].items() if lookup]:
+                with self.subTest(how=how, point=point):
+                    self.assertEqual(HARNESS["judge_cli"](observer.command(how, point)), ([], ["not_known_where_the_command_stood"]))
+            self.assertEqual(HARNESS["judge_both_writers"](observer.two_writers(how)),
+                             ([], ["old_scan_not_known_to_have_been_held", "not_known_to_run_at_the_same_time"]))
+
+    def test_a_wrong_root_is_a_failure_without_a_pause(self):
+        for fault, wrong in (("ignores the explicit root", "installed"), ("takes the isolated root for the explicit one", "default_isolated")):
+            observer = self.installation("never pauses", fault)
+            for how in HARNESS["REPLACEMENTS"]:
+                case = observer.command(how, "explicit_started")
+                with self.subTest(fault=fault, how=how):
+                    self.assertEqual([name for name, touched in HARNESS["evidence_about"](case)["touched"].items() if touched], [wrong])
+                    failures, missing = HARNESS["judge_cli"](case)
+                    self.assertIn(f"{wrong}_state_changed", failures)
+                    self.assertEqual(missing, ["not_known_where_the_command_stood"])
+            self.doCleanups()
+            self.setUp()
+
+    def test_how_a_watch_goes_on_after_an_exchange(self):
+        for fault, expected in (("fails after its scan", (["came_out_as:error:runtime_error"], [])),
+                                ("fails when it is stopped", (["came_out_as:error:runtime_error"], [])),
+                                ("never completes another scan", ([f"no_completed_scan_in_time_{when}_the_replacement" for when in ("beside", "after")],
+                                                                  ["the_round_beside_the_replacement_is_not_known_to_be_over"]))):
+            observer = self.installation(fault)
+            # Nothing else is waited for.
+            observer.args.timeout = 1
+            case = observer.command("exchange", "between_rounds")
+            with self.subTest(fault=fault):
+                self.assertEqual(HARNESS["judge_cli"](case), expected)
+            self.doCleanups()
+            self.setUp()
+
+    def watched(self, how, *faults, timeout=None):
+        """What is said of a watch with these faults, and what was seen of it.
+        With a timeout that is the time of the waits that are to be too short:
+        for its first scan, and after a move for its end."""
+        observer, waits = self.installation(*faults), itertools.count()
+        until = observer.until
+
+        def briefly(*arguments):
+            with patch.object(observer.args, "timeout", timeout if how == "move" or not next(waits) else self.PATIENCE):
+                return until(*arguments)
+        if timeout:
+            observer.until = briefly
+        case = observer.command(how, "between_rounds")
+        self.doCleanups()
+        self.setUp()
+        return HARNESS["judge_cli"](case), case
+
+    def test_a_watch_in_its_first_round_is_not_between_two(self):
+        """It is refused as it should be, and holds its lock, and still nothing
+        tells that it was between two rounds. That its first scan took longer
+        than it may is a failure of its own."""
+        unsure, late = "not_known_where_the_command_stood", "no_completed_scan_in_time_before_the_replacement"
+        verdict, case = self.watched("move", "is in round 0 when its bundle goes", timeout=0.25)
+        self.assertEqual((case["watch_before"]["events"], case["watch_before"]["lock"], case["outcome"]), ((), "held", UNRESOLVED))
+        self.assertEqual(verdict, ([late], [unsure]))
+        verdict, _ = self.watched("exchange", "is in round 0 when its bundle goes", timeout=0.25)
+        self.assertEqual(verdict, ([late], [unsure, "an_earlier_change_was_outstanding"]))
+        # What is proven beside that stays a failure.
+        verdict, _ = self.watched("move", "is in round 0 when its bundle goes", "overlooks the missing path", "fails when it is stopped", timeout=0.25)
+        self.assertEqual(verdict, (["came_out_as:error:runtime_error", late], [unsure]))
+        verdict, _ = self.watched("exchange", "is in round 0 when its bundle goes", "fails when it is stopped", timeout=0.25)
+        self.assertEqual(verdict, (["came_out_as:error:runtime_error", late], [unsure, "an_earlier_change_was_outstanding"]))
+
+    def test_a_watch_that_has_not_begun_proves_nothing(self):
+        late = "no_completed_scan_in_time_before_the_replacement"
+        # Without its bundle it chooses the isolated root, and that is right.
+        verdict, case = self.watched("move", "has not begun when its bundle goes", timeout=0.25)
+        self.assertEqual((case["watch_before"]["lock"], HARNESS["evidence_about"](case)["touched"]["default_isolated"], case["outcome"]), ("free", True, "stopped"))
+        self.assertEqual(verdict, ([late], ["not_known_where_the_command_stood"]))
+        # Nor does the signal, as long as it has said nothing.
+        verdict, case = self.watched("move", "has not begun when its bundle goes", "does not listen to the signal", timeout=0.25)
+        self.assertEqual((case["answer"]["status"], case["answer"]["told"]), (-15, False))
+        self.assertEqual(verdict, ([late], ["not_known_where_the_command_stood", "asked_to_end_before_it_listened"]))
+
+    def test_a_watch_that_told_of_a_scan_is_not_excused_from_the_signal(self):
+        """HRS-T9-R3-F1. Its first round was over only after the replacement,
+        and the signal ended it: where it stood is open, how it ended is not."""
+        unsure, wrong = "not_known_where_the_command_stood", ["came_out_as:error:-15", "no_completed_scan_in_time_before_the_replacement"]
+        first, deaf = "is in round 0 when its bundle goes", ("overlooks the missing path", "does not listen to the signal")
+        verdict, case = self.watched("move", first, *deaf, timeout=0.25)
+        self.assertEqual([case["watch_before"][name] for name in ("events", "told", "lock")] + [case["asked"]["alive"]], [(), False, "held", True])
+        self.assertEqual(verdict, (wrong, [unsure]))
+        verdict, _ = self.watched("exchange", first, *deaf, timeout=0.25)
+        self.assertEqual(verdict, (wrong, [unsure, "an_earlier_change_was_outstanding"]))
+        # A scan of any domain counts, here one from before the replacement.
+        verdict, case = self.watched("move", "tells of another domain first", first, *deaf, timeout=0.25)
+        self.assertEqual((case["watch_before"]["events"], case["watch_before"]["told"]), ((), True))
+        self.assertEqual(verdict, (wrong, [unsure]))
+
+    def test_an_old_scan_without_its_lock_fails_whenever_the_new_one_ends(self):
+        """HRS-T9-R3-F2. The new one is over before the old one goes on: that
+        they ran together is open, that the old one had no lock is not."""
+        for quick in (False, True):
+            observer = self.installation("takes no lock")
+            call, pauses = observer.installed_call, []
+
+            def waiting(*arguments, **options):
+                label, observation = call(*arguments, **options)
+                if options.get("pause"):
+                    pauses.append(options["pause"][1])
+                elif quick and pauses and not (pauses[0] / "release").exists():
+                    self.assertTrue(observation.done.wait(self.PATIENCE))
+                return label, observation
+            observer.installed_call = waiting
+            for how in HARNESS["REPLACEMENTS"]:
+                pauses.clear()
+                writers = observer.two_writers(how)
+                with self.subTest(quick=quick, how=how):
+                    self.assertEqual([writers["lock_look"][name] for name in ("paused", "alive", "lock")], [True, True, "free"])
+                    self.assertEqual([writers["release_look"][name] for name in ("paused", "alive")], [True, True])
+                    self.assertEqual(HARNESS["judge_both_writers"](writers), (
+                        ["no_ownership_lock_while_it_used_the_state"], ["not_known_to_run_at_the_same_time"] if quick else []))
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_watch_that_ends_beside_the_replacement(self):
+        """Between the look that found it running and the replacement: every
+        end of it is a failure or leaves the order open, and none is fine."""
+        for how, ending, expected in (
+                ("move", "refused", ([], ["it_may_have_refused_before_the_replacement"])),
+                ("exchange", "refused", (["came_out_as:" + UNRESOLVED], ["the_round_beside_the_replacement_is_not_known_to_be_over", "it_may_have_refused_before_the_replacement"])),
+                ("move", 0, (["came_out_as:ended_on_its_own"], [])), ("move", -9, (["came_out_as:error:-9"], [])),
+                ("exchange", 0, (["came_out_as:ended_on_its_own"], ["the_round_beside_the_replacement_is_not_known_to_be_over"]))):
+            observer = self.installation()
+            observer.args.timeout = 1
+            call, take_away, watches = observer.installed_call, observer.take_away, []
+
+            def noted(*arguments, **options):
+                label, observation = call(*arguments, **options)
+                if "watch" in arguments:
+                    watches.append((label, observation))
+                return label, observation
+
+            def ending_first(how):
+                # Its own end comes first. The model runs on and is not asked.
+                (label, observation), = watches
+                observation.asked.set()
+                self.assertTrue(observation.done.wait(self.PATIENCE))
+                observation.process.returncode = 1 if ending == "refused" else ending
+                if ending == "refused":
+                    (observer.work / (label + ".err")).write_text(json.dumps({"error": {"code": "state_ownership_refused", "details": {
+                        "resource": "state_root", "reason": "executable_unresolved"}}}) + "\n")
+                take_away(how)
+            observer.installed_call, observer.take_away = noted, ending_first
+            case = observer.command(how, "between_rounds")
+            with self.subTest(how=how, ending=ending):
+                self.assertEqual((case["watch_before"]["alive"], case["asked"]["alive"]), (True, False))
+                failures, missing = HARNESS["judge_cli"](case)
+                self.assertEqual((failures, sorted(missing)), (expected[0], sorted(expected[1])))
+            self.doCleanups()
+            self.setUp()
+
+    def test_only_a_round_after_the_exchange_meets_the_new_bundle(self):
+        refused = (["came_out_as:refused:receipt_other_executable"], ["no_completed_scan_after_the_replacement"])
+        # It looked at the old bundle, and reads the next session all the same.
+        verdict, case = self.watched("exchange", "is in round 1 when its bundle goes", "knows only the old bundle")
+        self.assertEqual(case["watch_through"]["events"], (scan_event(),))
+        self.assertEqual(verdict, refused)
+        verdict, _ = self.watched("exchange", "is in round 1 when its bundle goes")
+        self.assertEqual(verdict, ([], []))
+
+    def test_a_watch_that_overlooks_the_missing_path_fails(self):
+        verdict, case = self.watched("move", "overlooks the missing path", timeout=0.25)
+        self.assertTrue(case["asked"]["alive"])
+        self.assertEqual(verdict, (["came_out_as:stopped", "went_on_without_its_path"], []))
+
+    def test_a_pause_that_may_have_been_over_proves_nothing(self):
+        observer = self.installation()
+        for fields, missing, apart in (({}, [], []), ({"PAUSE_MS": 0}, ["not_known_where_the_command_stood"],
+                                                      ["old_scan_not_known_to_have_been_held", "not_known_to_run_at_the_same_time"])):
+            with patch.dict(HARNESS, fields):
+                self.assertEqual(HARNESS["judge_cli"](observer.command("exchange", "before_recheck")), ([], missing))
+                self.assertEqual(HARNESS["judge_both_writers"](observer.two_writers("exchange")), ([], apart))
+
+    def test_what_is_seen_of_a_pause_is_seen_each_by_itself(self):
+        """And at each of the two moments: the second look says what is so
+        then, and the first one stays."""
+        observer = self.installation()
+        for paused, ended, then_paused, then_ended in itertools.product((False, True), repeat=4):
+            if not (paused or ended) or paused > then_paused or ended > then_ended:
+                continue
+            observer.cases += 1
+            (lookup, place), reached, release = observer.hold(3)
+            observation = SimpleNamespace(done=threading.Event(), began=time.monotonic(), image=OLD, process=SimpleNamespace(pid=7))
+
+            def come_to(has_paused, has_ended):
+                if has_paused:
+                    (place / "reached").touch()
+                if has_ended:
+                    observation.done.set()
+            with self.subTest(paused=paused, ended=ended, then_paused=then_paused, then_ended=then_ended):
+                come_to(paused, ended)
+                first = reached(observation)
+                come_to(then_paused, then_ended)
+                second = release(observation)
+                self.assertEqual((lookup, first["paused"], first["alive"], first["lock"]), (3, paused, not ended, "free"))
+                self.assertEqual((second["paused"], second["alive"], (place / "release").exists()), (then_paused, not then_ended, True))
+                for each in (first, second):
+                    self.assertEqual((each["pid"], each["image"]), (7, OLD))
+                self.assertLessEqual(first["at_ms"], second["at_ms"])
+
+    def given_up(self, how, point, *faults):
+        """A command that stops waiting by itself, after its lock was looked at
+        and before it is let go."""
+        observer = self.installation("gives up its pause when its bundle goes", *faults)
+        call, take_away, calls = observer.installed_call, observer.take_away, []
+        observer.installed_call = lambda *arguments, **options: calls.append(call(*arguments, **options)) or calls[-1]
+
+        def until_it_ended(how):
+            take_away(how)
+            self.assertTrue(calls[-1][1].done.wait(self.PATIENCE))
+        observer.take_away = until_it_ended
+        case = observer.command(how, point)
+        self.doCleanups()
+        self.setUp()
+        self.assertEqual([[case[look][name] for name in ("paused", "alive")] for look in ("lock_look", "release_look")], [[True, True], [True, False]])
+        return HARNESS["judge_cli"](case)
+
+    def test_what_was_seen_of_the_lock_outlives_the_command(self):
+        """HRS-T9-R4-F1. It was there when its lock was looked at and was gone
+        when it was to be let go. Where it stood is open then. What was proven
+        before is not: no lock where it is due, one that comes too early, and
+        that it had chosen the installed state."""
+        unsure, gave_up = ["not_known_where_the_command_stood"], "came_out_as:refused:real_root_unresolved"
+        for how in HARNESS["REPLACEMENTS"]:
+            for point, faults, wrong in (("within_recheck_under_lock", ["takes no lock"], [gave_up, "no_ownership_lock_while_it_used_the_state"]),
+                                         ("before_recheck", ["takes its lock too early"], [gave_up, "ownership_lock_held_before_it_was_due"]),
+                                         ("explicit_started", ["takes its lock too early"], [gave_up, "ownership_lock_held_before_it_was_due"]),
+                                         ("before_recheck", ["uses the isolated root then"], ["came_out_as:default_isolated", "default_isolated_state_changed"]),
+                                         # Nothing else is wrong with this one.
+                                         ("within_recheck_under_lock", [], [gave_up])):
+                with self.subTest(how=how, point=point, faults=faults):
+                    self.assertEqual(self.given_up(how, point, *faults), (wrong, unsure))
+        # Before its first choice nothing shows that it had made one.
+        self.assertEqual(self.given_up("move", "within_selection", "uses the isolated root then"), ([], unsure))
+
+    def test_a_busy_scan_is_not_made_good_by_the_other_bundle(self):
+        """HRS-T9-R4-F2. The old scan was busy, and whoever tries again is made
+        of the bundle that is at the path by then."""
+        for back in (False, True):
+            observer = self.installation("is busy when it was held")
+            for how in HARNESS["REPLACEMENTS"]:
+                observer.scans_over = lambda: None
+                old, new = (HARNESS["entry_id"](each / "Contents/Helpers/agentdeck") for each in (observer.bundle, observer.following))
+                if back:
+                    # The old one is at the path again when it is tried.
+                    rounds = itertools.count()
+                    observer.scans_over = lambda: next(rounds) and observer.exchange(observer.bundle, observer.following)
+                writers = observer.two_writers(how)
+                with self.subTest(how=how, back=back):
+                    self.assertEqual([(each["image"], each["code"]) for each in (*writers["scans"], *writers["retries"])],
+                                     [(old, "state_busy"), (new, None), (old if back else new, None)])
+                    self.assertEqual(HARNESS["judge_both_writers"](writers), ([], [] if back else ["old:was_busy_and_this_bundle_did_not_try_again"]))
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_command_that_does_not_end_is_still_judged(self):
+        """It is ended, and what was seen of it until then is not lost."""
+        observer = self.installation("takes no lock")
+        call, end, ended = observer.installed_call, observer.end, []
+
+        def deaf(*arguments, **options):
+            label, observation = call(*arguments, **options)
+            if "watch" in arguments:
+                observation.stop, observation.send_signal = observation.send_signal, lambda _value: None
+            return label, observation
+
+        def last(observations):
+            ended.extend(observations)
+            for each in observations:
+                each.stop(signal.SIGKILL)
+                self.assertTrue(each.done.wait(self.PATIENCE))
+        observer.installed_call, observer.end, observer.args.timeout = deaf, last, 1
+        case = observer.command("exchange", "between_rounds")
+        observer.end = end
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(HARNESS["judge_cli"](case), (
+            ["came_out_as:did_not_end", "no_ownership_lock_before_the_replacement", "no_ownership_lock_after_the_replacement"], []))
+
+    def cli_part(self, *faults, late=(), back=False, marked=False):
+        """(exit code, failures, what is missing beside all of the App's side,
+        how many commands were started) of a whole run with two places."""
+        observer, output, rounds = self.lifecycle(watch=False), io.StringIO(), itertools.count()
+        observer.workers_since, model, until = lambda _at: [1], ModelCLI(observer, *faults), observer.until
+        if "hangs before its pause" in faults:
+            wait_until = observer.wait_until
+
+            def soon_over(paused, observation):
+                def waiting(test, *rest):
+                    def looked():
+                        stops = test()
+                        if stops and marked:
+                            # Decided, and only now there is the mark of its pause.
+                            self.assertEqual((paused(), observation.done.is_set()), (False, False))
+                            paused.__self__.touch()
+                        return stops
+                    return wait_until(looked, *rest)
+                with patch.object(observer.args, "timeout", 0.05), patch.object(observer, "wait_until", waiting):
+                    return until(paused, observation)
+            observer.until = soon_over
+        observer.installed_call, model.late = model, late
+        # Once after the set-up, and before, after and long after each pair of
+        # scans. Right after them the old bundle may come to the path again.
+        observer.scans_over = lambda: next(rounds) % 3 == 2 and back and observer.exchange(observer.bundle, observer.following)
+        observer.launch = observer.leave = observer.upgrade = lambda *_: None
+        points = {name: HARNESS["CLI_POINTS"][name] for name in ("start", "within_recheck_under_lock")}
+        with patch.dict(HARNESS, CLI_POINTS=points, ORPHAN_READER_MS=300, QUIET_MS=300), redirect_stdout(output):
+            status = observer.run()
+        result = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(result["verdict"], "fail" if status == 1 else "incomplete")
+        # And it is cleaned up as after any other run.
+        self.finish(observer)
+        self.assertEqual(list((self.work / "i").iterdir()), [])
+        self.doCleanups()
+        self.setUp()
+        app = {*HARNESS["ELSEWHERE"], "quit:1", "quit:2", "quit:3", "upgraded:move", "upgraded:exchange"}
+        self.assertLessEqual(app, {*result["missing"]})
+        return status, result["failures"], [each for each in result["missing"] if each not in app], observer.calls
+
+    def test_what_goes_over_its_time_fails_the_run_whatever_comes_of_it(self):
+        """HRS-T9-R5-F1. It was still there when its time was up, and came to a
+        proper end by itself before it was told to. The commands of a run are
+        1 to 3 for the set-up, then for a move and for an exchange: one that
+        starts, the next one, one that is held, the next one, and two scans."""
+        move, exchange = ("installed_cli:%s:" % how for how in HARNESS["REPLACEMENTS"])
+        nothing_measured = ["installed_cli:move", "installed_cli:exchange"]
+        self.assertEqual(self.cli_part(), (3, [], [], 15))
+        for late, failures, missing, calls in (
+                ((1,), ["set_up:register:did_not_end"], nothing_measured, 1), ((2,), ["set_up:scan:did_not_end"], nothing_measured, 2),
+                ((3,), ["set_up:sessions:did_not_end"], nothing_measured, 3),
+                ((5,), [move + "start:next_command:did_not_end"], [], 15),
+                ((8,), [move + "writers:old:did_not_end"], [], 15), ((9,), [move + "writers:new:did_not_end"], [], 15),
+                ((10, 13, 14, 15), [exchange + "start:came_out_as:did_not_end", exchange + "within_recheck_under_lock:next_command:did_not_end",
+                                    exchange + "writers:old:did_not_end", exchange + "writers:new:did_not_end"], [], 15)):
+            with self.subTest(late=late):
+                self.assertEqual(self.cli_part(late=late), (1, failures, missing, calls))
+
+    def test_a_busy_scan_over_its_time_is_not_made_good(self):
+        """HRS-T9-R5-F1. By no other try, of this bundle or of the other one,
+        and one that tries again has its time as well."""
+        busy, failure, other = "is busy when it was held", "installed_cli:%s:writers:%s:did_not_end", "installed_cli:%s:writers:old:was_busy_and_this_bundle_did_not_try_again"
+        # In a run with a third try of each pair: 8 to 10, and 15 to 17.
+        for back, late, failures in ((False, (8, 15), [failure % (how, "old") for how in HARNESS["REPLACEMENTS"]]),
+                                     (True, (8, 15), [failure % (how, "old") for how in HARNESS["REPLACEMENTS"]]),
+                                     (False, (10,), [failure % ("move", "new")]), (True, (10,), [failure % ("move", "old")])):
+            with self.subTest(back=back, late=late):
+                self.assertEqual(self.cli_part(busy, late=late, back=back), (1, failures, [] if back else [other % how for how in HARNESS["REPLACEMENTS"]], 17))
+
+    def test_one_that_neither_pauses_nor_ends_in_its_time_fails_the_run(self):
+        """It goes on as it should once it is let go. That says where it stood
+        as little as one that never pauses, and it took too long as well."""
+        status, failures, missing, _ = self.cli_part("hangs before its pause")
+        self.assertEqual((status, failures), (1, [f"installed_cli:{how}:{part}:neither_paused_nor_ended_in_time" for how in HARNESS["REPLACEMENTS"]
+                                                  for part in ("within_recheck_under_lock", "writers")]))
+        self.assertEqual(missing, [f"installed_cli:{how}:{each}" for how in HARNESS["REPLACEMENTS"] for each in (
+            "within_recheck_under_lock:not_known_where_the_command_stood", "writers:old_scan_not_known_to_have_been_held", "writers:not_known_to_run_at_the_same_time")])
+
+    def test_a_pause_just_after_its_time_was_up_fails_the_run(self):
+        """HRS-T9-R6-F1, as it was found: a command and a scan, each beside a
+        move and an exchange. The mark of the pause comes between the look that
+        found the time up and the return from the wait. It is seen in the same
+        record and proves where the command stood, and it was late all the same."""
+        status, failures, missing, calls = self.cli_part("hangs before its pause", marked=True)
+        self.assertEqual((status, failures, missing, calls), (1, [
+            f"installed_cli:{how}:{part}:neither_paused_nor_ended_in_time" for how in HARNESS["REPLACEMENTS"] for part in ("within_recheck_under_lock", "writers")], [], 15))
+
+    def test_a_process_that_has_ended_is_not_there(self):
+        """Its end is noticed a moment later. Its lock is free by then."""
+        observer = self.lifecycle(watch=False)
+        child = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(child.wait)
+        observation = SimpleNamespace(process=child, number=observer.kernel.identity(child.pid)[0], image=OLD, began=time.monotonic(), done=threading.Event())
+        self.assertTrue(observer.look_at(observation)["alive"])
+        # Another process under the same PID is not this one.
+        self.assertFalse(observer.look_at(SimpleNamespace(**{**vars(observation), "number": observation.number + 1}))["alive"])
+        child.kill()
+        until = time.monotonic() + self.PATIENCE
+        while observer.look_at(observation)["alive"]:
+            self.assertLess(time.monotonic(), until)
+        # Nobody has noticed, and nobody has waited for it.
+        self.assertFalse(observation.done.is_set())
+        self.assertTrue(self.exists(child.pid))
+
+    def test_only_a_start_that_made_no_process_is_an_answer(self):
+        observer = self.installation()
+        call = observer.installed_call
+
+        def broken(*_arguments, **_options):
+            # Only this one: whatever comes after it works.
+            observer.installed_call = call
+            observer.started.append(SimpleNamespace(done=SimpleNamespace(is_set=lambda: True)))
+            raise FileNotFoundError(2, "No such file or directory", "another")
+        observer.installed_call = broken
+        with self.assertRaises(FileNotFoundError):
+            observer.command("move", "start")
+        observer.started.pop()
+
+    def test_the_two_scans_are_told_from_what_ran_before(self):
+        # The worker of one that tries again is none of theirs, either.
+        observer, order = self.installation("is busy when it was held"), []
+        observer.scans_over = lambda: order.append("over")
+        call, since = observer.installed_call, observer.workers_since
+        observer.installed_call = lambda *arguments, **options: order.append("call") or call(*arguments, **options)
+        observer.workers_since = lambda at: order.append("workers") or since(at)
+        self.assertEqual(observer.two_writers("move")["lock_look"]["lock"], "held")
+        self.assertEqual(order, ["over", "call", "call", "over", "workers", "call"])
+
+    def test_a_watch_that_has_no_lock_fails(self):
+        observer = self.installation("takes no lock")
+        self.assertEqual(HARNESS["judge_cli"](observer.command("exchange", "between_rounds")),
+                         (["no_ownership_lock_before_the_replacement", "no_ownership_lock_after_the_replacement"], []))
+
+    def test_what_the_commands_leave_in_the_isolated_root_is_seen(self):
+        observer = self.installation()
+        call = observer.installed_call
+
+        def leaving(*arguments, **options):
+            (observer.account / ".agentdeck-dev").mkdir(exist_ok=True)
+            return call(*arguments, **options)
+        observer.installed_call = leaving
+        case = observer.command("exchange", "within_recheck")
+        self.assertTrue(case["next_isolated"]["isolated"])
+        self.assertTrue(observer.two_writers("exchange")["isolated"]["isolated"])
+        observer.installed_call = call
+        self.assertFalse(observer.command("exchange", "within_recheck")["next_isolated"]["isolated"])
+
+    def test_what_held_does_comes_before_the_first_instruction(self):
+        observer = self.lifecycle(watch=False)
+        tool, seen = self.native(self.work / "tool"), []
+
+        def held():
+            # Stopped, registered and proven, and it still runs without its path.
+            process = observer.started[-1].process
+            seen.append((observer.kernel.stopped(process.pid), observer.kernel.identity(process.pid)[0] in observer.numbers))
+            tool.rename(self.work / "gone")
+        observation = observer.start([str(tool), "0"], {}, "held", lambda: self.assertEqual(seen, []), held)
+        self.assertEqual((observation.wait(self.PATIENCE), seen), (0, [(True, True)]))
+        # Nothing is at the path any more, so nothing more starts from it.
+        with self.assertRaises(FileNotFoundError):
+            observer.start([str(tool), "0"], {}, "gone", lambda: self.fail("it was made"))
+
+    def test_only_the_installation_of_the_run_is_started(self):
+        observer = self.lifecycle(watch=False)
+        observer.make_bundle(observer.bundle)
+        observer.check_installed()
+        other = self.root / "other"
+        HARNESS["shutil"].copytree(observer.bundle, other)
+        for change, back in ((lambda: observer.bundle.rename(self.root / "moved") and other.rename(observer.bundle),
+                              lambda: observer.bundle.rename(other) and (self.root / "moved").rename(observer.bundle)),
+                             (lambda: observer.account.rename(self.root / "moved") and observer.account.mkdir(mode=0o700),
+                              lambda: observer.account.rmdir() or (self.root / "moved").rename(observer.account)),
+                             (lambda: observer.installed.chmod(0o700) or observer.installed.write_text("#!/bin/sh\n"), lambda: None)):
+            change()
+            with self.subTest(change=change), self.assertRaisesRegex(HARNESS["Refusal"], "stand-in installation is not"):
+                observer.installed_call("version")
+            self.assertEqual(observer.started.pop().process.returncode, -signal.SIGKILL)
+            back()
+
+    def test_the_stand_in_is_given_its_own_account_and_no_other(self):
+        observer = self.lifecycle(cli="/usr/bin/env\n", watch=False)
+        observer.make_bundle(observer.bundle)
+        with patch.dict(os.environ, {"AGENTDECK_STATE_DIR": "/nonexistent"}):
+            label, observation = observer.installed_call("version", pause=(3, self.work))
+        observation.wait(self.PATIENCE)
+        env = dict(line.split("=", 1) for line in observer.output(label).decode().splitlines() if "=" in line)
+        self.assertEqual({env.get(name) for name in ("HOME", "CFFIXED_USER_HOME", "AGENTDECK_ACCEPTANCE_ACCOUNT_HOME")}, {str(self.work / "account")})
+        self.assertEqual(env["AGENTDECK_ACCEPTANCE_ACCOUNT_PAUSE"], f"3:{self.work}")
+        self.assertNotIn("AGENTDECK_STATE_DIR", env)
+
+    def test_an_installation_that_does_not_work_is_no_evidence(self):
+        for status, known, reason in ((1, True, "did not work: install"), (0, False, "does not use its own state")):
+            observer = self.lifecycle(watch=False)
+            observer.installed_call = lambda *_: (None, None)
+            observer.answer = lambda *_: {"status": status, "code": None, "overdue": False, "installed_data": known}
+            with self.subTest(reason=reason), self.assertRaisesRegex(HARNESS["Refusal"], reason):
+                observer.set_up()
+            self.doCleanups()
+            self.setUp()
+
+    def test_what_is_left_at_rest_is_seen(self):
+        observer = self.lifecycle(watch=False)
+        observer.scans_over = lambda: None
+
+        def rest():
+            record = {}
+            observer.at_rest(record)
+            return {name: value for name, value in record["at_rest"].items() if name != "at_ms"}
+        nothing = {"locks": [], "descendants": [], "unsettled": [], "ownership_lock": None}
+        self.assertEqual(rest(), nothing)
+        # That the file is there says nothing: the kernel keeps this lock.
+        maintenance, observer.ownership = observer.state / "scan-maintenance.lock", self.work / "ownership.lock"
+        for path, name in ((maintenance, "locks"), (observer.ownership, "ownership_lock")):
+            path.touch()
+            with path.open() as holder:
+                self.assertNotIn(rest()[name], (["scan-maintenance.lock"], "held"))
+                fcntl.flock(holder, fcntl.LOCK_SH)
+                self.assertIn(rest()[name], (["scan-maintenance.lock"], "held"))
+        (observer.state / "scan.lock").write_text("v1:1:" + "0" * 32)
+        # The cleanup of the observer ends it, too.
+        child = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        observer.owned[observer.kernel.identity(child.pid)[0]] = child.pid
+        with patch.object(observer, "strays", lambda _unsettled: [8]):
+            self.assertEqual(rest(), {"locks": ["scan.lock"], "descendants": [child.pid], "unsettled": [8], "ownership_lock": "free"})
+
+    def test_a_worker_of_a_moved_bundle_still_counts(self):
+        observer = self.lifecycle(watch=False)
+        for path, expected in ((observer.cli, True), (observer.helper, True), (observer.installed, True),
+                               (observer.previous / "Contents/Helpers/agentdeck", True), (self.work / "x", False), ("/usr/bin/true", False)):
+            self.assertEqual(observer.runs_helper(str(path)), expected, path)
+        self.assertFalse(observer.runs_helper(None))
+
+    def test_the_whole_run(self):
+        observer = self.lifecycle(self.APP + self.LEAVES, 'sleep 0.3\necho "{}"\n', watch=False)
+        observer.drain_log = lambda _began: ("", None)
+        observer.installed_call = ModelCLI(observer)
+        observer.workers_since = lambda _at: [1]
+        # The kernel shows the interpreter in place of the script.
+        path = observer.kernel.path
+        observer.kernel.path = lambda pid: str(observer.executable) if observer.alive() and pid == observer.app_exit.process.pid else path(pid)
+        ask, routes, roots = observer.ask_to_leave, [], []
+
+        def ask_to_leave(route):
+            routes.append(route)
+            return ask("sigterm")
+        rest = observer.at_rest
+
+        def at_rest(record):
+            rest(record)
+            roots.append((record["phase"], observer.locks_of))
+        observer.ask_to_leave, observer.at_rest = ask_to_leave, at_rest
+        output = io.StringIO()
+        with patch.dict(HARNESS, ORPHAN_READER_MS=300, QUIET_MS=300, LOG_ATTEMPTS=1), redirect_stdout(output):
+            status = observer.run()
+        *phases, result = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual([each["phase"] for each in phases], ["quit", "upgraded", "quit", "upgraded", "quit", "set_up", "installed_cli", "installed_cli"])
+        self.assertEqual([each["how"] for each in phases if "how" in each], ["move", "exchange"] * 2)
+        self.assertEqual((status, result["mode"], result["failures"], result["missing"]), (3, "handoff", [], list(HARNESS["ELSEWHERE"])))
+        # Sparkle's way, and the locks of the App's own state and then of the stand-in's.
+        self.assertEqual(routes, ["terminate"] * 3)
+        self.assertEqual(roots, [("quit", observer.state)] * 3 + [("installed_cli", observer.account / ".agentdeck")] * 2)
+        self.finish(observer)
+        self.assertEqual(list((self.work / "i").iterdir()), [])
+
+    def finish(self, observer):
+        with patch.dict(HARNESS, ORPHAN_READER_MS=200, STOP_SECONDS=2):
+            observer.close()
+
+    def test_the_entry_runs_this_mode(self):
+        argv = ["--app", "/a", "--home", "/h", "--cli", "/c", "--app-sha256", "c" * 64, *LifecycleTests.ARGUMENTS]
+        called = []
+        with patch.dict(HARNESS, run_lifecycle=lambda args, _script, observer: called.append((args, observer)) or 3), patch.object(signal, "signal"), \
+                patch.object(os, "umask"):
+            self.assertEqual(HARNESS["main"](argv, SCRIPT, "handoff"), 3)
+        (args, observer), = called
+        self.assertIs(observer, HARNESS["Handoff"])
+        self.assertFalse(hasattr(args, "real_sleep"))
+        for refused in ([*argv, "--real-sleep"], [*argv, "--timeout", "1"]):
+            with self.subTest(refused=refused[-2:]), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                HARNESS["parse_lifecycle"](refused, "handoff")
+        result = subprocess.run(["/bin/bash", str(SCRIPT), "handoff", *argv], env=dict(os.environ, AGENTDECK_RESIDENT_PYTHON=sys.executable),
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual((result.returncode, json.loads(result.stdout)["reason"]), (1, "aborted"), result.stderr)
 
 
 if __name__ == "__main__":

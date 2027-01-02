@@ -345,6 +345,7 @@ class SelectorTests(unittest.TestCase):
     repo = Path(__file__).resolve().parents[1]
     routing = "AgentDeckSharedTests/ResidentReadRoutingTests"
     drain = "AgentDeckAppTests/ResidentAppDrainTests"
+    handoff = "AgentDeckAppTests/ResidentHandoffTests"
     method = "testPairedReadsReuseOneChildAndSendTheOriginalSelectors"
 
     def test_shell_accepts_only_current_classes_and_methods(self):
@@ -368,6 +369,8 @@ class SelectorTests(unittest.TestCase):
             (root / "scripts/test-macos-app.sh").write_text(f'printf "%s\\n" "$@" > {root}/handed\n')
             drained = self.drain + "/testTheRunningAppCatchesSIGTERM"
             for args, status in [([self.drain], 0), ([drained], 0), ([self.drain + "/testMissing"], 2),
+                                 ([self.handoff], 0), ([self.handoff + "/testAnExchangedBundleNeverOpensTheLock"], 0),
+                                 ([self.handoff + "/testTheRunningAppCatchesSIGTERM"], 2), (["AgentDeckSharedTests/ResidentHandoffTests"], 2),
                                  (["AgentDeckSharedTests/ResidentAppDrainTests"], 2), (["AgentDeckAppTests/AppUpdaterTests"], 2),
                                  (["--allow-xcode-registration", self.drain], 2), ([self.routing], 0), ([self.routing + "/" + self.method], 0),
                                  ([g.SUITE], 0), ([g.SUITE + "/testEmbeddedHelperHandshakeAndMiss"], 0),
@@ -389,7 +392,10 @@ class SelectorTests(unittest.TestCase):
         # That route neither builds nor launches a test host.
         with self.assertRaisesRegex(ValueError, "selector"):
             g.main(["selector", str(self.repo), self.drain, "0"])
+        with self.assertRaisesRegex(ValueError, "selector"):
+            g.main(["selector", str(self.repo), self.handoff, "0"])
         g.main(["app-selector", str(self.repo), self.drain])
+        g.main(["app-selector", str(self.repo), self.handoff])
         with self.assertRaisesRegex(ValueError, "selector"):
             g.main(["app-selector", str(self.repo), self.routing])
 

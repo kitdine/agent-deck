@@ -25,6 +25,7 @@
 		A10000000000000000000110 /* ResidentScanDrainTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000110 /* ResidentScanDrainTests.swift */; };
 		A10000000000000000000105 /* ResidentRefreshActionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000105 /* ResidentRefreshActionTests.swift */; };
 		A10000000000000000000111 /* ResidentAppDrainTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000111 /* ResidentAppDrainTests.swift */; };
+		A10000000000000000000112 /* ResidentHandoffTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000112 /* ResidentHandoffTests.swift */; };
 		A10000000000000000000106 /* ResidentQuotaProjectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000106 /* ResidentQuotaProjectionTests.swift */; };
 		A10000000000000000000007 /* DesktopLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000006 /* DesktopLog.swift */; };
 		A10000000000000000000046 /* PerfTrace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000003F /* PerfTrace.swift */; };
@@ -146,6 +147,7 @@
 		A20000000000000000000110 /* ResidentScanDrainTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentScanDrainTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000105 /* ResidentRefreshActionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentRefreshActionTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000111 /* ResidentAppDrainTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentAppDrainTests.swift; sourceTree = "<group>"; };
+		A20000000000000000000112 /* ResidentHandoffTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentHandoffTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000106 /* ResidentQuotaProjectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResidentQuotaProjectionTests.swift; sourceTree = "<group>"; };
 		A20000000000000000000006 /* DesktopLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLog.swift; sourceTree = "<group>"; };
 		A2000000000000000000003F /* PerfTrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerfTrace.swift; sourceTree = "<group>"; };
@@ -433,6 +435,7 @@
 				A20000000000000000000023 /* MenuBarChromeTests.swift */,
 				A20000000000000000000105 /* ResidentRefreshActionTests.swift */,
 				A20000000000000000000111 /* ResidentAppDrainTests.swift */,
+				A20000000000000000000112 /* ResidentHandoffTests.swift */,
 				73D7A3A9F9B64758B4002002 /* ProviderSwitchPickerTests.swift */,
 				73D7A3A9F9B64758B4002003 /* ProviderSwitchRenderingTests.swift */,
 				73D7A3A9F9B64758B4002004 /* ProviderSwitchPopoverTests.swift */,
@@ -806,6 +809,7 @@
 				A1000000000000000000001E /* MenuBarChromeTests.swift in Sources */,
 				A10000000000000000000105 /* ResidentRefreshActionTests.swift in Sources */,
 				A10000000000000000000111 /* ResidentAppDrainTests.swift in Sources */,
+				A10000000000000000000112 /* ResidentHandoffTests.swift in Sources */,
 				73D7A3A9F9B64758B4001002 /* ProviderSwitchPickerTests.swift in Sources */,
 				73D7A3A9F9B64758B4001003 /* ProviderSwitchRenderingTests.swift in Sources */,
 				73D7A3A9F9B64758B4001004 /* ProviderSwitchPopoverTests.swift in Sources */,

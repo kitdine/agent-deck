@@ -33,7 +33,8 @@ ROUTING_SUITE = "AgentDeckSharedTests/ResidentReadRoutingTests"
 SUITE_SOURCES = {SUITE: TEST_SOURCE, ROUTING_SUITE: TEST_SOURCE.with_name("ResidentReadRoutingTests.swift")}
 # Suites that need the App as their host. The private route builds no test host
 # and never admits them; test-macos-app.sh runs them in its isolated App.
-APP_SUITES = {"AgentDeckAppTests/ResidentAppDrainTests": Path("apps/macos/AgentDeckAppTests/ResidentAppDrainTests.swift")}
+APP_SUITES = {"AgentDeckAppTests/" + name: Path(f"apps/macos/AgentDeckAppTests/{name}.swift")
+              for name in ("ResidentAppDrainTests", "ResidentHandoffTests")}
 HOSTED_SUITES = {"resident": SUITE, "routing": ROUTING_SUITE}
 MAC = Path("apps/macos")
 PROJECT = MAC / "AgentDeck.xcodeproj"

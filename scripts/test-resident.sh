@@ -3,8 +3,8 @@ set -euo pipefail
 
 mode=${1:-}
 case "$mode" in
-  control|lifecycle) shift ;;
-  handoff|compare) printf '%s: 尚未实现\n' "$1" >&2; exit 2 ;;
+  control|lifecycle|handoff) shift ;;
+  compare) printf '%s: 尚未实现\n' "$1" >&2; exit 2 ;;
   *) printf 'usage: %s {control|lifecycle|handoff|compare} [options]\n' "$0" >&2; exit 2 ;;
 esac
 
@@ -136,13 +136,22 @@ def entry_id(path):
     return info.st_dev & 0xffffffff, info.st_ino
 
 
-def rename_new(source, target):
-    """A rename that never replaces what is at the target, not even an empty
-    directory (renamex_np, RENAME_EXCL)."""
+def rename(source, target, flags):
     libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-    if libc.renamex_np(os.fsencode(source), os.fsencode(target), ctypes.c_uint(4)) != 0:
+    if libc.renamex_np(os.fsencode(source), os.fsencode(target), ctypes.c_uint(flags)) != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), str(target))
+
+
+def rename_new(source, target):
+    """A rename that never replaces what is at the target, not even an empty
+    directory (RENAME_EXCL)."""
+    rename(source, target, 4)
+
+
+def rename_swap(one, other):
+    """Two existing entries change places at once (RENAME_SWAP)."""
+    rename(one, other, 2)
 
 
 def remove_made(path, identity):
@@ -217,20 +226,34 @@ def input_digest(home):
     return {"sha256": digest.hexdigest(), "files": file_count, "bytes": byte_count}
 
 
+def transient_state(state):
+    """What is there only while something uses this state root."""
+    return [name for name in (*STATE_LOCKS, ".scan-runtime-parent") if os.path.lexists(state / name)]
+
+
+def lock_state(path):
+    """"held" or "free" of a lock that the kernel keeps, or None without the
+    file. That the file is there says nothing. For this moment it is taken, so
+    it is asked only where a program that wants it waits for it."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return "free"
+    except BlockingIOError:
+        return "held"
+    finally:
+        os.close(fd)
+
+
 def no_runtime(home):
     state = home / ".agentdeck"
-    for name in (*STATE_LOCKS, ".scan-runtime-parent"):
-        if os.path.lexists(state / name):
-            raise Polluted(f"same_root_runtime_or_transient_state:{name}")
-    maintenance = state / "scan-maintenance.lock"
-    if maintenance.exists():
-        fd = os.open(maintenance, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise Polluted("same_root_runtime:scan-maintenance.lock") from error
-        finally:
-            os.close(fd)
+    for name in transient_state(state):
+        raise Polluted(f"same_root_runtime_or_transient_state:{name}")
+    if lock_state(state / "scan-maintenance.lock") == "held":
+        raise Polluted("same_root_runtime:scan-maintenance.lock")
 
 
 @contextmanager
@@ -2083,26 +2106,44 @@ WINDOWS = {"quit": "calls_requested_during_exit", "crashed": "calls_requested_du
            "suspended": "calls_while_suspended", "upgraded": "calls_without_a_bundle"}
 
 
-def judge_calls(calls):
+def judge_calls(calls, names=tuple(CLI_CALLS)):
     """The CLI works in every phase. A busy answer counts only once the same
-    command has succeeded after it."""
+    command of the same executable has succeeded after it: another one says
+    nothing of this one. An error that a command reported is one whatever it
+    exits with."""
+    def failed(attempt):
+        return attempt["status"] != 0 or attempt["code"] is not None
+
     failures = []
-    for name in CLI_CALLS:
-        attempts = calls.get(name) or []
-        if not attempts:
+    for name in names:
+        by_image = {}
+        for attempt in calls.get(name) or []:
+            by_image.setdefault(attempt["image"], []).append(attempt)
+        if not by_image:
             failures.append(f"{name}:not_run")
-        elif attempts[-1]["status"] != 0:
-            failures.append(f"{name}:{attempts[-1]['code'] or 'exit_%s' % attempts[-1]['status']}")
-        elif any(a["status"] != 0 and a["code"] != "state_busy" for a in attempts[:-1]):
-            failures.append(f"{name}:failed_before_success")
+        for attempts in by_image.values():
+            if failed(attempts[-1]):
+                failures.append(f"{name}:{attempts[-1]['code'] or 'exit_%s' % attempts[-1]['status']}")
+            elif any(failed(a) and a["code"] != "state_busy" for a in attempts[:-1]):
+                failures.append(f"{name}:failed_before_success")
+    return list(dict.fromkeys(failures))
+
+
+def judge_writers(phase):
+    failures = []
+    if phase.get("two_workers_ms", 0) > WORKER_HANDOVER_MS:
+        failures.append("more_than_one_scan_writer")
+    if phase.get("foreign_scan_owners"):
+        failures.append("scan_lock_held_by_a_dead_or_foreign_process")
     return failures
 
 
 def unseen_in_window(phase):
     """The commands that were never under way during the phase's own event. An
     App killed outright leaves no time to start one: the scan that was running
-    then is asked about instead."""
-    if phase["phase"] not in WINDOWS or phase["phase"] == "crashed":
+    then is asked about instead. Two bundles that change places at once leave
+    no time without one."""
+    if phase["phase"] not in WINDOWS or phase["phase"] == "crashed" or phase.get("how") == "exchange":
         return []
     calls = phase.get(WINDOWS[phase["phase"]]) or {}
     return [name for name in CLI_CALLS if not any(attempt.get("in_window") for attempt in calls.get(name) or [])]
@@ -2197,6 +2238,10 @@ def unproven(phase):
     if phase["phase"] not in ("quit", "crashed"):
         return []
     gaps = []
+    if phase.get("exit") and not phase["exit"]["in_time"]:
+        # Nobody saw the App after its time was up, and its end was noticed only
+        # then. It may have ended just before that.
+        gaps.append("exit_in_time")
     if phase.get("request") is None:
         gaps.append("request_time")
     if phase["phase"] == "quit" and phase.get("exit"):
@@ -2214,10 +2259,7 @@ def judge_phase(phase):
     if name in WINDOWS:
         window = phase.get(WINDOWS[name]) or {}
         failures += [f"{WINDOWS[name]}:{failure}" for failure in judge_calls(window) if not failure.endswith(":not_run")]
-    if phase.get("two_workers_ms", 0) > WORKER_HANDOVER_MS:
-        failures.append("more_than_one_scan_writer")
-    if phase.get("foreign_scan_owners"):
-        failures.append("scan_lock_held_by_a_dead_or_foreign_process")
+    failures += judge_writers(phase)
     if name in ("quit", "crashed"):
         ended = phase.get("exit")
         if ended is None:
@@ -2237,7 +2279,7 @@ def judge_phase(phase):
         if phase.get("started_after_exit"):
             failures.append("work_replayed_after_exit")
         kept = phase.get("kept_cli")
-        if kept is None or kept["status"] != 0:
+        if kept is None or kept["status"] != 0 or kept["code"] is not None:
             failures.append("cli_started_before_the_exit_did_not_finish")
     else:
         if name != "not_started" and not phase.get("app_alive"):
@@ -2422,6 +2464,549 @@ def acceptance_app(path):
     return executable, helper
 
 
+# handoff: what an update of the App meets, on the same terms as lifecycle.
+#
+# The App is asked from outside to leave, the way Sparkle does, and its bundle
+# is replaced only once it is gone. Then the CLI of a stand-in installation is
+# started while its own bundle is replaced. Both kinds of replacement happen
+# only between copies that this run made. None of it is Sparkle itself.
+REPLACEMENTS = ("move", "exchange")
+# Where the command stands when its bundle is taken away: the account lookup at
+# which it is held, or None. An acceptance build pauses at the n-th one. The
+# CLI looks the account up once inside every resolution, between finding its
+# own executable and looking for the recorded one, and on its own after the
+# default root was chosen (2) and before the ownership lock is taken (4).
+# Inside the last resolution (5) it holds that lock.
+CLI_POINTS = {
+    "start": None,
+    "before_selection": None,
+    "within_selection": 1,
+    "before_recheck": 2,
+    "within_recheck": 3,
+    "before_recheck_under_lock": 4,
+    "within_recheck_under_lock": 5,
+    "between_rounds": None,
+    "explicit_before_start": None,
+    "explicit_started": 1,
+}
+UNRESOLVED, NO_RECEIPT = "refused:executable_unresolved", "refused:receipt_missing"
+# What H4 says comes of the command while the path is missing. Between two
+# rounds nothing tells where the next resolution was, so both reasons are right.
+# Two bundles that change places leave the path whole: then everything goes on
+# with the installed state, and a watch until it is stopped.
+WITHOUT_THE_PATH = {
+    "start": {"not_started"},
+    "before_selection": {"default_isolated"},
+    "within_selection": {"default_isolated"},
+    "before_recheck": {UNRESOLVED},
+    "within_recheck": {NO_RECEIPT},
+    "before_recheck_under_lock": {UNRESOLVED},
+    "within_recheck_under_lock": {NO_RECEIPT},
+    "between_rounds": {UNRESOLVED, NO_RECEIPT},
+    "explicit_before_start": {"explicit"},
+    "explicit_started": {"explicit"},
+}
+ROOTS = ("installed", "default_isolated", "explicit")
+SESSIONS = ("--format", "json", "session", "list")
+WATCH = ("--format", "ndjson", "watch", "--interval", "200ms")
+# A watch that is asked to end finishes what it is at and exits with 0. Its end
+# is seen a moment late, so up to DRAIN_SLACK_MS more tells nothing.
+WATCH_STOP_MS = 10_000
+# A command that is held gives up after two minutes (resolver_acceptance.go).
+# Its start is seen a moment late.
+PAUSE_MS = 110_000
+# No run of this script tells these, whatever it finds.
+ELSEWHERE = ("sparkle_replacement:needs_the_assembled_candidate",
+             "ownership_lock_of_the_app:needs_ResidentHandoffTests_of_the_same_candidate")
+PROTOCOL = {"installed", "stopped"}.union(*WITHOUT_THE_PATH.values())
+# A watch that was asked to end and was ended by that signal before it can have
+# listened to it.
+NOT_YET_LISTENING = "ended_before_it_listened"
+
+
+# What is judged of a command beside a replacement, in two layers, as
+# docs/topics/helper-resident-service/architecture.md lists them. The names of
+# the arguments are what a rule reads: it is given that evidence and nothing
+# else. All but `how`, `point`, `touched` and `outcome` are one record each, of
+# one moment: the name says which. So a rule that needs to know whether the
+# command was there when its lock was looked at reads that look and no later
+# one. A rule of the first layer says what is proven to be wrong, and no other
+# rule and no missing evidence takes that back. One of the second layer says
+# what nothing tells, and only ever adds to what is missing.
+OF_A_COMMAND = ("bundles", "roots_before", "lock_before", "replaced", "start_error", "lock_look", "release_look",
+                "watch_before", "watch_beside", "session", "watch_through", "watch_after", "watch_end", "asked", "answer",
+                "path_after", "lock_after", "roots_after", "next_command", "next_isolated")
+OF_TWO_SCANS = ("bundles", "lock_before", "lock_look", "release_look", "scans", "workers", "retries", "isolated")
+
+
+def what_changed(roots_before, roots_after):
+    return {root: roots_before[root] != roots_after[root] for root in ROOTS}
+
+
+def what_came_of_it(point, start_error, asked, answer, touched):
+    """The outcome, from what the command answered and the traces it left. An
+    error that it reported is its outcome, whatever it exits with. "unknown"
+    when it says that it succeeded and nothing shows where."""
+    if start_error is not None:
+        return "not_started" if start_error["error"] == "ENOENT" else "start_failed:" + start_error["error"]
+    if answer["overdue"]:
+        return "did_not_end"
+    status, code = answer["status"], answer["code"]
+    asked = asked is not None and asked["alive"]
+    if code == "state_ownership_refused" and answer["resource"] == "state_root" and (status == 1 or status == -signal.SIGTERM and asked):
+        # It no longer listens to signals when it reports this.
+        return f"refused:{answer['reason']}"
+    if status == -signal.SIGTERM and asked and code is None and not answer["told"]:
+        return NOT_YET_LISTENING
+    if status != 0 or code is not None:
+        return f"error:{code or status}"
+    if point == "between_rounds":
+        return "stopped" if asked else "ended_on_its_own"
+    isolated = [root for root in ROOTS[1:] if touched[root]]
+    if answer["installed_data"]:
+        return "installed" if not isolated else "unknown"
+    return isolated[0] if len(isolated) == 1 else "unknown"
+
+
+# What some of the rules take for granted, each proven by evidence of its own.
+
+def never_gone(how, replaced, path_after):
+    return how == "exchange" and not replaced["path_missing"] and not path_after["path_missing"]
+
+
+def gone_since(how, replaced, path_after):
+    return how == "move" and replaced["path_missing"] and path_after["path_missing"]
+
+
+def was_held(look):
+    """At the moment of this look it had paused, it was there, and it cannot
+    have gone on by itself. Nothing that was seen later takes that back."""
+    return look is not None and look["paused"] and look["alive"] and look["after_ms"] < PAUSE_MS
+
+
+def had_chosen(point, lock_before, lock_look, release_look, watch_before, watch_after):
+    """That it had settled on the installed state while its path was whole:
+    one look that shows it is enough. A lock that nobody held before this
+    watch started is its own."""
+    if point == "between_rounds":
+        return watch_before["told"] or lock_before["lock"] == "free" and any(look is not None and look["lock"] == "held" for look in (watch_before, watch_after))
+    return any(was_held(look) for look in (lock_look, release_look)) and CLI_POINTS[point] > 1
+
+
+def at_its_place(how, point, replaced, path_after, release_look, watch_before):
+    """Where it stood when its bundle was replaced. One that was still held
+    when it was let go had been held through the replacement, and a watch that
+    was once over its first round stays over it."""
+    if not never_gone(how, replaced, path_after) and not gone_since(how, replaced, path_after):
+        return False
+    if point == "between_rounds":
+        return completed(watch_before["events"])
+    return CLI_POINTS[point] is None or was_held(release_look)
+
+
+def time_to_stop(asked, answer):
+    """How long it took to end since it was asked to, if it was."""
+    return answer["ended_ms"] - asked["at_ms"] if asked is not None and asked["alive"] else None
+
+
+# First layer: what is proven to be wrong.
+
+def beyond(point, outcome, touched, allowed):
+    """What it did that is not among the outcomes it may have there."""
+    if outcome not in allowed:
+        yield f"came_out_as:{outcome}"
+    # A watch used the installed state before, and it still closes it.
+    roots = allowed | {"installed"} if allowed & {"installed", "stopped"} or point == "between_rounds" else allowed
+    yield from (f"{root}_state_changed" for root in ROOTS if touched[root] and root not in roots)
+
+
+def outside_the_protocol(outcome):
+    if outcome not in PROTOCOL | {NOT_YET_LISTENING}:
+        yield f"came_out_as:{outcome}"
+
+
+def not_of_this_call(point, outcome, touched):
+    """An explicit root is the only one, wherever the command stood. No other
+    call uses that one, and a path that was there can be started."""
+    if point.startswith("explicit"):
+        yield from beyond(point, outcome, touched, {"explicit"})
+    else:
+        if outcome == "explicit" or outcome == "not_started" and point != "start":
+            yield f"came_out_as:{outcome}"
+        if touched["explicit"]:
+            yield "explicit_state_changed"
+
+
+def although_the_path_was_whole(how, point, replaced, path_after, outcome, touched):
+    if never_gone(how, replaced, path_after) and not point.startswith("explicit"):
+        yield from beyond(point, outcome, touched, {"stopped", NOT_YET_LISTENING} if point == "between_rounds" else {"installed"})
+
+
+def after_it_had_chosen(point, lock_before, lock_look, release_look, watch_before, watch_after, outcome, touched):
+    if had_chosen(point, lock_before, lock_look, release_look, watch_before, watch_after):
+        if outcome == "default_isolated":
+            yield "came_out_as:default_isolated"
+        if touched["default_isolated"]:
+            yield "default_isolated_state_changed"
+
+
+def other_than_its_place_allows(how, point, replaced, path_after, release_look, watch_before, outcome, touched):
+    """A watch that goes on for the whole timeout without its path comes out as
+    stopped here: every round begins with a look at the path."""
+    if gone_since(how, replaced, path_after) and at_its_place(how, point, replaced, path_after, release_look, watch_before):
+        yield from beyond(point, outcome, touched, WITHOUT_THE_PATH[point])
+
+
+def changed_although_refused(point, outcome, touched):
+    if outcome.startswith(("refused:", "not_started", "start_failed:")):
+        yield from (f"{root}_state_changed" for root in ROOTS if touched[root] and (root != "installed" or point != "between_rounds"))
+
+
+def changed_both_default_roots(touched):
+    if touched["installed"] and touched["default_isolated"]:
+        yield "both_default_states_changed"
+
+
+def lock_held_before_the_start(lock_before):
+    if lock_before["lock"] == "held":
+        yield "ownership_lock_held_before_the_start"
+
+
+def lock_held_after_the_end(lock_after):
+    if lock_after["lock"] == "held":
+        yield "ownership_lock_held_after_the_end"
+
+
+def no_lock_when_due(point, lock_look):
+    if point == "within_recheck_under_lock" and was_held(lock_look) and lock_look["lock"] == "free":
+        yield "no_ownership_lock_while_it_used_the_state"
+
+
+def lock_held_too_early(point, lock_before, lock_look):
+    if point != "within_recheck_under_lock" and was_held(lock_look) and lock_look["lock"] == "held" and lock_before["lock"] == "free":
+        yield "ownership_lock_held_before_it_was_due"
+
+
+def not_at_its_pause_in_time(lock_look):
+    """It had neither paused nor ended when the time for that was up. Whatever
+    it came to later does not take that back."""
+    if lock_look is not None and lock_look["overdue"]:
+        yield "neither_paused_nor_ended_in_time"
+
+
+def scan_not_completed_in_time(watch_before, watch_through, watch_after):
+    """It had neither completed the scan that was waited for nor ended when the
+    time for that was up. One that it told of later came too late."""
+    for when, look in (("before", watch_before), ("beside", watch_through), ("after", watch_after)):
+        if look is not None and look["overdue"]:
+            yield f"no_completed_scan_in_time_{when}_the_replacement"
+
+
+def went_on_without_its_path(how, point, replaced, path_after, release_look, watch_before, watch_end):
+    """Every round begins with a look at the path, so a watch that was over its
+    first one has to end by itself. It was still there when the time for that
+    was up, whatever it reported at its end."""
+    if watch_end is not None and watch_end["overdue"] and at_its_place(how, point, replaced, path_after, release_look, watch_before):
+        yield "went_on_without_its_path"
+
+
+def watch_without_its_lock(how, replaced, path_after, lock_before, watch_before, watch_after, outcome, touched):
+    """A watch keeps the lock from before its first scan to its end. Without a
+    sign that it uses the installed state it may not have come to that yet.
+    Only that state is ever refused for want of an installation, and a watch
+    uses one state all the time."""
+    due, installed = False, never_gone(how, replaced, path_after) or outcome in (UNRESOLVED, NO_RECEIPT) or touched["installed"]
+    for when, look in (("before", watch_before), ("after", watch_after)):
+        if look is not None:
+            due = due or look["told"] and (when == "before" or installed)
+            if due and look["lock"] == "free" and look["alive"]:
+                yield f"no_ownership_lock_{when}_the_replacement"
+            due = due or look["lock"] == "held" and lock_before["lock"] == "free"
+
+
+def ended_before_the_replacement(watch_before):
+    if watch_before is not None and (watch_before["reported"] or not watch_before["alive"]):
+        yield "ended_before_the_replacement"
+
+
+def too_long_to_stop(asked, answer):
+    if (time_to_stop(asked, answer) or 0) > WATCH_STOP_MS + DRAIN_SLACK_MS:
+        yield "took_too_long_to_stop"
+
+
+def next_did_not_end(next_command):
+    """Nor does an exit with 0 that came after its time was up."""
+    if next_command is not None and next_command["overdue"]:
+        yield "next_command:did_not_end"
+
+
+def next_is_not_installed(next_command):
+    if next_command is not None and (next_command["status"] != 0 or next_command["code"] is not None or not next_command["installed_data"]):
+        yield "next_command:not_the_installed_state"
+
+
+def next_changed_the_isolated_root(next_isolated):
+    if next_isolated is not None and next_isolated["isolated"]:
+        yield "next_command:default_isolated_state_changed"
+
+
+CLI_SIGNALS = (outside_the_protocol, not_of_this_call, although_the_path_was_whole, after_it_had_chosen, other_than_its_place_allows,
+               changed_although_refused, changed_both_default_roots, lock_held_before_the_start, lock_held_after_the_end, no_lock_when_due,
+               lock_held_too_early, not_at_its_pause_in_time, scan_not_completed_in_time, went_on_without_its_path, watch_without_its_lock,
+               ended_before_the_replacement, too_long_to_stop, next_did_not_end, next_is_not_installed, next_changed_the_isolated_root)
+
+
+# Second layer: what nothing tells.
+
+def place_not_known(how, point, replaced, path_after, release_look, watch_before):
+    if not at_its_place(how, point, replaced, path_after, release_look, watch_before):
+        yield "not_known_where_the_command_stood"
+
+
+def another_bundle_ran(how, point, bundles, answer, next_command):
+    """What it was made of was seen before it ran. One that starts after an
+    exchange is of the new bundle, as is the next command in any case."""
+    if answer is not None and answer["image"] != bundles["new" if how == "exchange" and point == "start" else "old"]:
+        yield "not_known_to_run_from_the_bundle_of_its_place"
+    if next_command is not None and next_command["image"] != bundles["new"]:
+        yield "next_command:not_known_to_run_from_the_new_bundle"
+
+
+def lock_not_readable(lock_before, lock_look):
+    if lock_before["lock"] is None:
+        yield "ownership_lock_before_the_start_not_readable"
+    if lock_look is not None and lock_look["lock"] is None:
+        yield "ownership_lock_while_it_was_held_not_readable"
+
+
+def later_locks_not_readable(lock_after, watch_before, watch_after):
+    if lock_after["lock"] is None:
+        yield "ownership_lock_after_the_end_not_readable"
+    yield from (f"ownership_lock_{when}_the_replacement_not_readable" for when, look in (("before", watch_before), ("after", watch_after))
+                if look is not None and look["lock"] is None)
+
+
+def order_not_known(watch_beside, outcome):
+    """One that ended before the replacement had written its answer by then."""
+    if watch_beside is not None and watch_beside["reported"] and outcome.startswith("refused:"):
+        yield "it_may_have_refused_before_the_replacement"
+
+
+def change_not_read(how, watch_before, watch_beside, watch_through, answer, next_command):
+    """Why it is not known that a round which began after the replacement read
+    the session that was added last. A round looks at the bundle when it
+    begins, so the one that was under way says nothing of the new bundle, and a
+    session is added for it alone. No event names a session. But when all
+    before it was completed, the last one is the only change there is, so the
+    next completed scan is the one that read it, and the state has it. Each
+    record has what was said since the one before it."""
+    if how == "move" or watch_through is None:
+        return
+    if not completed((*watch_before["events"], *watch_beside["events"])):
+        yield "an_earlier_change_was_outstanding"
+    elif not completed(watch_through["events"]):
+        yield "the_round_beside_the_replacement_is_not_known_to_be_over"
+    elif not completed(answer["events"]):
+        yield "no_completed_scan_after_the_replacement"
+    elif next_command is None or next_command["listed"] is not True:
+        yield "the_change_is_not_known_to_be_in_the_state"
+
+
+def did_not_listen_yet(outcome):
+    if outcome == NOT_YET_LISTENING:
+        yield "asked_to_end_before_it_listened"
+
+
+def near_the_limit_to_stop(asked, answer):
+    if WATCH_STOP_MS < (time_to_stop(asked, answer) or 0) <= WATCH_STOP_MS + DRAIN_SLACK_MS:
+        yield "too_close_to_the_limit_to_stop"
+
+
+def next_not_run(next_command):
+    if next_command is None:
+        yield "next_command:not_run"
+
+
+CLI_GAPS = (place_not_known, another_bundle_ran, lock_not_readable, later_locks_not_readable, order_not_known, change_not_read,
+            did_not_listen_yet, near_the_limit_to_stop, next_not_run)
+
+
+def scan_events(text, domain):
+    """What a watch said of its scans of one domain, in order."""
+    found = []
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("domain") == domain:
+            found.append(Seen({key: event.get(key) for key in ("type", "domain", "skipped", "reason")}))
+    return found
+
+
+def completed(events):
+    """The last of them says that everything there was has been read."""
+    return bool(events) and events[-1]["type"] == "scan_completed" and events[-1]["skipped"] is False and not events[-1]["reason"]
+
+
+def evidence_of(rule):
+    """The names of what a rule reads."""
+    return rule.__code__.co_varnames[:rule.__code__.co_argcount]
+
+
+def told_by(rules, seen):
+    """All that these rules say, each of them given its own evidence only."""
+    found = []
+    for rule in rules:
+        found += rule(*[seen[name] for name in evidence_of(rule)])
+    return list(dict.fromkeys(found))
+
+
+def evidence_about(case):
+    """All that the rules may read of a command: what was seen, each under its
+    own name and None where there was nothing to see, and what that comes to."""
+    seen = {**dict.fromkeys(OF_A_COMMAND), **case}
+    seen["touched"] = what_changed(seen["roots_before"], seen["roots_after"])
+    seen["outcome"] = what_came_of_it(*(seen[name] for name in evidence_of(what_came_of_it)))
+    return seen
+
+
+def judge_cli(case):
+    """(failures, missing) of one command beside one replacement."""
+    seen = evidence_about(case)
+    return told_by(CLI_SIGNALS, seen), told_by(CLI_GAPS, seen)
+
+
+# The same of two scans that wrote to one state, one from each bundle.
+
+def of_the_bundle(bundles, name, runs):
+    """What the runs of this very bundle answered, in order. Which one a run
+    was made of is what counts, and not who it was meant to be."""
+    return [each for each in runs if each["image"] == bundles[name]]
+
+
+def a_scan_did_not_end(bundles, scans, retries):
+    """In its time. What it answered then, and who got through afterwards, is
+    another matter. Every run is of one of the two bundles."""
+    for each in (*scans, *retries):
+        if each["overdue"]:
+            yield ("old" if each["image"] == bundles["old"] else "new") + ":did_not_end"
+
+
+def a_scan_failed(bundles, scans, retries):
+    for name in ("old", "new"):
+        attempts = of_the_bundle(bundles, name, (*scans, *retries))
+        # That is a gap: busy is an answer, and nothing more came of this one.
+        if not only_busy(attempts):
+            yield from judge_calls({name: attempts}, (name,))
+
+
+def only_busy(attempts):
+    return len(attempts) == 1 and attempts[0]["code"] == "state_busy"
+
+
+def scans_changed_the_isolated_root(isolated):
+    if isolated["isolated"]:
+        yield "default_isolated_state_changed"
+
+
+def no_other_try(bundles, scans, retries):
+    """The other bundle may have got through since. That is only said."""
+    yield from (f"{name}:was_busy_and_this_bundle_did_not_try_again" for name in ("old", "new") if only_busy(of_the_bundle(bundles, name, (*scans, *retries))))
+
+
+def old_scan_not_held(release_look):
+    if not was_held(release_look):
+        yield "old_scan_not_known_to_have_been_held"
+
+
+def not_together(release_look, bundles, scans):
+    """The old one was there when it was let go, and so has to be the new one.
+    The end is seen a moment after it, so one that was seen to end this shortly
+    after the other went on may have been over before."""
+    if not was_held(release_look) or release_look["image"] != bundles["old"] or not any(
+            each["began_ms"] <= release_look["at_ms"] and each["ended_ms"] > release_look["at_ms"] + ms(REQUEST_SLACK)
+            for each in of_the_bundle(bundles, "new", scans)):
+        yield "not_known_to_run_at_the_same_time"
+
+
+def no_worker_seen(workers):
+    if not workers["pids"]:
+        yield "no_scan_worker_was_seen"
+
+
+WRITER_SIGNALS = (a_scan_did_not_end, a_scan_failed, scans_changed_the_isolated_root, lock_held_before_the_start, no_lock_when_due,
+                  not_at_its_pause_in_time)
+WRITER_GAPS = (no_other_try, old_scan_not_held, not_together, lock_not_readable, no_worker_seen)
+
+
+def judge_both_writers(writers):
+    seen = {**dict.fromkeys(OF_TWO_SCANS), **writers, "point": "within_recheck_under_lock"}
+    return told_by(WRITER_SIGNALS, seen), told_by(WRITER_GAPS, seen)
+
+
+def judge_rest(rest, owned=False):
+    """(failures, missing) once everything that was started is over. `owned`:
+    there is an ownership lock whose state can be told."""
+    if rest is None:
+        return [], ["at_rest:not_observed"]
+    failures = [f"lock_left_behind:{name}" for name in rest["locks"]]
+    if rest["descendants"]:
+        failures.append("processes_left_behind")
+    if rest["ownership_lock"] == "held":
+        failures.append("ownership_lock_held_at_rest")
+    # They may be somebody else's. Nothing tells.
+    missing = ["at_rest:processes_of_unknown_origin"] if rest["unsettled"] else []
+    if owned and rest["ownership_lock"] is None:
+        missing.append("at_rest:ownership_lock_not_readable")
+    return failures, missing
+
+
+def judge_set_up(phase):
+    """What made the stand-in installation. A command of it that fails in time
+    ends the run at once, so only the time is left to judge."""
+    return [f"{name}:did_not_end" for name, answer in phase["commands"].items() if answer["overdue"]]
+
+
+def judge_installed_cli(phase):
+    """(failures, missing) of every command beside one kind of replacement and
+    of the two scans after it."""
+    failures, missing = judge_writers(phase), []
+    parts = {point: (judge_cli, (phase.get("cases") or {}).get(point)) for point in CLI_POINTS}
+    parts["writers"] = judge_both_writers, phase.get("writers")
+    for name, (judge, seen) in parts.items():
+        wrong, unknown = ([], ["not_run"]) if seen is None else judge(seen)
+        failures += [f"{name}:{each}" for each in wrong]
+        missing += [f"{name}:{each}" for each in unknown]
+    return failures, missing
+
+
+def judge_handoff(phases):
+    """Every exit, replacement and command has to be run and hold."""
+    failures, missing, seen = [], list(ELSEWHERE), []
+    for phase in phases:
+        name = phase["phase"]
+        key = (f"quit:{1 + sum(each.startswith('quit:') for each in seen)}" if name == "quit" else
+               name if name == "set_up" else f"{name}:{phase['how']}")
+        seen.append(key)
+        if name == "installed_cli":
+            wrong, unknown = judge_installed_cli(phase)
+        elif name == "set_up":
+            wrong, unknown = judge_set_up(phase), []
+        else:
+            wrong = judge_phase(phase)
+            unknown = [*(f"{WINDOWS[name]}:{each}" for each in unseen_in_window(phase)), *unproven(phase)]
+        if name not in ("upgraded", "set_up"):
+            left, unsure = judge_rest(phase.get("at_rest"), name == "installed_cli")
+            wrong, unknown = wrong + left, unknown + unsure
+        failures += [f"{key}:{each}" for each in wrong]
+        missing += [f"{key}:{each}" for each in unknown]
+    wanted = [f"quit:{number}" for number in range(1, 2 + len(REPLACEMENTS))]
+    wanted += ["set_up", *(f"{name}:{how}" for name in ("upgraded", "installed_cli") for how in REPLACEMENTS)]
+    missing += [key for key in wanted if key not in seen]
+    return {"verdict": "fail" if failures else "incomplete", "failures": failures, "missing": missing}
+
+
 def image_identity(path):
     """What Darwin.image shows of a process that runs this file."""
     return entry_id(path)
@@ -2503,6 +3088,18 @@ def codex_excluded(path):
         return None
 
 
+def last_error(text):
+    """The error of the last answer that has one."""
+    found = {}
+    for line in text.splitlines():
+        try:
+            error = json.loads(line).get("error")
+        except (ValueError, AttributeError):
+            continue
+        found = error if isinstance(error, dict) else found
+    return found
+
+
 def process_arguments():
     table = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True,
                            errors="replace", check=True, timeout=10, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}).stdout
@@ -2520,6 +3117,24 @@ def asleep_ms(before, after):
 
 def power_clock():
     return time.clock_gettime(time.CLOCK_MONOTONIC_RAW), time.clock_gettime(time.CLOCK_UPTIME_RAW)
+
+
+class Once(dict):
+    """Records by the names of their moments. Each is given once and stays."""
+    def __setitem__(self, name, value):
+        if name in self:
+            raise TypeError(f"{name} was seen before")
+        super().__setitem__(name, value)
+
+    def stays(self, *_arguments, **_values):
+        raise TypeError("what was seen stays as it was seen")
+    __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = stays
+
+
+class Seen(Once):
+    """What was seen at one moment, or of one process until its end. What is
+    seen later is a record of its own."""
+    __setitem__ = Once.stays
 
 
 class Operator:
@@ -2553,11 +3168,14 @@ class Lifecycle:
     - it signals only processes it started and what the kernel proves to descend
       from them, by number and never by PID or name;
     - it moves and removes only paths it made, each checked to be still that."""
+    MODE = "lifecycle"
+
     def __init__(self, args, work, cli, kernel, operator):
         self.args, self.work, self.cli, self.kernel, self.operator = args, work, cli, kernel, operator
         self.app = work / args.app.name
         self.executable, self.helper = self.app / "Contents/MacOS/AgentDeck", self.app / "Contents/Helpers/agentdeck"
-        self.state = args.home / ".agentdeck-dev"
+        # Where the App keeps its state, and the root whose locks are sampled.
+        self.state = self.locks_of = args.home / ".agentdeck-dev"
         for name in ("account", "t"):
             (work / name).mkdir(mode=0o700)
         self.work_id, self.home_id, self.state_id = entry_id(work), entry_id(args.home), None
@@ -2595,6 +3213,18 @@ class Lifecycle:
             if entry_id(target) != self.made[target]:
                 raise Refusal(f"{target} is not what this run made; it was left alone")
 
+    def exchange(self, one, other):
+        """Two bundles of this run change places. Neither name is ever free."""
+        def check():
+            for path in (one, other):
+                if entry_id(path) != self.made[path]:
+                    raise Refusal(f"{path} is not what this run made; it was left alone")
+        with defer_interrupts():
+            check()
+            rename_swap(one, other)
+            self.made[one], self.made[other] = self.made[other], self.made[one]
+            check()
+
     def install(self):
         """Only this copy is ever run. The operator's bundle is done with."""
         self.copy_bundle(self.args.app, self.app)
@@ -2611,10 +3241,11 @@ class Lifecycle:
 
     # Processes
 
-    def start(self, argv, env, name, check):
+    def start(self, argv, env, name, check, held=lambda: None):
         """Runs argv once `check` has found the right bytes. They are looked at
         while the new process is held before its first instruction, and it has
-        to be made of the very file that was looked at. An interrupt is held
+        to be made of the very file that was looked at. What `held` does comes
+        after that and still before the first instruction. An interrupt is held
         back until the process is registered."""
         file = Path(argv[0])
         with defer_interrupts(), (self.work / (name + ".out")).open("wb") as out, \
@@ -2635,8 +3266,11 @@ class Lifecycle:
                 self.versions.add(child[2])
                 self.first = child[0] if self.first is None else self.first
                 check()
-                if self.kernel.image(process.pid) != image_identity(file):
+                # What it is made of is known now, whatever its path names later.
+                observation.number, observation.image = child[0], self.kernel.image(process.pid)
+                if observation.image != image_identity(file):
                     raise Refusal(f"isolation: {file} was replaced before it ran")
+                held()
             except BaseException:
                 observation.send_signal(signal.SIGKILL)
                 observation.wait(STOP_SECONDS)
@@ -2709,7 +3343,8 @@ class Lifecycle:
     def living(self):
         """({number: pid} of the descendants still there, strays)"""
         unsettled = self.follow(self.kernel.pids())
-        return ({number: pid for number, pid in self.owned.items()
+        # A list first: the sampler may add to it meanwhile.
+        return ({number: pid for number, pid in list(self.owned.items())
                  if (self.kernel.identity(pid) or (None,))[0] == number}, self.strays(unsettled))
 
     def end(self, observations):
@@ -2771,18 +3406,14 @@ class Lifecycle:
         label = f"cli{self.calls}"
         return label, self.start([str(self.cli), "--state-dir", str(self.state), *CLI_CALLS[name]], env, label, self.check_cli)
 
+    def output(self, label):
+        return (self.work / (label + ".out")).read_bytes() + b"\n" + (self.work / (label + ".err")).read_bytes()
+
     def finish_call(self, label, observation):
+        """What this one process answered, and what it was made of."""
         status = observation.wait(self.args.timeout)
-        text = (self.work / (label + ".out")).read_bytes() + b"\n" + (self.work / (label + ".err")).read_bytes()
-        code = None
-        for line in text.splitlines():
-            try:
-                error = json.loads(line).get("error")
-            except (ValueError, AttributeError):
-                continue
-            code = error.get("code") if isinstance(error, dict) else code
-        return {"status": status, "code": code, "began_ms": self.clock(observation.began), "ended_ms": self.clock(observation.at),
-                "app_alive": self.alive()}
+        return Seen(pid=observation.process.pid, image=observation.image, status=status, code=last_error(self.output(label)).get("code"),
+                    began_ms=self.clock(observation.began), ended_ms=self.clock(observation.at), app_alive=self.alive())
 
     def run_calls(self):
         """Every command in turn; a busy one again until it gets through."""
@@ -2828,34 +3459,44 @@ class Lifecycle:
         return results
 
     def within(self, calls, start, end):
-        """Says of each answer whether the command was under way in between."""
-        for attempt in (attempt for attempts in calls.values() for attempt in attempts):
-            attempt["in_window"] = attempt["began_ms"] < self.clock(end) and attempt["ended_ms"] > self.clock(start + REQUEST_SLACK)
-        return calls
+        """The same answers, each with whether the command was under way in
+        between."""
+        return {name: [Seen(attempt, in_window=attempt["began_ms"] < self.clock(end) and attempt["ended_ms"] > self.clock(start + REQUEST_SLACK))
+                       for attempt in attempts] for name, attempts in calls.items()}
 
     # Observation
+
+    def runs(self, observation):
+        """Asked of the kernel, and not whether its end was noticed: that is a
+        moment later, and its locks are free by then. A process that has begun
+        to end is not found any more, before it gives up any lock."""
+        return (self.kernel.identity(observation.process.pid) or (None,))[0] == observation.number
 
     def alive(self):
         return self.app_exit is not None and not self.app_exit.done.is_set()
 
+    def runs_helper(self, path):
+        return path in (str(self.cli), str(self.helper))
+
     def sample(self):
         now, rows = time.monotonic(), process_arguments()
+        # Asked after the time of this sample, so the App was there at that time.
+        app_runs = self.app_exit is not None and self.runs(self.app_exit)
         self.follow(rows)
         paths = {pid: self.kernel.path(pid) for pid in rows}
         found = app_processes(rows, self.app_exit.process.pid if self.alive() else None, paths, (str(self.app),))
-        helpers = {str(self.cli), str(self.helper)}
         locks = {}
         for name in STATE_LOCKS:
             try:
-                owner = lock_owner(self.state / name)
+                owner = lock_owner(self.locks_of / name)
             except Polluted:
                 owner = -1
             if owner is not None:
                 locks[name] = owner
         self.samples.append({
-            "at": now, "processes": {pid: [parent, role] for pid, (parent, role) in found.items()}, "locks": locks,
+            "at": now, "app_runs": app_runs, "processes": {pid: [parent, role] for pid, (parent, role) in found.items()}, "locks": locks,
             "born": {pid: self.kernel.born(pid) for pid in found},
-            "workers": [pid for pid in rows if paths[pid] in helpers and process_role(rows[pid][1]) == "worker"],
+            "workers": [pid for pid in rows if self.runs_helper(paths[pid]) and process_role(rows[pid][1]) == "worker"],
             "stale": [pid for pid in locks.values() if pid > 0 and pid not in rows]})
 
     def watch(self):
@@ -2868,8 +3509,18 @@ class Lifecycle:
         self.sampler = threading.Thread(target=loop, daemon=True)
         self.sampler.start()
 
-    def roles(self, role):
-        return [pid for pid, (_, each) in self.samples[-1]["processes"].items() if each == role] if self.samples else []
+    def readers(self, sample):
+        """The read-only children of the App that was started last, and of no
+        other one, in a sample that was taken since."""
+        if self.app_exit is None or sample["at"] < self.app_exit.began:
+            return []
+        found = sample["processes"]
+
+        def descends(pid):
+            while pid in found and pid != self.app_exit.process.pid:
+                pid = found[pid][0]
+            return pid == self.app_exit.process.pid
+        return [pid for pid, (_, role) in found.items() if role == "reader" and descends(pid)]
 
     def wait_until(self, test, failure, timeout=None):
         def checked():
@@ -2893,19 +3544,19 @@ class Lifecycle:
         # its processes is the App and is owed the time to drain.
         with defer_interrupts():
             self.app_exit = self.start([str(self.executable)], env, f"app{time.monotonic_ns()}", check)
-        self.wait_until(lambda: self.roles("reader") or not self.alive(), "the App started no read-only child")
+        self.wait_until(lambda: self.samples and self.readers(self.samples[-1]) or not self.alive(), "the App started no read-only child")
         if not self.alive():
             raise Refusal(f"the App ended at launch (exit {self.app_exit.process.returncode})")
 
     @contextmanager
     def phase(self, name, **fields):
         first = len(self.samples)
-        record = {"phase": name, **fields}
+        record = Once(phase=name, **fields)
         yield record
         self.wait_until(lambda: len(self.samples) > first + 1, "the sampler stopped")
         seen = self.samples[first:]
-        record.update(
-            app_alive=self.alive(), reader_seen=any(r == "reader" for s in seen for _, r in s["processes"].values()),
+        record = dict(
+            record, app_alive=self.alive(), reader_seen=any(self.readers(s) for s in seen),
             two_workers_ms=longest_ms(seen, lambda s: len(s["workers"]) > 1),
             # One sample can fall between a worker's exit and its cleanup.
             foreign_scan_owners=sorted({pid for a, b in zip(seen, seen[1:]) for pid in set(a["stale"]) & set(b["stale"])}),
@@ -3004,23 +3655,37 @@ class Lifecycle:
                 self.operator.say("准备好从菜单栏面板退出后按回车，看到下一行提示再选择「退出」")
             kept, asleep = self.cli_call("scan"), self.asleep()
             before, after, asked = self.ask_to_leave(route)
-            until = time.monotonic() + self.args.timeout
+            until, left_alone = time.monotonic() + self.args.timeout, None
 
             def over():
+                """Whether the App has ended or its time is up. Which of them it
+                was is settled by the first look that finds either: the commands
+                go on for a while, and an end meanwhile came too late. There is
+                no look before a command has got through: see the samples."""
+                nonlocal left_alone
                 if asked is not None and asked.done.is_set() and not self.accepted(asked):
                     raise Refusal("NSRunningApplication.terminate() was not accepted")
-                return self.app_exit.done.is_set() or time.monotonic() >= until
+                if left_alone is None:
+                    left_alone = True if self.app_exit.done.is_set() else False if time.monotonic() >= until else None
+                return left_alone is not None
 
             during = self.ask_until(over)
+            if left_alone is None:
+                # Every command failed first, so nobody has looked yet.
+                left_alone = self.app_exit.done.is_set()
             # Past the budget the App may still be finishing safely, so it had
             # the whole timeout. Now it is ended here: a later phase would
             # start a second App beside it.
-            left_alone = not self.alive()
             if not left_alone:
                 self.end([self.app_exit])
             ended = self.app_exit.at
             quiet = max(ended + ORPHAN_READER_MS / 1000, time.monotonic() + QUIET_MS / 1000)
             self.wait_until(lambda: self.samples[-1]["at"] >= quiet, "the sampler stopped")
+            # The sampler looked all the while, whatever became of the commands.
+            # An App that was there once its time was up did not exit in time,
+            # and no end that somebody found later takes that back.
+            if any(sample["at"] >= until and sample["app_runs"] for sample in self.samples):
+                left_alone = False
             # A sample is taken after its time, so this one shows nothing that
             # was still there only before the exit.
             at = next(i for i, sample in enumerate(self.samples) if sample["at"] >= ended)
@@ -3042,9 +3707,9 @@ class Lifecycle:
             record["request"] = None if request is None else [self.clock(each) for each in request]
             # `ms` is never too short: from before the request, with any sleep.
             record["exit"] = {"ms": ms(ended - before + max(0, self.asleep() - asleep)), "drain": seen,
-                              "status": self.app_exit.wait(0)} if left_alone else None
+                              "status": self.app_exit.wait(0), "in_time": ended < until} if left_alone else None
             leaving = self.leaving_by(drain if drain is not None else request and request[1], before, ended)
-            record.update(leaving_by_ms=self.clock(leaving), ended_ms=self.clock(ended))
+            record["leaving_by_ms"], record["ended_ms"] = self.clock(leaving), self.clock(ended)
             record["kept_cli"] = self.finish_call(*kept)
             scans = (record["kept_cli"], *during["scan"])
             record["scan_across_the_request"] = spanning(scans, record["request"])
@@ -3052,6 +3717,7 @@ class Lifecycle:
             record["scan_across_the_drain"] = spanning(
                 scans, None if drain is None else [self.clock(drain - REQUEST_SLACK), self.clock(drain)])
             record[WINDOWS[name]] = self.within(during, leaving, ended)
+            self.at_rest(record)
             record["calls"] = self.run_calls()
             self.check_app()
 
@@ -3066,6 +3732,9 @@ class Lifecycle:
     def own_children(sample):
         return [pid for pid, (_, role) in sample["processes"].items() if role not in ("app", "worker")]
 
+    def at_rest(self, _record):
+        """Every command beside the exit has ended, and no other has begun."""
+
     # Other phases
 
     def observed(self, record):
@@ -3075,8 +3744,11 @@ class Lifecycle:
         """The one kind of change of the input that belongs to a run: a new
         session without any usage. Returns its id and the moment."""
         self.check_home()
+        return self.add_session(self.args.home)
+
+    def add_session(self, home):
         session = str(uuid.uuid4())
-        source = self.args.home / ".codex/sessions" / (session + ".jsonl")
+        source = home / ".codex/sessions" / (session + ".jsonl")
         source.parent.mkdir(parents=True, exist_ok=True)
         now, at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), time.monotonic()
         with source.open("x") as stream:
@@ -3132,13 +3804,15 @@ class Lifecycle:
             # Listed once, it was followed, whatever is in place later.
             if not seen.get("listed") or found["listed"] and found["complete"]:
                 seen.update(found)
-            return (seen["listed"] and seen["complete"] or now >= until) and self.quiet(at) or now >= until + self.args.timeout
+            # Of this look: a scan that begins after the last one is no excuse.
+            seen["still_working"] = not self.quiet(at)
+            return (seen["listed"] and seen["complete"] or now >= until) and not seen["still_working"] or now >= until + self.args.timeout
         seen = {"session": session}
         # Every publication is a new file, so an unchanged one is not read again.
         self.published = None
         self.wait_until(over, "the sampler stopped", until - time.monotonic() + self.args.timeout + 5)
         # Only said: what started them, and what came of it, is not known.
-        seen.update(waited_ms=ms(time.monotonic() - at), workers=self.workers_since(at), still_working=not self.quiet(at))
+        seen.update(waited_ms=ms(time.monotonic() - at), workers=self.workers_since(at))
         return seen
 
     def automatic_update(self, record):
@@ -3162,8 +3836,7 @@ class Lifecycle:
         at = time.monotonic()
         if self.operator.say("重新打开「自动更新本地数据」；完成后按回车，做不到则输入 n") != "":
             return
-        seen["on_again"] = self.observe_update(session, at, time.monotonic() + patience)
-        seen["on_again"]["slept_ms"] = ms(self.asleep() - asleep)
+        seen["on_again"] = dict(self.observe_update(session, at, time.monotonic() + patience), slept_ms=ms(self.asleep() - asleep))
 
     def suspend(self):
         with self.phase("suspended", power="simulated") as record:
@@ -3204,13 +3877,22 @@ class Lifecycle:
         self.move(following, self.app)
         return self.within(gap, removed, replaced)
 
-    def upgrade(self):
-        old = [entry_id(each) for each in (self.executable, self.helper)]
-        gap = self.swap()
+    def swap_at_once(self):
+        """The same while the path is never without a bundle."""
+        following = self.work / "next.bundle"
+        self.copy_bundle(self.app, following)
+        self.exchange(self.app, following)
+        return {}
+
+    def upgrade(self, how="move"):
+        files = self.executable, self.helper
+        old = [entry_id(each) for each in files]
+        gap = self.swap() if how == "move" else self.swap_at_once()
         self.launch()
-        with self.phase("upgraded", simulated=True) as record:
-            new = [entry_id(each) for each in (self.executable, self.helper)]
-            record["new_bundle"] = (not set(old) & set(new) and
+        with self.phase("upgraded", simulated=True, how=how) as record:
+            new = [entry_id(each) for each in files]
+            # The files are others, and the App that runs is made of them.
+            record["new_bundle"] = (not set(old) & set(new) and self.app_exit.image == image_identity(self.executable) and
                                     self.kernel.path(self.app_exit.process.pid) == str(self.executable))
             record[WINDOWS["upgraded"]] = gap
             record["calls"] = self.run_calls()
@@ -3240,12 +3922,348 @@ class Lifecycle:
         self.upgrade()
         self.leave("quit", "sigterm")
         result = judge_lifecycle(self.phases, self.args.real_sleep)
-        emit("result", mode="lifecycle", ownership_lock="not_observable_in_an_isolated_app", **result)
+        emit("result", mode=self.MODE, ownership_lock="not_observable_in_an_isolated_app", **result)
         return {"fail": 1, "incomplete": 3}[result["verdict"]]
 
 
-def parse_lifecycle(argv):
-    parser = argparse.ArgumentParser(prog="test-resident.sh lifecycle")
+class Handoff(Lifecycle):
+    """Beside what Lifecycle may touch: a stand-in installation inside this
+    run's own directory. Its CLI is the pinned copy, and its account, receipt
+    and state lie there too, so nothing of the real account is ever asked."""
+    MODE = "handoff"
+
+    def __init__(self, *arguments):
+        super().__init__(*arguments)
+        place = self.work / "i"
+        place.mkdir(mode=0o700)
+        self.account, self.account_id = self.work / "account", entry_id(self.work / "account")
+        self.bundle, self.following, self.previous = (place / name for name in ("AgentDeck.app", "next.bundle", "previous.bundle"))
+        self.installed = self.bundle / "Contents/Helpers/agentdeck"
+        self.ownership = self.account / "Library/Application Support/AgentDeck/ownership.lock"
+        self.marker, self.cases = None, 0
+
+    def observed(self, record):
+        """What the panel shows is asked by lifecycle."""
+
+    def runs_helper(self, path):
+        # A process of a bundle that was moved is shown under the new name.
+        return super().runs_helper(path) or path is not None and path.startswith(str(self.bundle.parent) + "/")
+
+    def at_rest(self, record):
+        """What is left once nothing that was started runs any more."""
+        self.scans_over()
+        left, strays = self.living()
+        state = self.locks_of
+        held = ["scan-maintenance.lock"] if lock_state(state / "scan-maintenance.lock") == "held" else []
+        record["at_rest"] = self.moment(locks=transient_state(state) + held, descendants=sorted(left.values()), unsettled=strays,
+                                        ownership_lock=lock_state(self.ownership))
+
+    # Records. Nothing is added to one later, and none takes another's place.
+
+    def moment(self, **values):
+        """What was seen, each before the moment that the record names."""
+        return Seen(values, at_ms=self.clock(time.monotonic()))
+
+    def look_at(self, observation, **values):
+        """The same of one process: which one, what it is made of, and, asked
+        after everything else, whether it is there and for how long it has
+        been. So it was there all the time in which the rest was seen."""
+        alive, now = self.runs(observation), time.monotonic()
+        return Seen(values, pid=observation.process.pid, image=observation.image, alive=alive, after_ms=ms(now - observation.began), at_ms=self.clock(now))
+
+    def until(self, test, observation):
+        """Waits for it, for the end of the process, or for the time to be up.
+        What stopped the wait is decided once, by the look that stopped it, and
+        returned as a record. Nobody looks again to tell: what comes after that
+        is another thing that was seen, and does not take it back. The run goes
+        on in any case."""
+        over = time.monotonic() + self.args.timeout
+
+        def stopped_by():
+            # In this order: the time counts only when nothing else was there.
+            return "it_came" if test() else "it_ended" if observation.done.is_set() else "its_time_was_up" if time.monotonic() >= over else None
+        by = self.wait_until(stopped_by, "the sampler stopped", self.args.timeout + 5)
+        return Seen(stopped_by=by, overdue=by == "its_time_was_up")
+
+    # The stand-in installation
+
+    def make_bundle(self, target):
+        with defer_interrupts():
+            target.mkdir(mode=0o700)
+            self.made[target] = entry_id(target)
+        helper = target / "Contents/Helpers/agentdeck"
+        helper.parent.mkdir(mode=0o700, parents=True)
+        shutil.copyfile(self.cli, helper)
+        helper.chmod(0o500)
+
+    def check_installed(self):
+        self.check_home()
+        check_directory(self.account, "stand-in account", self.work)
+        if (entry_id(self.account) != self.account_id or entry_id(self.bundle) != self.made.get(self.bundle)
+                or not stat.S_ISREG(self.installed.lstat().st_mode) or sha256(self.installed) != self.args.sha256):
+            raise Refusal("isolation: the stand-in installation is not what this run made")
+
+    def installed_call(self, *arguments, explicit=None, pause=None, held=lambda: None):
+        self.calls += 1
+        label = f"cli{self.calls}"
+        env = {"HOME": str(self.account), "CFFIXED_USER_HOME": str(self.account), "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+               "TMPDIR": str(self.work / "t"), "AGENTDECK_ACCEPTANCE_ACCOUNT_HOME": str(self.account)}
+        if pause is not None:
+            env["AGENTDECK_ACCEPTANCE_ACCOUNT_PAUSE"] = "%d:%s" % pause
+        root = () if explicit is None else ("--state-dir", str(explicit))
+        return label, self.start([str(self.installed), *root, *arguments], env, label, self.check_installed, held)
+
+    def answer(self, label, observation, session=None, events=lambda: None):
+        """The end of a command of the stand-in, and whether it knew the
+        session that only the installed state has, and the one asked about.
+        One that does not end is ended here, and that is what came of it:
+        everything that was seen before still has to be judged."""
+        overdue = not observation.done.wait(self.args.timeout)
+        if overdue:
+            self.end([observation])
+        call, output = self.finish_call(label, observation), self.output(label)
+        error = last_error(output)
+        details = error.get("details") or {}
+        return Seen(call, overdue=overdue, resource=details.get("resource"), reason=details.get("reason"), told=self.told(label),
+                    installed_data=self.marker is not None and self.marker.encode() in output,
+                    listed=None if session is None else session.encode() in output, events=events())
+
+    def told(self, label):
+        """Whether it wrote anything to its standard output. A watch writes
+        nothing there but what it did in a scan of any domain."""
+        return (self.work / (label + ".out")).stat().st_size > 0
+
+    def set_up(self):
+        """Registers the first bundle as an installed App, and lets it read a
+        session into the state of that account. Returns what each command came
+        to, and ends with the first that went over its time."""
+        for target in (self.bundle, self.following):
+            self.make_bundle(target)
+        self.marker, _ = self.add_session(self.account)
+        commands = Once()
+        for name, arguments in (("register", ("install", "register", "--channel", "homebrew_cask", "--executable", str(self.installed))),
+                                ("scan", CLI_CALLS["scan"]), ("sessions", SESSIONS)):
+            commands[name] = last = self.answer(*self.installed_call(*arguments))
+            if last["overdue"]:
+                return commands
+            if last["status"] != 0:
+                raise Refusal(f"the stand-in installation did not work: {arguments[0]} {last['code'] or last['status']}")
+        if not last["installed_data"]:
+            raise Refusal("the stand-in installation does not use its own state")
+        self.scans_over()
+        return commands
+
+    def prepare(self):
+        """Whether anything can be measured beside the stand-in installation.
+        When not, the verdict says so, and what was seen of the App stays."""
+        with self.phase("set_up", simulated=True) as record:
+            record["commands"] = self.set_up()
+        return not judge_set_up(record)
+
+    # Its bundle is replaced
+
+    def take_away(self, how):
+        """The moment that matters: the old bundle is no longer at the path."""
+        if how == "move":
+            self.move(self.bundle, self.previous)
+        else:
+            self.exchange(self.bundle, self.following)
+
+    def put_back(self, how):
+        """The new one is there. The old one is the next one to come."""
+        if how == "move":
+            self.move(self.following, self.bundle)
+            self.move(self.previous, self.following)
+
+    def contents(self, root):
+        return input_digest(root)["sha256"] if os.path.lexists(root) else None
+
+    def hold(self, lookup):
+        """(where a command pauses, a look at it once it does, a look at it
+        right before it is let go). Each is a record of its own moment."""
+        place = self.work / f"p{self.cases}"
+        place.mkdir(mode=0o700)
+        paused = (place / "reached").exists
+
+        def reached(observation):
+            waited = self.until(paused, observation)
+            # In this order: it had paused before its lock was looked at.
+            return self.look_at(observation, **waited, paused=paused(), lock=lock_state(self.ownership))
+
+        def release(observation):
+            seen = self.look_at(observation, paused=paused())
+            (place / "release").touch()
+            return seen
+        return (lookup, place), reached, release
+
+    def bundles(self):
+        """What a command of either bundle is made of."""
+        return self.moment(old=image_identity(self.installed), new=image_identity(self.following / "Contents/Helpers/agentdeck"))
+
+    def command(self, how, point):
+        """One command, its bundle taken away where the point says, and the
+        next one after the new bundle is there."""
+        self.cases += 1
+        roots = dict(zip(ROOTS, (self.account / ".agentdeck", self.account / ".agentdeck-dev", self.work / f"x{self.cases}")))
+        # Nothing else changes these roots or takes their lock from here on. Of
+        # the commands before, only a scan starts a worker, and the end of that
+        # was waited for.
+        self.wait_until(lambda: not transient_state(roots["installed"]), "the installed state stayed in use")
+        case = Once(how=how, point=point)
+
+        def contents():
+            return self.moment(**{name: self.contents(root) for name, root in roots.items()})
+
+        def path():
+            return self.moment(path_missing=not os.path.lexists(self.installed))
+
+        def replace():
+            self.take_away(how)
+            case["replaced"] = path()
+        case["bundles"], case["roots_before"] = self.bundles(), contents()
+        case["lock_before"] = self.moment(lock=lock_state(self.ownership))
+        explicit = roots["explicit"] if point.startswith("explicit") else None
+        if point == "start":
+            replace()
+            started = len(self.started)
+            try:
+                call = self.installed_call(*SESSIONS)
+            except OSError as error:
+                if len(self.started) != started:
+                    # There was a process. Something else went wrong.
+                    raise
+                case["start_error"] = self.moment(error=errno.errorcode.get(error.errno, str(error.errno)))
+            else:
+                case["answer"] = self.answer(*call)
+        elif point == "between_rounds":
+            self.watch_through(case, replace, how)
+        elif CLI_POINTS[point] is None:
+            case["answer"] = self.answer(*self.installed_call(*SESSIONS, explicit=explicit, held=replace))
+        else:
+            pause, reached, release = self.hold(CLI_POINTS[point])
+            label, observation = self.installed_call(*SESSIONS, explicit=explicit, pause=pause)
+            case["lock_look"] = reached(observation)
+            replace()
+            case["release_look"] = release(observation)
+            case["answer"] = self.answer(label, observation)
+        case["path_after"] = path()
+        case["lock_after"] = self.moment(lock=lock_state(self.ownership))
+        case["roots_after"] = contents()
+        self.put_back(how)
+        # The next command starts without one.
+        self.put_isolated_aside()
+        # It reads the state and scans nothing, so a session it lists was read
+        # by what ran before it.
+        case["next_command"] = self.answer(*self.installed_call(*SESSIONS), case["session"]["added"] if "session" in case else None)
+        case["next_isolated"] = self.moment(isolated=self.put_isolated_aside())
+        # Only said: the verdict asks for it again.
+        case["outcome"] = evidence_about(case)["outcome"]
+        return case
+
+    def put_isolated_aside(self):
+        """Whether the account had a default isolated root. It is kept."""
+        root = self.account / ".agentdeck-dev"
+        if not os.path.lexists(root):
+            return False
+        rename_new(root, self.work / f"d{self.cases}.{sum(1 for _ in self.work.glob(f'd{self.cases}.*'))}")
+        return True
+
+    def watch_through(self, case, replace, how):
+        """A command that looks for changes again and again, in the middle of
+        that. What it said before the replacement is over by then. After an
+        exchange it gets one session for the round that may be under way, and
+        one more for a round that begins later, and is asked to end. Beside a
+        move it has to end by itself, and is asked to only when it does not."""
+        # It says something only of a round that found a change.
+        self.add_session(self.account)
+        label, observation = self.installed_call(*WATCH)
+        known = 0
+
+        def events():
+            return tuple(scan_events(self.output(label), "session"))[known:]
+
+        def new_events():
+            """Those since this was asked last."""
+            nonlocal known
+            found = events()
+            known += len(found)
+            return found
+
+        def reported():
+            return bool(last_error(self.output(label)))
+
+        def look():
+            # In this order: what it told was told before the lock was looked at.
+            return {"told": self.told(label), "reported": reported(), "lock": lock_state(self.ownership)}
+        waited = self.until(lambda: completed(events()), observation)
+        case["watch_before"] = self.look_at(observation, **waited, events=new_events(), **look())
+        replace()
+        case["watch_beside"] = self.look_at(observation, reported=reported(), events=new_events())
+        if how == "exchange":
+            self.add_session(self.account)
+            waited = self.until(lambda: completed(events()), observation)
+            case["watch_through"] = self.look_at(observation, **waited, events=new_events())
+            case["session"] = self.moment(added=self.add_session(self.account)[0])
+            waited = self.until(lambda: completed(events()), observation)
+            case["watch_after"] = self.look_at(observation, **waited, **look())
+        else:
+            case["watch_end"] = self.look_at(observation, **self.until(lambda: False, observation))
+        case["asked"] = self.look_at(observation)
+        if case["asked"]["alive"]:
+            observation.send_signal(signal.SIGTERM)
+        case["answer"] = self.answer(label, observation, events=new_events)
+
+    def two_writers(self, how):
+        """A scan from the old bundle, held with the lock of the state, and one
+        from the new bundle. Then both go on together."""
+        self.cases += 1
+        # A worker that is seen from here on is one of these two scans.
+        self.scans_over()
+        case, (pause, reached, release) = Once(how=how), self.hold(CLI_POINTS["within_recheck_under_lock"])
+        case["bundles"], case["lock_before"] = self.bundles(), self.moment(lock=lock_state(self.ownership))
+        since = time.monotonic()
+        old = self.installed_call(*CLI_CALLS["scan"], pause=pause)
+        case["lock_look"] = reached(old[1])
+        self.add_session(self.account)
+        self.take_away(how)
+        self.put_back(how)
+        new = self.installed_call(*CLI_CALLS["scan"])
+        case["release_look"] = release(old[1])
+        case["scans"] = self.answer(*old), self.answer(*new)
+        self.scans_over()
+        case["workers"] = self.moment(pids=self.workers_since(since), since_ms=self.clock(since))
+        # Busy is an answer when it gets through afterwards. Only the bundle at
+        # the path can try: that says nothing of the old one.
+        case["retries"] = tuple(self.answer(*self.installed_call(*CLI_CALLS["scan"])) for each in case["scans"] if each["code"] == "state_busy")
+        case["isolated"] = self.moment(isolated=self.put_isolated_aside())
+        return case
+
+    def replace_beside_the_cli(self, how):
+        with self.phase("installed_cli", how=how, simulated=True) as record:
+            record["cases"] = cases = Once()
+            for point in CLI_POINTS:
+                cases[point] = self.command(how, point)
+            record["writers"] = self.two_writers(how)
+            self.at_rest(record)
+
+    def run(self):
+        self.watch()
+        self.launch()
+        self.leave("quit", "terminate")
+        for how in REPLACEMENTS:
+            self.upgrade(how)
+            self.leave("quit", "terminate")
+        self.locks_of = self.account / ".agentdeck"
+        if self.prepare():
+            for how in REPLACEMENTS:
+                self.replace_beside_the_cli(how)
+        result = judge_handoff(self.phases)
+        emit("result", mode=self.MODE, **result)
+        return {"fail": 1, "incomplete": 3}[result["verdict"]]
+
+
+def parse_lifecycle(argv, mode="lifecycle"):
+    parser = argparse.ArgumentParser(prog="test-resident.sh " + mode)
     parser.add_argument("--app", required=True, type=Path, help="AgentDeckAcceptance-<suffix>.app; read and copied, never run or moved")
     parser.add_argument("--app-sha256", required=True,
                         help="digest of --app that its build recorded with `lifecycle --digest <bundle>`")
@@ -3255,15 +4273,18 @@ def parse_lifecycle(argv):
     parser.add_argument("--commit", required=True)
     parser.add_argument("--sha256", required=True, help="digest of --cli")
     parser.add_argument("--build", required=True, help="verbatim candidate build invocation")
-    parser.add_argument("--suspend-seconds", type=float, default=40, help="length of the simulated power event")
-    parser.add_argument("--real-sleep", action="store_true", help="also ask the operator to put the Mac to sleep; evidence for the assembled candidate needs it")
+    if mode == "lifecycle":
+        parser.add_argument("--suspend-seconds", type=float, default=40, help="length of the simulated power event")
+        parser.add_argument("--real-sleep", action="store_true", help="also ask the operator to put the Mac to sleep; evidence for the assembled candidate needs it")
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args(argv)
     if (not re.fullmatch(r"[a-f0-9]{40}", args.commit) or not args.build.strip() or not args.app_build.strip()
             or any(not re.fullmatch(r"[a-f0-9]{64}", each) for each in (args.sha256, args.app_sha256))):
         parser.error("commit, both builds and both digests must identify an exact candidate")
-    if not DRAIN_BUDGET_MS / 1000 < args.suspend_seconds <= 600 or not 30 <= args.timeout <= 3_600:
-        parser.error("the simulated power event must outlast the drain budget; timeout must be 30..3600")
+    if not 30 <= args.timeout <= 3_600:
+        parser.error("timeout must be 30..3600")
+    if mode == "lifecycle" and not DRAIN_BUDGET_MS / 1000 < args.suspend_seconds <= 600:
+        parser.error("the simulated power event must outlast the drain budget")
     return args
 
 
@@ -3278,7 +4299,7 @@ def describe_app(argv):
     return 0
 
 
-def run_lifecycle(args, script):
+def run_lifecycle(args, script, observer=Lifecycle):
     if sys.platform != "darwin":
         raise Refusal("macOS required")
     acceptance_home(args.home)
@@ -3287,7 +4308,7 @@ def run_lifecycle(args, script):
         raise Refusal("--app and --home must be on one volume: the bundle is cloned")
     operator = Operator()
     if operator.terminal is None:
-        raise Refusal("lifecycle needs an operator at a terminal")
+        raise Refusal(f"{observer.MODE} needs an operator at a terminal")
     with exclusive():
         kernel = Darwin()
         # The identifier is one: two running copies would answer for each other.
@@ -3299,13 +4320,13 @@ def run_lifecycle(args, script):
                 work = Path(tempfile.mkdtemp(prefix="l.", dir=args.home.parent))
                 identity = entry_id(work)
             cli = candidate(args.cli, args.commit, args.sha256, args.build, work / "agentdeck", require_clean=True)
-            lifecycle = Lifecycle(args, work, work / "agentdeck", kernel, operator)
+            lifecycle = observer(args, work, work / "agentdeck", kernel, operator)
             lifecycle.install()
-            emit("run", mode="lifecycle", candidate=cli, app_sha256=args.app_sha256, app_build=args.app_build,
+            emit("run", mode=observer.MODE, candidate=cli, app_sha256=args.app_sha256, app_build=args.app_build,
                  app_executable_sha256=sha256(lifecycle.executable), app_helper_sha256=sha256(lifecycle.helper),
                  app_copy=str(lifecycle.app), script_sha256=sha256(script),
                  os=command("/usr/bin/sw_vers", "-buildVersion"), architecture=os.uname().machine,
-                 drain_budget_ms=DRAIN_BUDGET_MS, suspend_seconds=args.suspend_seconds, real_sleep=args.real_sleep,
+                 drain_budget_ms=DRAIN_BUDGET_MS, **{name: getattr(args, name) for name in ("suspend_seconds", "real_sleep") if hasattr(args, name)},
                  start_utc=datetime.now(timezone.utc).isoformat())
         except BaseException:
             # Nothing was started yet, so nothing is evidence.
@@ -3332,6 +4353,8 @@ def main(argv, script, mode="control"):
             return describe_app(argv[1:])
         if mode == "lifecycle":
             return run_lifecycle(parse_lifecycle(argv), script)
+        if mode == "handoff":
+            return run_lifecycle(parse_lifecycle(argv, mode), script, Handoff)
         return run(parse(argv), script)
     except Polluted as error:
         emit("refused", reason="polluted", pollution=[str(error)])

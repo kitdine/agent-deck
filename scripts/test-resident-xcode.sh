@@ -7,13 +7,14 @@ cd "$repo_root"
 suite=AgentDeckSharedTests/ResidentHelperSessionTests
 routing=AgentDeckSharedTests/ResidentReadRoutingTests
 drain=AgentDeckAppTests/ResidentAppDrainTests
+handoff=AgentDeckAppTests/ResidentHandoffTests
 opt_in=0
 if [[ ${1:-} == --allow-xcode-registration ]]; then
   opt_in=1
   shift
 fi
 if [[ $# != 1 || ( $opt_in == 1 && $1 != "$suite" ) ]]; then
-  echo "Usage: scripts/test-resident-xcode.sh {$suite|$routing|$drain}[/testMethod]" >&2
+  echo "Usage: scripts/test-resident-xcode.sh {$suite|$routing|$drain|$handoff}[/testMethod]" >&2
   echo "Only the full $suite can opt in with --allow-xcode-registration." >&2
   exit 2
 fi

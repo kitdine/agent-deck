@@ -468,7 +468,7 @@ final class ResidentAppDrainTests: XCTestCase {
 
 /// A private account home with its own ownership lock, and an App bundle whose
 /// helper file exists but is never run.
-private struct DrainSite {
+struct DrainSite {
 	let directory: URL
 	let home: URL
 	let bundle: URL
@@ -479,17 +479,34 @@ private struct DrainSite {
 		directory = physical.appendingPathComponent("drain-\(UUID().uuidString.prefix(8))", isDirectory: true)
 		home = directory.appendingPathComponent("home", isDirectory: true)
 		bundle = directory.appendingPathComponent("DrainFixture.app", isDirectory: true)
-		let helpers = bundle.appendingPathComponent("Contents/Helpers", isDirectory: true)
-		for path in [home.appendingPathComponent(".agentdeck-dev"), helpers] {
-			try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-		}
-		let fd = Darwin.open(helpers.appendingPathComponent("agentdeck").path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o700)
-		guard fd >= 0, Darwin.close(fd) == 0 else { throw HelperExecutionError.launchFailed }
+		try Self.makeFolder(home.appendingPathComponent(".agentdeck-dev"))
+		try Self.makeHelper(in: bundle)
 		let account = home
 		ownership = NativeOwnershipSession(accountHome: { account })
 	}
 
+	private static func makeFolder(_ path: URL) throws {
+		try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+	}
+
+	static func makeHelper(in bundle: URL) throws {
+		let helpers = bundle.appendingPathComponent("Contents/Helpers", isDirectory: true)
+		try makeFolder(helpers)
+		let fd = Darwin.open(helpers.appendingPathComponent("agentdeck").path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0o700)
+		guard fd >= 0, Darwin.close(fd) == 0 else { throw HelperExecutionError.launchFailed }
+	}
+
 	@MainActor func runner(_ helper: DrainHelper, resident: ResidentHelperSession? = nil) -> EmbeddedHelperRunner {
+		runner(helper, resident: resident, ownership: ownership)
+	}
+
+	/// The runner of an App that was started after the first one had ended.
+	@MainActor func nextRunner(_ helper: DrainHelper, resident: ResidentHelperSession) -> EmbeddedHelperRunner {
+		let account = home
+		return runner(helper, resident: resident, ownership: NativeOwnershipSession(accountHome: { account }))
+	}
+
+	@MainActor private func runner(_ helper: DrainHelper, resident: ResidentHelperSession?, ownership: NativeOwnershipSession) -> EmbeddedHelperRunner {
 		EmbeddedHelperRunner(appBundleURL: bundle, process: helper, environment: ["HOME": home.path], ownershipSession: ownership,
 			pairedUsageHelper: resident != nil,
 			residentReadEnvironment: resident == nil ? [:] : ["AGENTDECK_RESIDENT_READS": "1", "AGENTDECK_TEST_HOME": home.path],
@@ -572,7 +589,7 @@ private final class DrainClock: @unchecked Sendable {
 
 /// The embedded helper's finite commands. A held command behaves like the real
 /// process: cancellation asks it to end, and the call returns once it has.
-private final class DrainHelper: EmbeddedHelperProcess, @unchecked Sendable {
+final class DrainHelper: EmbeddedHelperProcess, @unchecked Sendable {
 	private static let commands = ["state-location", "version", "quota-statusline", "quota-alerts", "quota-refresh", "quota-snapshot",
 		"session-scope", "provider", "snapshot"]
 	/// Names the notice the way `internal/quota` does.
@@ -693,7 +710,7 @@ private final class HeldDeliverer: QuotaAlertDelivering, @unchecked Sendable {
 
 /// A read-only child that completes the handshake, unless told not to, and then
 /// never answers a read. Unless it obeys `stop`, only SIGKILL ends it.
-private final class StubbornReader: ResidentHelperTransport, @unchecked Sendable {
+final class StubbornReader: ResidentHelperTransport, @unchecked Sendable {
 	private let obeysStop: Bool
 	private let acknowledges: Bool
 	private let lock = NSLock()
