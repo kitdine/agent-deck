@@ -84,12 +84,8 @@ struct OpenCodeEventSource: Equatable {
 	/// The existing folders to watch, but never the whole disk for a missing one.
 	/// The standard folder is watched from above, to see it created or replaced.
 	var watchedFolders: Set<String> {
-		let existing = folders.map { folder -> String in
-			var path = folder == place ? (folder as NSString).deletingLastPathComponent : folder
-			while !FileManager.default.fileExists(atPath: path) && path != "/" {
-				path = (path as NSString).deletingLastPathComponent
-			}
-			return path
+		let existing = folders.map { folder in
+			Self.nearestExisting(folder == place ? (folder as NSString).deletingLastPathComponent : folder)
 		}
 		return Set(existing.filter { path in
 			path != "/" && !existing.contains { path.hasPrefix($0 + "/") }
@@ -106,6 +102,15 @@ struct OpenCodeEventSource: Equatable {
 		if flags & lost != 0 { return folders.contains { $0 == path || $0.hasPrefix(path + "/") } }
 		return folders.contains(path)
 			&& (isDirectory || flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsSymlink) != 0)
+	}
+
+	/// The path, or the nearest folder above it that exists.
+	static func nearestExisting(_ path: String) -> String {
+		var path = path
+		while !FileManager.default.fileExists(atPath: path) && path != "/" {
+			path = (path as NSString).deletingLastPathComponent
+		}
+		return path
 	}
 
 	/// The path with every link followed. Its last parts may not exist yet, also
@@ -125,49 +130,91 @@ struct OpenCodeEventSource: Equatable {
 	}
 }
 
-/// Tells of writes to one file while its writer keeps it open. FSEvents tells of
-/// them only once the file is closed, and SQLite keeps the write-ahead log open
-/// for as long as its connection lasts.
-@MainActor
-private final class FileWriteWatch {
-	private struct Version: Equatable, Sendable {
-		let device: dev_t, inode: ino_t, size: off_t, seconds: Int, nanoseconds: Int
+/// One state of a regular file, as far as its metadata tell. Every write makes
+/// another one, and closing the file does not.
+private struct FileVersion: Equatable, Sendable {
+	struct Moment: Comparable, Sendable {
+		let seconds: Int, nanoseconds: Int
 
-		init(_ info: stat) {
-			device = info.st_dev
-			inode = info.st_ino
-			size = info.st_size
-			seconds = info.st_mtimespec.tv_sec
-			nanoseconds = info.st_mtimespec.tv_nsec
+		init(_ time: timespec) {
+			seconds = time.tv_sec
+			nanoseconds = time.tv_nsec
+		}
+
+		static var now: Moment {
+			var time = timespec()
+			clock_gettime(CLOCK_REALTIME, &time)
+			return Moment(time)
+		}
+
+		static func < (one: Moment, other: Moment) -> Bool {
+			(one.seconds, one.nanoseconds) < (other.seconds, other.nanoseconds)
 		}
 	}
 
+	let device: dev_t, inode: ino_t, size: off_t
+	let modified: Moment, changed: Moment
+
+	init?(_ info: stat) {
+		guard info.st_mode & S_IFMT == S_IFREG else { return nil }
+		device = info.st_dev
+		inode = info.st_ino
+		size = info.st_size
+		modified = Moment(info.st_mtimespec)
+		changed = Moment(info.st_ctimespec)
+	}
+
+	/// The file that the path names itself, not one that a link there leads to.
+	init?(at path: String) {
+		var info = stat()
+		guard lstat(path, &info) == 0 else { return nil }
+		self.init(info)
+	}
+
+	init?(descriptor: Int32) {
+		var info = stat()
+		guard fstat(descriptor, &info) == 0 else { return nil }
+		self.init(info)
+	}
+
+	func isSameFile(as other: FileVersion) -> Bool {
+		device == other.device && inode == other.inode
+	}
+}
+
+/// Tells of writes to one file while its writer keeps it open. FSEvents tells of
+/// them only once the file is closed. SQLite keeps the write-ahead log open for as
+/// long as its connection lasts, and Codex the file of a session.
+@MainActor
+private final class FileWriteWatch {
+	let opened: FileVersion
 	private let path: String
-	private let opened: Version
 	private let source: any DispatchSourceFileSystemObject
 
 	/// Nil unless a regular file is there. The descriptor is for events only: it
-	/// reads nothing, takes no lock and lets the volume be unmounted.
-	init?(path: String, changed: @escaping @MainActor @Sendable () -> Void) {
+	/// reads nothing, takes no lock and lets the volume be unmounted. The system
+	/// closes it some time after the watch is cancelled, and then tells.
+	init?(path: String, changed: @escaping @MainActor @Sendable () -> Void,
+	      closed: @escaping @MainActor @Sendable () -> Void = {}) {
 		let descriptor = open(path, O_EVTONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
 		guard descriptor >= 0 else { return nil }
-		var info = stat()
-		guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+		guard let opened = FileVersion(descriptor: descriptor) else {
 			close(descriptor)
 			return nil
 		}
-		let opened = Version(info)
 		let source = DispatchSource.makeFileSystemObjectSource(
 			fileDescriptor: descriptor, eventMask: [.write, .extend, .delete, .rename, .revoke], queue: .main)
 		source.setEventHandler { MainActor.assumeIsolated { changed() } }
 		source.setRegistrationHandler {
 			MainActor.assumeIsolated {
 				// Writes before this moment are not reported.
-				var info = stat()
-				if fstat(descriptor, &info) == 0, Version(info) != opened { changed() }
+				if FileVersion(descriptor: descriptor) != opened { changed() }
 			}
 		}
-		source.setCancelHandler { close(descriptor) }
+		source.setCancelHandler {
+			close(descriptor)
+			MainActor.assumeIsolated { closed() }
+		}
 		source.activate()
 		self.path = path
 		self.opened = opened
@@ -176,12 +223,260 @@ private final class FileWriteWatch {
 
 	/// Whether this is the file that the path names now.
 	func isCurrent(at path: String) -> Bool {
-		var info = stat()
-		return path == self.path && lstat(path, &info) == 0
-			&& info.st_dev == opened.device && info.st_ino == opened.inode
+		path == self.path && FileVersion(at: path)?.isSameFile(as: opened) == true
 	}
 
 	func cancel() { source.cancel() }
+}
+
+/// Watches the session files of Codex and Claude that were written last, because
+/// their writer can keep them open. Which files there are, the events of their
+/// folders tell: from its first event on a file is watched, and once it is gone,
+/// renamed or replaced it is not. Files that were open before come from a survey.
+///
+/// The same write can show in a file's watch and, when the file is closed, in the
+/// events of its folder. Whichever comes first is reported; the version of the file
+/// then tells that the other one is no news, also when the file is not watched any
+/// more by then.
+@MainActor
+private final class TranscriptWatches {
+	typealias File = (path: String, version: FileVersion)
+
+	/// Of how many files the last report is remembered. A forgotten one can count
+	/// once more when its writer closes it.
+	private let memory: Int
+	/// How many files are watched at most in each folder. The folders have their
+	/// physical spelling, as FSEvents reports them. Links can lead one into another,
+	/// and a file then belongs to the innermost: the many sessions of one client do not
+	/// push out those of the other.
+	private(set) var shares = [String: Int]()
+	private let changed: @MainActor @Sendable () -> Void
+	private var watches = [String: FileWriteWatch]()
+	/// How many files are open, with those whose watch is cancelled and that the
+	/// system has not closed yet. Never more than all shares together.
+	private var descriptors = 0
+	/// The files as of their last report.
+	private var reported = [String: FileVersion]()
+	/// Those of them that the callback or report at hand has added.
+	private var fresh = Set<String>()
+	private var written = Set<String>()
+	/// The files to watch, until there is a descriptor for them.
+	private var noticed = [String: FileVersion]()
+	/// The folders in which the events of one callback missed a file.
+	private var gone = Set<String>()
+
+	init(memory: Int, changed: @escaping @MainActor @Sendable () -> Void) {
+		self.memory = memory
+		self.changed = changed
+	}
+
+	/// Whether all that the watched files hold is reported, and none waits to be
+	/// watched. What the system still tells of them by then is no news.
+	var isSettled: Bool {
+		written.isEmpty && noticed.isEmpty && watches.keys.allSatisfy { reported[$0] == FileVersion(at: $0) }
+	}
+
+	/// Takes in where the clients have their folders now. The files can belong to
+	/// another one than before, so all are let go. What was reported stays known: a
+	/// link can lead back. To be followed by a survey.
+	func look(in shares: [String: Int]) {
+		guard shares != self.shares else { return }
+		cancel()
+		self.shares = shares
+	}
+
+	/// For each folder as many files as its share, those written last. Once the task is
+	/// cancelled it is of no use and ends with the name at hand. Tests see each folder
+	/// and each name here.
+	nonisolated static func survey(_ shares: [String: Int], looked: (@Sendable (String) -> Void)?) -> [File] {
+		var found = [File]()
+		for (folder, share) in shares.sorted(by: { $0.key < $1.key }) where share > 0 {
+			guard !Task.isCancelled else { return [] }
+			looked?(folder)
+			guard let names = FileManager.default.enumerator(atPath: folder) else { continue }
+			var latest = [File]()
+			while !Task.isCancelled, let name = names.nextObject() as? String {
+				let path = folder + "/" + name
+				looked?(path)
+				// What lies in the folder of another client belongs to that one.
+				if shares[path] != nil { names.skipDescendants() }
+				guard name.hasSuffix(".jsonl"), let version = FileVersion(at: path) else { continue }
+				keep((path, version), in: &latest, atMost: share)
+			}
+			found += latest
+		}
+		return Task.isCancelled ? [] : found
+	}
+
+	/// Puts a file among the latest, which stand at the end, and drops the oldest if
+	/// there are too many.
+	nonisolated private static func keep(_ file: File, in latest: inout [File], atMost share: Int) {
+		latest.insert(file, at: latest.firstIndex { $0.version.modified > file.version.modified } ?? latest.count)
+		if latest.count > share { latest.removeFirst() }
+	}
+
+	/// Takes in what a survey found. An update may have missed what was written
+	/// after the survey was asked for, so that is reported.
+	func adopt(_ found: [File], since start: FileVersion.Moment) {
+		for (path, watch) in watches where !watch.isCurrent(at: path) { letGo(path) }
+		for (path, version) in found where watches[path] == nil && folder(of: path) != nil {
+			if version.modified < start, reported[path].map({ $0.modified < version.modified }) ?? true {
+				remember(path, version)
+			}
+			noticed[path] = version
+		}
+		followNoticed()
+	}
+
+	/// Takes in an event of the folders. It is no news if a report already covers
+	/// all that the file holds. To be followed by followNoticed.
+	func isNews(_ path: String) -> Bool {
+		guard path.hasSuffix(".jsonl"), let folder = self.folder(of: path) else { return true }
+		guard let version = FileVersion(at: path) else {
+			letGo(path)
+			reported[path] = nil
+			gone.insert(folder)
+			return true
+		}
+		if watches[path]?.opened.isSameFile(as: version) != true {
+			letGo(path)
+			noticed[path] = version
+		}
+		let isNews = reported[path] != version
+		remember(path, version)
+		return isNews
+	}
+
+	/// Watches the noticed files, as far as they are among the latest. Of many at once
+	/// only those are opened that stay. While too many are open, the rest waits until
+	/// the system has closed one. Tells whether a file has gone and left its place to
+	/// one that no event names.
+	@discardableResult
+	func followNoticed() -> Bool {
+		watchNoticed()
+		forgetOldest()
+		defer { gone = [] }
+		return gone.contains { folder in
+			(Array(watches.keys) + Array(noticed.keys)).filter { self.folder(of: $0) == folder }.count < shares[folder] ?? 0
+		}
+	}
+
+	private func watchNoticed() {
+		let descriptorLimit = shares.values.reduce(0, +)
+		for (folder, share) in shares where share > 0 {
+			var latest = [File]()
+			for (path, version) in noticed where self.folder(of: path) == folder {
+				noticed[path] = nil
+				Self.keep((path, version), in: &latest, atMost: share)
+			}
+			for (path, version) in latest.reversed() {
+				guard hasPlace(for: version, in: folder, atMost: share) else { break }
+				if descriptors < descriptorLimit {
+					watch(path)
+				} else {
+					noticed[path] = version
+				}
+			}
+		}
+	}
+
+	/// Whether files may have come or gone without an event of their own: the
+	/// system lost events, or a whole folder was moved.
+	func needsSurvey(_ path: String, flags: FSEventStreamEventFlags) -> Bool {
+		let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
+		let movedFolder = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemRenamed)
+		guard flags & lost != 0 || flags & movedFolder == movedFolder else { return false }
+		let place = path.hasSuffix("/") ? path : path + "/"
+		return shares.contains { folder, share in
+			share > 0 && ((folder + "/").hasPrefix(place) || place.hasPrefix(folder + "/"))
+		}
+	}
+
+	/// The files that were written to since their last report. One that is not at
+	/// its path any more is let go: what became of it, its folder's events tell.
+	func takeWritten() -> [String] {
+		let paths = written.sorted()
+		written = []
+		defer { forgetOldest() }
+		return paths.filter { path in
+			guard let version = FileVersion(at: path), watches[path]?.opened.isSameFile(as: version) != false else {
+				letGo(path)
+				return false
+			}
+			guard reported[path] != version else { return false }
+			remember(path, version)
+			return true
+		}
+	}
+
+	/// Lets go of all files. What was reported stays known.
+	func cancel() {
+		for path in watches.keys { letGo(path) }
+		noticed = [:]
+		written = []
+	}
+
+	/// The folder that a file belongs to, if files are watched there.
+	private func folder(of path: String) -> String? {
+		let innermost = shares.filter { path.hasPrefix($0.key + "/") }.max { $0.key.utf8.count < $1.key.utf8.count }
+		guard let innermost, innermost.value > 0 else { return nil }
+		return innermost.key
+	}
+
+	/// Whether one more file of the folder can be watched. If need be, the one that
+	/// was written to longest ago gives way. What counts is what the files themselves
+	/// say now, because a write may not have been told of yet.
+	private func hasPlace(for version: FileVersion, in folder: String, atMost share: Int) -> Bool {
+		let watched = watches.keys.filter { self.folder(of: $0) == folder }
+		guard watched.count >= share else { return true }
+		let times = watched.map { (path: $0, modified: FileVersion(at: $0)?.modified ?? FileVersion.Moment(timespec())) }
+		guard let oldest = times.min(by: { $0.modified < $1.modified }), oldest.modified < version.modified else { return false }
+		if FileVersion(at: oldest.path) != reported[oldest.path] { wrote(oldest.path) }
+		letGo(oldest.path)
+		return true
+	}
+
+	private func watch(_ path: String) {
+		guard let watch = FileWriteWatch(path: path, changed: { [weak self] in self?.wrote(path) },
+			closed: { [weak self] in self?.closed() }) else { return }
+		descriptors += 1
+		watches[path] = watch
+		if watch.opened != reported[path] { wrote(path) }
+	}
+
+	private func closed() {
+		descriptors -= 1
+		watchNoticed()
+	}
+
+	private func wrote(_ path: String) {
+		guard watches[path] != nil else { return }
+		written.insert(path)
+		changed()
+	}
+
+	private func remember(_ path: String, _ version: FileVersion) {
+		reported[path] = version
+		fresh.insert(path)
+	}
+
+	/// Keeps the memory bounded, once per callback, survey or report and after all of
+	/// it was taken in. What was just reported stays, and so does every version that is
+	/// still to be compared: of a file that is watched, that waits to be, or whose
+	/// writes wait for their report.
+	private func forgetOldest() {
+		defer { fresh = [] }
+		guard reported.count > memory else { return }
+		let kept = fresh.union(written).union(watches.keys).union(noticed.keys)
+		let others = reported.filter { !kept.contains($0.key) }.sorted { $0.value.modified < $1.value.modified }
+		for (path, _) in others.prefix(reported.count - memory / 2) { reported[path] = nil }
+	}
+
+	/// The file is not watched any more. A write that is still to be reported is.
+	private func letGo(_ path: String) {
+		noticed[path] = nil
+		watches.removeValue(forKey: path)?.cancel()
+	}
 }
 
 /// A lifetime-bound event source. All scan scheduling, merging and cancellation
@@ -200,25 +495,58 @@ public final class DesktopSourceChangeMonitor {
 	/// The folders that the stream covers, in their physical spelling.
 	private var covered = Set<String>()
 
-	/// Where OpenCode's database is, and the folders there that the stream above
-	/// leaves out. They have a stream of their own, because links can move the
-	/// database at any time and the other clients' stream is not to change for it.
-	private struct OpenCodeWatch: Equatable {
-		let source: OpenCodeEventSource
+	/// A folder of sessions as its client names it, and where it is: the helper
+	/// follows a link there or above it, as Discover does, but none below it.
+	private struct SessionFolder: Equatable {
+		let name: String
+		let place: String
+		/// How many of its files are watched at most.
+		let share: Int
+		/// Whether the clients do not know its events by their path, or the stream
+		/// above does not report them.
+		let isElsewhere: Bool
+	}
+
+	/// Where links lead: to OpenCode's database and to the folders of sessions. Those
+	/// of these folders that the stream above leaves out have a second stream,
+	/// because links can change at any time and the first one is not to.
+	private struct Places: Equatable {
+		let openCode: OpenCodeEventSource
+		let sessions: [SessionFolder]
 		let folders: Set<String>
 	}
-	private var openCode: OpenCodeWatch?
-	private var openCodeStream: FSEventStreamRef?
-	private var openCodeMove: Task<Void, Never>?
+	private var places: Places?
+	private var secondStream: FSEventStreamRef?
+	private var move: Task<Void, Never>?
 	private var openCodeLog: FileWriteWatch?
 	/// The report of writes to the log that waits for the stream's latency.
 	private(set) var openCodeLogReport: Task<Void, Never>?
 
-	/// Tests see the events of every callback and log report here, after they
+	private var transcripts: TranscriptWatches?
+	private(set) var transcriptSurvey: Task<Void, Never>?
+	/// Since when another survey is due.
+	private var surveyDue: FileVersion.Moment?
+	/// The report of writes to session files that waits for the stream's latency.
+	private(set) var transcriptReport: Task<Void, Never>?
+	private static let fileModified = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)
+
+	/// Tests see the events of every callback and every report here, after they
 	/// were acted on.
 	var onEvents: (@MainActor ([String], [FSEventStreamEventFlags]) -> Void)?
+	/// Tests see here what a survey looks at, in the survey's own task.
+	var onSurvey: (@Sendable (String) -> Void)?
+	/// Of how many session files the last report is remembered. Tests lower it before
+	/// watching starts.
+	var sessionMemory = 1024
+	/// Whether nothing that was written to a watched session file is still to be reported.
+	var isSettled: Bool { transcripts?.isSettled ?? true }
 
 	static let antigravityACPContainerRelativePath = ".t3/userdata/providers/antigravity"
+	/// The clients' folders of sessions, and how many files are watched in each. Many
+	/// short sessions of one client do not push out those of the other. An update
+	/// reads every file, so it also covers a file beyond that as soon as any other one
+	/// is written to. Nobody writes to an archived session any more.
+	private static let sessionFolders = [(".codex/sessions", 16), (".claude/projects", 16), (".codex/archived_sessions", 0)]
 
 	static func sourceRoots(home: String) -> [String] {
 		let homeURL = URL(fileURLWithPath: home, isDirectory: true)
@@ -278,8 +606,14 @@ public final class DesktopSourceChangeMonitor {
 		}
 		guard let created = makeStream(watching: ancestors) else { return false }
 		stream = created
-		if sourceHome != nil { covered = Set(ancestors.map { OpenCodeEventSource.physicalPath($0) }) }
-		watchOpenCode()
+		if sourceHome != nil {
+			covered = Set(ancestors.map { OpenCodeEventSource.physicalPath($0) })
+			// Kept when watching stops: it knows which files are still to be closed.
+			if transcripts == nil {
+				transcripts = TranscriptWatches(memory: sessionMemory) { [weak self] in self?.transcriptsWritten() }
+			}
+		}
+		watchPlaces()
 		return true
 	}
 
@@ -291,7 +625,7 @@ public final class DesktopSourceChangeMonitor {
 			let monitor = Unmanaged<DesktopSourceChangeMonitor>.fromOpaque(info).takeUnretainedValue()
 			let changed = unsafeBitCast(paths, to: NSArray.self)
 			MainActor.assumeIsolated {
-				monitor.receive(paths: changed, flags: flags, count: count, fromOpenCode: stream == monitor.openCodeStream)
+				monitor.receive(paths: changed, flags: flags, count: count, fromSecond: stream == monitor.secondStream)
 			}
 		}
 		guard let created = FSEventStreamCreate(nil, callback, &context, Array(folders) as CFArray,
@@ -312,32 +646,47 @@ public final class DesktopSourceChangeMonitor {
 		FSEventStreamRelease(stream)
 	}
 
-	private func findOpenCode() -> OpenCodeWatch? {
+	private func findPlaces() -> Places? {
 		guard let sourceHome else { return nil }
-		let source = OpenCodeEventSource(home: sourceHome)
-		return OpenCodeWatch(source: source, folders: source.watchedFolders.filter { !isCovered($0) })
+		let openCode = OpenCodeEventSource(home: sourceHome)
+		let home = OpenCodeEventSource.physicalPath(sourceHome)
+		let sessions = Self.sessionFolders.map { name, share in
+			let place = OpenCodeEventSource.physicalPath(home + "/" + name)
+			return SessionFolder(name: sourceHome + "/" + name, place: place, share: share,
+				isElsewhere: place != home + "/" + name || !isCovered(place))
+		}
+		let all = openCode.watchedFolders.union(sessions.map { OpenCodeEventSource.nearestExisting($0.place) })
+		return Places(openCode: openCode, sessions: sessions, folders: all.filter { path in
+			path != "/" && !isCovered(path) && !all.contains { path.hasPrefix($0 + "/") }
+		})
 	}
 
 	private func isCovered(_ path: String) -> Bool {
 		covered.contains { path == $0 || path.hasPrefix($0 + "/") }
 	}
 
-	/// Watches OpenCode's database where it is now. Not for a stream's callback: a
-	/// stream cannot be replaced there.
-	private func watchOpenCode() {
-		guard let found = findOpenCode() else { return }
-		if found.folders != openCode?.folders ?? [] {
-			if let openCodeStream { Self.close(openCodeStream) }
-			openCodeStream = found.folders.isEmpty ? nil : makeStream(watching: found.folders)
+	/// Watches OpenCode's database and the folders of sessions where they are now. Not
+	/// for a stream's callback: a stream cannot be replaced there.
+	private func watchPlaces() {
+		guard let found = findPlaces() else { return }
+		let isMoved = found.folders != places?.folders || found.sessions != places?.sessions
+		if found.folders != places?.folders ?? [] {
+			if let secondStream { Self.close(secondStream) }
+			secondStream = found.folders.isEmpty ? nil : makeStream(watching: found.folders)
 		}
-		openCode = found
+		places = found
 		watchOpenCodeLog()
+		if isMoved {
+			// Where links lead two clients to the same folder, it has the share of both.
+			transcripts?.look(in: Dictionary(found.sessions.map { ($0.place, $0.share) }, uniquingKeysWith: +))
+			surveyTranscripts()
+		}
 	}
 
 	/// Follows the log: SQLite removes it with the last connection and makes a new
 	/// one for the next, and the database itself can be replaced.
 	private func watchOpenCodeLog() {
-		guard let log = openCode?.source.log, openCodeLog?.isCurrent(at: log) != true else { return }
+		guard let log = places?.openCode.log, openCodeLog?.isCurrent(at: log) != true else { return }
 		openCodeLog?.cancel()
 		openCodeLog = FileWriteWatch(path: log) { [weak self] in self?.openCodeLogChanged() }
 	}
@@ -350,9 +699,56 @@ public final class DesktopSourceChangeMonitor {
 			try? await Task.sleep(for: Self.latency)
 			guard !Task.isCancelled, let self else { return }
 			self.openCodeLogReport = nil
-			guard let log = self.openCode?.source.log else { return }
-			self.deliver(paths: [log], flags: [FSEventStreamEventFlags(
-				kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)], openCodeOnly: true)
+			guard let log = self.places?.openCode.log else { return }
+			self.deliver(paths: [log], flags: [Self.fileModified], openCodeOnly: true)
+		}
+	}
+
+	/// Looks for the session files to watch, away from the main thread: there can be
+	/// many. It runs when watching starts, when events do not tell which files there
+	/// are and when one that was watched leaves its place to others, never on a
+	/// schedule. Whatever asks for it while it runs is met by one more.
+	private func surveyTranscripts() {
+		if surveyDue == nil { surveyDue = FileVersion.Moment.now }
+		guard transcriptSurvey == nil else { return }
+		transcriptSurvey = Task { [weak self] in
+			while !Task.isCancelled, let survey = self?.takeDueSurvey() {
+				let looked = self?.onSurvey
+				let search = Task.detached(priority: .utility) {
+					TranscriptWatches.survey(survey.shares, looked: looked)
+				}
+				let found = await withTaskCancellationHandler {
+					await search.value
+				} onCancel: {
+					search.cancel()
+				}
+				guard !Task.isCancelled else { return }
+				self?.transcripts?.adopt(found, since: survey.start)
+			}
+		}
+	}
+
+	/// The survey to make next. Without one, the task that asks ends.
+	private func takeDueSurvey() -> (shares: [String: Int], start: FileVersion.Moment)? {
+		guard let start = surveyDue, let transcripts else {
+			transcriptSurvey = nil
+			return nil
+		}
+		surveyDue = nil
+		return (transcripts.shares, start)
+	}
+
+	/// Like a report of the log, this waits for what follows within the latency. The
+	/// clients judge it as they judge the events of their folders.
+	private func transcriptsWritten() {
+		guard transcriptReport == nil else { return }
+		transcriptReport = Task { [weak self] in
+			try? await Task.sleep(for: Self.latency)
+			guard !Task.isCancelled, let self else { return }
+			self.transcriptReport = nil
+			let paths = self.transcripts?.takeWritten() ?? []
+			guard !paths.isEmpty else { return }
+			self.deliver(paths: paths, flags: paths.map { _ in Self.fileModified })
 		}
 	}
 
@@ -500,7 +896,7 @@ public final class DesktopSourceChangeMonitor {
 
 	/// The decision for one callback. The other clients judge the events as they
 	/// were reported; OpenCode can only add a source change to their answer. They
-	/// have no part in what comes from OpenCode's own stream or its log.
+	/// have no part in what comes from the second stream or from OpenCode's log.
 	static func decide(
 		paths: [String],
 		flags: [FSEventStreamEventFlags],
@@ -555,7 +951,7 @@ public final class DesktopSourceChangeMonitor {
 		}
 	}
 
-	private func receive(paths: NSArray, flags: UnsafePointer<FSEventStreamEventFlags>, count: Int, fromOpenCode: Bool) {
+	private func receive(paths: NSArray, flags: UnsafePointer<FSEventStreamEventFlags>, count: Int, fromSecond: Bool) {
 		guard stream != nil else { return }
 		if let exactPath {
 			guard paths.contains(exactPath) else { return }
@@ -564,31 +960,59 @@ public final class DesktopSourceChangeMonitor {
 			return
 		}
 		let events = zip(paths as! [String], UnsafeBufferPointer(start: flags, count: count))
-		// OpenCode's stream can start above the folders of the other one, as at the
-		// home while ~/.local is missing. The system reports what happens in them to
-		// both streams, and only the other one acts on it.
-		let own = fromOpenCode ? events.filter { path, _ in !isCovered(path) } : Array(events)
+		// The second stream can start above the folders of the first one, as at the home
+		// while ~/.local is missing. The system reports what happens in them to both
+		// streams, and only the first one acts on it.
+		let seen = events.filter { path, _ in !fromSecond || !isCovered(path) }
+		let own = seen.filter { path, _ in transcripts?.isNews(path) ?? true }
+		if let transcripts {
+			let hasFreePlace = transcripts.followNoticed()
+			if hasFreePlace || seen.contains(where: { transcripts.needsSurvey($0, flags: $1) }) { surveyTranscripts() }
+		}
 		guard !own.isEmpty else { return }
-		deliver(paths: own.map { $0.0 }, flags: own.map { $0.1 }, openCodeOnly: fromOpenCode)
+		deliver(paths: own.map { $0.0 }, flags: own.map { $0.1 }, openCodeOnly: fromSecond)
+	}
+
+	/// The names by which the clients know what happened behind a link. Links can lead
+	/// one folder into another, and then it has a name in each. Events that were lost
+	/// above a folder concern all of it.
+	private func clientPaths(_ reportedPath: String, flags: FSEventStreamEventFlags) -> [String] {
+		let path = reportedPath.hasSuffix("/") ? String(reportedPath.dropLast()) : reportedPath
+		let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
+		return (places?.sessions ?? []).filter(\.isElsewhere).compactMap { folder in
+			if path == folder.place || path.hasPrefix(folder.place + "/") {
+				return folder.name + path.dropFirst(folder.place.count)
+			}
+			return flags & lost != 0 && folder.place.hasPrefix(path + "/") ? folder.name : nil
+		}
 	}
 
 	/// Acts on one callback's events. Whatever they are, it asks for each kind of
 	/// refresh at most once.
 	func deliver(paths: [String], flags: [FSEventStreamEventFlags], openCodeOnly: Bool = false) {
-		let decision = Self.decide(
+		var decision = Self.decide(
 			paths: paths,
 			flags: flags,
 			roots: roots,
 			sourceHome: sourceHome,
 			configuration: configuration,
-			openCode: openCode?.source,
+			openCode: places?.openCode,
 			openCodeOnly: openCodeOnly
 		)
-		let moved = stream != nil && findOpenCode() != openCode
+		// Codex and Claude judge what happens behind a link as in their own folder.
+		// There is nothing in it that decides on quota.
+		let named = zip(paths, flags).flatMap { path, flags in
+			clientPaths(path, flags: flags).map { (path: $0, flags: flags) }
+		}
+		if !named.isEmpty, Self.evaluateEvents(paths: named.map { $0.path }, flags: named.map { $0.flags },
+			roots: roots, sourceHome: sourceHome, configuration: configuration).sourceChanged {
+			decision.sourceChanged = true
+		}
+		let moved = stream != nil && findPlaces() != places
 		if decision.sourceChanged || decision.quotaChanged || moved { PerfTrace.mark(.sourceFSEvent) }
 		if decision.quotaChanged { quotaRequest() }
 		if moved {
-			followOpenCode()
+			followPlaces()
 		} else {
 			watchOpenCodeLog()
 			if decision.sourceChanged { request() }
@@ -596,15 +1020,15 @@ public final class DesktopSourceChangeMonitor {
 		onEvents?(paths, flags)
 	}
 
-	/// The database has moved, or a watched folder came or went. What happened in
-	/// the new place until it is watched is unknown, so the one request for all of
-	/// this comes after that.
-	private func followOpenCode() {
-		guard openCodeMove == nil else { return }
-		openCodeMove = Task { [weak self] in
+	/// The database or a folder of sessions has moved, or a watched folder came or
+	/// went. What happened in the new place until it is watched is unknown, so the one
+	/// request for all of this comes after that.
+	private func followPlaces() {
+		guard move == nil else { return }
+		move = Task { [weak self] in
 			guard !Task.isCancelled, let self else { return }
-			self.openCodeMove = nil
-			self.watchOpenCode()
+			self.move = nil
+			self.watchPlaces()
 			self.request()
 		}
 	}
@@ -613,15 +1037,21 @@ public final class DesktopSourceChangeMonitor {
 		guard let stream else { return }
 		self.stream = nil
 		Self.close(stream)
-		if let openCodeStream { Self.close(openCodeStream) }
-		openCodeStream = nil
-		openCodeMove?.cancel()
-		openCodeMove = nil
+		if let secondStream { Self.close(secondStream) }
+		secondStream = nil
+		move?.cancel()
+		move = nil
 		openCodeLog?.cancel()
 		openCodeLog = nil
 		openCodeLogReport?.cancel()
 		openCodeLogReport = nil
-		openCode = nil
+		places = nil
+		transcripts?.cancel()
+		transcriptSurvey?.cancel()
+		transcriptSurvey = nil
+		surveyDue = nil
+		transcriptReport?.cancel()
+		transcriptReport = nil
 	}
 }
 

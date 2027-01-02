@@ -589,6 +589,8 @@ MB-OC-MIXED 核对 OpenCode 前缀、中英文全文和底栏提示表现。健�
 
 第二段范围说明：除 Widget 用量分支外，本段按用户确认的原型与登记图，把量级、构成、可信度、节律、对比五类卡的无读数状态、页脚、图例、金额标记和计数位置对齐到原生实现，并补上随时间变化的时间线条目与老化档位重载。`internal/telemetry` 两条不稳定接收器用例的仅测试修正也并入本段。
 
+第四段范围说明：Codex 会在会话期间一直打开会话文件，Claude 何时关闭没有公开说明；写入方不关闭文件时，目录级文件事件不报告写入，菜单栏和 Widget 要等文件关闭或其他来源变化才更新。这是 main 上的既有行为。用户 2027-01-01 裁定「本版在 T3 里一并修 (Recommended)」，把第三段给 OpenCode 数据库加的文件级监听用到 Codex 与 Claude 的活跃会话文件上，随本专题交付。先用隔离目录里的合成写入确认问题成立，再实现。规则见[来源事件与自动刷新](architecture.md#来源事件与自动刷新)的“链接的会话目录”和“活跃会话文件”。Antigravity 不在本段范围。没有可见的文案、布局或元素变化，稳定契约由任务 10 统一落笔。
+
 - 文件：`apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift` 的来源根和分类、
   `apps/macos/AgentDeckApp/AgentDeckApp.swift` 的监视回调接线，
   `apps/macos/AgentDeckTests/DesktopRefreshSchedulerTests.swift` 和
@@ -605,14 +607,35 @@ MB-OC-MIXED 核对 OpenCode 前缀、中英文全文和底栏提示表现。健�
   `WidgetSessionScopeBatch.swift` 的 12 项合同不改。在 `apps/macos/AgentDeckTests/DesktopWireTests.swift`
   验证两类名单、旧/新增用量发布与会话批次兼容，`provider_id` 参与模型及计价行身份。
   XL 比较脚注使用现有时效槽，补双语的无数量文案；额度 intents 不变。
-- 公共文档交接（由任务 10 统一落笔）：cli-design.md 的 [FSEvents 来源列表](../../specs/cli-design.md#L3342-L3351)、
-  [自动刷新](../../specs/cli-design.md#L3448-L3459)、[用量 WidgetClient](../../specs/cli-design.md#L3496-L3499)、
-  [XL 用量比较](../../specs/cli-design.md#L3562-L3584)与[同代发布](../../specs/cli-design.md#L3586-L3592)；
-  cli-manual.md 的[监视与限频](../../specs/cli-manual.md#L1597-L1610)、
-  [四种用量卡选择](../../specs/cli-manual.md#L1637-L1640)和[对比读法](../../specs/cli-manual.md#L1668-L1679)。
+- 公共文档交接（由任务 10 统一落笔）：cli-design.md 的 [FSEvents 来源列表](../../specs/cli-design.md#L3650-L3659)、
+  [文件事件触发的有限更新](../../specs/cli-design.md#L1977-L1980)、[自动刷新](../../specs/cli-design.md#L3756-L3768)、
+  [用量 WidgetClient](../../specs/cli-design.md#L3810-L3812)、
+  [XL 用量比较](../../specs/cli-design.md#L3875-L3897)与[同代发布](../../specs/cli-design.md#L3899-L3910)；
+  cli-manual.md 的[监视与限频](../../specs/cli-manual.md#L1680-L1691)、
+  [四种用量卡选择](../../specs/cli-manual.md#L1723-L1725)和[对比读法](../../specs/cli-manual.md#L1754-L1769)。
   列出标准目录、主库、WAL、SHM、journal 和只请求来源刷新；用量枚举含 All 与四端，
   XL 固定四行取同一发布、同一期间、共享刻度，保留旧配置和缺项回退。额度卡、
   额度 intents 及会话批名单不变。用下列文件事件、配置和比较用例逐项核对。
+  第四段的约定写入“文件事件触发的有限更新”“自动刷新”和手册“监视与限频”三处：
+  - Codex 与 Claude 的会话在客户端保持文件打开时也触发来源刷新，不必等文件关闭；30 秒
+    限频、手动刷新和额度规则不变。
+  - 已经报告过的写入，在文件关闭时通常不再触发。例外：监视器记住的版本超过 1024 个时，从
+    最旧的开始忘记，直到剩下 512 个；正在监视、等待打开、等待报告和刚报告的文件不在其中。
+    让出监视名额后被忘记的文件，关闭时会再触发一次。多出的一次只是重复刷新，不改变用量，
+    仍受限频约束。
+  - 每端只对最近写入的 16 个会话文件这样做；两端链接到同一个目录时合用 32 个，一端的大量
+    新会话可以占满它们。其余会话的写入，要等文件关闭、前面的会话被删除、移走或压缩而
+    空出名额后由普查补上，或其他来源触发的完整刷新成功后才显示。只刷新额度不会补上。
+  - `.codex/sessions`、`.codex/archived_sessions` 与 `.claude/projects` 是符号链接，或位于
+    链接之后时，监视随读取器到实际位置，边界指回
+    [来源根的链接规则](../../specs/cli-design.md#L1433-L1439)和[手册对应说明](../../specs/cli-manual.md#L885-L887)。
+    监视与读取有两处差异：
+    - 单个会话文件本身是链接时，读取器会读它，监视不跟随；目标的写入要等其他来源触发刷新
+      时才显示。
+    - 监视期间改指 `~/.codex`、`~/.claude` 等上级链接，或多级链接的中间一级，不会马上跟随。
+      写入新目标本身不算数；要等其他已监视位置有一次实际生效的变化（重复通知被略去的不算），
+      或重新开启自动更新、重启 App。
+  - Antigravity 的监视不变，写入方保持文件打开时仍要等文件关闭。
 - 依赖：任务 1 的 HOME 标准目录、任务 3a 的扫描入口、任务 7 的 Go 发布和公开夹具、Widget 最终标本评审。
   先交任务 8 消费的共用 Swift 解码及 App 模型/文案接缝。该接缝和本任务的 Widget/自动刷新验收
   均不依赖任务 8。App 入口文件与其他专题串行整合，沿用 T5 窗口基线和 T7 额度规则，
@@ -667,6 +690,28 @@ XCTest 命令分别执行以下新增选择器，真实文件事件仅用临时 
   沿同一入队请求运行既有全刷，使用任务 7 的隔离输入核对已确认空库移走后的部分覆盖、
   失效零省略和健康用量保留，成功发布后从临时 App Group 回读。换库后的入账归
   扫描端，不以事件次数代替入账断言。共用启动、发布和重载限制保持不变。
+
+- L3，第四段活跃会话文件。均为 `AgentDeckAppTests/DesktopPreferencesTests` 下的真实文件事件用例，
+  会话文件的位置与记录形状取自现有读取器的夹具，写入方保持描述符打开：
+  `testHeldTranscriptWritesCountOnce` 对 Codex 与 Claude 分别核对持续写入、关闭、写完即关、
+  限频与开关，间隔开的每次写入恰好请求一次；`testNewAndReplacedTranscriptsAreFollowed` 核对新会话、
+  压缩与原位替换；`testMovedAndDeletedTranscriptsAreLetGo` 核对文件或目录移走、返回与删除后的
+  跟随和释放；`testWatchedTranscriptsHaveALimit` 按系统实际打开的描述符核对每端 16 个、
+  两端合计 32 个的上限，含大量新会话与立即关开自动更新；
+  `testTranscriptsThatGiveWayCountOnce` 核对让出名额的会话关闭时不重复请求；
+  `testFreshReportsAreNotForgotten` 把记住的版本数调到很小，核对普查和单个事件刚报告的文件、
+  等待打开的文件都不因修剪而重复请求，等待期间的新写入仍计一次；
+  `testReportsStayKnownWhenLinksLeadBack` 核对会话目录改指他处再改回后，已报告的会话关闭时
+  不重复请求；
+  `testFreedPlaceGoesToTheNextTranscript` 核对压缩空出的名额由其余会话补上；
+  `testLinkedTranscriptFoldersAreFollowed` 核对来源根或其上级是链接时的新会话、链接改指与
+  悬空目标出现；`testLinkedTranscriptFoldersInTheHomeCountOnce` 核对链接目标与 OpenCode 的流
+  重叠以及链接的归档目录；`testNestedTranscriptFoldersKeepTheirShares` 核对链接目标互相包含时
+  两端各自轮换、名额互不影响；`testTranscriptFoldersCanBeOne` 核对两端链接到同一个目录；
+  `testArchiveWithinAnotherFolderCounts` 核对归档目录位于另一端目录之内时按各自规则判定；
+  `testStoppingEndsTheSurvey` 让普查依次停在它查看的每一项，核对停止后不再查看其他项、不监视
+  任何文件；
+  `testEventsReportedToBothStreamsCountOnce` 另含两条流重叠时的持续写入。
 
 #### 与既有客户端的对照
 

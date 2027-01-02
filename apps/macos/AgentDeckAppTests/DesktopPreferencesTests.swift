@@ -1030,6 +1030,8 @@ final class DesktopPreferencesTests: XCTestCase {
 		let transcript = claude.appendingPathComponent("projects/project/session.jsonl")
 		for folder in [".codex/sessions", ".t3/userdata/providers"] { try run.makeFolder(folder) }
 		try run.make(transcript)
+		let session = try HeldTranscript(.codex, in: run.home)
+		defer { session.close() }
 		// The marker in the home proves that it is watched: no other stream reports it.
 		run.marked = [run.home, claude]
 		try await run.start()
@@ -1039,6 +1041,8 @@ final class DesktopPreferencesTests: XCTestCase {
 			try await run.changeOnce(what) { try run.append(transcript) }
 		}
 		try await run.changeOnce("Claude replacement") { try run.replace(transcript) }
+		try await run.changeOnce("a held Codex write") { try session.write() }
+		try await run.assertNothing("closing the Codex session") { session.close() }
 
 		// With OpenCode's first start its stream moves to its own folder.
 		let file = run.home.appendingPathComponent(".local/share/opencode/opencode.db")
@@ -1073,6 +1077,534 @@ final class DesktopPreferencesTests: XCTestCase {
 		try await run.changeOnce("return") { try run.move(moved, to: file) }
 		try await run.changeQuotaSettings()
 		try await run.drain()
+		run.assertTotals("the whole run")
+	}
+
+	/// Codex keeps the file of a session open while the session lasts, and Claude
+	/// may. Each write then counts as it happens and not again when the file is
+	/// closed. A write that closes the file at once shows both in the file's own watch
+	/// and in the events of its folder, and counts once as well.
+	func testHeldTranscriptWritesCountOnce() async throws {
+		for client in HeldTranscript.Client.allCases {
+			let run = try sourceRefreshRun(publication: "zero")
+			defer { run.stop() }
+			// The session is older than the App's watching, and no event tells of it.
+			let session = try HeldTranscript(client, in: run.home)
+			defer { session.close() }
+			try await run.start()
+			await run.assertWatched([session], "\(client): at the start")
+			for what in ["a held write", "the next held write"] {
+				try await run.changeOnce("\(client): \(what)") { try session.write() }
+			}
+			try await run.assertNothing("\(client): closing the file") { session.close() }
+			try await run.changeOnce("\(client): a write that closes the file") {
+				try session.open()
+				try session.write()
+				session.close()
+			}
+			try session.open()
+			try await run.changeOnce("\(client): a write after opening it again") { try session.write() }
+
+			// Until 30 seconds after a start, all writes share one later refresh.
+			let timers = run.clock.timers
+			try await run.refresh("\(client): the first of several writes") { try session.write() }
+			for _ in 0..<3 {
+				try session.write()
+				try await run.drain()
+			}
+			XCTAssertEqual(run.clock.timers, timers + 1)
+			XCTAssertEqual(run.clock.remaining, .seconds(30))
+			XCTAssertEqual(run.host.calls, run.refreshes + 1)
+			await run.clock.advance(30)?.value
+			run.refreshes += 2
+			await run.passSpacing()
+			run.assertTotals("\(client): writes within the spacing")
+
+			// Turning updates off lets go of the files.
+			run.preferences.automaticUpdateEnabled = false
+			await run.assertWatched([], "\(client): updates off")
+			try session.write()
+			try await run.refresh("\(client): updates on") { run.preferences.automaticUpdateEnabled = true }
+			run.refreshes += 1
+			await run.passSpacing()
+			run.assertTotals("\(client): updates on")
+			try await run.changeOnce("\(client): a held write after updates are on") { try session.write() }
+			run.automatic.stop()
+			await run.assertWatched([], "\(client): the App ends")
+		}
+	}
+
+	/// Sessions that start while the App watches are followed from their first
+	/// event on, also in a new folder. A rollout that Codex compresses is let go, and
+	/// a file that takes the place of another one is followed instead of it. For the
+	/// place of the home see testClaudeRemovalInAutomaticSourceRefresh.
+	func testNewAndReplacedTranscriptsAreFollowed() async throws {
+		let run = try sourceRefreshRun(publication: "zero", under: URL(fileURLWithPath: "/Library/Caches"))
+		defer { run.stop() }
+		let old = try HeldTranscript(.codex, in: run.home)
+		defer { old.close() }
+		try await run.start()
+		var sessions = [old]
+		defer { for session in sessions { session.close() } }
+		for client in HeldTranscript.Client.allCases {
+			try await run.begin("\(client): a new session in a new folder") {
+				try sessions.append(HeldTranscript(client, in: run.home, day: 9))
+				return sessions[sessions.count - 1]
+			}
+			for what in ["its next write", "the one after that"] {
+				try await run.changeOnce("\(client): \(what)") { try sessions[sessions.count - 1].write() }
+			}
+		}
+		try await run.changeOnce("a write to the older session") { try old.write() }
+		await run.assertWatched(sessions, "all sessions")
+
+		try await run.assertNothing("the older session ends") { old.close() }
+		try await run.compress("the older rollout is compressed", old)
+		await run.assertWatched(Array(sessions.dropFirst()), "without the compressed one")
+
+		let claude = sessions[2]
+		try await run.changeOnce("another file takes the place of the session's") {
+			claude.close()
+			try run.replace(claude.file)
+			try claude.open()
+		}
+		try await run.changeOnce("a held write to that file") { try claude.write() }
+		await run.assertWatched(Array(sessions.dropFirst()), "each file once")
+	}
+
+	/// A session file that leaves the client's folder, alone or with its folder, or
+	/// that is deleted, is let go although its writer keeps it open. What is written
+	/// there then is no concern of the App, until the file returns. For the place of
+	/// the home see testClaudeRemovalInAutomaticSourceRefresh.
+	func testMovedAndDeletedTranscriptsAreLetGo() async throws {
+		let run = try sourceRefreshRun(publication: "zero", under: URL(fileURLWithPath: "/Library/Caches"))
+		defer { run.stop() }
+		let session = try HeldTranscript(.claude, in: run.home)
+		defer { session.close() }
+		let moved = run.home.appendingPathComponent("moved")
+		try await run.start()
+		try await run.changeOnce("a held write") { try session.write() }
+		for (what, file) in [("the file", session.file), ("its folder", session.file.deletingLastPathComponent())] {
+			try await run.changeOnce("\(what) leaves") { try run.move(file, to: moved) }
+			await run.assertWatched([], "\(what) left")
+			try await run.assertNothing("a write after \(what) left") { try session.write() }
+			try await run.changeOnce("\(what) returns") { try run.move(moved, to: file) }
+			await run.assertWatched([session], "\(what) returned")
+			try await run.changeOnce("a held write after \(what) returned") { try session.write() }
+		}
+		try await run.changeOnce("deletion") { try FileManager.default.removeItem(at: session.file) }
+		await run.assertWatched([], "deletion")
+		try await run.assertNothing("a write to the deleted file") { try session.write() }
+	}
+
+	/// The helper reads a client's folder of sessions also where it is a link, or lies
+	/// behind one. What happens there counts as in the folder itself, and the link can
+	/// lead elsewhere while the App watches.
+	func testLinkedTranscriptFoldersAreFollowed() async throws {
+		let layouts: [(client: HeldTranscript.Client, link: String, canChange: Bool)] = [
+			(.codex, ".codex/sessions", true), (.claude, ".claude/projects", true), (.codex, ".codex", false),
+		]
+		for (client, name, canChange) in layouts {
+			let run = try sourceRefreshRun(publication: "zero")
+			defer { run.stop() }
+			let what = "\(client), \(name)", link = run.home.appendingPathComponent(name)
+			func place(_ home: String) -> URL { run.root.appendingPathComponent(home) }
+			func target(_ home: String) -> URL { place(home).appendingPathComponent(name) }
+			let first = try HeldTranscript(client, in: place("first")), second = try HeldTranscript(client, in: place("second"))
+			var sessions = [first, second]
+			defer { for session in sessions { session.close() } }
+			try run.link(link, to: target("first"))
+			run.marked.append(place("first").appendingPathComponent(client.folder))
+			try await run.start()
+
+			await run.assertWatched([first], "\(what): at the start")
+			try await run.changeOnce("\(what): a held write") { try first.write() }
+			try await run.begin("\(what): a new session in a new folder") {
+				try sessions.append(HeldTranscript(client, in: run.home, day: 9))
+				return sessions[2]
+			}
+			await run.assertWatched([first, sessions[2]], "\(what): the new session")
+			for step in ["its next write", "the one after that"] {
+				try await run.changeOnce("\(what): \(step)") { try sessions[2].write() }
+			}
+			try await run.assertNothing("\(what): the new session ends") { sessions[2].close() }
+			try await run.assertNothing("\(what): a write where no link leads") { try second.write() }
+			try await run.changeQuotaSettings()
+			guard canChange else { continue }
+
+			run.marked = [run.home]
+			try await run.changeOnce("\(what): the link leads elsewhere") { try run.relink(link, to: target("second")) }
+			run.marked = [run.home, target("second")]
+			await run.assertWatched([second], "\(what): elsewhere")
+			try await run.assertNothing("\(what): a write to what is left") { try first.write() }
+			try await run.changeOnce("\(what): a held write there") { try second.write() }
+			try await run.begin("\(what): a new session there") {
+				try sessions.append(HeldTranscript(client, in: run.home, day: 10))
+				return sessions[3]
+			}
+			try await run.changeOnce("\(what): its next write") { try sessions[3].write() }
+
+			// The link can come before the folder that it leads to. The folder then appears
+			// in one step, and no event names the session in it.
+			try sessions.append(HeldTranscript(client, in: place("staged")))
+			try FileManager.default.createDirectory(at: target("third").deletingLastPathComponent(), withIntermediateDirectories: true)
+			run.marked = [run.home]
+			try await run.changeOnce("\(what): the link leads nowhere") { try run.relink(link, to: target("third")) }
+			await run.assertWatched([], "\(what): nowhere")
+			try await run.changeOnce("\(what): the folder appears with a session") { try run.move(target("staged"), to: target("third")) }
+			sessions[4].place = sessions[4].place.replacingOccurrences(of: "/staged/", with: "/third/")
+			run.marked = [run.home, target("third")]
+			await run.assertWatched([sessions[4]], "\(what): the folder appeared")
+			try await run.changeOnce("\(what): a held write in it") { try sessions[4].write() }
+		}
+	}
+
+	/// OpenCode never ran, so that its stream watches the home and with it the folder
+	/// that the link leads to. Codex's archive is a link as well. Each change counts
+	/// once, and an archived rollout is not watched any more.
+	func testLinkedTranscriptFoldersInTheHomeCountOnce() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		for folder in [".claude/projects", ".t3/userdata/providers", "store/sessions", "store/archive"] { try run.makeFolder(folder) }
+		let sessions = run.home.appendingPathComponent(".codex/sessions"), archive = run.home.appendingPathComponent(".codex/archived_sessions")
+		try run.link(sessions, to: run.home.appendingPathComponent("store/sessions"))
+		try run.link(archive, to: run.home.appendingPathComponent("store/archive"))
+		let session = try HeldTranscript(.codex, in: run.home)
+		defer { session.close() }
+		run.marked = [run.home, run.home.appendingPathComponent(".codex")]
+		try await run.start()
+		try await run.changeOnce("a held write") { try session.write() }
+		try await run.assertNothing("the session ends") { session.close() }
+		try await run.changeOnce("a write that closes the file") {
+			try session.open()
+			try session.write()
+			session.close()
+		}
+		let archived = archive.appendingPathComponent(session.file.lastPathComponent)
+		let kept = run.home.appendingPathComponent("store/archive").appendingPathComponent(session.file.lastPathComponent)
+		try await run.change("the rollout is archived", of: [URL(fileURLWithPath: session.place), kept]) {
+			try run.move(session.file, to: archived)
+		}
+		await run.assertWatched([], "the archived rollout")
+		let compressed = URL(fileURLWithPath: kept.path + ".zst")
+		try await run.change("it is compressed", of: [kept, compressed]) {
+			try run.make(compressed)
+			try FileManager.default.removeItem(at: archived)
+		}
+		try await run.changeQuotaSettings()
+		try await run.drain()
+		run.assertTotals("the whole run")
+	}
+
+	/// Links can lead the folder of one client into that of the other, and the helper
+	/// reads both. Each client keeps its own share of the watches: many new sessions of
+	/// one do not push out a session of the other.
+	func testNestedTranscriptFoldersKeepTheirShares() async throws {
+		for (outer, inner) in [(HeldTranscript.Client.codex, HeldTranscript.Client.claude), (.claude, .codex)] {
+			let run = try sourceRefreshRun(publication: "zero")
+			defer { run.stop() }
+			let store = run.root.appendingPathComponent("store"), place = store.appendingPathComponent("inner")
+			try FileManager.default.createDirectory(at: place, withIntermediateDirectories: true)
+			try run.link(run.home.appendingPathComponent(outer.folder), to: store)
+			try run.link(run.home.appendingPathComponent(inner.folder), to: place)
+			var around = try [HeldTranscript(outer, in: run.home)], within = try [HeldTranscript(inner, in: run.home)]
+			defer { for session in around + within { session.close() } }
+			run.marked = [run.home, store]
+			try await run.start()
+			await run.assertWatched(around + within, "\(outer) around \(inner): at the start")
+
+			try await run.changeMany("\(outer): many new sessions around") {
+				for number in 1...16 { try around.append(HeldTranscript(outer, in: run.home, number: number)) }
+			}
+			await run.assertWatched(Array(around.suffix(16)) + within, "\(inner): the older session within stays")
+			try await run.changeOnce("\(inner): a held write to it") { try within[0].write() }
+
+			try await run.changeMany("\(inner): many new sessions within") {
+				for number in 1...16 { try within.append(HeldTranscript(inner, in: run.home, number: number)) }
+			}
+			await run.assertWatched(Array(around.suffix(16)) + Array(within.suffix(16)), "\(outer): the sessions around stay")
+			try await run.changeOnce("\(outer): a held write to the oldest of them") { try around[1].write() }
+			try await run.changeOnce("\(inner): a held write to the latest within") { try within[16].write() }
+			try await run.assertNothing("\(outer) around \(inner): the end of both") {
+				around[1].close()
+				within[16].close()
+			}
+
+			// The same holds for the survey, which finds the files without any event.
+			try await run.refresh("updates off and on") {
+				run.preferences.automaticUpdateEnabled = false
+				run.preferences.automaticUpdateEnabled = true
+			}
+			run.refreshes += 1
+			await run.passSpacing()
+			run.assertTotals("\(outer) around \(inner): updates off and on")
+			await run.assertWatched(Array(around.suffix(16)) + Array(within.suffix(16)), "\(outer) around \(inner): found again")
+		}
+	}
+
+	/// When both links lead to one folder, no path tells the clients apart, and it has
+	/// the share of both.
+	func testTranscriptFoldersCanBeOne() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		let store = run.root.appendingPathComponent("store")
+		try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+		for client in HeldTranscript.Client.allCases { try run.link(run.home.appendingPathComponent(client.folder), to: store) }
+		var sessions = [HeldTranscript]()
+		defer { for session in sessions { session.close() } }
+		for number in 0..<20 { try sessions.append(HeldTranscript(.codex, in: run.home, number: number, age: 1000 - number)) }
+		for number in 0..<5 { try sessions.append(HeldTranscript(.claude, in: run.home, number: number, age: 2000)) }
+		run.marked = [run.home, store]
+		try await run.start()
+		await run.assertWatched(sessions, "one folder")
+		for number in [0, 24] { try await run.changeOnce("a held write in it") { try sessions[number].write() } }
+	}
+
+	/// Codex's archive lies within Claude's folder. Each client knows the files there by
+	/// its own rules, and only Codex compresses them. None of them is watched.
+	func testArchiveWithinAnotherFolderCounts() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		let store = run.root.appendingPathComponent("store"), archive = store.appendingPathComponent("archive")
+		try FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
+		try run.makeFolder(HeldTranscript.Client.codex.folder)
+		try run.link(run.home.appendingPathComponent(HeldTranscript.Client.claude.folder), to: store)
+		try run.link(run.home.appendingPathComponent(".codex/archived_sessions"), to: archive)
+		let session = try HeldTranscript(.claude, in: run.home)
+		defer { session.close() }
+		run.marked = [run.home, store]
+		try await run.start()
+		let rollout = archive.appendingPathComponent("rollout-2026-12-08T12-00-00-archived.jsonl")
+		let compressed = URL(fileURLWithPath: rollout.path + ".zst")
+		try await run.change("an archived rollout", of: [rollout]) { try run.make(rollout) }
+		try await run.change("a compressed one", of: [compressed]) { try run.make(compressed) }
+		await run.assertWatched([session], "without the archive")
+		try await run.changeOnce("a held write beside it") { try session.write() }
+	}
+
+	/// However many sessions there are, the files of only the latest are open, for
+	/// each client. A session beyond that counts when its file is closed, and is
+	/// then among the latest itself.
+	func testWatchedTranscriptsHaveALimit() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		var codex = [HeldTranscript](), claude = [HeldTranscript]()
+		defer { for session in codex + claude { session.close() } }
+		for number in 0..<40 {
+			try codex.append(HeldTranscript(.codex, in: run.home, number: number, age: 1000 - number))
+			if number < 16 { try claude.append(HeldTranscript(.claude, in: run.home, number: number, age: 5000)) }
+		}
+		try await run.start()
+		await run.assertWatched(Array(codex.suffix(16)) + claude, "at the start")
+
+		try await run.changeOnce("a held write to the latest session") { try codex[39].write() }
+		try await run.changeOnce("a held write to a session of the other client") { try claude[0].write() }
+		try await run.assertNothing("a held write beyond the limit") { try codex[0].write() }
+		try await run.changeOnce("the end of that session") { codex[0].close() }
+		await run.assertWatched(Array(codex.suffix(15)) + [codex[0]] + claude, "with that session")
+		try codex[0].open()
+		try await run.changeOnce("its next held write") { try codex[0].write() }
+
+		// Many sessions at once may come in several callbacks. A watch that gives way
+		// closes its file only after the callback, and until then no other is opened for
+		// it: both clients together never have more than these files open.
+		let monitor = run.automatic.monitor, log = monitor.onEvents
+		monitor.onEvents = { paths, flags in
+			run.mostWatchedFiles = max(run.mostWatchedFiles, run.watchedFiles().count)
+			log?(paths, flags)
+		}
+		try await run.changeMany("many new sessions") {
+			for number in 40..<80 { try codex.append(HeldTranscript(.codex, in: run.home, number: number)) }
+		}
+		monitor.onEvents = log
+		XCTAssertGreaterThan(run.mostWatchedFiles, 0)
+		XCTAssertLessThanOrEqual(run.mostWatchedFiles, 2 * 16)
+		await run.assertWatched(Array(codex.suffix(16)) + claude, "after many new sessions")
+		try await run.changeOnce("a held write to the newest session") { try codex[79].write() }
+
+		// The files of the earlier watches may still be open when updates are on again.
+		try await run.refresh("updates off and on at once") {
+			run.preferences.automaticUpdateEnabled = false
+			run.preferences.automaticUpdateEnabled = true
+		}
+		run.refreshes += 1
+		await run.passSpacing()
+		run.assertTotals("updates off and on at once")
+		await run.assertWatched(Array(codex.suffix(16)) + claude, "updates off and on at once")
+		run.automatic.stop()
+		await run.assertWatched([], "the App ends")
+	}
+
+	/// A session that gives way to later ones is still open in its client. Closing it
+	/// is no news then, unless it was written to since its last report.
+	func testTranscriptsThatGiveWayCountOnce() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		let quiet = try HeldTranscript(.codex, in: run.home), busy = try HeldTranscript(.codex, in: run.home, number: 1)
+		var later = [HeldTranscript]()
+		defer { for session in [quiet, busy] + later { session.close() } }
+		try await run.start()
+		for session in [quiet, busy] { try await run.changeOnce("a held write") { try session.write() } }
+		try await run.changeMany("later sessions") {
+			for number in 2..<18 { try later.append(HeldTranscript(.codex, in: run.home, number: number)) }
+		}
+		await run.assertWatched(later, "the later sessions")
+
+		try await run.assertNothing("the end of a session without another write") { quiet.close() }
+		try await run.assertNothing("a write to a session that gave way") { try busy.write() }
+		try await run.changeOnce("the end of that session") { busy.close() }
+		try await run.changeOnce("a write that closes the first session") {
+			try quiet.open()
+			try quiet.write()
+			quiet.close()
+		}
+	}
+
+	/// The App remembers the last report of only so many files, here of very few. A file
+	/// that was just reported is not forgotten before its watch opens it, neither after
+	/// a survey nor after an event, nor while it waits for another file to be closed. A
+	/// write in that time still counts.
+	func testFreshReportsAreNotForgotten() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		var sessions = [HeldTranscript]()
+		defer { for session in sessions { session.close() } }
+		/// A session that appears in the home in one step, so that it is one event.
+		func stage(_ client: HeldTranscript.Client, number: Int, age: Int = 0) throws -> (session: HeldTranscript, place: URL) {
+			let staged = run.root.appendingPathComponent("staged")
+			try sessions.append(HeldTranscript(client, in: staged, number: number, age: age))
+			let session = sessions[sessions.count - 1]
+			let place = run.home.appendingPathComponent(String(session.place.dropFirst(staged.path.count + 1)))
+			session.place = place.path
+			return (session, place)
+		}
+		for number in 0..<15 {
+			for client in HeldTranscript.Client.allCases {
+				try sessions.append(HeldTranscript(client, in: run.home, number: number, age: 1000 - number))
+			}
+		}
+		run.automatic.monitor.sessionMemory = 2
+		// A survey that reported one of these files again would show as a refresh here.
+		try await run.start()
+		await run.assertWatched(sessions, "at the start")
+
+		for client in HeldTranscript.Client.allCases {
+			let old = try stage(client, number: 20, age: 5000)
+			try await run.changeOnce("\(client): an older session returns") { try run.move(old.session.file, to: old.place) }
+		}
+		await run.assertWatched(sessions, "with the older ones")
+
+		// Now all watches are taken, and a later session waits for the oldest to be closed.
+		let waiting = try stage(.codex, number: 21)
+		try await run.changeOnce("a session that waits") { try run.move(waiting.session.file, to: waiting.place) }
+		await run.assertWatched(sessions.filter { $0 !== sessions[30] }, "the session that waited")
+
+		let monitor = run.automatic.monitor, log = monitor.onEvents, written = try stage(.claude, number: 21)
+		monitor.onEvents = { paths, flags in
+			log?(paths, flags)
+			guard !run.hasWrittenMeanwhile, paths.contains(written.place.path) else { return }
+			run.hasWrittenMeanwhile = true
+			XCTAssertFalse(run.watchedFiles().contains { written.place.path.hasSuffix($0) }, "it does not wait")
+			do { try written.session.write() } catch { XCTFail("the write to it: \(error)") }
+		}
+		try await run.refresh("a session that is written to while it waits") { try run.move(written.session.file, to: written.place) }
+		monitor.onEvents = log
+		XCTAssertTrue(run.hasWrittenMeanwhile)
+		run.refreshes += 2
+		await run.passSpacing()
+		run.assertTotals("a session that is written to while it waits")
+		try await run.assertNothing("the end of both") {
+			waiting.session.close()
+			written.session.close()
+		}
+	}
+
+	/// The link of a client's folder leads elsewhere and back. A session that was
+	/// reported before, and is not watched any more, still does not count when it ends.
+	func testReportsStayKnownWhenLinksLeadBack() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		let link = run.home.appendingPathComponent(HeldTranscript.Client.codex.folder)
+		let first = run.root.appendingPathComponent("first"), second = run.root.appendingPathComponent("second")
+		for folder in [first, second] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+		try run.link(link, to: first)
+		let old = try HeldTranscript(.codex, in: run.home)
+		var later = [HeldTranscript]()
+		defer { for session in [old] + later { session.close() } }
+		run.marked = [run.home, first]
+		try await run.start()
+		try await run.changeOnce("a held write") { try old.write() }
+		try await run.changeMany("later sessions") {
+			for number in 1...16 { try later.append(HeldTranscript(.codex, in: run.home, number: number)) }
+		}
+		await run.assertWatched(later, "the later sessions")
+		run.marked = [run.home]
+		try await run.changeOnce("the link leads elsewhere") { try run.relink(link, to: second) }
+		await run.assertWatched([], "elsewhere")
+		try await run.changeOnce("the link leads back") { try run.relink(link, to: first) }
+		run.marked = [run.home, first]
+		await run.assertWatched(later, "back")
+		try await run.assertNothing("the older session ends") { old.close() }
+	}
+
+	/// Once a watched session is compressed, the latest of the others takes its place,
+	/// although nothing happened to its file that the system would tell of. For the
+	/// place of the home see testClaudeRemovalInAutomaticSourceRefresh.
+	func testFreedPlaceGoesToTheNextTranscript() async throws {
+		let run = try sourceRefreshRun(publication: "zero", under: URL(fileURLWithPath: "/Library/Caches"))
+		defer { run.stop() }
+		var sessions = [HeldTranscript]()
+		defer { for session in sessions { session.close() } }
+		for number in 0..<18 { try sessions.append(HeldTranscript(.codex, in: run.home, number: number, age: 1000 - number)) }
+		try await run.start()
+		await run.assertWatched(Array(sessions.suffix(16)), "at the start")
+		try await run.assertNothing("a held write beyond the limit") { try sessions[0].write() }
+
+		let old = sessions[5]
+		try await run.assertNothing("a session ends") { old.close() }
+		try await run.compress("its rollout is compressed", old)
+		await run.assertWatched(sessions.suffix(16).filter { $0 !== old } + [sessions[0]], "the next one")
+		for what in ["a held write to it", "its next held write"] {
+			try await run.changeOnce(what) { try sessions[0].write() }
+		}
+	}
+
+	/// Stopping ends the search for open files wherever it is: nothing more is looked
+	/// at, neither in the same folder nor in the next one, and nothing that was found is
+	/// watched. At each look in turn the survey waits until it is stopped.
+	func testStoppingEndsTheSurvey() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		for client in HeldTranscript.Client.allCases {
+			for day in 8...9 { try HeldTranscript(client, in: run.home, day: day).close() }
+		}
+		try await run.start()
+		let monitor = run.automatic.monitor, looks = SurveyLooks()
+		func seen() -> [String] { looks.all.map { String($0.dropFirst(run.home.path.count)) } }
+		monitor.stop()
+		await run.assertWatched([], "before")
+		monitor.onSurvey = { looks.add($0) }
+
+		_ = looks.begin()
+		XCTAssertTrue(monitor.start())
+		await monitor.transcriptSurvey?.value
+		let complete = seen()
+		XCTAssertEqual(complete.filter { $0.hasSuffix(".jsonl") }.count, 4)
+		XCTAssertEqual(run.watchedFiles().count, 4)
+		monitor.stop()
+		await run.assertWatched([], "a complete survey")
+
+		for index in complete.indices {
+			let reached = looks.begin(stoppingAt: index)
+			XCTAssertTrue(monitor.start())
+			let survey = try XCTUnwrap(monitor.transcriptSurvey)
+			try await run.log.reach(reached, in: "a survey up to look \(index)")
+			monitor.stop()
+			await survey.value
+			XCTAssertEqual(seen(), Array(complete.prefix(index + 1)), "stopped at look \(index)")
+			XCTAssertEqual(run.watchedFiles(), [], "stopped at look \(index)")
+			guard seen().count == index + 1 else { return }
+		}
 		run.assertTotals("the whole run")
 	}
 
@@ -1307,6 +1839,95 @@ private final class HeldDatabase {
 	}
 }
 
+/// A session file as its client writes it, one record after the other through a
+/// descriptor that stays open. Places and records are those the readers know, as in
+/// cmd/agentdeck/rollout_test.go; the numbers are made up.
+@MainActor
+private final class HeldTranscript {
+	enum Client: CaseIterable {
+		case codex, claude
+
+		/// Where the client keeps its sessions, from the home on.
+		var folder: String {
+			switch self {
+			case .codex: ".codex/sessions"
+			case .claude: ".claude/projects"
+			}
+		}
+	}
+
+	/// The descriptors of all these writers, which are not the App's.
+	private(set) static var descriptors = Set<Int32>()
+
+	let file: URL
+	/// Where the file is, behind all links. To be set when a test moves it.
+	var place = ""
+	/// That place and the folders that were made for it, up to the client's own. Each
+	/// of them counts by itself when it is new.
+	private(set) var made = [URL]()
+	private let client: Client
+	private var handle: FileHandle?
+
+	/// A session of the given day, last written to the given number of seconds ago.
+	init(_ client: Client, in home: URL, day: Int = 8, number: Int = 0, age: Int = 0) throws {
+		self.client = client
+		let date = String(format: "2026-12-%02d", day)
+		let id = String(format: "00000000-0000-7000-8000-%012d", day * 1000 + number)
+		switch client {
+		case .codex:
+			file = home.appendingPathComponent(".codex/sessions/\(date.replacingOccurrences(of: "-", with: "/"))/rollout-\(date)T12-00-00-\(id).jsonl")
+		case .claude:
+			file = home.appendingPathComponent(".claude/projects/-project-\(day)/\(id).jsonl")
+		}
+		try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+		try open()
+		place = OpenCodeEventSource.physicalPath(file.path)
+		let root = OpenCodeEventSource.physicalPath(home.appendingPathComponent(client.folder).path)
+		var path = place
+		while path.count >= root.count {
+			made.append(URL(fileURLWithPath: path))
+			path = (path as NSString).deletingLastPathComponent
+		}
+		if client == .codex {
+			try append(#"{"type":"session_meta","payload":{"id":"\#(id)"}}"#)
+			try append(#"{"type":"turn_context","payload":{"turn_id":"turn","model":"gpt-5"}}"#)
+		}
+		try write()
+		if age > 0 {
+			try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -Double(age))], ofItemAtPath: file.path)
+		}
+	}
+
+	/// As the clients do: for appending only, and made if it is missing.
+	func open() throws {
+		let descriptor = Darwin.open(file.path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+		guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+		Self.descriptors.insert(descriptor)
+		handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+	}
+
+	/// The next record with its usage.
+	func write() throws {
+		switch client {
+		case .codex:
+			try append(#"{"type":"event_msg","timestamp":"2026-12-08T12:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":17,"output_tokens":1}}}}"#)
+		case .claude:
+			try append(#"{"type":"assistant","timestamp":"2026-12-08T12:00:00.000Z","sessionId":"own","requestId":"r1","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":17,"output_tokens":1}}}"#)
+		}
+	}
+
+	func close() {
+		guard let handle else { return }
+		Self.descriptors.remove(handle.fileDescriptor)
+		XCTAssertNoThrow(try handle.close())
+		self.handle = nil
+	}
+
+	private func append(_ record: String) throws {
+		try XCTUnwrap(handle).write(contentsOf: Data((record + "\n").utf8))
+	}
+}
+
 /// The assembly the App starts, over a temporary home, with the test's helper,
 /// quota reader and clock. Nothing here reads the files: only their events matter.
 @MainActor
@@ -1326,6 +1947,9 @@ private final class SourceRefreshRun {
 	/// The totals that the steps so far account for. They only ever grow.
 	var refreshes = 1
 	var quotaRequests = 0
+	var mostWatchedFiles = 0
+	var hasWrittenMeanwhile = false
+	private let probe: WriteProbe
 	/// A folder that each of the monitor's streams watches, for the markers. The
 	/// home itself is watched while a client's own folder, as .codex, is missing.
 	var marked: [URL]
@@ -1359,6 +1983,7 @@ private final class SourceRefreshRun {
 		// it: Foundation leaves out /private only for what exists. A home that
 		// appears later would never match the events of the older clients' files.
 		try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+		probe = try WriteProbe(root.appendingPathComponent("probe"))
 		automatic = AutomaticSourceRefresh(home: home, preferences: preferences, coordinator: coordinator)
 		log = SourceEventLog(automatic.monitor)
 		try make(quotaSettings)
@@ -1384,6 +2009,7 @@ private final class SourceRefreshRun {
 		automatic.stop()
 		coordinator.stopAppWork()
 		host.release()
+		probe.cancel()
 		try? FileManager.default.removeItem(at: root)
 	}
 
@@ -1403,6 +2029,28 @@ private final class SourceRefreshRun {
 		try move(staged, to: link)
 	}
 
+	/// The files that the App holds open, by the system's own account and named from
+	/// the test's folder on. The published file and the probe are not among them.
+	func watchedFiles() -> [String] {
+		var paths = [String](), buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+		for descriptor in 0..<getdtablesize() where !HeldTranscript.descriptors.contains(descriptor) {
+			guard fcntl(descriptor, F_GETPATH, &buffer) == 0 else { continue }
+			let path = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+			guard path.hasPrefix(root.path + "/"), !path.hasPrefix(root.path + "/app-group/"), path != root.path + "/probe" else { continue }
+			paths.append(String(path.dropFirst(root.path.count + 1)))
+		}
+		return paths.sorted()
+	}
+
+	/// The App holds these files open and no others. A watch that was cancelled closes
+	/// its file a moment later, and nothing tells when.
+	func assertWatched(_ sessions: [HeldTranscript], _ what: String) async {
+		let expected = sessions.map { String($0.place.dropFirst(root.path.count + 1)) }.sorted()
+		let deadline = ContinuousClock.now + .seconds(10)
+		while watchedFiles() != expected, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+		XCTAssertEqual(watchedFiles(), expected, what)
+	}
+
 	func make(_ file: URL) throws {
 		try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
 		try Data("{}\n".utf8).write(to: file)
@@ -1419,6 +2067,17 @@ private final class SourceRefreshRun {
 		guard rename(file.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
 	}
 
+	/// As Codex does with an old rollout: first the new file is complete, then the
+	/// other one goes. The system can tell of both in one callback or in two.
+	func compress(_ what: String, _ session: HeldTranscript) async throws {
+		let staged = URL(fileURLWithPath: session.place + ".zst.tmp"), compressed = URL(fileURLWithPath: session.place + ".zst")
+		try await change(what, of: [URL(fileURLWithPath: session.place), compressed]) {
+			try make(staged)
+			try move(staged, to: compressed)
+			try FileManager.default.removeItem(at: session.file)
+		}
+	}
+
 	func replace(_ file: URL) throws {
 		let staged = home.appendingPathComponent("staged")
 		try Data("{}\n".utf8).write(to: staged)
@@ -1426,8 +2085,10 @@ private final class SourceRefreshRun {
 	}
 
 	/// Waits until everything that happened before now was reported. One stream
-	/// reports in order, so each of them gets a marker, which is no client's file.
-	/// By the time of their events the log's watch has heard of earlier commits.
+	/// reports in order, so each of them gets a marker, which is no client's file. The
+	/// session files' own watches are waited for by what is reported of them. OpenCode's
+	/// log has no such state: there the probe's write normally follows the earlier ones,
+	/// but the system does not promise it.
 	func drain(_ other: SourceEventLog? = nil) async throws {
 		let log = other ?? log
 		markers += 1
@@ -1435,7 +2096,8 @@ private final class SourceRefreshRun {
 		let reported = log.expect(files)
 		for file in files { try Data().write(to: file) }
 		try await log.reach(reported, in: step)
-		await log.finishReports()
+		try await log.reach(probe.write(), in: step)
+		try await log.finishReports(in: step)
 	}
 
 	/// Runs a refresh that is still pending, and lets the spacing after the last
@@ -1472,6 +2134,27 @@ private final class SourceRefreshRun {
 		try await refresh(what, after: edit)
 		await passSpacing()
 		refreshes += 1
+		assertTotals(what)
+	}
+
+	/// A session that starts. Making its folders and its file takes several calls, and
+	/// the system can tell of them in more than one callback. See change.
+	func begin(_ what: String, _ make: () throws -> HeldTranscript) async throws {
+		log.forget()
+		var session: HeldTranscript?
+		try await refresh(what) { session = try make() }
+		await passSpacing()
+		let begun = try XCTUnwrap(session)
+		refreshes += min(log.callbacks(naming: begun.made), 2)
+		assertTotals(what)
+	}
+
+	/// So many changes that they may come in any number of callbacks.
+	func changeMany(_ what: String, _ edit: () throws -> Void) async throws {
+		try await refresh(what, after: edit)
+		await clock.advance(30)?.value
+		refreshes = host.calls
+		await passSpacing()
 		assertTotals(what)
 	}
 
@@ -1516,6 +2199,21 @@ private final class SourceEventLog {
 	private var marked: XCTestExpectation?
 	private var waiting: XCTestExpectation?
 	private var lost: (paths: [String], flags: [FSEventStreamEventFlags])?
+	/// The session files as they were when they were last reported.
+	private var sessions = [String: FileState]()
+
+	private struct FileState: Equatable {
+		let inode: ino_t, size: off_t, modified: [Int], changed: [Int]
+
+		init?(_ path: String) {
+			var info = stat()
+			guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+			inode = info.st_ino
+			size = info.st_size
+			modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
+			changed = [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+		}
+	}
 
 	init(_ monitor: DesktopSourceChangeMonitor) {
 		self.monitor = monitor
@@ -1524,6 +2222,13 @@ private final class SourceEventLog {
 
 	private func add(_ paths: [String], _ flags: [FSEventStreamEventFlags]) {
 		reported.append(Set(paths))
+		// However many callbacks a change takes, each has to tell of something new. For an
+		// archived file the system alone decides how often.
+		for path in Set(paths) where path.hasSuffix(".jsonl") && !path.contains("/archive") {
+			let state = FileState(path)
+			if let state, state == sessions[path] { XCTFail("a session file was reported again without a change") }
+			sessions[path] = state
+		}
 		markers.subtract(paths)
 		if markers.isEmpty {
 			marked?.fulfill()
@@ -1565,8 +2270,97 @@ private final class SourceEventLog {
 		guard result == .completed else { throw SourceRefreshTimeout(step: step, waitingFor: description) }
 	}
 
-	/// Lets a report of the log's watch that is due soon happen now.
-	func finishReports() async { await monitor.openCodeLogReport?.value }
+	/// Waits for the reports of the files' own watches. Nothing that comes later about
+	/// the session files as they are now can count. The minute only ends a hang.
+	func finishReports(in step: String) async throws {
+		let deadline = ContinuousClock.now + .seconds(60)
+		repeat {
+			await monitor.transcriptSurvey?.value
+			await monitor.transcriptReport?.value
+			await monitor.openCodeLogReport?.value
+			if monitor.isSettled { return }
+			try await Task.sleep(for: .milliseconds(5))
+		} while ContinuousClock.now < deadline
+		throw SourceRefreshTimeout(step: step, waitingFor: "the reports of the session files")
+	}
+}
+
+/// A file that the system tells of as it does of the files with a watch of their own,
+/// and by the same queue.
+@MainActor
+private final class WriteProbe {
+	private let descriptor: Int32
+	private let source: any DispatchSourceFileSystemObject
+	private var isReady = false
+	private var told: XCTestExpectation?
+
+	init(_ file: URL) throws {
+		let descriptor = Darwin.open(file.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
+		guard descriptor >= 0 else { throw CocoaError(.fileWriteUnknown) }
+		self.descriptor = descriptor
+		source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: .write, queue: .main)
+		source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.tell() } }
+		source.setRegistrationHandler { [weak self] in MainActor.assumeIsolated { self?.begin() } }
+		source.setCancelHandler { Darwin.close(descriptor) }
+		source.activate()
+	}
+
+	/// Fulfilled when the system has told of this write.
+	func write() -> XCTestExpectation {
+		let expectation = XCTestExpectation(description: "the probe")
+		told = expectation
+		if isReady { append() }
+		return expectation
+	}
+
+	func cancel() { source.cancel() }
+
+	private func begin() {
+		isReady = true
+		if told != nil { append() }
+	}
+
+	private func append() {
+		var byte: UInt8 = 0
+		XCTAssertEqual(Darwin.write(descriptor, &byte, 1), 1)
+	}
+
+	private func tell() {
+		told?.fulfill()
+		told = nil
+	}
+}
+
+/// What a survey looks at, told from the survey's own task. At a chosen look it lets
+/// the test know and goes on only once it is cancelled, so that there is no doubt
+/// where it was by then.
+private final class SurveyLooks: @unchecked Sendable {
+	private let lock = NSLock()
+	private var looks = [String]()
+	private var stop: (index: Int, reached: XCTestExpectation)?
+
+	var all: [String] { lock.withLock { looks } }
+
+	func begin(stoppingAt index: Int? = nil) -> XCTestExpectation {
+		let reached = XCTestExpectation(description: "the survey's look")
+		lock.withLock {
+			looks = []
+			stop = index.map { ($0, reached) }
+		}
+		return reached
+	}
+
+	func add(_ path: String) {
+		let reached = lock.withLock { () -> XCTestExpectation? in
+			looks.append(path)
+			return stop?.index == looks.count - 1 ? stop?.reached : nil
+		}
+		guard let reached else { return }
+		reached.fulfill()
+		// Only a survey that never learns of the cancellation waits until the end.
+		let deadline = ContinuousClock.now + .seconds(10)
+		while !Task.isCancelled, ContinuousClock.now < deadline { usleep(1000) }
+	}
 }
 
 /// Answers each refresh with the publication set by the test.
