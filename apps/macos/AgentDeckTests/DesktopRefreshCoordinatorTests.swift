@@ -470,6 +470,134 @@ final class DesktopRefreshCoordinatorTests: XCTestCase {
 		}
 	}
 
+	/// Losing a source follows the same gates for OpenCode as for Claude: which
+	/// publication the App keeps, and every single write of the Widget file, depend
+	/// on the order the publications arrive in, not on the client. Quota never changes.
+	func testOpenCodeRestoreParity() async throws {
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-12-08T12:00:00Z"))
+		let complete = try decodeDesktopServingSnapshotV2(desktopFixtureData("serving-opencode-retained.json"))
+		let completeFile = try widgetFile(complete)
+		XCTAssertFalse(completeFile.partial)
+		for client in ["claude", "opencode"] {
+			let today = complete.payload.data.usage.presentation.scopes.first { $0.client == client }?
+				.periods.items.first { $0.period == "today" }
+			XCTAssertEqual(today?.totals.tokens, 0, "\(client) starts from a measured zero")
+			let lost = try decodeDesktopServingSnapshotV2(
+				desktopFixtureData("serving-opencode-retained-\(client)-unavailable.json"))
+			XCTAssertEqual(lost.payload.warnings, ["source_coverage_partial"])
+			XCTAssertEqual(lost.payload.data.subscription, complete.payload.data.subscription)
+			XCTAssertEqual(lost.header.generation.stateIdentity, complete.header.generation.stateIdentity)
+			let lostFile = try widgetFile(lost)
+			XCTAssertTrue(lostFile.partial)
+			/// What each file written since the last look holds, in order.
+			func written(_ log: WidgetWriteLog) -> [String] {
+				log.take().map { file in
+					if file.partial == completeFile.partial, file.usage == completeFile.usage { return "complete" }
+					return file.partial == lostFile.partial && file.usage == lostFile.usage ? "lost" : "other"
+				}
+			}
+
+			// The complete zero comes first. A late restore knows of the loss, but
+			// cannot replace it, in the App or in the Widget file.
+			let lateWrites = WidgetWriteLog()
+			let lateStore = lateWrites.store(in: storeDirectory())
+			let late = HeldRestoreRefresher(restore: lost, bootstrap: complete)
+			let installed = DesktopRefreshCoordinator(host: late, snapshotStore: lateStore, wallNow: { now },
+				restoreFirstFallback: .milliseconds(10))
+			await installed.startInitialRefresh().value
+			XCTAssertEqual(installed.servingHeader, complete.header)
+			// The first install and its refresh each publish. Which of the two gets to
+			// the file first is open, and the later one may replace the earlier unwritten.
+			try await waitForWidgetPublication(2, by: installed)
+			let first = written(lateWrites)
+			XCTAssertEqual(Set(first), ["complete"], client)
+			XCTAssertLessThanOrEqual(first.count, 2, client)
+
+			late.releaseRestore()
+			for _ in 0..<100 where !late.events.contains("restored") { await Task.yield() }
+			XCTAssertTrue(late.events.contains("restored"))
+			await Task { @MainActor in }.value
+			XCTAssertEqual(installed.servingHeader, complete.header)
+			XCTAssertEqual(installed.state, .ready(complete.payload))
+			XCTAssertEqual(written(lateWrites), [], client)
+
+			late.bootstrap = lost
+			await installed.refresh()
+			XCTAssertEqual(installed.servingHeader, lost.header)
+			XCTAssertEqual(installed.state, .ready(lost.payload))
+			XCTAssertEqual(written(lateWrites), ["lost"], client)
+			// The number also counts a publication that another one replaced.
+			XCTAssertEqual(widgetPublicationNumber(installed), 3, client)
+			try assertOpenCodeLossReadings(lateStore.read(), lost: client)
+
+			// The restore comes first. It stays while the full refresh is blocked and
+			// after that refresh fails, and neither writes the file again.
+			let earlyWrites = WidgetWriteLog()
+			let earlyStore = earlyWrites.store(in: storeDirectory())
+			let early = ControlledServingRefresher(restore: lost, partial: lost, final: nil)
+			let restored = DesktopRefreshCoordinator(host: early, snapshotStore: earlyStore, wallNow: { now })
+			let initial = restored.startInitialRefresh()
+			await early.waitUntilSuspended()
+			try await waitForWidgetPublication(1, by: restored)
+			XCTAssertEqual(restored.servingHeader, lost.header)
+			XCTAssertEqual(restored.state, .refreshing(previous: lost.payload))
+			XCTAssertEqual(written(earlyWrites), ["lost"], client)
+			early.resume()
+			await initial.value
+			XCTAssertEqual(restored.servingHeader, lost.header)
+			XCTAssertEqual(restored.state, .degraded(previous: lost.payload, issue: .helper(.nonZeroExit(1))))
+			XCTAssertEqual(written(earlyWrites), [], client)
+			XCTAssertEqual(widgetPublicationNumber(restored), 1, client)
+
+			early.final = lost
+			let retry = Task { await restored.refresh() }
+			await early.waitUntilSuspended()
+			early.resume()
+			await retry.value
+			XCTAssertEqual(restored.state, .ready(lost.payload))
+			XCTAssertEqual(written(earlyWrites), ["lost"], client)
+			XCTAssertEqual(widgetPublicationNumber(restored), 2, client)
+			try assertOpenCodeLossReadings(earlyStore.read(), lost: client)
+		}
+	}
+
+	/// The Widget file of a publication, as read back from disk.
+	private func widgetFile(_ snapshot: DesktopServingSnapshotV2) throws -> AppGroupDesktopSnapshotV1 {
+		try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self,
+			from: JSONEncoder().encode(AppGroupDesktopSnapshotV1(envelope: snapshot.payload)))
+	}
+
+	/// The number of the App's latest Widget publication, once it has succeeded.
+	private func widgetPublicationNumber(_ coordinator: DesktopRefreshCoordinator) -> UInt64? {
+		guard case let .succeeded(generation, _) = coordinator.widgetPublication else { return nil }
+		return generation
+	}
+
+	private func waitForWidgetPublication(_ number: UInt64, by coordinator: DesktopRefreshCoordinator) async throws {
+		while widgetPublicationNumber(coordinator) != number {
+			let changed = XCTestExpectation(description: "Widget publication \(number)")
+			withObservationTracking { _ = coordinator.widgetPublication } onChange: { changed.fulfill() }
+			let result = await XCTWaiter.fulfillment(of: [changed], timeout: 10)
+			guard result == .completed else { throw WidgetPublicationTimeout() }
+		}
+	}
+
+	/// The published file reports the loss, and every other reading stays.
+	private func assertOpenCodeLossReadings(_ snapshot: AppGroupDesktopSnapshotV1, lost: String) {
+		func tokens(_ client: String, _ period: String) -> Int64? {
+			snapshot.usage.presentation.scopes.first { $0.client == client }?
+				.periods.items.first { $0.period == period }?.totals.tokens
+		}
+		XCTAssertTrue(snapshot.partial)
+		XCTAssertEqual(tokens("codex", "today"), 28)
+		XCTAssertEqual(tokens("claude", "7d"), 115)
+		XCTAssertEqual(tokens("opencode", "7d"), 115)
+		// Claude keeps its zero placeholder; OpenCode leaves out a day that the
+		// lost source cannot confirm.
+		XCTAssertEqual(tokens("claude", "today"), 0)
+		XCTAssertEqual(tokens("opencode", "today"), lost == "opencode" ? nil : 0)
+	}
+
 	func testServingPartialPublicationDoesNotWaitForQuotaOrGlobalTerminal() async throws {
 		let partial = try servingCoordinatorFixture(id: "first-partial", full: false)
 		let final = try servingCoordinatorFixture(id: "final-full", full: true)
@@ -2507,6 +2635,29 @@ private final class HeldRestoreRefresher: DesktopSnapshotRefreshing, DesktopSnap
 	func waitUntilRestoreHeld() async { while held == nil { await Task.yield() } }
 	func releaseRestore() { released = true; held?.resume(); held = nil }
 }
+
+/// Every Widget file written, in order, until taken.
+private final class WidgetWriteLog: @unchecked Sendable {
+	private let lock = NSLock()
+	private var files = [AppGroupDesktopSnapshotV1]()
+
+	func take() -> [AppGroupDesktopSnapshotV1] {
+		lock.withLock {
+			defer { files = [] }
+			return files
+		}
+	}
+
+	func store(in directory: URL) -> AppGroupSnapshotStore {
+		AppGroupSnapshotStore(directoryURL: directory, atomicReplace: { [self] source, destination in
+			let file = try JSONDecoder().decode(AppGroupDesktopSnapshotV1.self, from: Data(contentsOf: source))
+			guard rename(source.path, destination.path) == 0 else { throw CacheReplacementError.failed }
+			lock.withLock { files.append(file) }
+		})
+	}
+}
+
+private struct WidgetPublicationTimeout: Error {}
 
 // MARK: Task 7 — the coordinator publishes the Widget session-scope batch
 

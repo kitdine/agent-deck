@@ -1939,6 +1939,71 @@ func TestOpenCodeSegmentsBudget(t *testing.T) {
 	}
 }
 
+// The database is read wherever links from the standard path lead, and its log
+// is written there. A commit that only the log holds changes the fingerprint.
+// The App watches the same places (OpenCodeEventSource).
+func TestOpenCodeSnapshotFollowsLinksToTheDatabase(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		links    [][2]string
+		database string
+	}{
+		{"parent leads to the home", [][2]string{{".local/share", "."}}, "opencode/opencode.db"},
+		{"folder", [][2]string{{".local/share/opencode", "elsewhere/data"}}, "elsewhere/data/opencode.db"},
+		{"database under another name", [][2]string{{".local/share/opencode/opencode.db", "elsewhere/store.sqlite"}}, "elsewhere/store.sqlite"},
+		{"folder, and the database in it", [][2]string{{".local/share/opencode", "elsewhere/data"}, {"elsewhere/data/opencode.db", "disk/store.sqlite"}}, "disk/store.sqlite"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := openCodeTestHome(t)
+			database := filepath.Join(home, tc.database)
+			db := openCodeTestDB(t, database, openCodeFixtureSchema, true)
+			openCodePutSession(t, db, "s", 1, 12)
+			for _, l := range tc.links {
+				link, target := filepath.Join(home, l[0]), filepath.Join(home, l[1])
+				if err := errors.Join(os.MkdirAll(filepath.Dir(link), 0700), os.Symlink(target, link)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			adapter, slot := openCodeTestAdapter(t, home, true)
+			s, first := openCodeTestCapture(t, t.Context(), adapter, slot, openCodeNoHistory(t))
+			openCodeTestEnumerate(t, s, 1)
+			s.Close()
+
+			stat := func(path string) os.FileInfo {
+				t.Helper()
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return info
+			}
+			file, log, unchanged := stat(database), stat(database+"-wal"), OpenCodeFingerprint(home)
+			if unchanged == "" || unchanged != OpenCodeFingerprint(home) {
+				t.Fatalf("fingerprint %q of an unchanged database", unchanged)
+			}
+			openCodePutMessage(t, db, "s", "m", 1, 2, 8)
+			if after := stat(database); !os.SameFile(file, after) || after.Size() != file.Size() || !after.ModTime().Equal(file.ModTime()) {
+				t.Fatal("the commit wrote to the database itself")
+			}
+			if after := stat(database + "-wal"); !os.SameFile(log, after) || after.Size() <= log.Size() {
+				t.Fatal("the change is not in the log beside the database")
+			}
+			if OpenCodeFingerprint(home) == unchanged {
+				t.Fatal("the fingerprint does not show the commit")
+			}
+			_, second := openCodeTestCapture(t, t.Context(), adapter, slot, CommittedRegistration{Version: 1, Lineage: first.Lineage})
+			if second.ProjectionDigest == first.ProjectionDigest {
+				t.Fatal("the change was not read")
+			}
+			standard, err := filepath.EvalSymlinks(openCodeTestPath(home))
+			physical, physicalErr := filepath.EvalSymlinks(database)
+			if err != nil || physicalErr != nil || standard != physical {
+				t.Fatalf("read %q (%v), not %q (%v)", standard, err, physical, physicalErr)
+			}
+		})
+	}
+}
+
 func TestOpenCodeSegmentsWorkRoot(t *testing.T) {
 	state, ambient := t.TempDir(), t.TempDir()
 	t.Setenv("TMPDIR", ambient)

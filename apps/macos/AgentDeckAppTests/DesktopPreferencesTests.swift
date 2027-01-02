@@ -1,7 +1,10 @@
+import CoreServices
 import Darwin
 import ServiceManagement
+import SQLite3
 import XCTest
 @testable import AgentDeck
+@testable import AgentDeckShared
 
 @MainActor
 final class DesktopPreferencesTests: XCTestCase {
@@ -680,6 +683,488 @@ final class DesktopPreferencesTests: XCTestCase {
 		XCTAssertEqual(observed, [false, true])
 	}
 
+	private func sourceRefreshRun(publication: String, under folder: URL = FileManager.default.temporaryDirectory) throws -> SourceRefreshRun {
+		try SourceRefreshRun(publication: SourceRefreshRun.publication(publication),
+			preferences: DesktopPreferences(defaults: isolatedDefaults(), registrar: StubLoginItemRegistrar()), under: folder)
+	}
+
+	/// Real file events through the assembly the App starts. The hosted App keeps
+	/// its own automatic refresh off. OpenCode's part is a real database with a
+	/// connection that stays open. The totals of refreshes and of direct quota
+	/// requests must be exact after every step, from the first to the last.
+	func testOpenCodeAutomaticSourceRefresh() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		let transcript = run.home.appendingPathComponent(".claude/projects/project/session.jsonl")
+		let otherProject = run.home.appendingPathComponent(".claude/projects/other/session.jsonl")
+		let file = run.home.appendingPathComponent(".local/share/opencode/opencode.db")
+		let moved = run.home.appendingPathComponent("moved"), spare = run.home.appendingPathComponent("spare.db")
+		// Every client has its folder, so the home itself is not watched, and
+		// OpenCode's folder has a stream of its own.
+		for folder in [".codex/sessions", ".t3/userdata/providers", ".claude/projects/other"] { try run.makeFolder(folder) }
+		run.marked = [".claude", ".local/share"].map { run.home.appendingPathComponent($0) }
+		try run.make(transcript)
+		try HeldDatabase(spare).close()
+		let database = try HeldDatabase(file)
+		defer { database.close() }
+		try await run.start()
+
+		try await run.change("Claude write", of: [transcript]) { try run.append(transcript) }
+		try await run.change("Claude replacement", of: [transcript]) { try run.replace(transcript) }
+		try await run.change("Claude move", of: [otherProject]) { try run.move(transcript, to: otherProject) }
+		try await run.change("Claude return", of: [transcript]) { try run.move(otherProject, to: transcript) }
+
+		// Commits that only the log holds, of a connection that stays open: to a
+		// growing log, to one that starts again in place, and to an emptied one.
+		for what in ["a commit", "the next commit"] {
+			try await run.change(what, of: [database.log]) { try database.commit() }
+		}
+		try await run.change("a checkpoint", of: database.files) { try database.execute("PRAGMA wal_checkpoint(PASSIVE)") }
+		try await run.change("a commit from the start of the log", of: [database.log]) { try database.commit(grows: false) }
+		try await run.change("an emptied log", of: database.files) { try database.execute("PRAGMA wal_checkpoint(TRUNCATE)") }
+		try await run.change("a commit to the emptied log", of: [database.log]) { try database.commit() }
+
+		// The last connection removes the log and the next one makes another. The
+		// database itself is replaced, and then written in place as by a copy.
+		try await run.change("a new connection", of: database.files) {
+			database.close()
+			try database.open()
+		}
+		try await run.change("a commit to the new log", of: [database.log]) { try database.commit() }
+		try await run.change("a replaced database", of: database.files) {
+			database.close()
+			try run.move(spare, to: file)
+			try database.open()
+		}
+		try await run.change("a commit to the replaced database", of: [database.log]) { try database.commit() }
+		try await run.change("a restored database", of: database.files) {
+			database.close()
+			try Data(contentsOf: file).write(to: file)
+			try database.open()
+		}
+		try await run.change("a commit to the restored database", of: [database.log]) { try database.commit() }
+		try await run.changeQuotaSettings()
+
+		// Until 30 seconds after a start, all changes share one later refresh.
+		let timers = run.clock.timers
+		try await run.refresh("the first write") { try database.commit() }
+		for _ in 0..<2 {
+			try database.commit()
+			try run.append(transcript)
+			try await run.drain()
+		}
+		XCTAssertEqual(run.clock.timers, timers + 1, "later changes must not add or move a timer")
+		XCTAssertEqual(run.clock.remaining, .seconds(30))
+		XCTAssertNil(run.clock.advance(29))
+		XCTAssertEqual(run.clock.remaining, .seconds(1))
+		XCTAssertEqual(run.host.calls, run.refreshes + 1)
+		await run.clock.advance(1)?.value
+		run.refreshes += 2
+		await run.passSpacing()
+		run.assertTotals("writes within the spacing")
+
+		// Changes during a running refresh leave one follow-up.
+		let running = XCTestExpectation(description: "a refresh that stays running")
+		run.host.holds = true
+		run.host.onStart = { running.fulfill() }
+		try database.commit()
+		try await run.log.reach(running, in: "a commit")
+		run.host.onStart = nil
+		try database.commit()
+		try run.append(transcript)
+		try await run.drain()
+		XCTAssertEqual(run.host.calls, run.refreshes + 1)
+		XCTAssertNil(run.clock.remaining)
+		try await run.refresh("the end of the running refresh") { run.host.release() }
+		XCTAssertEqual(run.host.calls, run.refreshes + 1)
+		XCTAssertEqual(run.clock.remaining, .seconds(30))
+		run.refreshes += 2
+		await run.passSpacing()
+		run.assertTotals("writes during a refresh")
+
+		// Turning updates off forgets the pending request. The same changes then
+		// start nothing, although another listener sees each of them.
+		try await run.refresh("the last commit before updates are off") { try database.commit() }
+		run.refreshes += 1
+		try database.commit()
+		try await run.drain()
+		XCTAssertEqual(run.clock.remaining, .seconds(30))
+		run.preferences.automaticUpdateEnabled = false
+		run.assertTotals("updates off")
+		run.log.forget()
+		let listener = DesktopSourceChangeMonitor(home: run.home) {}
+		let seen = SourceEventLog(listener)
+		XCTAssertTrue(listener.start())
+		defer { listener.stop() }
+		func assertSeen(_ what: String, of file: URL, _ edit: () throws -> Void) async throws {
+			seen.forget()
+			try edit()
+			try await run.drain(seen)
+			XCTAssertGreaterThan(seen.callbacks(naming: [file]), 0, "\(what) of \(file.lastPathComponent)")
+		}
+		try await assertSeen("write", of: transcript) { try run.append(transcript) }
+		try await assertSeen("replacement", of: transcript) { try run.replace(transcript) }
+		try await assertSeen("removal", of: transcript) { try run.move(transcript, to: moved) }
+		try await assertSeen("return", of: transcript) { try run.move(moved, to: transcript) }
+		try await assertSeen("commit", of: database.log) { try database.commit() }
+		try await assertSeen("removal", of: file) {
+			database.close()
+			try run.move(file, to: moved)
+		}
+		try await assertSeen("return", of: file) {
+			try run.move(moved, to: file)
+			try database.open()
+		}
+		try await assertSeen("commit after the return", of: database.log) { try database.commit() }
+		XCTAssertNil(run.clock.advance(60))
+		XCTAssertTrue(run.log.isEmpty)
+		run.assertTotals("changes while updates are off")
+
+		// Turning them on asks for one refresh, and changes count again.
+		try await run.refresh("updates on") { run.preferences.automaticUpdateEnabled = true }
+		run.refreshes += 1
+		await run.passSpacing()
+		run.assertTotals("updates on")
+		try await run.change("a commit after updates are on", of: [database.log]) { try database.commit() }
+
+		// The empty database goes away. The published file says so, leaves out the
+		// zero that is no longer confirmed, and keeps the other usage.
+		func today(_ client: String, in snapshot: AppGroupDesktopSnapshotV1) -> Int64? {
+			snapshot.usage.presentation.scopes.first { $0.client == client }?
+				.periods.items.first { $0.period == "today" }?.totals.tokens
+		}
+		let before = try run.store.read()
+		XCTAssertFalse(before.partial)
+		XCTAssertEqual(today("opencode", in: before), 0)
+		let missing = try SourceRefreshRun.publication("missing")
+		try await run.change("database removal", of: database.files) {
+			run.host.publication = missing
+			database.close()
+			try run.move(file, to: moved)
+		}
+		let after = try run.store.read()
+		XCTAssertTrue(after.partial)
+		XCTAssertNil(today("opencode", in: after))
+		XCTAssertFalse(after.usage.presentation.clientSubtotals.items.contains { $0.client == "opencode" })
+		for client in ["all", "codex"] {
+			XCTAssertEqual(today(client, in: before), 28)
+			XCTAssertEqual(today(client, in: after), 28)
+		}
+
+		// Anything that came late would show here.
+		try await run.drain()
+		run.assertTotals("the whole run")
+	}
+
+	/// The helper follows links to OpenCode's database, and so do the events. The
+	/// other clients keep their own, also where OpenCode's folder leads to the home.
+	func testOpenCodeLinkedSourceRefresh() async throws {
+		let standard = "home/.local/share/opencode/opencode.db"
+		let layouts: [(what: String, links: [(link: String, target: String)], database: String)] = [
+			("linked folder", [("home/.local/share/opencode", "data/opencode")], "data/opencode/opencode.db"),
+			("database under another name", [(standard, "data/store.sqlite")], "data/store.sqlite"),
+			("parent that leads to the home", [("home/.local/share", "home")], "home/opencode/opencode.db"),
+			("linked folder with a linked database", [("home/.local/share/opencode", "data/opencode"),
+				("data/opencode/opencode.db", "data/disk/store.sqlite")], "data/disk/store.sqlite"),
+		]
+		for layout in layouts {
+			let run = try sourceRefreshRun(publication: "zero")
+			defer { run.stop() }
+			let file = run.root.appendingPathComponent(layout.database)
+			let transcript = run.home.appendingPathComponent(".claude/projects/project/session.jsonl")
+			try run.make(transcript)
+			try HeldDatabase(file).close()
+			for (link, target) in layout.links {
+				try run.link(run.root.appendingPathComponent(link), to: run.root.appendingPathComponent(target))
+			}
+			if layout.database.hasPrefix("data/") { run.marked.append(file.deletingLastPathComponent()) }
+			// OpenCode opens the standard path. Its log is beside the database.
+			let database = try HeldDatabase(file, openedAs: run.root.appendingPathComponent(standard))
+			defer { database.close() }
+			try await run.start()
+
+			try await run.change("\(layout.what): a commit", of: [database.log]) { try database.commit() }
+			try await run.change("\(layout.what): a new connection", of: database.files) {
+				database.close()
+				try database.open()
+			}
+			try await run.change("\(layout.what): a commit to the new log", of: [database.log]) { try database.commit() }
+			try await run.change("\(layout.what): Claude write", of: [transcript]) { try run.append(transcript) }
+			try await run.changeQuotaSettings()
+			try await run.change("\(layout.what): database removal", of: database.files) {
+				database.close()
+				try run.move(file, to: run.home.appendingPathComponent("moved"))
+			}
+			try await run.drain()
+			run.assertTotals(layout.what)
+		}
+	}
+
+	/// OpenCode starts for the first time while the App watches.
+	func testOpenCodeFirstStartWhileWatching() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		try await run.start()
+		let file = run.home.appendingPathComponent(".local/share/opencode/opencode.db")
+		var database: HeldDatabase?
+		defer { database?.close() }
+		try await run.change("the first start", of: HeldDatabase.files(of: file)) { database = try HeldDatabase(file) }
+		let opened = try XCTUnwrap(database)
+		for what in ["the first commit", "the second commit"] {
+			try await run.change(what, of: [opened.log]) { try opened.commit() }
+		}
+	}
+
+	/// There is no database when the App starts to watch. Then the standard place
+	/// becomes a link to one elsewhere, and later to another one. Each time its
+	/// further changes count, and those of a database without a link do not.
+	func testOpenCodeLinkWhileWatching() async throws {
+		let layouts = [
+			(what: "database link", made: "home/.local/share/opencode", link: "home/.local/share/opencode/opencode.db", target: "opencode.db"),
+			(what: "folder link", made: "home/.local/share", link: "home/.local/share/opencode", target: ""),
+			(what: "database link in a new folder", made: "home", link: "home/.local/share/opencode/opencode.db", target: "opencode.db"),
+		]
+		for layout in layouts {
+			let run = try sourceRefreshRun(publication: "zero")
+			defer { run.stop() }
+			let link = run.root.appendingPathComponent(layout.link)
+			func place(_ name: String) -> URL { run.root.appendingPathComponent(name) }
+			func target(_ name: String) -> URL { layout.target.isEmpty ? place(name) : place(name).appendingPathComponent(layout.target) }
+			try FileManager.default.createDirectory(at: place(layout.made), withIntermediateDirectories: true)
+			let first = try HeldDatabase(place("first/opencode.db")), second = try HeldDatabase(place("second/opencode.db"))
+			defer {
+				first.close()
+				second.close()
+			}
+			try await run.start()
+
+			try await run.assertNothing("\(layout.what): a commit before the link") { try first.commit() }
+			try await run.change("\(layout.what): the link", of: [link]) { try run.link(link, to: target("first")) }
+			run.marked = [run.home, place("first")]
+			for what in ["a commit behind the link", "the next commit"] {
+				try await run.change("\(layout.what): \(what)", of: [first.log]) { try first.commit() }
+			}
+			try await run.assertNothing("\(layout.what): a commit to the other database") { try second.commit() }
+
+			run.marked = [run.home]
+			try await run.change("\(layout.what): the link leads to the other one", of: [link]) {
+				let staged = run.home.appendingPathComponent("staged")
+				try run.link(staged, to: target("second"))
+				try run.move(staged, to: link)
+			}
+			run.marked = [run.home, place("second")]
+			try await run.assertNothing("\(layout.what): a commit to the first database") { try first.commit() }
+			try await run.change("\(layout.what): a commit to the second database", of: [second.log]) { try second.commit() }
+			try await run.change("\(layout.what): a new connection", of: second.files) {
+				second.close()
+				try second.open()
+			}
+			try await run.change("\(layout.what): a commit to its new log", of: [second.log]) { try second.commit() }
+		}
+	}
+
+	/// The standard folder is a link, and in the folder behind it the database is a
+	/// link as well. Both are followed, and each can lead elsewhere later.
+	func testOpenCodeFolderLinkToDatabaseLinkWhileWatching() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		func place(_ name: String) -> URL { run.root.appendingPathComponent(name) }
+		let folder = run.home.appendingPathComponent(".local/share/opencode"), standard = folder.appendingPathComponent("opencode.db")
+		let one = place("one/opencode.db"), two = place("two/opencode.db")
+		let files = ["first", "second", "third"].map { place($0 + "/store.sqlite") }
+		var first = try HeldDatabase(files[0])
+		let second = try HeldDatabase(files[1]), third = try HeldDatabase(files[2])
+		defer { for database in [first, second, third] { database.close() } }
+		try run.link(one, to: files[0])
+		try run.link(two, to: files[2])
+		func assertLinks(to folderTarget: URL, _ database: HeldDatabase) {
+			let manager = FileManager.default
+			XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: folder.path), folderTarget.deletingLastPathComponent().path)
+			XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: standard.path) + "-wal", database.log.path)
+			XCTAssertEqual(OpenCodeEventSource(home: run.home.path).log, database.log.path)
+		}
+		try await run.start()
+
+		try await run.assertNothing("a commit before the folder link") { try first.commit() }
+		try await run.change("the folder link", of: [folder]) { try run.link(folder, to: place("one")) }
+		assertLinks(to: one, first)
+		run.marked = [run.home, place("one")]
+		for what in ["a commit behind both links", "the next commit"] {
+			try await run.change(what, of: [first.log]) { try first.commit() }
+		}
+		try await run.change("a new connection by the standard path", of: first.files) {
+			first.close()
+			first = try HeldDatabase(files[0], openedAs: standard)
+		}
+		try await run.change("a commit to its new log", of: [first.log]) { try first.commit() }
+		try await run.assertNothing("commits to the other databases") {
+			try second.commit()
+			try third.commit()
+		}
+
+		try await run.changeOnce("the database link leads to the second one") { try run.relink(one, to: files[1]) }
+		assertLinks(to: one, second)
+		try await run.assertNothing("a commit to the first database") { try first.commit() }
+		try await run.change("a commit to the second database", of: [second.log]) { try second.commit() }
+
+		run.marked = [run.home]
+		try await run.changeOnce("the folder link leads to the other folder") { try run.relink(folder, to: place("two")) }
+		assertLinks(to: two, third)
+		run.marked = [run.home, place("two")]
+		try await run.assertNothing("a commit to the second database, which is left") { try second.commit() }
+		try await run.change("a commit to the third database", of: [third.log]) { try third.commit() }
+		try await run.change("a new connection to it", of: third.files) {
+			third.close()
+			try third.open()
+		}
+		try await run.change("a commit to the third database's new log", of: [third.log]) { try third.commit() }
+	}
+
+	/// Every other client has its folder, and OpenCode never ran, so that ~/.local is
+	/// missing. OpenCode's stream then watches the home above those folders, and the
+	/// system reports each event in them to both streams. It counts once.
+	func testEventsReportedToBothStreamsCountOnce() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		let claude = run.home.appendingPathComponent(".claude")
+		let transcript = claude.appendingPathComponent("projects/project/session.jsonl")
+		for folder in [".codex/sessions", ".t3/userdata/providers"] { try run.makeFolder(folder) }
+		try run.make(transcript)
+		// The marker in the home proves that it is watched: no other stream reports it.
+		run.marked = [run.home, claude]
+		try await run.start()
+
+		for _ in 0..<3 { try await run.changeQuotaSettings() }
+		for what in ["Claude write", "the next Claude write"] {
+			try await run.changeOnce(what) { try run.append(transcript) }
+		}
+		try await run.changeOnce("Claude replacement") { try run.replace(transcript) }
+
+		// With OpenCode's first start its stream moves to its own folder.
+		let file = run.home.appendingPathComponent(".local/share/opencode/opencode.db")
+		var database: HeldDatabase?
+		defer { database?.close() }
+		run.marked = [claude, run.home.appendingPathComponent(".local/share")]
+		try await run.changeOnce("OpenCode's first start") { database = try HeldDatabase(file) }
+		let opened = try XCTUnwrap(database)
+		try await run.change("the first commit", of: [opened.log]) { try opened.commit() }
+		try await run.changeQuotaSettings()
+		try await run.changeOnce("Claude write after that") { try run.append(transcript) }
+		try await run.drain()
+		run.assertTotals("the whole run")
+	}
+
+	/// OpenCode's stream watches the home, and a link leads from there to a database
+	/// in another client's folder, which the other stream watches too. The database
+	/// has no connection and no log, so that each of these changes is one event.
+	func testDatabaseThatBothStreamsWatchCountsOnce() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		let claude = run.home.appendingPathComponent(".claude")
+		let file = claude.appendingPathComponent("opencode.db"), moved = run.home.appendingPathComponent("moved")
+		for folder in [".codex/sessions", ".t3/userdata/providers", ".claude/projects"] { try run.makeFolder(folder) }
+		try run.make(file)
+		try run.link(run.home.appendingPathComponent(".local/share"), to: run.home)
+		try run.link(run.home.appendingPathComponent("opencode/opencode.db"), to: file)
+		run.marked = [run.home, claude]
+		try await run.start()
+		try await run.changeOnce("a write in place") { try run.append(file) }
+		try await run.changeOnce("removal") { try run.move(file, to: moved) }
+		try await run.changeOnce("return") { try run.move(moved, to: file) }
+		try await run.changeQuotaSettings()
+		try await run.drain()
+		run.assertTotals("the whole run")
+	}
+
+	/// A transcript that leaves the projects counts by its old path alone. Below
+	/// /private the older clients do not know a path that is gone (Foundation leaves
+	/// out /private only for what exists), so this home is where paths have one
+	/// spelling, as in /Users. Like the temporary folder it is open to everyone.
+	func testClaudeRemovalInAutomaticSourceRefresh() async throws {
+		let run = try sourceRefreshRun(publication: "zero", under: URL(fileURLWithPath: "/Library/Caches"))
+		defer { run.stop() }
+		let transcript = run.home.appendingPathComponent(".claude/projects/project/session.jsonl")
+		let moved = run.home.appendingPathComponent("moved")
+		try run.make(transcript)
+		try await run.start()
+		XCTAssertEqual(transcript.standardizedFileURL.path, transcript.path)
+		try await run.change("Claude write", of: [transcript]) { try run.append(transcript) }
+		try await run.change("Claude move out of the projects", of: [transcript]) { try run.move(transcript, to: moved) }
+		XCTAssertEqual(transcript.standardizedFileURL.path, transcript.path)
+		try await run.change("Claude return", of: [transcript]) { try run.move(moved, to: transcript) }
+		try await run.change("Claude deletion", of: [transcript]) { try FileManager.default.removeItem(at: transcript) }
+		try await run.drain()
+		run.assertTotals("the whole run")
+	}
+
+	/// When the system lost events, waiting for one of them ends at once and says
+	/// what was lost and during what.
+	func testLostSourceEventsEndTheWait() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		try await run.start()
+		let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagKernelDropped)
+		let started = ContinuousClock.now
+		do {
+			try await run.change("a write that is not reported", of: []) {
+				Task { run.automatic.monitor.deliver(paths: [run.root.path + "/elsewhere"], flags: [lost]) }
+			}
+			XCTFail("the step must not succeed")
+		} catch let error as SourceEventsDropped {
+			XCTAssertEqual(error, SourceEventsDropped(step: "a write that is not reported",
+				waitingFor: "the end of a refresh", paths: [run.root.path + "/elsewhere"], flags: [lost]))
+		}
+		XCTAssertLessThan(ContinuousClock.now - started, .seconds(30))
+	}
+
+	/// However many files one callback names, it asks for each kind of refresh at
+	/// most once, and for no kind that none of them needs. A callback of OpenCode's
+	/// own stream never asks for quota, also when that stream lost events.
+	func testAutomaticSourceRefreshAsksOncePerCallback() async throws {
+		let run = try sourceRefreshRun(publication: "zero")
+		defer { run.stop() }
+		let transcript = run.home.appendingPathComponent(".claude/projects/project/session.jsonl")
+		let database = run.home.appendingPathComponent(".local/share/opencode/opencode.db")
+		let writeAheadLog = run.home.appendingPathComponent(".local/share/opencode/opencode.db-wal")
+		let credentials = run.home.appendingPathComponent(".local/share/opencode/auth.json")
+		for file in [transcript, database, writeAheadLog, credentials] { try run.make(file) }
+		try await run.start()
+		// One of the callbacks says that events were lost. Here that is the test.
+		run.automatic.monitor.onEvents = nil
+
+		let file = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)
+		let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)
+		let steps: [(what: String, callbacks: [[URL]], flags: FSEventStreamEventFlags, openCodeOnly: Bool, refreshes: Int, quota: Int)] = [
+			("the database and its WAL", [[database, writeAheadLog, database]], file, false, 1, 0),
+			("a transcript and the database", [[transcript, database]], file, false, 1, 0),
+			("the quota settings", [[run.quotaSettings]], file, false, 0, 1),
+			("the quota settings and the database", [[run.quotaSettings, writeAheadLog, credentials]], file, false, 1, 1),
+			("another file", [[credentials]], file, false, 0, 0),
+			("three callbacks", [[database], [writeAheadLog], [database]], file, false, 2, 0),
+			("lost events", [[run.home]], lost, false, 1, 1),
+			("the database in OpenCode's stream", [[database, writeAheadLog]], file, true, 1, 0),
+			("other clients in OpenCode's stream", [[run.quotaSettings, transcript]], file, true, 0, 0),
+			("lost events of OpenCode's stream", [[run.home]], lost, true, 1, 0),
+		]
+		for step in steps {
+			let finished = XCTestExpectation(description: "refresh")
+			let asked = XCTestExpectation(description: "quota")
+			finished.assertForOverFulfill = false
+			asked.assertForOverFulfill = false
+			run.coordinator.setFullAttemptTerminalHandler { finished.fulfill() }
+			run.quota.onLocalCall = { asked.fulfill() }
+			for paths in step.callbacks {
+				run.automatic.monitor.deliver(paths: paths.map(\.path), flags: paths.map { _ in step.flags }, openCodeOnly: step.openCodeOnly)
+			}
+			if step.refreshes > 0 { try await run.log.reach(finished, in: step.what) }
+			if step.quota > 0 { try await run.log.reach(asked, in: step.what) }
+			await run.passSpacing()
+			run.refreshes += step.refreshes
+			run.quotaRequests += step.quota
+			run.assertTotals(step.what)
+		}
+	}
+
 	func testStoredPeriodicRefreshValueCarriesOverIncludingExplicitOff() {
 		for stored in [false, true] {
 			let defaults = isolatedDefaults()
@@ -731,5 +1216,439 @@ final class DesktopPreferencesTests: XCTestCase {
 
 		XCTAssertEqual(preferences.loginItem, .requiresApproval)
 		XCTAssertTrue(preferences.loginItem.isOn)
+	}
+}
+
+private struct SourceRefreshTimeout: Error {
+	let step: String
+	let waitingFor: String
+}
+
+/// The system reported that it lost events, so nothing can be counted.
+private struct SourceEventsDropped: Error, Equatable {
+	let step: String
+	let waitingFor: String
+	let paths: [String]
+	let flags: [FSEventStreamEventFlags]
+}
+
+private struct HeldDatabaseError: Error {
+	let message: String
+}
+
+/// A real database with a connection that stays open, set up as OpenCode's. A
+/// commit writes to the log through the open connection, and the system tells of
+/// that only who watches the log itself.
+@MainActor
+private final class HeldDatabase {
+	let log: URL
+	/// All that opening, closing or replacing the database can touch.
+	let files: [URL]
+	private let file: URL
+	private let openedAs: URL
+	private var connection: OpaquePointer?
+
+	init(_ file: URL, openedAs: URL? = nil) throws {
+		self.file = file
+		files = Self.files(of: file)
+		log = files[1]
+		self.openedAs = openedAs ?? file
+		try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+		try open()
+	}
+
+	static func files(of file: URL) -> [URL] {
+		["", "-wal", "-shm", "-journal"].map { URL(fileURLWithPath: file.path + $0) }
+	}
+
+	func open() throws {
+		guard sqlite3_open(openedAs.path, &connection) == SQLITE_OK else { throw failure() }
+		for statement in ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL", "PRAGMA busy_timeout = 5000",
+			"CREATE TABLE IF NOT EXISTS entry (text TEXT)"] { try execute(statement) }
+		// The system's SQLite keeps an emptied log for the next connection. Others
+		// remove it, and then the next one is another file.
+		var keepsLog: Int32 = 0
+		guard sqlite3_file_control(connection, "main", SQLITE_FCNTL_PERSIST_WAL, &keepsLog) == SQLITE_OK else { throw failure() }
+	}
+
+	func execute(_ statement: String) throws {
+		guard sqlite3_exec(connection, statement, nil, nil, nil) == SQLITE_OK else { throw failure() }
+	}
+
+	/// A small transaction. The connection stays open, and only the log changes.
+	func commit(grows: Bool = true) throws {
+		let before = try (version(of: file), version(of: log))
+		try execute("INSERT INTO entry VALUES ('message')")
+		let after = try (version(of: file), version(of: log))
+		XCTAssertEqual(before.0, after.0, "the commit wrote to the database itself")
+		XCTAssertNotEqual(before.1, after.1)
+		if grows { XCTAssertGreaterThan(after.1.size, before.1.size) } else { XCTAssertEqual(after.1.size, before.1.size) }
+	}
+
+	func close() {
+		guard connection != nil else { return }
+		XCTAssertEqual(sqlite3_close(connection), SQLITE_OK)
+		connection = nil
+		XCTAssertFalse(FileManager.default.fileExists(atPath: log.path), "the last connection left its log")
+	}
+
+	private func failure() -> HeldDatabaseError {
+		HeldDatabaseError(message: String(cString: sqlite3_errmsg(connection)))
+	}
+
+	private struct Version: Equatable {
+		let inode: ino_t, size: off_t, seconds: Int, nanoseconds: Int
+	}
+
+	private func version(of file: URL) throws -> Version {
+		var info = stat()
+		guard stat(file.path, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+		return Version(inode: info.st_ino, size: info.st_size, seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+	}
+}
+
+/// The assembly the App starts, over a temporary home, with the test's helper,
+/// quota reader and clock. Nothing here reads the files: only their events matter.
+@MainActor
+private final class SourceRefreshRun {
+	let root: URL
+	let home: URL
+	let quotaSettings: URL
+	let store: AppGroupSnapshotStore
+	let host: SourceRefreshHost
+	let quota = SourceRefreshQuota()
+	let clock = SourceRefreshClock()
+	let preferences: DesktopPreferences
+	let coordinator: DesktopRefreshCoordinator
+	let automatic: AutomaticSourceRefresh
+	/// What the App's own monitor was told.
+	let log: SourceEventLog
+	/// The totals that the steps so far account for. They only ever grow.
+	var refreshes = 1
+	var quotaRequests = 0
+	/// A folder that each of the monitor's streams watches, for the markers. The
+	/// home itself is watched while a client's own folder, as .codex, is missing.
+	var marked: [URL]
+	private var markers = 0
+	private var step = "start"
+
+	/// What the helper published for OpenCode in the named situation.
+	static func publication(_ name: String) throws -> DesktopServingSnapshotV2 {
+		let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+			.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+		return try decodeDesktopServingSnapshotV2(
+			Data(contentsOf: repository.appendingPathComponent("desktop/fixtures/v1/serving-opencode-\(name).json")))
+	}
+
+	init(publication: DesktopServingSnapshotV2, preferences: DesktopPreferences, under folder: URL) throws {
+		// The physical spelling, in which the system reports events.
+		let physical = try XCTUnwrap(realpath(folder.path, nil))
+		defer { free(physical) }
+		root = URL(fileURLWithPath: String(cString: physical))
+			.appendingPathComponent("agentdeck-source-refresh-" + UUID().uuidString)
+		home = root.appendingPathComponent("home")
+		marked = [home]
+		quotaSettings = home.appendingPathComponent(".gemini/antigravity-cli/settings.json")
+		store = AppGroupSnapshotStore(directoryURL: root.appendingPathComponent("app-group"))
+		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-12-08T12:00:00Z"))
+		host = SourceRefreshHost(publication: publication)
+		coordinator = DesktopRefreshCoordinator(host: host, quotaRefresher: quota, snapshotStore: store, wallNow: { now })
+		coordinator.refreshClock = clock.refreshClock
+		self.preferences = preferences
+		// As for the App, the home exists before the monitor takes its spelling from
+		// it: Foundation leaves out /private only for what exists. A home that
+		// appears later would never match the events of the older clients' files.
+		try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+		automatic = AutomaticSourceRefresh(home: home, preferences: preferences, coordinator: coordinator)
+		log = SourceEventLog(automatic.monitor)
+		try make(quotaSettings)
+	}
+
+	/// The App's order: restore and first refresh, then watching. The events of
+	/// the files made until now pass before that.
+	func start() async throws {
+		let earlier = DesktopSourceChangeMonitor(home: home) {}
+		let passed = SourceEventLog(earlier)
+		XCTAssertTrue(earlier.start())
+		defer { earlier.stop() }
+		try await drain(passed)
+		await coordinator.startInitialRefresh().value
+		await coordinator.waitForStartupSettled()
+		automatic.start()
+		try await drain()
+		await passSpacing()
+		assertTotals("start")
+	}
+
+	func stop() {
+		automatic.stop()
+		coordinator.stopAppWork()
+		host.release()
+		try? FileManager.default.removeItem(at: root)
+	}
+
+	func makeFolder(_ path: String) throws {
+		try FileManager.default.createDirectory(at: home.appendingPathComponent(path), withIntermediateDirectories: true)
+	}
+
+	func link(_ link: URL, to target: URL) throws {
+		try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+		try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target.path)
+	}
+
+	/// Lets a link lead elsewhere, in one step.
+	func relink(_ link: URL, to target: URL) throws {
+		let staged = link.deletingLastPathComponent().appendingPathComponent("staged")
+		try self.link(staged, to: target)
+		try move(staged, to: link)
+	}
+
+	func make(_ file: URL) throws {
+		try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+		try Data("{}\n".utf8).write(to: file)
+	}
+
+	func append(_ file: URL) throws {
+		let handle = try FileHandle(forWritingTo: file)
+		defer { try? handle.close() }
+		try handle.seekToEnd()
+		try handle.write(contentsOf: Data("{}\n".utf8))
+	}
+
+	func move(_ file: URL, to target: URL) throws {
+		guard rename(file.path, target.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+	}
+
+	func replace(_ file: URL) throws {
+		let staged = home.appendingPathComponent("staged")
+		try Data("{}\n".utf8).write(to: staged)
+		try move(staged, to: file)
+	}
+
+	/// Waits until everything that happened before now was reported. One stream
+	/// reports in order, so each of them gets a marker, which is no client's file.
+	/// By the time of their events the log's watch has heard of earlier commits.
+	func drain(_ other: SourceEventLog? = nil) async throws {
+		let log = other ?? log
+		markers += 1
+		let files = marked.map { $0.appendingPathComponent("marker-\(markers)") }
+		let reported = log.expect(files)
+		for file in files { try Data().write(to: file) }
+		try await log.reach(reported, in: step)
+		await log.finishReports()
+	}
+
+	/// Runs a refresh that is still pending, and lets the spacing after the last
+	/// start pass.
+	func passSpacing() async {
+		await clock.advance(30)?.value
+		XCTAssertNil(clock.advance(30), "a second refresh was pending")
+	}
+
+	/// Waits for a refresh to end after the action, and for all events until then.
+	func refresh(_ what: String, after action: () throws -> Void) async throws {
+		step = what
+		let finished = XCTestExpectation(description: "the end of a refresh")
+		finished.assertForOverFulfill = false
+		coordinator.setFullAttemptTerminalHandler { finished.fulfill() }
+		try action()
+		try await log.reach(finished, in: step)
+		try await drain()
+	}
+
+	/// One change, and all that follows from it: a refresh for the first callback
+	/// that names one of the files, and one for any later callbacks. The system
+	/// normally reports such a change in a single callback.
+	func change(_ what: String, of files: [URL], _ edit: () throws -> Void) async throws {
+		log.forget()
+		try await refresh(what, after: edit)
+		await passSpacing()
+		refreshes += min(log.callbacks(naming: files), 2)
+		assertTotals(what)
+	}
+
+	/// One change that counts as one, in however many streams the system reports it.
+	func changeOnce(_ what: String, _ edit: () throws -> Void) async throws {
+		try await refresh(what, after: edit)
+		await passSpacing()
+		refreshes += 1
+		assertTotals(what)
+	}
+
+	/// A change that is no concern of the App.
+	func assertNothing(_ what: String, _ edit: () throws -> Void) async throws {
+		step = what
+		try edit()
+		try await drain()
+		await passSpacing()
+		assertTotals(what)
+	}
+
+	/// Changes the settings that decide whether quota may be read. One write is one
+	/// event: it asks for quota directly, once in however many streams the system
+	/// reports it, and never for a refresh.
+	func changeQuotaSettings() async throws {
+		step = "quota settings"
+		let asked = XCTestExpectation(description: "a direct quota request")
+		asked.assertForOverFulfill = false
+		quota.onLocalCall = { asked.fulfill() }
+		try append(quotaSettings)
+		try await log.reach(asked, in: step)
+		try await drain()
+		quotaRequests += 1
+		await passSpacing()
+		assertTotals(step)
+	}
+
+	func assertTotals(_ what: String) {
+		XCTAssertNil(clock.remaining, "\(what): a refresh is still pending")
+		XCTAssertEqual(host.calls, refreshes, "\(what): refreshes")
+		XCTAssertEqual(quota.localCalls, quotaRequests, "\(what): direct quota requests")
+	}
+}
+
+/// What the system reported to one monitor, callback by callback.
+@MainActor
+private final class SourceEventLog {
+	private let monitor: DesktopSourceChangeMonitor
+	private var reported = [Set<String>]()
+	private var markers = Set<String>()
+	private var marked: XCTestExpectation?
+	private var waiting: XCTestExpectation?
+	private var lost: (paths: [String], flags: [FSEventStreamEventFlags])?
+
+	init(_ monitor: DesktopSourceChangeMonitor) {
+		self.monitor = monitor
+		monitor.onEvents = { [weak self] paths, flags in self?.add(paths, flags) }
+	}
+
+	private func add(_ paths: [String], _ flags: [FSEventStreamEventFlags]) {
+		reported.append(Set(paths))
+		markers.subtract(paths)
+		if markers.isEmpty {
+			marked?.fulfill()
+			marked = nil
+		}
+		if lost == nil, flags.contains(where: { $0 & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0 }) {
+			lost = (paths, flags)
+			waiting?.fulfill()
+		}
+	}
+
+	var isEmpty: Bool { reported.isEmpty }
+
+	/// How many callbacks named at least one of the files.
+	func callbacks(naming files: [URL]) -> Int {
+		let paths = Set(files.map(\.path))
+		return reported.filter { !$0.isDisjoint(with: paths) }.count
+	}
+
+	func forget() { reported = [] }
+
+	func expect(_ files: [URL]) -> XCTestExpectation {
+		let expectation = XCTestExpectation(description: "the markers")
+		markers = Set(files.map(\.path))
+		marked = expectation
+		return expectation
+	}
+
+	/// Waits at most a minute, but no longer once the system lost events: what the
+	/// wait is for may be among them.
+	func reach(_ expectation: XCTestExpectation, in step: String) async throws {
+		expectation.assertForOverFulfill = false
+		waiting = expectation
+		if lost != nil { expectation.fulfill() }
+		let result = await XCTWaiter.fulfillment(of: [expectation], timeout: 60)
+		waiting = nil
+		let description = expectation.expectationDescription
+		if let lost { throw SourceEventsDropped(step: step, waitingFor: description, paths: lost.paths, flags: lost.flags) }
+		guard result == .completed else { throw SourceRefreshTimeout(step: step, waitingFor: description) }
+	}
+
+	/// Lets a report of the log's watch that is due soon happen now.
+	func finishReports() async { await monitor.openCodeLogReport?.value }
+}
+
+/// Answers each refresh with the publication set by the test.
+@MainActor
+private final class SourceRefreshHost: DesktopSnapshotRefreshing, DesktopSnapshotBootstrapping {
+	var publication: DesktopServingSnapshotV2
+	var holds = false
+	var onStart: (@MainActor () -> Void)?
+	private(set) var calls = 0
+	private var held: CheckedContinuation<Void, Never>?
+
+	init(publication: DesktopServingSnapshotV2) { self.publication = publication }
+
+	func refresh(recentLimit: Int) async throws -> DesktopWireEnvelopeV1 { throw HelperExecutionError.malformedOutput }
+
+	func readServingSnapshot() async throws -> DesktopServingSnapshotV2 { publication }
+
+	func bootstrapServingSnapshot(progress: @escaping @Sendable (DesktopScanProgress) -> Void,
+		publication: @escaping @Sendable (DesktopServingSnapshotV2) -> Void) async throws -> DesktopServingSnapshotV2? {
+		calls += 1
+		if holds {
+			await withCheckedContinuation {
+				held = $0
+				onStart?()
+			}
+		} else {
+			onStart?()
+		}
+		return self.publication
+	}
+
+	func release() {
+		holds = false
+		held?.resume()
+		held = nil
+	}
+}
+
+/// Counts the quota requests that a file event makes directly.
+@MainActor
+private final class SourceRefreshQuota: DesktopQuotaRefreshing {
+	private(set) var localCalls = 0
+	var onLocalCall: (@MainActor () -> Void)?
+
+	func refreshLocalQuota() async -> [DesktopQuotaAlertV1] {
+		localCalls += 1
+		onLocalCall?()
+		return []
+	}
+
+	func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1] { [] }
+	func acknowledgeQuotaAlerts(ids: [String]) async {}
+	func fetchSubscription() async -> DesktopSubscriptionSnapshotV1? { nil }
+}
+
+/// The coordinator's clock; time passes only when the test says so.
+@MainActor
+private final class SourceRefreshClock {
+	private let start = ContinuousClock.now
+	private var elapsed = Duration.zero
+	private var pending: (due: Duration, fire: DesktopRefreshClock.Fire)?
+	private(set) var timers = 0
+
+	/// How long until the pending refresh starts; nil without one.
+	var remaining: Duration? { pending.map { $0.due - elapsed } }
+
+	var refreshClock: DesktopRefreshClock {
+		DesktopRefreshClock(
+			now: { [self] in start.advanced(by: elapsed) },
+			schedule: { [self] deadline, fire in
+				timers += 1
+				pending = (start.duration(to: deadline), fire)
+				return { self.pending = nil }
+			}
+		)
+	}
+
+	@discardableResult
+	func advance(_ seconds: Int) -> Task<Void, Never>? {
+		elapsed += .seconds(seconds)
+		guard let pending, pending.due <= elapsed else { return nil }
+		self.pending = nil
+		return pending.fire()
 	}
 }

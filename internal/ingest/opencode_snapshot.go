@@ -99,6 +99,11 @@ func DiscoverOpenCode(home string, registry *Registry) (*OpenCodeAdapter, Contai
 // without a database. The shared memory file changes with every reader.
 func OpenCodeFingerprint(home string) string {
 	path := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	// SQLite keeps the log beside the file that links lead to. The reader
+	// (OpenCodeAdapter.open) looks for it there as well.
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
 	info, err := os.Stat(path)
 	if Absent(err) {
 		return ""

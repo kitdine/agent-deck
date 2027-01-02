@@ -297,6 +297,46 @@ extension MenuBarViewModel {
 	}
 }
 
+/// Connects source events and the automatic-update setting to the coordinator.
+/// Nothing is watched until `start()`.
+@MainActor
+final class AutomaticSourceRefresh {
+	private let preferences: DesktopPreferences
+	let monitor: DesktopSourceChangeMonitor
+	private let updates: DesktopAutomaticUpdates
+
+	init(home: URL, preferences: DesktopPreferences, coordinator: DesktopRefreshCoordinator) {
+		let monitor = DesktopSourceChangeMonitor(home: home, quotaRequest: { [weak coordinator] in
+			Task { await coordinator?.requestLocalQuotaRefresh() }
+		}) { [weak coordinator] in
+			coordinator?.enqueueAutomaticRefresh(trigger: .sourceChange, fromWatcher: true)
+		}
+		let updates = DesktopAutomaticUpdates(
+			enabled: preferences.automaticUpdateEnabled,
+			startWatching: { [weak monitor] in monitor?.start() ?? false },
+			stopWatching: { [weak monitor] in monitor?.stop() },
+			request: { [weak coordinator] trigger in
+				coordinator?.enqueueAutomaticRefresh(trigger: trigger, fromWatcher: true)
+			}
+		)
+		self.preferences = preferences
+		self.monitor = monitor
+		self.updates = updates
+		preferences.automaticUpdateDidChange = { [weak updates, weak coordinator] enabled in
+			updates?.setEnabled(enabled)
+			if !enabled { coordinator?.cancelBackgroundRefresh() }
+		}
+	}
+
+	func start() { updates.start() }
+	func didWake() { updates.didWake() }
+
+	func stop() {
+		preferences.automaticUpdateDidChange = nil
+		updates.stop()
+	}
+}
+
 @MainActor
 final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	private let preferences: DesktopPreferences
@@ -320,9 +360,8 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 	private var acceptanceWindow: NSWindow?
 	private let sourceHome: URL
 	private let helperRunner: EmbeddedHelperRunner
-	private var sourceMonitor: DesktopSourceChangeMonitor?
 	private var claudeQuotaWatcher: ClaudeQuotaFileWatcher?
-	private var automaticUpdates: DesktopAutomaticUpdates?
+	private var automaticSourceRefresh: AutomaticSourceRefresh?
 	#if AGENTDECK_PERF
 	private var perfDriver: PerfDriver?
 	#endif
@@ -521,32 +560,16 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		}
 		itemController?.warmsWindowAfterPreparation = true
 		if automaticRefreshEnabled {
-			let monitor = DesktopSourceChangeMonitor(home: sourceHome, quotaRequest: { [weak refreshCoordinator] in
-				Task { await refreshCoordinator?.requestLocalQuotaRefresh() }
-			}) { [weak refreshCoordinator] in
-				refreshCoordinator?.enqueueAutomaticRefresh(trigger: .sourceChange, fromWatcher: true)
-			}
-			let updates = DesktopAutomaticUpdates(
-				enabled: preferences.automaticUpdateEnabled,
-				startWatching: { [weak monitor] in monitor?.start() ?? false },
-				stopWatching: { [weak monitor] in monitor?.stop() },
-				request: { [weak refreshCoordinator] trigger in
-					refreshCoordinator?.enqueueAutomaticRefresh(trigger: trigger, fromWatcher: true)
-				}
+			automaticSourceRefresh = AutomaticSourceRefresh(
+				home: sourceHome, preferences: preferences, coordinator: refreshCoordinator
 			)
-			sourceMonitor = monitor
-			automaticUpdates = updates
-			preferences.automaticUpdateDidChange = { [weak updates, weak refreshCoordinator] enabled in
-				updates?.setEnabled(enabled)
-				if !enabled { refreshCoordinator?.cancelBackgroundRefresh() }
-			}
 			refreshCoordinator.startInitialRefresh()
 			// Restore first: watching and quota work start after it, like the
 			// startup refresh (architecture, startup order).
 			Task { @MainActor [weak self] in
 				await self?.refreshCoordinator.waitForStartupSettled()
 				guard let self else { return }
-				self.automaticUpdates?.start()
+				self.automaticSourceRefresh?.start()
 				self.startBackgroundSchedules()
 				// An enabled receiver listens while the App runs; restore
 				// never waits for it (ux/settings.md).
@@ -566,8 +589,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 
 		func applicationWillTerminate(_ notification: Notification) {
 			helperRunner.closeOwnershipSession()
-			preferences.automaticUpdateDidChange = nil
-			automaticUpdates?.stop()
+			automaticSourceRefresh?.stop()
 			refreshCoordinator.stopAppWork()
 			telemetrySettings.stop()
 			PerfTrace.flush()
@@ -620,7 +642,7 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 			object: nil,
 			queue: .main
 		) { [weak self] _ in
-			Task { @MainActor in self?.automaticUpdates?.didWake() }
+			Task { @MainActor in self?.automaticSourceRefresh?.didWake() }
 		}
 		let watcher = ClaudeQuotaFileWatcher(fileURL: sourceHome.appendingPathComponent(".claude.json")) { [weak self] in
 			guard let self, self.preferences.quotaProbeEnabled else { return }

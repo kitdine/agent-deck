@@ -277,9 +277,42 @@ func checkOpenCodeWidgetGolden(t *testing.T, byName string, envelope desktop.Ser
 	checkOpenCodeFixtureBytes(t, byName, envelope, os.Getenv("AGENTDECK_UPDATE_OPENCODE_WIDGET_FIXTURES") == "1")
 }
 
+// checkOpenCodeServingGolden freezes a whole serving publication, for a reader
+// that also goes by its header. Normalized are the identities of this run, its
+// wall times and its revisions: how many commits a scan makes depends on the
+// load. The round keeps the order of the publications of one state root. Quota
+// is the same in every round.
+func checkOpenCodeServingGolden(t *testing.T, name string, round int64, snapshot desktop.ServingSnapshot) {
+	t.Helper()
+	header, observed := snapshot.Header, "2026-12-08T10:00:00Z"
+	header.PublicationID = "fixture-" + name
+	header.Generation.StateIdentity, header.Generation.CoreEpoch, header.Generation.SessionEpoch = "fixture-state", 1, 2
+	header.Generation.UsageRevision, header.Generation.SessionRevision, header.PricingRevision = round, round, round
+	header.ActiveGeneration = fmt.Sprintf("1:%d/2:%d", round, round)
+	header.DataObservedThrough = observed
+	header.UsageCoverage.InventoryID, header.UsageCoverage.ObservedAt = "fixture-inventory", observed
+	header.SessionCoverage.InventoryID, header.SessionCoverage.ObservedAt = "fixture-inventory", observed
+	payload := snapshot.Payload
+	if projection := payload.Data.Subscription.Projection; projection != nil {
+		copy := *projection
+		copy.Revision = 1
+		payload.Data.Subscription.Projection = &copy
+	}
+	// On one line, as the producer writes it.
+	raw := openCodeJSON(t, struct {
+		Header  desktop.ServingHeader `json:"header"`
+		Payload json.RawMessage       `json:"payload"`
+	}{header, openCodeFixtureJSON(t, payload)})
+	checkOpenCodeFixtureFile(t, "serving-opencode-"+name+".json", append(raw, '\n'), os.Getenv("AGENTDECK_UPDATE_OPENCODE_WIDGET_FIXTURES") == "1")
+}
+
 func checkOpenCodeFixtureBytes(t *testing.T, byName string, envelope desktop.ServingEnvelope, update bool) {
 	t.Helper()
-	raw := openCodeFixtureJSON(t, envelope)
+	checkOpenCodeFixtureFile(t, byName, openCodeFixtureJSON(t, envelope), update)
+}
+
+func checkOpenCodeFixtureFile(t *testing.T, byName string, raw []byte, update bool) {
+	t.Helper()
 	path := filepath.Join("..", "..", "desktop", "fixtures", "v1", byName)
 	if update {
 		if err := os.WriteFile(path, raw, 0o644); err != nil {
@@ -383,6 +416,7 @@ func TestOpenCodeDesktopUsageZeroThenMissing(t *testing.T) {
 		}
 	}
 	checkOpenCodeGolden(t, "snapshot-opencode-zero.json", zero.Payload)
+	checkOpenCodeServingGolden(t, "zero", 1, zero)
 
 	file := f.servingFile()
 	old, err := os.ReadFile(file)
@@ -425,6 +459,7 @@ func TestOpenCodeDesktopUsageZeroThenMissing(t *testing.T) {
 			if err != nil || read.Header.PublicationID != snapshot.Header.PublicationID || read.Header.UsageCoverage.State != "partial" {
 				t.Fatalf("replacement cold read: %+v %v", read.Header, err)
 			}
+			checkOpenCodeServingGolden(t, "missing", 2, read)
 		}
 	}
 
@@ -802,6 +837,11 @@ func TestOpenCodeDesktopUsageClaudeCoverageParity(t *testing.T) {
 			read, err := f.service.ReadServingSnapshot(f.reading())
 			if err != nil || read.Header.PublicationID != replacement.Header.PublicationID || read.Header.UsageCoverage.State != "partial" {
 				t.Fatalf("cold read did not move to the new publication: %+v %v", read.Header, err)
+			}
+			if tc.retained {
+				// Both subtests start from the same publication.
+				checkOpenCodeServingGolden(t, "retained", 1, original)
+				checkOpenCodeServingGolden(t, "retained-"+tc.client+"-unavailable", 2, read)
 			}
 		})
 	}

@@ -433,6 +433,302 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		XCTAssertEqual(decide(home + "/.gemini/antigravity-cli/conversation_summaries.db", fileFlag), .init(sourceChanged: true, quotaChanged: false))
 	}
 
+	func testOpenCodeSourceEvents() {
+		typealias Event = (path: String, flags: FSEventStreamEventFlags)
+		typealias Decision = DesktopSourceChangeMonitor.EventDecision
+		let home = "/private/tmp/fixture-home"
+		let roots = DesktopSourceChangeMonitor.sourceRoots(home: home)
+		let directory = home + "/.local/share/opencode"
+		let database = directory + "/opencode.db"
+		let transcript = home + "/.claude/projects/project/session.jsonl"
+		let quotaSettings = home + "/.gemini/antigravity-cli/settings.json"
+		let none = Decision(sourceChanged: false, quotaChanged: false)
+		let source = Decision(sourceChanged: true, quotaChanged: false)
+		let both = Decision(sourceChanged: true, quotaChanged: true)
+		let file = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
+		let folder = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
+		let link = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsSymlink)
+		let created = FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated)
+		let modified = FSEventStreamEventFlags(kFSEventStreamEventFlagItemModified)
+		let removed = FSEventStreamEventFlags(kFSEventStreamEventFlagItemRemoved)
+		let renamed = FSEventStreamEventFlags(kFSEventStreamEventFlagItemRenamed)
+		let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)
+		let rootChanged = FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged)
+
+		// Without links the watched folder is the standard one that the helper reads.
+		let standard = OpenCodeEventSource(place: directory, folder: directory, database: database)
+		XCTAssertEqual(OpenCodeEventSource(home: home), standard)
+		func decide(_ events: Event..., from openCode: OpenCodeEventSource) -> Decision {
+			DesktopSourceChangeMonitor.decide(
+				paths: events.map { $0.path }, flags: events.map { $0.flags },
+				roots: roots, sourceHome: home, configuration: false, openCode: openCode
+			)
+		}
+
+		// The database and its companions ask for a source refresh only, as a
+		// Claude transcript does. What happened to the file makes no difference.
+		for change in [created, modified, removed, renamed, created | modified | renamed] {
+			XCTAssertEqual(decide((transcript, file | change), from: standard), source)
+			for suffix in ["", "-wal", "-shm", "-journal"] {
+				XCTAssertEqual(decide((database + suffix, file | change), from: standard), source, "\(suffix) \(change)")
+			}
+			XCTAssertEqual(decide((home + "/.claude/projects", folder | change), from: standard), source)
+			XCTAssertEqual(decide((directory, folder | change), from: standard), source, "directory \(change)")
+			XCTAssertEqual(decide((directory, link | change), from: standard), source, "linked directory \(change)")
+			XCTAssertEqual(decide((directory, file | change), from: standard), none, "a file in place of the directory \(change)")
+			XCTAssertEqual(decide((database, folder | change), from: standard), none, "a directory in place of the database \(change)")
+		}
+
+		// A lost-events mark asks for quota only where it covers an older client.
+		for mark in [lost, rootChanged] {
+			for path in [directory, home + "/.local/share", home + "/.local"] {
+				XCTAssertEqual(decide((path, mark), from: standard), source, "\(path) \(mark)")
+				XCTAssertEqual(decide((path, mark | folder), from: standard), source, "\(path) \(mark)")
+			}
+			XCTAssertEqual(decide((home + "/.claude/projects", mark), from: standard), both)
+			XCTAssertEqual(decide((home, mark), from: standard), both)
+		}
+
+		// Neither kind of event hides the other, whatever else the batch holds.
+		let change: Event = (database + "-wal", file | modified)
+		let quota: Event = (quotaSettings, file | modified)
+		let ignored: Event = (directory + "/auth.json", file | modified)
+		XCTAssertEqual(decide(quota, from: standard), Decision(sourceChanged: false, quotaChanged: true))
+		XCTAssertEqual(decide(change, ignored, from: standard), source)
+		XCTAssertEqual(decide(ignored, change, from: standard), source)
+		XCTAssertEqual(decide(change, quota, ignored, from: standard), both)
+		XCTAssertEqual(decide(quota, ignored, change, from: standard), both)
+		XCTAssertEqual(decide((directory, lost), quota, from: standard), both)
+		XCTAssertEqual(decide(quota, ignored, from: standard), Decision(sourceChanged: false, quotaChanged: true))
+
+		let elsewhere = [
+			// Another home, similar names and other places.
+			"-other/.local/share/opencode/opencode.db",
+			"/.local/share/opencode-next/opencode.db",
+			"/.local/share/opencode.bak/opencode.db",
+			"/.local/share/opencode.db",
+			"/.local/share/other/opencode/opencode.db",
+			"/.local/opencode/opencode.db",
+			"/.local/state/opencode/opencode.db",
+			"/.config/opencode/opencode.db",
+			"/opencode/opencode.db",
+		]
+		let unrelated = [
+			// Nested files of the same name.
+			"/storage/opencode.db",
+			"/snapshot/opencode.db-wal",
+			"/opencode/opencode.db",
+			// Backups, other databases, settings and logs.
+			"/opencode.db.bak",
+			"/opencode.db-wal.tmp",
+			"/opencode.dbx",
+			"/.opencode.db",
+			"/opencode-backup.db",
+			"/other.db",
+			"/auth.json",
+			"/opencode.json",
+			"/session.jsonl",
+			"/log/session.jsonl",
+			"/storage",
+		]
+		let changes: [FSEventStreamEventFlags] = [file | modified, file | renamed, folder | created, lost, rootChanged]
+		for path in elsewhere.map({ home + $0 }) + unrelated.map({ directory + $0 }) {
+			for flags in changes {
+				XCTAssertEqual(decide((path, flags), from: standard), none, "\(path) \(flags)")
+			}
+		}
+
+		// Behind links the same rules hold for the folder and the database they
+		// lead to, and for the link itself.
+		let linked = OpenCodeEventSource(place: directory, folder: "/data/opencode", database: "/volume/store.sqlite")
+		for path in ["/data/opencode/opencode.db", "/data/opencode/opencode.db-wal", "/volume/store.sqlite",
+			"/volume/store.sqlite-wal", "/volume/store.sqlite-shm", "/volume/store.sqlite-journal"] {
+			XCTAssertEqual(decide((path, file | modified), from: linked), source, path)
+			XCTAssertEqual(decide((path, file | renamed), from: linked), source, path)
+		}
+		for path in [directory, "/data/opencode", "/volume"] {
+			XCTAssertEqual(decide((path, folder | renamed), from: linked), source, path)
+			XCTAssertEqual(decide((path, lost), from: linked), source, path)
+		}
+		XCTAssertEqual(decide((directory, link | created), from: linked), source)
+		XCTAssertEqual(decide(("/data", lost), from: linked), source)
+		for path in ["/data/opencode.db", "/data/opencode/store.sqlite", "/volume/opencode.db", "/volume/sub/store.sqlite",
+			"/data/opencode/auth.json", "/volume-other/store.sqlite"] {
+			XCTAssertEqual(decide((path, file | modified), from: linked), none, path)
+		}
+	}
+
+	/// The App watches the database that the helper reads. For the helper's side of
+	/// these layouts see TestOpenCodeSnapshotFollowsLinksToTheDatabase.
+	func testOpenCodeWatchFollowsLinks() throws {
+		let fileManager = FileManager.default
+		let base = fileManager.temporaryDirectory.appendingPathComponent("agentdeck-opencode-links-" + UUID().uuidString)
+		defer { try? fileManager.removeItem(at: base) }
+		func makeFolder(_ path: String) throws {
+			try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true)
+		}
+		try makeFolder(base.path)
+		let resolved = try XCTUnwrap(realpath(base.path, nil))
+		defer { free(resolved) }
+		let physicalBase = String(cString: resolved)
+		let missing = "/agentdeck-missing-" + UUID().uuidString
+
+		/// Paths are below the layout's own folder, unless they are on the missing disk.
+		struct Layout {
+			let name: String
+			let folders: [String]
+			var link: String?
+			var target = ""
+			/// A link in the folder that the first one leads to.
+			var nextLink: String?
+			var nextTarget = ""
+			var file: String?
+			let place: String
+			let folder: String
+			let database: String
+			let watched: [String]
+		}
+		let share = "/home/.local/share", standard = "/home/.local/share/opencode"
+		let database = "/home/.local/share/opencode/opencode.db"
+		let missingFolder = missing + "/opencode", missingDatabase = missing + "/opencode/opencode.db"
+		let layouts = [
+			Layout(name: "standard", folders: [standard], file: database,
+				place: standard, folder: standard, database: database, watched: [share]),
+			Layout(name: "nothing there yet", folders: ["/home"],
+				place: standard, folder: standard, database: database, watched: ["/home"]),
+			Layout(name: "parent leads to the home", folders: ["/home/.local", "/home/opencode"], link: share, target: "/home",
+				place: "/home/opencode", folder: "/home/opencode", database: "/home/opencode/opencode.db", watched: ["/home"]),
+			Layout(name: "folder", folders: [share, "/data/opencode"], link: standard, target: "/data/opencode",
+				file: "/data/opencode/opencode.db",
+				place: standard, folder: "/data/opencode", database: "/data/opencode/opencode.db", watched: [share, "/data/opencode"]),
+			Layout(name: "folder by a relative link", folders: [share, "/data/opencode"], link: standard, target: "../../../data/opencode",
+				place: standard, folder: "/data/opencode", database: "/data/opencode/opencode.db", watched: [share, "/data/opencode"]),
+			Layout(name: "database under another name", folders: [standard, "/data"], link: database, target: "/data/store.sqlite",
+				file: "/data/store.sqlite",
+				place: standard, folder: standard, database: "/data/store.sqlite", watched: [share, "/data"]),
+			Layout(name: "folder, and the database in it", folders: [share, "/data/opencode", "/disk"], link: standard, target: "/data/opencode",
+				nextLink: "/data/opencode/opencode.db", nextTarget: "/disk/store.sqlite", file: "/disk/store.sqlite",
+				place: standard, folder: "/data/opencode", database: "/disk/store.sqlite", watched: [share, "/data/opencode", "/disk"]),
+			Layout(name: "database not created yet", folders: [standard, "/data"], link: database, target: "/data/store.sqlite",
+				place: standard, folder: standard, database: "/data/store.sqlite", watched: [share, "/data"]),
+			Layout(name: "folder on a missing disk", folders: [share], link: standard, target: missingFolder,
+				place: standard, folder: missingFolder, database: missingDatabase, watched: [share]),
+		]
+		for (number, layout) in layouts.enumerated() {
+			let root = base.path + "/\(number)", physicalRoot = physicalBase + "/\(number)"
+			func physical(_ path: String) -> String { path.hasPrefix(missing) ? path : physicalRoot + path }
+			for folder in layout.folders { try makeFolder(root + folder) }
+			if let link = layout.link {
+				let target = layout.target.hasPrefix("..") || layout.target.hasPrefix(missing) ? layout.target : root + layout.target
+				try fileManager.createSymbolicLink(atPath: root + link, withDestinationPath: target)
+			}
+			if let link = layout.nextLink {
+				try fileManager.createSymbolicLink(atPath: root + link, withDestinationPath: root + layout.nextTarget)
+			}
+			if let file = layout.file { try Data().write(to: URL(fileURLWithPath: root + file)) }
+
+			let source = OpenCodeEventSource(home: root + "/home")
+			XCTAssertEqual(source, OpenCodeEventSource(place: physical(layout.place), folder: physical(layout.folder),
+				database: physical(layout.database)), layout.name)
+			XCTAssertEqual(source.watchedFolders, Set(layout.watched.map { physical($0) }), layout.name)
+		}
+
+		// Links that lead to each other end somewhere.
+		let loop = base.path + "/loop/.local/share"
+		try makeFolder(loop)
+		try fileManager.createSymbolicLink(atPath: loop + "/opencode", withDestinationPath: "opencode")
+		XCTAssertEqual(OpenCodeEventSource(home: base.path + "/loop").place, physicalBase + "/loop/.local/share/opencode")
+	}
+
+	/// The other clients answer every callback as they did before OpenCode was
+	/// watched, also where OpenCode's folder leads into theirs. They do not answer
+	/// what comes from OpenCode's own stream or its log.
+	func testOpenCodeLeavesTheOtherClientsUnchanged() {
+		typealias Before = SourceEventsBeforeOpenCode
+		typealias Event = (path: String, flags: FSEventStreamEventFlags)
+		let home = "/private/tmp/fixture-home"
+		let roots = DesktopSourceChangeMonitor.sourceRoots(home: home)
+		XCTAssertEqual(roots, Before.sourceRoots(home: home))
+		let standard = home + "/.local/share/opencode"
+		let commandLine = home + "/.gemini/antigravity-cli"
+		let instance = home + "/.t3/userdata/providers/antigravity/fixture-01/antigravity-acp"
+		let file = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsFile)
+		let folder = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
+		let link = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsSymlink)
+		let renamed = FSEventStreamEventFlags(kFSEventStreamEventFlagItemRenamed)
+		let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)
+		let rootChanged = FSEventStreamEventFlags(kFSEventStreamEventFlagRootChanged)
+		let kinds: [FSEventStreamEventFlags] = [file, file | renamed, folder, link, lost, lost | folder, rootChanged, 0]
+
+		func now(_ events: [Event], _ openCode: OpenCodeEventSource, openCodeOnly: Bool = false) -> Before.EventDecision {
+			let decision = DesktopSourceChangeMonitor.decide(
+				paths: events.map { $0.path }, flags: events.map { $0.flags },
+				roots: roots, sourceHome: home, configuration: false, openCode: openCode, openCodeOnly: openCodeOnly
+			)
+			return Before.EventDecision(sourceChanged: decision.sourceChanged, quotaChanged: decision.quotaChanged)
+		}
+		func before(_ events: [Event]) -> Before.EventDecision {
+			Before.evaluateEvents(paths: events.map { $0.path }, flags: events.map { $0.flags },
+				roots: roots, sourceHome: home, configuration: false)
+		}
+
+		let others = [
+			"", "/.claude", "/.claude/projects", "/.claude/projects/project", "/.claude/projects/project/session.jsonl",
+			"/.claude/settings.json", "/.codex", "/.codex/sessions", "/.codex/sessions/2026/rollout.jsonl",
+			"/.codex/sessions/2026/rollout.jsonl.zst", "/.codex/archived_sessions/rollout.jsonl", "/.gemini",
+			"/.gemini/antigravity-cli", "/.gemini/antigravity-cli/settings.json", "/.gemini/antigravity-cli/cache",
+			"/.gemini/antigravity-cli/cache/onboarding.json", "/.gemini/antigravity-cli/conversation_summaries.db",
+			"/.gemini/antigravity-cli/conversation_summaries.db-wal",
+			"/.gemini/antigravity-cli/brain/s1/.system_generated/logs/transcript.jsonl", "/.gemini/antigravity/settings.json",
+			"/.t3", "/.t3/userdata/providers", "/.t3/userdata/providers/antigravity",
+			"/.t3/userdata/providers/antigravity/fixture-01",
+			"/.t3/userdata/providers/antigravity/fixture-01/antigravity-acp/conversation_summaries.db",
+			"/.t3/userdata/providers/antigravity/fixture-01/antigravity-acp/settings.json",
+			"/.local", "/.local/share", "/notes.txt",
+		].map { home + $0 }
+		let homeFolder = home + "/opencode"
+		func source(_ place: String, _ folder: String, database: String? = nil) -> OpenCodeEventSource {
+			OpenCodeEventSource(place: place, folder: folder, database: database ?? folder + "/opencode.db")
+		}
+		// ~/.local/share leads to the home itself.
+		let overlapping = source(homeFolder, homeFolder)
+		var sources = [overlapping, source(standard, standard), source(standard, "/data/opencode", database: "/data/store.sqlite")]
+		for folder in [home, commandLine] { sources.append(source(standard, standard, database: folder + "/store.sqlite")) }
+		for folder in ["/.claude/projects", "/.claude/projects/project", "/.codex/sessions"] { sources.append(source(standard, home + folder)) }
+		for folder in [commandLine, instance] { sources.append(source(standard, folder)) }
+		var differences = [String]()
+		for (number, openCode) in sources.enumerated() {
+			let changes: [Event] = openCode.files.sorted().map { ($0, file) }
+			for path in others + openCode.files.sorted() + openCode.folders.sorted() {
+				for flags in kinds {
+					let event: Event = (path, flags)
+					var expected = before([event])
+					if openCode.isChange(path, flags: flags) { expected.sourceChanged = true }
+					if now([event], openCode) != expected { differences.append("\(number): \(path) \(flags)") }
+					let alone = Before.EventDecision(sourceChanged: openCode.isChange(path, flags: flags), quotaChanged: false)
+					if now([event], openCode, openCodeOnly: true) != alone { differences.append("\(number): \(path) \(flags) from OpenCode's stream") }
+					// In one callback with a change of the database, in both orders.
+					for batch in [[event, changes[0]], [changes[1], event]] {
+						var expected = before(batch)
+						expected.sourceChanged = true
+						if now(batch, openCode) != expected { differences.append("\(number): \(path) \(flags) in a batch") }
+					}
+				}
+			}
+		}
+		XCTAssertEqual(differences, [])
+
+		// What the comparison rests on, where ~/.local/share leads to the home.
+		XCTAssertEqual(now([(commandLine + "/settings.json", file)], overlapping), .init(sourceChanged: false, quotaChanged: true))
+		XCTAssertEqual(now([(home + "/.claude/projects/project/session.jsonl", file)], overlapping), .init(sourceChanged: true, quotaChanged: false))
+		XCTAssertEqual(now([(home + "/.codex/sessions/2026/rollout.jsonl.zst", file)], overlapping), .init(sourceChanged: true, quotaChanged: false))
+		XCTAssertEqual(now([(home, lost)], overlapping), .init(sourceChanged: true, quotaChanged: true))
+		XCTAssertEqual(now([(home + "/opencode/opencode.db-wal", file)], overlapping), .init(sourceChanged: true, quotaChanged: false))
+		XCTAssertEqual(now([(commandLine + "/settings.json", file)], overlapping, openCodeOnly: true), .init(sourceChanged: false, quotaChanged: false))
+		XCTAssertEqual(now([(home + "/.claude/projects/project/session.jsonl", file)], overlapping, openCodeOnly: true), .init(sourceChanged: false, quotaChanged: false))
+		XCTAssertEqual(now([(home, lost)], overlapping, openCodeOnly: true), .init(sourceChanged: true, quotaChanged: false))
+	}
+
 	func testAntigravityACPRealFSEventsObserveWritesAndIgnoreSettings() async throws {
 		let home = FileManager.default.temporaryDirectory.appendingPathComponent("agentdeck-acp-fs-" + UUID().uuidString)
 		let acpRoot = home.appendingPathComponent(".t3/userdata/providers/antigravity/fixture-real-inst/antigravity-acp")
@@ -683,6 +979,188 @@ final class DesktopRefreshSchedulerTests: XCTestCase {
 		XCTAssertFalse(driver.hasActiveQuotaRequest)
 		await driver.tick(quotaEnabled: false)
 		XCTAssertFalse(driver.hasActiveQuotaRequest)
+	}
+}
+
+/// The classification of file events as it was before OpenCode was watched, word
+/// for word except for comments. It is the measure for the other clients.
+private enum SourceEventsBeforeOpenCode {
+	static let antigravityACPContainerRelativePath = ".t3/userdata/providers/antigravity"
+
+	static func sourceRoots(home: String) -> [String] {
+		let homeURL = URL(fileURLWithPath: home, isDirectory: true)
+		return [
+			".codex/sessions", ".codex/archived_sessions", ".claude/projects",
+			".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide",
+			antigravityACPContainerRelativePath,
+		].map { homeURL.appendingPathComponent($0).path }
+	}
+
+	static func watchesTranscript(_ path: String, under root: String) -> Bool {
+		if path.hasSuffix(".jsonl") { return true }
+		let codexRoot = root.hasSuffix("/.codex/sessions") || root.hasSuffix("/.codex/archived_sessions")
+		return codexRoot && path.hasSuffix(".jsonl.zst")
+	}
+
+	enum AntigravityChange: Equatable {
+		case source, quota, directory
+	}
+
+	enum AntigravityACPChange: Equatable {
+		case source, directory
+	}
+
+	struct EventDecision: Equatable {
+		var sourceChanged: Bool
+		var quotaChanged: Bool
+	}
+
+	static func isAntigravityACPInstanceName(_ name: Substring) -> Bool {
+		let bytes = name.utf8
+		guard !bytes.isEmpty, bytes.count <= 128, bytes.first != UInt8(ascii: ".") else { return false }
+		return bytes.allSatisfy { b in
+			(b >= UInt8(ascii: "A") && b <= UInt8(ascii: "Z")) ||
+			(b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z")) ||
+			(b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9")) ||
+			b == UInt8(ascii: ".") || b == UInt8(ascii: "_") || b == UInt8(ascii: "-")
+		}
+	}
+
+	static func antigravityACPChange(_ path: String, home: String) -> AntigravityACPChange? {
+		let prefix = home + "/" + antigravityACPContainerRelativePath
+		guard path == prefix || path.hasPrefix(prefix + "/") else { return nil }
+		if path == prefix { return .directory }
+		let parts = path.dropFirst(prefix.count + 1).split(separator: "/", omittingEmptySubsequences: false)
+		guard let instance = parts.first, isAntigravityACPInstanceName(instance) else { return nil }
+		if parts.count == 1 { return .directory }
+		guard parts[1] == "antigravity-acp" else { return nil }
+		if parts.count == 2 { return .directory }
+		switch parts[2] {
+		case "conversation_summaries.db", "conversation_summaries.db-wal", "conversation_summaries.db-shm":
+			return parts.count == 3 ? .source : nil
+		case "brain":
+			if parts.count >= 4 {
+				let id = parts[3]
+				guard !id.isEmpty, id != ".", id != "..", id.utf8.count <= 255,
+					!id.contains("\\"), id.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) else { return nil }
+			}
+			if parts.count >= 5 && parts[4] != ".system_generated" { return nil }
+			if parts.count >= 6 && parts[5] != "logs" { return nil }
+			if parts.count <= 6 { return .directory }
+			return parts.count == 7 && ["transcript.jsonl", "transcript_full.jsonl"].contains(parts[6]) ? .source : nil
+		default: return nil
+		}
+	}
+
+	static func evaluateEvent(
+		path rawPath: String,
+		flags: FSEventStreamEventFlags,
+		roots: [String],
+		sourceHome: String?,
+		configuration: Bool
+	) -> EventDecision {
+		let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+		let recovery = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
+		let isDirectory = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
+		let isLink = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsSymlink)
+		let lostEvents = flags & recovery != 0
+		let acpContainer = sourceHome.map { $0 + "/" + antigravityACPContainerRelativePath }
+
+		if lostEvents {
+			let coveredRoots = roots.filter { $0 == path || $0.hasPrefix(path + "/") }
+			if !coveredRoots.isEmpty {
+				let coversNonACP = coveredRoots.contains { $0 != acpContainer }
+				return EventDecision(sourceChanged: true, quotaChanged: sourceHome != nil && coversNonACP)
+			}
+		}
+
+		if let sourceHome, let acpContainer, path == acpContainer || path.hasPrefix(acpContainer + "/") {
+			guard flags & isLink == 0 else { return EventDecision(sourceChanged: false, quotaChanged: false) }
+			switch antigravityACPChange(path, home: sourceHome) {
+			case .source:
+				return EventDecision(sourceChanged: flags & isDirectory == 0, quotaChanged: false)
+			case .directory:
+				return EventDecision(sourceChanged: lostEvents || flags & isDirectory != 0, quotaChanged: false)
+			case nil:
+				return EventDecision(sourceChanged: false, quotaChanged: false)
+			}
+		}
+
+		if let sourceHome, path == sourceHome + "/.gemini" || path.hasPrefix(sourceHome + "/.gemini/") {
+			guard flags & isLink == 0 else { return EventDecision(sourceChanged: false, quotaChanged: false) }
+			switch antigravityChange(path, home: sourceHome) {
+			case .source:
+				return EventDecision(sourceChanged: flags & isDirectory == 0, quotaChanged: false)
+			case .quota:
+				return EventDecision(sourceChanged: false, quotaChanged: flags & isDirectory == 0)
+			case .directory:
+				if lostEvents || flags & isDirectory != 0 {
+					return EventDecision(sourceChanged: true, quotaChanged: true)
+				}
+				return EventDecision(sourceChanged: false, quotaChanged: false)
+			case nil:
+				return EventDecision(sourceChanged: false, quotaChanged: false)
+			}
+		}
+
+		let matched = roots.contains(where: { root in
+			(path == root || path.hasPrefix(root + "/")) &&
+				(lostEvents || configuration || watchesTranscript(path, under: root) || flags & isDirectory != 0)
+		})
+		return EventDecision(sourceChanged: matched, quotaChanged: false)
+	}
+
+	static func evaluateEvents(
+		paths: [String],
+		flags: [FSEventStreamEventFlags],
+		roots: [String],
+		sourceHome: String?,
+		configuration: Bool
+	) -> EventDecision {
+		let count = min(paths.count, flags.count)
+		var sourceChanged = false, quotaChanged = false
+		for index in 0..<count {
+			let decision = evaluateEvent(
+				path: paths[index],
+				flags: flags[index],
+				roots: roots,
+				sourceHome: sourceHome,
+				configuration: configuration
+			)
+			sourceChanged = sourceChanged || decision.sourceChanged
+			quotaChanged = quotaChanged || decision.quotaChanged
+		}
+		return EventDecision(sourceChanged: sourceChanged, quotaChanged: quotaChanged)
+	}
+
+	static func antigravityChange(_ path: String, home: String) -> AntigravityChange? {
+		let prefix = home + "/.gemini"
+		guard path == prefix || path.hasPrefix(prefix + "/") else { return nil }
+		if path == prefix { return .directory }
+		let parts = path.dropFirst(prefix.count + 1).split(separator: "/", omittingEmptySubsequences: false)
+		guard let root = parts.first, ["antigravity-cli", "antigravity", "antigravity-ide"].contains(root) else { return nil }
+		if parts.count == 1 { return .directory }
+		switch parts[1] {
+		case "conversation_summaries.db", "conversation_summaries.db-wal", "conversation_summaries.db-shm":
+			return parts.count == 2 ? .source : nil
+		case "settings.json":
+			return root == "antigravity-cli" && parts.count == 2 ? .quota : nil
+		case "cache":
+			guard root == "antigravity-cli" else { return nil }
+			if parts.count == 2 { return .directory }
+			return parts.count == 3 && parts[2] == "onboarding.json" ? .quota : nil
+		case "brain":
+			if parts.count >= 3 {
+				let id = parts[2]
+				guard !id.isEmpty, id != ".", id != "..", id.utf8.count <= 255,
+					!id.contains("\\"), id.unicodeScalars.allSatisfy({ $0.value >= 32 && $0.value != 127 }) else { return nil }
+			}
+			if parts.count >= 4 && parts[3] != ".system_generated" { return nil }
+			if parts.count >= 5 && parts[4] != "logs" { return nil }
+			if parts.count <= 5 { return .directory }
+			return parts.count == 6 && ["transcript.jsonl", "transcript_full.jsonl"].contains(parts[5]) ? .source : nil
+		default: return nil
+		}
 	}
 }
 

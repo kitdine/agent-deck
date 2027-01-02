@@ -82,7 +82,7 @@ SQLite 只打开隔离副本，随后以 Backup API 生成独立备份并 `quick
 | --- | --- |
 | [CLI](../../../cmd/agentdeck/main.go#L1829-L1838)、[App helper](../../../cmd/agentdeck/desktop.go#L280-L287)、[遥测接收端](../../../cmd/agentdeck/telemetry.go#L584-L590) | 沿用现有 Home，按[轮次发现](../../../internal/scanruntime/scanruntime.go#L1115-L1128)读取标准库。共享进程的启动环境不参与选择。 |
 | [用量 watch](../../../cmd/agentdeck/main.go#L3540-L3541)、[独立扫描与重建](../../../internal/usage/usage.go#L1093-L1099) | 同一发现入口使用传入的 home 或服务的 Home，按相同相对路径读取。 |
-| [桌面监视器](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L63-L80) | 以 App 的 sourceHome 拼接同一目录，见[来源事件与自动刷新](#来源事件与自动刷新)。 |
+| [桌面监视器](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L48-L97) | 以 App 的 sourceHome 拼接同一目录，见[来源事件与自动刷新](#来源事件与自动刷新)。 |
 
 同一 HOME 的入口观察同一个标准位置。路径只用于发现，换库按下节照常计入。
 共享扫描与 T2 登记、覆盖、重放均沿用既有接口。
@@ -728,37 +728,60 @@ T2 四态查询保持原样。首次页已提交但未完成的槽仍可返回 `
 ### 来源事件与自动刷新
 
 App 持续唤醒、其他端静止时，写入、移走或原子替换 OpenCode 库也应触发一次有限
-刷新。现有 [sourceRoots](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L63-L80)
-只登记原三端，[通用文件分类](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L142-L145)
-只识别 JSONL 和 Codex 压缩日志。按[自动更新契约](../../specs/cli-design.md#L3448-L3459)
-补齐以下入口，沿用同一个监视器和协调器。
+刷新。实现都在 [DesktopRefreshScheduler.swift](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift)
+的 `DesktopSourceChangeMonitor` 内，按[自动更新契约](../../specs/cli-design.md#L3448-L3459)
+沿用同一个监视器和协调器。原三端的来源根（`sourceRoots`）、订阅目录和事件分类
+（`evaluateEvents`）不变，OpenCode 单独判定。
 
-- **监视根与读库根一致。** [默认 helper](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1260-L1274)
-  与[隔离环境](../../../apps/macos/AgentDeckApp/AgentDeckApp.swift#L340-L364)各自使用与
-  监视器相同的 HOME。监视器只登记[标准目录](#标准读取位置)，已有父路径的物理化
-  仅用于匹配 FSEvents。
-- **目录生命周期。** 复用[最近已存在祖先](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L94-L139)
-  订阅，缺目录时保留目标路径，不创建目录。订阅保持有效时，按路径组件匹配实际收到的
-  目标目录创建、移走、改名、替换和直属文件事件，不要求回调时文件仍存在。过滤同前缀、
-  兄弟及无关子目录。分类器能处理收到的丢事件标记，不能保证订阅路径被替换后恢复，
-  见[共有限制第 5 项](#与既有客户端一致的已知限制)。
-- **事件分类。** 仿照 [Antigravity 的精确匹配](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L284-L298)，
+- **两种系统通知。** 目录与文件的创建、移走、改名、替换和检查点由文件级 FSEvents
+  报告。OpenCode 以 WAL 模式长期保持连接，平时的提交只写已打开的 `-wal`，FSEvents
+  要到文件关闭、截断或主库被检查点写入时才报告，连接保持打开期间可以一直没有事件。
+  因此另对当前的 `-wal` 文件设一个 vnode 事件源（`FileWriteWatch`，
+  `DispatchSource.makeFileSystemObjectSource`，底层为 kqueue 的 `EVFILT_VNODE`），
+  接收写入、扩展、删除、改名和撤销。描述符以 `O_EVTONLY` 打开，只用于事件：不读内容、
+  不取锁、不阻止卸载。`-shm` 是内存映射，不产生通知，也不需要。
+- **合并报告。** 一次提交会写多次，vnode 事件先等 0.1 秒（与 FSEvents 流的延迟相同），
+  这段时间内的事件合并成一次“日志已改”，只按 OpenCode 判定。突发提交可能并入同一次
+  报告。检查点与关闭连接可能由两种通知各报告一次，由下文的限频合并。
+- **监视位置与读库位置一致。** [默认 helper](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L1358-L1374)
+  与[隔离环境](../../../apps/macos/AgentDeckApp/AgentDeckApp.swift#L407-L431)各自使用与
+  监视器相同的 HOME。`OpenCodeEventSource` 从[标准位置](#标准读取位置)出发，与
+  `OpenCodeAdapter.open` 一样跟随符号链接：父目录、`opencode` 目录或 `opencode.db`
+  本身都可以是链接，日志取最终文件名旁的 `-wal`。CLI `watch` 的指纹
+  （`OpenCodeFingerprint`）用同一取址。
+- **独立的订阅。** OpenCode 的目录若不在原三端的流已覆盖的范围内，就由第二个流订阅：
+  标准目录从上级订阅，链接指向的目录直接订阅，缺目录时取最近已存在祖先，但不订阅
+  整个磁盘，也不创建目录。第二个流可以随链接更换，原三端的流从启动到停止不变。
+- **重叠时只算一次。** 第二个流的起点可能在原三端的目录之上，例如 `~/.local` 不存在时
+  从 HOME 订阅，系统便把那些目录里的同一事件送达两个流。第二个流略去原三端的流已覆盖
+  的事件（`receive`），其余事件只按 OpenCode 判定。原三端的来源与额度、以及链接到这些
+  目录里的 OpenCode 库，都由原三端的流处理，同一文件事件不会请求两次。
+- **重新发现。** 每次回调都重新解析一次位置（几次元数据查询，不开库）。位置或应订阅的
+  目录变了，就在该回调之后更换第二个流和日志事件源，再请求一次刷新；FSEvents 的流
+  不能在自己的回调里更换。所以启动时没有库、之后才出现目录、库或链接，以及链接改指
+  别处，都会跟到新位置。日志按设备号和 inode 核对：连接全部关闭后被删除重建、
+  库被替换时换到新文件；检查点截断或从头复用时仍是同一文件，不必更换。
+  事件源开始生效前的写入按大小和修改时间补判。
+- **目录生命周期。** 订阅保持有效时，按路径组件匹配实际收到的目标目录创建、移走、
+  改名、替换和直属文件事件，不要求回调时文件仍存在。过滤同前缀、兄弟及无关子目录。
+  分类器能处理收到的丢事件标记，边界见[已知限制第 5 项](#与既有客户端一致的已知限制)
+  和[第 7 项](#与既有客户端一致的已知限制)。
+- **事件分类。** 仿照 Antigravity 的精确匹配（`antigravityChange`），
   仅匹配该目录直属的 `opencode.db`、`opencode.db-wal`、`opencode.db-shm`、
   `opencode.db-journal` 的创建、写入、移除及改名替换。冻结样本确认 DB 与 WAL；
   SHM 与回滚日志按[现有 SQLite 边车命名](../../../internal/store/store.go#L914-L921)
   在出现时识别，不要求它们常驻。忽略其他库、备份、设置和无关 JSONL。事件只提示
   重新发现，不能据此认领数据库、推断缺席或更改已计用量。
-- **请求与开关。** 纯 OpenCode 变化只置 `sourceChanged`。在[丢事件恢复分支](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L209-L232)
-  也须将该根排除在直接额度触发集合之外，不能仅以“非 ACP”判定。混合批次按
-  [既有逻辑分别取或](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L260-L281)，
-  不吞旧端的独立额度事件。经 [receive](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L316-L336)
-  和 [App 来源回调](../../../apps/macos/AgentDeckApp/AgentDeckApp.swift#L497-L524)
+- **请求与开关。** 原三端的流收到的事件原样交给原三端判定，OpenCode 变化只能在其结果上
+  加 `sourceChanged`，也不吞旧端的独立额度事件。第二个流和日志报告不经过原三端的判定，
+  包括丢事件标记在内都不能触发直接额度（`decide`）。两个流若各自报告丢事件，各请求一次
+  来源刷新。经 App 的来源回调（`AutomaticSourceRefresh`）
   调用 `enqueueAutomaticRefresh(trigger: .sourceChange, fromWatcher: true)`。
   沿用[限频和退避](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L24-L45)
-  及[入队合并](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L3200-L3215)：
+  及[入队合并](../../../apps/macos/AgentDeckShared/EmbeddedHelperRunner.swift#L3298-L3308)：
   来源刷新启动至少间隔 30 秒，运行中突发合并为一次后续刷新，失败按现行退避。
-  [关闭](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L428-L467)后停止监视、
-  取消待处理的监视请求；唤醒和重新开启沿用现有核对，启动和手工刷新不变。
+  关闭（`DesktopAutomaticUpdates`）后停止两个流和日志事件源、取消等待中的日志报告与
+  待处理的监视请求；唤醒和重新开启沿用现有核对，启动和手工刷新不变。
   本地用量不增定时扫描，额度计时器不负责补扫；全刷中旧端已有额度规则不变。
 
 ### 来源失效如何传到读者
@@ -804,15 +827,15 @@ App 持续唤醒、其他端静止时，写入、移走或原子替换 OpenCode 
    也独立取日序列。XL 今日项缺失时不会进入小时趋势。单纯刷新不能消除长周期的补零；
    该日事实补入并重新发布、复证确认为零或该日移出相应窗口后，歧义才消失。
 
-5. **OCS-R9-F1 实际订阅路径失效。** [四端共用的流](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L108-L131)
-   订阅目标父目录或其最近已存在祖先，仅启用 `UseCFTypes | FileEvents`。macOS SDK
-   `FSEvents.h` 的 `kFSEventStreamEventFlagRootChanged` 要求创建流时启用
-   `WatchRoot`。现有[回调与停止](../../../apps/macos/AgentDeckShared/DesktopRefreshScheduler.swift#L316-L345)
+5. **OCS-R9-F1 实际订阅路径失效。** 四端共用的流订阅来源根的父目录或其最近已存在
+   祖先，仅启用 `UseCFTypes | FileEvents`。macOS SDK `FSEvents.h` 的
+   `kFSEventStreamEventFlagRootChanged` 要求创建流时启用 `WatchRoot`。该流从启动到停止
    不重新选择订阅路径。若被订阅的目录本身或其祖先改名、移走后原位重建，不能保证
    收到变更或继续看到新对象的写入。此时菜单栏和 Widget 可能沿用旧发布，直至其他
    来源变化、手动刷新、唤醒或重启触发成功的扫描与发布。一次补扫不保证重绑；
-   重启或关闭后重新开启自动更新会重新建立监视。原三端同样受限，不单独为 OpenCode
-   增加重绑、上级订阅或轮询。
+   重启或关闭后重新开启自动更新会重新建立监视。OpenCode 自己的流和日志事件源会在
+   收到回调时[重新发现](#来源事件与自动刷新)，但没有任何回调时同样无从得知，不为此
+   增加 `WatchRoot` 或轮询。
 
 6. **环境变量改道的位置不被发现。** 与[手册的既有读取根规则](../../specs/cli-manual.md#L529-L541)
    一致，客户端用环境变量将数据写到标准位置之外时，AgentDeck 不查找或监视改道位置。
@@ -820,6 +843,14 @@ App 持续唤醒、其他端静止时，写入、移走或原子替换 OpenCode 
    该端显示未发现或无数据，不报错、不填真零、不影响其他端。两处都有库时只读标准库。
    若曾登记的标准库后来移走，仍按[已登记后缺库](#桌面-v1-范围准入)处理，
    不撤回已记用量，也不从改道位置补读。
+
+7. **系统通知的边界。** 写入方保持文件打开、只改内容时，FSEvents 要到文件关闭才报告；
+   创建、改名等目录或元数据变化仍及时报告。本设计只为 OpenCode 的 `-wal` 补了
+   vnode 事件源；原三端仍只用 FSEvents，行为与之前相同。
+   日志事件源只覆盖本机内核看到的写入，不覆盖网络卷上由其他主机写入的库。
+   日志打不开时（例如权限或描述符不足），退回到检查点和关闭连接时的 FSEvents。
+   链接经过多级跳转时，只订阅标准位置和最终位置，中间一级改指他处要到下一次回调
+   才会发现。通知缺失只推迟刷新，不影响已计用量；下次扫描仍从库里读全。
 
 ### 桌面 v1 同名模型兼容
 

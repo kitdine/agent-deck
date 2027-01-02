@@ -3,6 +3,8 @@ package scanruntime
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/kitdine/agent-deck/internal/ingest"
@@ -57,6 +59,67 @@ func TestOpenCodeScanHeldRebuildGoesOn(t *testing.T) {
 	if got := s.rows("page") + s.rows("view"); got != 0 || s.input() != 6 {
 		t.Fatalf("a scan after the rebuild read %d rows, input %d", got, s.input())
 	}
+}
+
+// The standard path may be a link to a database elsewhere, under another name.
+// A watch that has settled reads what its connection commits to the log there,
+// and nothing while it stays as it is.
+func TestOpenCodeScanHeldWatchReadsLinkedDatabase(t *testing.T) {
+	s := scheduledFixture(t)
+	s.seed(1, 2)
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database := filepath.Join(s.home, "elsewhere", "store.sqlite")
+	if err := os.Mkdir(filepath.Dir(database), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s.fixture.move(s.fixture.path(), database)
+	if err := os.Symlink(database, s.fixture.path()); err != nil {
+		t.Fatal(err)
+	}
+	s.db = s.fixture.connect(true)
+	stat := func(path string) os.FileInfo {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	commit := func(seq int) {
+		t.Helper()
+		file, log := stat(database), stat(database+"-wal")
+		s.appendRow(seq)
+		if after := stat(database); after.Size() != file.Size() || !after.ModTime().Equal(file.ModTime()) || stat(database+"-wal").Size() <= log.Size() {
+			t.Fatal("the commit is not in the log alone")
+		}
+		if _, err := os.Lstat(s.fixture.path() + "-wal"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a log beside the link: %v", err)
+		}
+	}
+	held := s.held()
+	watch := func(when string, reads bool, input int) {
+		t.Helper()
+		s.units = nil
+		if held.Observe() == "" {
+			t.Fatalf("%s: no database", when)
+		}
+		if _, err := held.Scan(t.Context(), HeldScan{Core: s.core}); err != nil || (s.rows("page") != 0) != reads || int(s.input()) != input {
+			t.Fatalf("%s: read %d rows, input %d, %v", when, s.rows("page"), s.input(), err)
+		}
+	}
+	// The first write makes the log that the later ones extend.
+	s.fixture.exec(s.db, "UPDATE project SET name='Renamed'")
+	watch("at first", true, 2)
+	watch("unchanged", false, 2)
+	commit(3)
+	watch("after a commit", true, 3)
+	watch("settled again", false, 3)
+	held = s.held()
+	watch("in a new process", false, 3)
+	commit(4)
+	watch("after the next commit", true, 4)
 }
 
 // Both publication paths move the databases' part of the watch checkpoint once

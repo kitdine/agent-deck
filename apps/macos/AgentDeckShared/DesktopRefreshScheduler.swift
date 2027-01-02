@@ -45,6 +45,145 @@ struct DesktopRefreshTiming {
 	}
 }
 
+/// Where the helper finds OpenCode's database, in the physical spelling that
+/// FSEvents reports. Keep in step with ingest.DiscoverOpenCode and OpenCodeAdapter:
+/// they start at the standard path and follow links, so the folder may lead
+/// elsewhere, and so may the database, under another name.
+struct OpenCodeEventSource: Equatable {
+	private static let folderRelativePath = ".local/share/opencode"
+	private static let databaseName = "opencode.db"
+
+	/// The standard folder's own place, where a link to it would be.
+	let place: String
+	/// That place and the folders that the links lead to.
+	let folders: Set<String>
+	/// The database by its standard and its final name, with SQLite's companions.
+	let files: Set<String>
+	/// The write-ahead log, which SQLite keeps beside the final name.
+	let log: String
+
+	init(home: String) {
+		let standard = (home as NSString).appendingPathComponent(Self.folderRelativePath) as NSString
+		self.init(
+			place: (Self.physicalPath(standard.deletingLastPathComponent) as NSString)
+				.appendingPathComponent(standard.lastPathComponent),
+			folder: Self.physicalPath(standard as String),
+			database: Self.physicalPath(standard.appendingPathComponent(Self.databaseName))
+		)
+	}
+
+	init(place: String, folder: String, database: String) {
+		self.place = place
+		folders = [place, folder, (database as NSString).deletingLastPathComponent]
+		files = Set([(folder as NSString).appendingPathComponent(Self.databaseName), database].flatMap { name in
+			["", "-wal", "-shm", "-journal"].map { name + $0 }
+		})
+		log = database + "-wal"
+	}
+
+	/// The existing folders to watch, but never the whole disk for a missing one.
+	/// The standard folder is watched from above, to see it created or replaced.
+	var watchedFolders: Set<String> {
+		let existing = folders.map { folder -> String in
+			var path = folder == place ? (folder as NSString).deletingLastPathComponent : folder
+			while !FileManager.default.fileExists(atPath: path) && path != "/" {
+				path = (path as NSString).deletingLastPathComponent
+			}
+			return path
+		}
+		return Set(existing.filter { path in
+			path != "/" && !existing.contains { path.hasPrefix($0 + "/") }
+		})
+	}
+
+	/// Whether an event asks for another look at the database. It names no
+	/// database, and it never says that one is gone.
+	func isChange(_ reportedPath: String, flags: FSEventStreamEventFlags) -> Bool {
+		let path = reportedPath.hasSuffix("/") ? String(reportedPath.dropLast()) : reportedPath
+		let isDirectory = flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir) != 0
+		if files.contains(path) { return !isDirectory }
+		let lost = FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
+		if flags & lost != 0 { return folders.contains { $0 == path || $0.hasPrefix(path + "/") } }
+		return folders.contains(path)
+			&& (isDirectory || flags & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsSymlink) != 0)
+	}
+
+	/// The path with every link followed. Its last parts may not exist yet, also
+	/// behind a link.
+	static func physicalPath(_ path: String, links: Int = 32) -> String {
+		if let resolved = realpath(path, nil) {
+			defer { free(resolved) }
+			return String(cString: resolved)
+		}
+		let parent = (path as NSString).deletingLastPathComponent
+		guard !parent.isEmpty, parent != path else { return path }
+		let folder = physicalPath(parent, links: links) as NSString
+		if links > 0, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
+			return physicalPath(target.hasPrefix("/") ? target : folder.appendingPathComponent(target), links: links - 1)
+		}
+		return folder.appendingPathComponent((path as NSString).lastPathComponent)
+	}
+}
+
+/// Tells of writes to one file while its writer keeps it open. FSEvents tells of
+/// them only once the file is closed, and SQLite keeps the write-ahead log open
+/// for as long as its connection lasts.
+@MainActor
+private final class FileWriteWatch {
+	private struct Version: Equatable, Sendable {
+		let device: dev_t, inode: ino_t, size: off_t, seconds: Int, nanoseconds: Int
+
+		init(_ info: stat) {
+			device = info.st_dev
+			inode = info.st_ino
+			size = info.st_size
+			seconds = info.st_mtimespec.tv_sec
+			nanoseconds = info.st_mtimespec.tv_nsec
+		}
+	}
+
+	private let path: String
+	private let opened: Version
+	private let source: any DispatchSourceFileSystemObject
+
+	/// Nil unless a regular file is there. The descriptor is for events only: it
+	/// reads nothing, takes no lock and lets the volume be unmounted.
+	init?(path: String, changed: @escaping @MainActor @Sendable () -> Void) {
+		let descriptor = open(path, O_EVTONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+		guard descriptor >= 0 else { return nil }
+		var info = stat()
+		guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+			close(descriptor)
+			return nil
+		}
+		let opened = Version(info)
+		let source = DispatchSource.makeFileSystemObjectSource(
+			fileDescriptor: descriptor, eventMask: [.write, .extend, .delete, .rename, .revoke], queue: .main)
+		source.setEventHandler { MainActor.assumeIsolated { changed() } }
+		source.setRegistrationHandler {
+			MainActor.assumeIsolated {
+				// Writes before this moment are not reported.
+				var info = stat()
+				if fstat(descriptor, &info) == 0, Version(info) != opened { changed() }
+			}
+		}
+		source.setCancelHandler { close(descriptor) }
+		source.activate()
+		self.path = path
+		self.opened = opened
+		self.source = source
+	}
+
+	/// Whether this is the file that the path names now.
+	func isCurrent(at path: String) -> Bool {
+		var info = stat()
+		return path == self.path && lstat(path, &info) == 0
+			&& info.st_dev == opened.device && info.st_ino == opened.inode
+	}
+
+	func cancel() { source.cancel() }
+}
+
 /// A lifetime-bound event source. All scan scheduling, merging and cancellation
 /// remain owned by DesktopRefreshCoordinator. No timer or second scanner lives here.
 @MainActor
@@ -55,8 +194,29 @@ public final class DesktopSourceChangeMonitor {
 	private let sourceHome: String?
 	private let request: @MainActor @Sendable () -> Void
 	private let quotaRequest: @MainActor @Sendable () -> Void
+	private static let latency: Duration = .milliseconds(100)
 	private var stream: FSEventStreamRef?
 	private var exactPath: String?
+	/// The folders that the stream covers, in their physical spelling.
+	private var covered = Set<String>()
+
+	/// Where OpenCode's database is, and the folders there that the stream above
+	/// leaves out. They have a stream of their own, because links can move the
+	/// database at any time and the other clients' stream is not to change for it.
+	private struct OpenCodeWatch: Equatable {
+		let source: OpenCodeEventSource
+		let folders: Set<String>
+	}
+	private var openCode: OpenCodeWatch?
+	private var openCodeStream: FSEventStreamRef?
+	private var openCodeMove: Task<Void, Never>?
+	private var openCodeLog: FileWriteWatch?
+	/// The report of writes to the log that waits for the stream's latency.
+	private(set) var openCodeLogReport: Task<Void, Never>?
+
+	/// Tests see the events of every callback and log report here, after they
+	/// were acted on.
+	var onEvents: (@MainActor ([String], [FSEventStreamEventFlags]) -> Void)?
 
 	static let antigravityACPContainerRelativePath = ".t3/userdata/providers/antigravity"
 
@@ -116,27 +276,84 @@ public final class DesktopSourceChangeMonitor {
 				return url.path
 			})
 		}
+		guard let created = makeStream(watching: ancestors) else { return false }
+		stream = created
+		if sourceHome != nil { covered = Set(ancestors.map { OpenCodeEventSource.physicalPath($0) }) }
+		watchOpenCode()
+		return true
+	}
+
+	private func makeStream(watching folders: Set<String>) -> FSEventStreamRef? {
 		var context = FSEventStreamContext(version: 0,
 			info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
-		let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
+		let callback: FSEventStreamCallback = { stream, info, count, paths, flags, _ in
 			guard let info else { return }
 			let monitor = Unmanaged<DesktopSourceChangeMonitor>.fromOpaque(info).takeUnretainedValue()
 			let changed = unsafeBitCast(paths, to: NSArray.self)
 			MainActor.assumeIsolated {
-				monitor.receive(paths: changed, flags: flags, count: count)
+				monitor.receive(paths: changed, flags: flags, count: count, fromOpenCode: stream == monitor.openCodeStream)
 			}
 		}
-		guard let created = FSEventStreamCreate(nil, callback, &context, Array(ancestors) as CFArray,
+		guard let created = FSEventStreamCreate(nil, callback, &context, Array(folders) as CFArray,
 			FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.1,
-			FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents)) else { return false }
+			FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagFileEvents)) else { return nil }
 		FSEventStreamSetDispatchQueue(created, .main)
 		guard FSEventStreamStart(created) else {
 			FSEventStreamInvalidate(created)
 			FSEventStreamRelease(created)
-			return false
+			return nil
 		}
-		stream = created
-		return true
+		return created
+	}
+
+	private static func close(_ stream: FSEventStreamRef) {
+		FSEventStreamStop(stream)
+		FSEventStreamInvalidate(stream)
+		FSEventStreamRelease(stream)
+	}
+
+	private func findOpenCode() -> OpenCodeWatch? {
+		guard let sourceHome else { return nil }
+		let source = OpenCodeEventSource(home: sourceHome)
+		return OpenCodeWatch(source: source, folders: source.watchedFolders.filter { !isCovered($0) })
+	}
+
+	private func isCovered(_ path: String) -> Bool {
+		covered.contains { path == $0 || path.hasPrefix($0 + "/") }
+	}
+
+	/// Watches OpenCode's database where it is now. Not for a stream's callback: a
+	/// stream cannot be replaced there.
+	private func watchOpenCode() {
+		guard let found = findOpenCode() else { return }
+		if found.folders != openCode?.folders ?? [] {
+			if let openCodeStream { Self.close(openCodeStream) }
+			openCodeStream = found.folders.isEmpty ? nil : makeStream(watching: found.folders)
+		}
+		openCode = found
+		watchOpenCodeLog()
+	}
+
+	/// Follows the log: SQLite removes it with the last connection and makes a new
+	/// one for the next, and the database itself can be replaced.
+	private func watchOpenCodeLog() {
+		guard let log = openCode?.source.log, openCodeLog?.isCurrent(at: log) != true else { return }
+		openCodeLog?.cancel()
+		openCodeLog = FileWriteWatch(path: log) { [weak self] in self?.openCodeLogChanged() }
+	}
+
+	/// One commit writes several times. Like the stream, this waits for what
+	/// follows within its latency, and then reports all of it as one change.
+	private func openCodeLogChanged() {
+		guard openCodeLog != nil, openCodeLogReport == nil else { return }
+		openCodeLogReport = Task { [weak self] in
+			try? await Task.sleep(for: Self.latency)
+			guard !Task.isCancelled, let self else { return }
+			self.openCodeLogReport = nil
+			guard let log = self.openCode?.source.log else { return }
+			self.deliver(paths: [log], flags: [FSEventStreamEventFlags(
+				kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemModified)], openCodeOnly: true)
+		}
 	}
 
 	static func watchesTranscript(_ path: String, under root: String) -> Bool {
@@ -281,6 +498,31 @@ public final class DesktopSourceChangeMonitor {
 		return EventDecision(sourceChanged: sourceChanged, quotaChanged: quotaChanged)
 	}
 
+	/// The decision for one callback. The other clients judge the events as they
+	/// were reported; OpenCode can only add a source change to their answer. They
+	/// have no part in what comes from OpenCode's own stream or its log.
+	static func decide(
+		paths: [String],
+		flags: [FSEventStreamEventFlags],
+		roots: [String],
+		sourceHome: String?,
+		configuration: Bool,
+		openCode: OpenCodeEventSource?,
+		openCodeOnly: Bool = false
+	) -> EventDecision {
+		var decision = openCodeOnly ? EventDecision(sourceChanged: false, quotaChanged: false) : evaluateEvents(
+			paths: paths,
+			flags: flags,
+			roots: roots,
+			sourceHome: sourceHome,
+			configuration: configuration
+		)
+		if let openCode, zip(paths, flags).contains(where: { openCode.isChange($0, flags: $1) }) {
+			decision.sourceChanged = true
+		}
+		return decision
+	}
+
 	/// Keep in step with platform.AntigravityPathKind. This is a routing
 	/// predicate only; the helper applies the physical file admission rules.
 	static func antigravityChange(_ path: String, home: String) -> AntigravityChange? {
@@ -313,7 +555,7 @@ public final class DesktopSourceChangeMonitor {
 		}
 	}
 
-	private func receive(paths: NSArray, flags: UnsafePointer<FSEventStreamEventFlags>, count: Int) {
+	private func receive(paths: NSArray, flags: UnsafePointer<FSEventStreamEventFlags>, count: Int, fromOpenCode: Bool) {
 		guard stream != nil else { return }
 		if let exactPath {
 			guard paths.contains(exactPath) else { return }
@@ -321,27 +563,65 @@ public final class DesktopSourceChangeMonitor {
 			request()
 			return
 		}
-		let changed = paths as! [String]
-		let eventFlags = Array(UnsafeBufferPointer(start: flags, count: count))
-		let decision = Self.evaluateEvents(
-			paths: changed,
-			flags: eventFlags,
+		let events = zip(paths as! [String], UnsafeBufferPointer(start: flags, count: count))
+		// OpenCode's stream can start above the folders of the other one, as at the
+		// home while ~/.local is missing. The system reports what happens in them to
+		// both streams, and only the other one acts on it.
+		let own = fromOpenCode ? events.filter { path, _ in !isCovered(path) } : Array(events)
+		guard !own.isEmpty else { return }
+		deliver(paths: own.map { $0.0 }, flags: own.map { $0.1 }, openCodeOnly: fromOpenCode)
+	}
+
+	/// Acts on one callback's events. Whatever they are, it asks for each kind of
+	/// refresh at most once.
+	func deliver(paths: [String], flags: [FSEventStreamEventFlags], openCodeOnly: Bool = false) {
+		let decision = Self.decide(
+			paths: paths,
+			flags: flags,
 			roots: roots,
 			sourceHome: sourceHome,
-			configuration: configuration
+			configuration: configuration,
+			openCode: openCode?.source,
+			openCodeOnly: openCodeOnly
 		)
-		guard decision.sourceChanged || decision.quotaChanged else { return }
-		PerfTrace.mark(.sourceFSEvent)
+		let moved = stream != nil && findOpenCode() != openCode
+		if decision.sourceChanged || decision.quotaChanged || moved { PerfTrace.mark(.sourceFSEvent) }
 		if decision.quotaChanged { quotaRequest() }
-		if decision.sourceChanged { request() }
+		if moved {
+			followOpenCode()
+		} else {
+			watchOpenCodeLog()
+			if decision.sourceChanged { request() }
+		}
+		onEvents?(paths, flags)
+	}
+
+	/// The database has moved, or a watched folder came or went. What happened in
+	/// the new place until it is watched is unknown, so the one request for all of
+	/// this comes after that.
+	private func followOpenCode() {
+		guard openCodeMove == nil else { return }
+		openCodeMove = Task { [weak self] in
+			guard !Task.isCancelled, let self else { return }
+			self.openCodeMove = nil
+			self.watchOpenCode()
+			self.request()
+		}
 	}
 
 	public func stop() {
 		guard let stream else { return }
 		self.stream = nil
-		FSEventStreamStop(stream)
-		FSEventStreamInvalidate(stream)
-		FSEventStreamRelease(stream)
+		Self.close(stream)
+		if let openCodeStream { Self.close(openCodeStream) }
+		openCodeStream = nil
+		openCodeMove?.cancel()
+		openCodeMove = nil
+		openCodeLog?.cancel()
+		openCodeLog = nil
+		openCodeLogReport?.cancel()
+		openCodeLogReport = nil
+		openCode = nil
 	}
 }
 
