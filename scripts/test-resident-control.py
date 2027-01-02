@@ -1215,10 +1215,12 @@ def serving_fixture(identifier, prepared=True):
 
 
 class EntrypointTests(unittest.TestCase):
-    def test_unimplemented_modes_exit_nonzero(self):
-        result = subprocess.run(["/bin/bash", str(SCRIPT), "compare"], capture_output=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("尚未实现", result.stderr.decode())
+    def test_compare_entrypoint_requires_pinned_inputs(self):
+        result = subprocess.run(["/bin/bash", str(SCRIPT), "compare"], capture_output=True,
+                                env=dict(os.environ, AGENTDECK_RESIDENT_PYTHON=sys.executable))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"test-resident.sh compare", result.stderr)
+        self.assertIn(b"--fixture-sha256", result.stderr)
         self.assertEqual(result.stdout, b"")
 
     def test_idle_values_only_use_same_birth_counters(self):
@@ -5459,6 +5461,1076 @@ class HandoffTests(StandIns):
         result = subprocess.run(["/bin/bash", str(SCRIPT), "handoff", *argv], env=dict(os.environ, AGENTDECK_RESIDENT_PYTHON=sys.executable),
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual((result.returncode, json.loads(result.stdout)["reason"]), (1, "aborted"), result.stderr)
+
+
+class ComparisonTests(unittest.TestCase):
+    COMMIT = "a" * 40
+    PUBLICATION = "9" * 32
+    DAY = HARNESS["datetime"].now(HARNESS["timezone"].utc).date().isoformat()
+    WINDOW = HARNESS["compare_day"](DAY)
+    TOKENS = {"input_tokens": 17}
+    BUILD = dict.fromkeys(HARNESS["COMPARE_BUILD_FIELDS"], "fixture")
+
+    @classmethod
+    def snapshot(cls, identifier=None, tokens=None):
+        return {"header": {"publication_id": identifier or cls.PUBLICATION,
+                           "freshness": "current", "session_prepared": True,
+                           "generation": {"state_identity": "a" * 64, "core_epoch": 2, "session_epoch": 3},
+                           "timezone": "UTC", "window_start": cls.WINDOW[0], "window_end": cls.WINDOW[1],
+                           "usage_coverage": {"state": "complete", "sources": 1, "committed": 1},
+                           "session_coverage": {"state": "complete"}},
+                "payload": {"partial": False, "data": {"usage": {"available": True,
+                                                                "tokens": cls.TOKENS if tokens is None else tokens}}}}
+
+    @staticmethod
+    def emit_event(kind, data):
+        return json.dumps({"schema_version": 2, "command": "desktop.bootstrap", "type": kind, "data": data})
+
+    @classmethod
+    def terminal(cls, state="succeeded", identifier=PUBLICATION, **fields):
+        return {"usage": {"state": "completed"}, "session": {"state": "completed"},
+                "final_publication": {"state": state, "publication_id": identifier},
+                "stages": {"worker_cpu_time_ms": 8}, **fields}
+
+    @staticmethod
+    def exit_at(status, at, ready=True):
+        done = threading.Event()
+        if ready:
+            done.set()
+        return SimpleNamespace(done=done, at=at, cpu_ns=3_000_000, error=None, wait=lambda _timeout: status)
+
+    def run_round(self, lines, status=0, offset=0.03, clock=time.monotonic):
+        row = HARNESS["compare_row"]()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "stream"
+            path.write_text("".join(line + "\n" for line in lines))
+            started = clock()
+            with patch.dict(HARNESS, time=SimpleNamespace(monotonic=clock)):
+                final = HARNESS["comparison_round"](path, self.exit_at(status, started + offset),
+                                                    started, 1, {"today_tokens": self.TOKENS},
+                                                    self.WINDOW, "8" * 32, row)
+        return final, row
+
+    def test_stream_drains_bytes_written_between_read_and_observed_exit(self):
+        complete = (self.emit_event("publication", self.snapshot()) + "\n"
+                    + self.emit_event("terminal", self.terminal()) + "\n").encode()
+        for initial in (b"", complete[:len(complete) // 3]):
+            with self.subTest(initial_bytes=len(initial)), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "bootstrap.ndjson"
+                path.write_bytes(initial)
+                started = time.monotonic()
+                observer = self.exit_at(0, started + 0.01, ready=False)
+                row = HARNESS["compare_row"]()
+
+                class CompletingStream:
+                    def __enter__(self):
+                        self.reader = path.open("rb")
+                        return self
+
+                    def __exit__(self, *_errors):
+                        self.reader.close()
+
+                    def tell(self):
+                        return self.reader.tell()
+
+                    def seek(self, offset):
+                        self.reader.seek(offset)
+
+                    def readline(self, limit):
+                        data = self.reader.readline(limit)
+                        if not observer.done.is_set():
+                            # The child completed the write after this read
+                            # had already returned its empty or partial bytes.
+                            with path.open("ab") as writer:
+                                writer.write(complete[len(initial):])
+                            observer.done.set()
+                        return data
+
+                final = HARNESS["comparison_round"](SimpleNamespace(open=lambda _: CompletingStream()),
+                                                    observer, started, 1, {"today_tokens": self.TOKENS},
+                                                    self.WINDOW, None, row)
+                self.assertEqual(final, self.PUBLICATION)
+                self.assertEqual(row["failures"], [])
+                self.assertEqual(row["missing"], [])
+                self.assertEqual(len(row["publications"]), 1)
+
+    def test_expired_stream_wait_is_not_reopened_by_a_later_exit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "bootstrap.ndjson"
+            path.write_text(self.emit_event("publication", self.snapshot()) + "\n"
+                            + self.emit_event("terminal", self.terminal()) + "\n")
+            observer = self.exit_at(0, 100.5, ready=False)
+            looks = itertools.chain((False,), itertools.repeat(True))
+            observer.done = SimpleNamespace(is_set=lambda: next(looks), wait=lambda _: True)
+            row = HARNESS["compare_row"]()
+            with patch.dict(HARNESS, time=SimpleNamespace(monotonic=lambda: 101)):
+                final = HARNESS["comparison_round"](path, observer, 100, 1,
+                                                    {"today_tokens": self.TOKENS}, self.WINDOW, None, row)
+        self.assertIsNone(final)
+        self.assertEqual(row["failures"], ["bootstrap:deadline_exceeded"])
+        self.assertEqual(row["publications"], [])
+
+    def test_draining_a_real_partial_tail_records_truncation_without_losing_terminal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "bootstrap.ndjson"
+            path.write_text(self.emit_event("publication", self.snapshot()) + "\n"
+                            + self.emit_event("terminal", self.terminal()) + "\n" + '{"type":')
+            started = time.monotonic()
+            row = HARNESS["compare_row"]()
+            final = HARNESS["comparison_round"](path, self.exit_at(0, started), started, 1,
+                                                {"today_tokens": self.TOKENS}, self.WINDOW, None, row)
+        self.assertEqual(final, self.PUBLICATION)
+        self.assertEqual(row["failures"], ["bootstrap:truncated_event"])
+        self.assertEqual(row["missing"], [])
+
+    def test_completed_usage_with_source_issues_is_still_a_failure(self):
+        terminal = self.terminal()
+        terminal["usage"]["source_issues"] = [{"code": "source_read_failed"}]
+        final, row = self.run_round([self.emit_event("publication", self.snapshot()),
+                                     self.emit_event("terminal", terminal)])
+        self.assertEqual(final, self.PUBLICATION)
+        self.assertEqual(row["failures"], ["bootstrap:usage_source_issues"])
+        self.assertEqual(row["missing"], [])
+
+    def test_stop_cannot_use_an_exit_observed_before_the_stop_request(self):
+        reader = object.__new__(HARNESS["ComparisonReader"])
+        reader.observer = self.exit_at(0, 99)
+        reader.exchange = lambda _frame, *, reply: 110
+        with patch.dict(HARNESS, time=SimpleNamespace(monotonic=lambda: 100)):
+            with self.assertRaisesRegex(HARNESS["Refusal"], "resident_stop:already_exited"):
+                reader.stop()
+
+    def test_usage_only_cancel_rejects_an_exit_after_the_cancellation_deadline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            log = home / "scan"
+            log.write_text(self.emit_event("progress", {"stage": "checking"}) + "\n")
+            clock = SimpleNamespace(now=100, cancelled=None)
+            clock.monotonic = lambda: clock.now
+
+            def sleep(seconds):
+                clock.now += seconds
+
+            def send(value):
+                self.assertEqual(value, signal.SIGTERM)
+                clock.cancelled = clock.now
+
+            def late_exit(remaining):
+                self.assertEqual(remaining, 2)
+                observer.at = clock.cancelled + remaining + 0.25
+                return -15
+
+            clock.sleep = sleep
+            observer = SimpleNamespace(done=threading.Event(), at=None, send_signal=send,
+                                       wait=late_exit, method="fixture")
+            tree = SimpleNamespace(exits={7: observer}, binary="fixture",
+                                   kernel=SimpleNamespace(path=lambda _: "fixture"), check_sampler=lambda: None)
+
+            def blocks(state, *, usage_only):
+                self.assertEqual(state, home / ".agentdeck-dev")
+                self.assertTrue(usage_only)
+                return nullcontext()
+
+            with patch.dict(HARNESS, time=clock, quiesce=lambda *_: None, sqlite_blockers=blocks,
+                            lock_owner=lambda _: 7 if clock.cancelled is None else None):
+                with self.assertRaisesRegex(HARNESS["Refusal"], "cancel:deadline_exceeded"):
+                    HARNESS["cancel_under_contention"](
+                        tree, lambda _: (SimpleNamespace(pid=7), log, clock.now),
+                        home, SimpleNamespace(hold_ms=150, timeout=2),
+                        state_name=".agentdeck-dev", usage_only=True)
+
+    def test_first_valid_callback_and_final_terminal_are_distinct(self):
+        wrong = self.snapshot(identifier="1" * 32, tokens={"input_tokens": 1})
+        today = self.snapshot(identifier="2" * 32)
+        ticks = itertools.count(100, 0.01)
+        final, row = self.run_round([self.emit_event("publication", each) for each in (wrong, today, self.snapshot())]
+                                    + [self.emit_event("terminal", self.terminal())],
+                                    clock=lambda: next(ticks))
+        self.assertEqual(final, self.PUBLICATION)
+        self.assertEqual([event["today_rejection"] for event in row["publications"]], ["wrong_tokens", None, None])
+        self.assertEqual(row["metrics"]["today_first_ms"], row["publications"][1]["ms"])
+        self.assertLessEqual(row["metrics"]["today_first_ms"], row["metrics"]["terminal_ms"])
+        self.assertEqual(row["metrics"]["effective_today_publications"], 2)
+        self.assertEqual((row["failures"], row["missing"]), ([], []))
+
+    def test_today_rejects_cached_wrong_day_invalid_generation_unavailable_and_unproven_zero(self):
+        judge = HARNESS["compare_today"]
+        start = self.snapshot()
+        self.assertEqual(judge(start, self.TOKENS, self.WINDOW, self.PUBLICATION), "cached_or_missing_id")
+        self.assertEqual(judge(start, self.TOKENS, ("old", "day"), None), "wrong_business_day")
+        start["header"]["generation"]["core_epoch"] = 0
+        self.assertEqual(judge(start, self.TOKENS, self.WINDOW, None), "unverified_generation")
+        start = self.snapshot()
+        start["payload"]["data"]["usage"]["available"] = False
+        self.assertEqual(judge(start, self.TOKENS, self.WINDOW, None), "usage_unavailable")
+        zero = {"input_tokens": 0}
+        start = self.snapshot(tokens=zero)
+        start["header"]["usage_coverage"]["committed"] = 0
+        self.assertEqual(judge(start, zero, self.WINDOW, None), "unproven_zero")
+        start["header"]["usage_coverage"]["committed"] = 1
+        self.assertIsNone(judge(start, zero, self.WINDOW, None))
+
+    def test_late_exit_zero_is_failure_despite_complete_stream(self):
+        lines = [self.emit_event("publication", self.snapshot()), self.emit_event("terminal", self.terminal())]
+        _, row = self.run_round(lines, offset=1.1)
+        self.assertIn("bootstrap:deadline_exceeded", row["failures"])
+
+    def test_observation_wait_outcome_is_not_reopened_after_timeout(self):
+        observer = self.exit_at(0, None)
+        class Wait:
+            def wait(self, _timeout):
+                # The process exits in the gap after the bounded wait stops.
+                observer.at = time.monotonic()
+                return False
+        observer.done = Wait()
+        with self.assertRaisesRegex(HARNESS["Refusal"], "deadline_exceeded"):
+            HARNESS["comparison_exit"](observer, time.monotonic() + 1, "finite")
+
+    def test_failed_final_and_process_exit_remain_failures_with_missing_today(self):
+        _, row = self.run_round([self.emit_event("terminal", self.terminal(state="failed"))], status=4)
+        self.assertIn("bootstrap:final_publication_failed", row["failures"])
+        self.assertIn("bootstrap:exit_4", row["failures"])
+        self.assertIn("bootstrap:today_callback", row["missing"])
+
+    def test_missing_or_unmatched_final_is_never_replaced_by_other_publication(self):
+        content = [self.emit_event("publication", self.snapshot())]
+        result = self.terminal()
+        del result["final_publication"]
+        final, row = self.run_round(content + [self.emit_event("terminal", result)])
+        self.assertIsNone(final)
+        self.assertIn("bootstrap:final_publication_outcome", row["missing"])
+        final, row = self.run_round(content + [self.emit_event("terminal", self.terminal(identifier="7" * 32))])
+        self.assertIsNone(final)
+        self.assertIn("bootstrap:final_publication_callback", row["missing"])
+
+    def test_duplicate_terminal_cannot_clear_failure_and_stale_final_cannot_win(self):
+        publication = self.emit_event("publication", self.snapshot())
+        failed = self.emit_event("terminal", self.terminal(state="not_attempted"))
+        success = self.emit_event("terminal", self.terminal())
+        _, row = self.run_round([publication, failed, success])
+        self.assertEqual(set(row["failures"]), {"bootstrap:duplicate_terminal",
+                                                "bootstrap:final_publication_not_attempted"})
+        newer = self.emit_event("publication", self.snapshot(identifier="1" * 32))
+        _, row = self.run_round([publication, publication, success, newer])
+        self.assertEqual(set(row["failures"]), {"bootstrap:duplicate_publication",
+                                                "bootstrap:publication_after_terminal",
+                                                "bootstrap:invalid_final_publication"})
+
+    def test_finite_and_resident_reads_require_matching_final_publication(self):
+        value = {"schema_version": 1, "command": "desktop.serving", "data": self.snapshot()}
+        check = HARNESS["compare_envelope"]
+        check(value, self.PUBLICATION, self.TOKENS, self.WINDOW)
+        for update in ({"schema_version": 7}, {"command": "desktop.snapshot"},
+                       {"error": {"code": "blocked"}}, {"data": self.snapshot(identifier="1" * 32)}):
+            with self.subTest(update=update.keys()), self.assertRaises(HARNESS["Refusal"]):
+                check(dict(value, **update), self.PUBLICATION, self.TOKENS, self.WINDOW)
+
+    def test_state_location_must_be_uninstalled_expected_physical_root_and_migration(self):
+        path = Path("/fixture/home/.agentdeck-dev")
+        inspect = HARNESS["compare_state_location"]
+        value = {"installed": False, "state_root": str(path)}
+        inspect(value, path, False)
+        for override in ({"installed": True}, {"installed": None}, {"state_root": str(path.parent)},
+                         {"migration_required": True}):
+            with self.subTest(override=override), self.assertRaises(HARNESS["Refusal"]):
+                inspect(dict(value, **override), path, False)
+
+    @staticmethod
+    def traces():
+        end = dict.fromkeys(("read_bytes", "read_calls", "decoded_records", "transactions", "transaction_rollbacks",
+                             "plain_read_bytes", "compressed_read_bytes", "decompressed_bytes",
+                             "verification_read_bytes", "snapshot_read_bytes", "log_read_bytes", "usage_imported",
+                             "body_batches", "priority_body_batches", "confirmation_batches", "usage_coverage_batches"), 0)
+        return {"collector/scan.end": [{"n": end}],
+                "collector/publication.commit": [{}],
+                "collector/tx.core.settle_telemetry": [{"dur": 2900000}],
+                "collector/scan.discovery": [{"n": {"sources": 1}}],
+                "collector/usage.publication_wait": [{"dur": 2000000}],
+                "collector/usage.settlement": [{"dur": 3000000, "n": {"owned": 0, "retracted": 0, "restored": 0}}],
+                "collector/usage.settlement_wait": [{"dur": 1000000}]}
+
+    def test_trace_requires_observed_zero_and_counts_both_writer_waits_separately(self):
+        spans = self.traces()
+        row = HARNESS["compare_row"]()
+        HARNESS["compare_trace"]({"spans": spans}, row)
+        self.assertEqual(row["missing"], [])
+        self.assertEqual([row["metrics"][key] for key in ("read_bytes", "body_batches", "usage_write_wait_ms",
+                                                         "settlement_write_wait_ms", "settlement_ms")],
+                         [0, 0, [2.0], 1.0, 3.0])
+        del spans["collector/scan.end"][0]["n"]["read_bytes"]
+        del spans["collector/usage.settlement_wait"]
+        spans["collector/trace.invalid"] = [{}]
+        row = HARNESS["compare_row"]()
+        HARNESS["compare_trace"]({"spans": spans}, row)
+        self.assertNotIn("read_bytes", row["metrics"])
+        self.assertEqual(row["missing"], ["trace:read_bytes", "trace:settlement_writer_wait"])
+        self.assertEqual(row["failures"], ["trace:invalid"])
+
+    def test_trace_format_rejects_other_clocks_and_distinguishes_missing_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            with self.assertRaisesRegex(HARNESS["MissingComparison"], "no_perftrace"):
+                HARNESS["trace_metrics"](directory, comparison=True)
+            (directory / "trace.jsonl").write_text('{"role":"collector","v":1,"clock":"wall"}\n')
+            with self.assertRaisesRegex(HARNESS["Refusal"], "unsupported_header"):
+                HARNESS["trace_metrics"](directory, comparison=True)
+
+    def test_same_iteration_is_paired_and_pollution_discards_both_arms(self):
+        called = []
+
+        def invoke(arm):
+            called.append(arm)
+            row = HARNESS["compare_row"]()
+            row["metrics"]["elapsed"] = len(called)
+            if len(called) == 3:
+                row["pollution"].append("external_process")
+            return {"scan": row}
+
+        pairs = [HARNESS["comparison_pair"](n, ("scan",), invoke) for n in (1, 2)]
+        self.assertEqual(called, ["finite", "resident", "resident", "finite"])
+        self.assertFalse(pairs[1]["eligible"])
+        stats = HARNESS["compare_stats"](pairs)
+        self.assertEqual(stats["finite"]["scan"]["elapsed"], {"raw": [1], "n": 1, "median": 1, "p95": None})
+        self.assertEqual(stats["resident"]["scan"]["elapsed"]["raw"], [2])
+
+    def test_baseline_drift_uses_only_new_reference_and_never_judges_thresholds(self):
+        row = HARNESS["compare_row"]()
+        row["metrics"]["elapsed"] = 4
+        pair = HARNESS["comparison_pair"](1, ("scan",), lambda arm: {"scan": row})
+        summary = io.StringIO()
+        with redirect_stdout(summary):
+            status = HARNESS["compare_report"]([pair], 1, "new", "previous")
+        value = json.loads(summary.getvalue())
+        self.assertEqual(status, 0)
+        self.assertEqual(value["baseline"], {"id": "new", "previous": "previous", "drift": True,
+                                             "source": "current_finite_arm", "status": "rebuilt"})
+        self.assertEqual(value["d4_gate"], {"status": "thresholds_unset", "decision_source": None,
+                                            "baseline_id": "new", "measurement_policy": None, "thresholds": None})
+        self.assertEqual(value["distributions"]["finite"]["scan"]["elapsed"]["raw"], [4])
+        self.assertNotIn("pass", summary.getvalue().lower())
+
+    def test_missing_and_failure_have_distinct_exit_codes_and_rebuild_cannot_be_claimed(self):
+        for failure in (False, True):
+            row = HARNESS["compare_row"]()
+            row["missing"].append("trace:usage")
+            if failure:
+                row["failures"].append("bootstrap:domain_failed")
+            pair = HARNESS["comparison_pair"](1, ("scan", "rest"), lambda _arm: {"scan": row})
+            summary = io.StringIO()
+            with self.subTest(failure=failure), redirect_stdout(summary):
+                self.assertEqual(HARNESS["compare_report"]([pair], 1, "new", "old"), 1 if failure else 3)
+            out = json.loads(summary.getvalue())
+            self.assertEqual(out["baseline"]["status"], "rebuild_incomplete")
+            self.assertEqual(out["failed_pairs"], int(failure))
+            self.assertEqual(out["missing_pairs"], 1)
+            self.assertEqual(out["distributions"], {})
+
+    def test_pipe_checks_ack_fields_and_per_request_correlation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            state = home / ".agentdeck-dev"
+            state.mkdir()
+            reader = object.__new__(HARNESS["ComparisonReader"])
+            reader.session, reader.request, reader.timeout = "a" * 32, 0, 2
+
+            def echo(frame, *, deadline=None):
+                self.assertEqual(frame["type"], "hello")
+                return dict(frame, type="ack")
+
+            reader.exchange = echo
+            reader.hello(self.BUILD, home, state)
+            reader.exchange = lambda frame, deadline=None: dict(echo(frame), root_identity="other")
+            with self.assertRaisesRegex(HARNESS["Refusal"], "wrong_ack"):
+                reader.hello(self.BUILD, home, state)
+            reader.exchange = lambda frame, deadline=None: dict(type="result", id=frame["id"], session=reader.session, miss=True)
+            self.assertIsNone(reader.read())
+            reader.exchange = lambda frame, deadline=None: {"type": "result", "id": frame["id"] - 1,
+                                              "session": reader.session, "data": {}}
+            with self.assertRaisesRegex(HARNESS["Refusal"], "unexpected_reply"):
+                reader.read()
+
+    def test_finite_read_and_resident_fallback_share_one_absolute_deadline(self):
+        arm = object.__new__(HARNESS["CompareArm"])
+        arm.arm = "resident"
+        arm.tree = SimpleNamespace(phase="scan")
+        arm.args = SimpleNamespace(reads=2, timeout=120)
+        arm.window, arm.bursts = self.WINDOW, 0
+        arm.check_paths = lambda: None
+        observed = []
+        value = {"schema_version": 1, "command": "desktop.serving", "data": self.snapshot()}
+
+        def miss(*, deadline):
+            observed.append(("resident", deadline))
+            return None
+
+        def fallback(*_args, deadline):
+            observed.append(("finite", deadline))
+            return value, 1
+
+        arm.reader = SimpleNamespace(read=miss)
+        arm.finite = fallback
+        clock = itertools.count(100, 0.01)
+        with patch.dict(HARNESS, time=SimpleNamespace(monotonic=lambda: next(clock))):
+            arm.reads({"today_tokens": self.TOKENS}, self.PUBLICATION, HARNESS["compare_row"]())
+        self.assertEqual([arm for arm, _ in observed], ["resident", "finite"] * 2)
+        self.assertEqual(observed[0][1], observed[1][1])
+        self.assertEqual(observed[2][1], observed[3][1])
+        self.assertAlmostEqual(observed[0][1], 130)
+        self.assertAlmostEqual(observed[2][1], 130.02)
+
+    def test_transport_rejects_overlength_duplicate_members_wrong_session_and_eof(self):
+        for payload, failure in (
+            (struct.pack(">I", (8 << 20) + 1), "invalid_reply_size"),
+            (b'{"session":"abc","session":"abc"}', "duplicate_field"),
+            (b'{"session":"wrong"}', "wrong_session"),
+            (b"", "unexpected_eof"),
+        ):
+            with self.subTest(failure=failure), ExitStack() as streams:
+                def pipes():
+                    r, w = os.pipe()
+                    return streams.enter_context(os.fdopen(r, "rb", 0)), streams.enter_context(os.fdopen(w, "wb", 0))
+                child_in, parent_out = pipes()
+                parent_in, child_out = pipes()
+                proc = SimpleNamespace(stdin=parent_out, stdout=parent_in)
+                reader = HARNESS["ComparisonReader"](proc, None, 2)
+                if payload:
+                    data = payload if failure == "invalid_reply_size" else struct.pack(">I", len(payload)) + payload
+                    child_out.write(data)
+                child_out.close()
+                with self.assertRaisesRegex(HARNESS["Refusal"], failure):
+                    reader.exchange({"type": "stop"})
+                size, = struct.unpack(">I", child_in.read(4))
+                self.assertEqual(json.loads(child_in.read(size))["session"], reader.session)
+
+
+@unittest.skipUnless(DARWIN, "Darwin filesystem isolation")
+class ComparisonStandIns(unittest.TestCase):
+    COMMIT, PUBLICATION, DAY, WINDOW, TOKENS, BUILD = (
+        ComparisonTests.COMMIT, ComparisonTests.PUBLICATION, ComparisonTests.DAY,
+        ComparisonTests.WINDOW, ComparisonTests.TOKENS, ComparisonTests.BUILD,
+    )
+    snapshot = ComparisonTests.snapshot
+    emit_event = staticmethod(ComparisonTests.emit_event)
+    terminal = ComparisonTests.terminal
+    exit_at = staticmethod(ComparisonTests.exit_at)
+    traces = staticmethod(ComparisonTests.traces)
+
+    def setUp(self):
+        self.root = Path(subprocess.check_output(
+            ["/usr/bin/mktemp", "-d", "/private/tmp/ad-r.XXXXXX"], text=True).strip())
+        self.addCleanup(HARNESS["shutil"].rmtree, self.root)
+        self.entry = self.root / "input"
+        self.home = self.entry / "home"
+        self.state = self.home / ".agentdeck-dev"
+        self.state.mkdir(parents=True, mode=0o700)
+        self.fixture_path = self.entry / "compare.json"
+        self.ledger = hashlib.sha256(b"").hexdigest()
+        for name in HARNESS["COMPARE_DATABASES"]:
+            with closing(sqlite3.connect(self.state / name)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("""CREATE TABLE usage_events (
+                    client,session_id,event_id,event_at,model,input_tokens,cached_input_tokens,output_tokens,
+                    cache_read_tokens,cache_creation_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens,
+                    event_key
+                )""")
+                db.execute("""CREATE TABLE telemetry_observations (
+                    observation_key,thread_id,state,input_tokens,output_tokens,cached_tokens,cache_write_tokens,reason
+                )""")
+                db.execute("CREATE TABLE telemetry_contributions (observation_key,event_key)")
+                db.execute("CREATE TABLE telemetry_sessions (client,session_id,source_kind,model,first_at,last_at)")
+        self.artifact = self.root / "candidate"
+        self.artifact.write_bytes(b"stand-in")
+        self.artifact.chmod(0o500)
+        self.power = {"source": "AC Power", "low_power_mode": "0"}
+        self.starts = []
+        self.actions = []
+        self.behavior = None
+
+    def arguments(self, fixture=None):
+        fixture = fixture or {"version": 1, "scenario": "upgrade-first", "day_utc": self.DAY,
+                              "steps": [{"operation": "scan", "today_tokens": self.TOKENS,
+                                         "ledger_sha256": self.ledger}]}
+        self.fixture_path.write_text(json.dumps(fixture))
+        self.fixture_path.chmod(0o600)
+        return HARNESS["parse_compare"]([
+            "--root", str(self.root), "--binary", str(self.artifact), "--commit", self.COMMIT,
+            "--sha256", HARNESS["sha256"](self.artifact), "--build", "fixture",
+            "--fixture-sha256", HARNESS["sha256"](self.fixture_path), "--scenario", fixture["scenario"],
+            "--reads", "2", "--pairs", "2", "--idle-seconds", "0.25", "--timeout", "2",
+        ])
+
+    def run_fixture(self, args):
+        tester = self
+
+        class Tree:
+            def __init__(self, kernel, binary, _limit):
+                self.kernel, self.binary = kernel, str(binary)
+                self.pollution, self.host_samples, self.tree_samples = set(), [], []
+                self.exits, self.launches = {}, []
+                self.pid, self.reader_pid = 0, None
+                self.phase = "preflight"
+                self.migration = args.scenario == "upgrade-first"
+                self.cached = None
+
+            def start(self, argv, env, cwd, log=None):
+                tester.assertEqual(argv[0], "/usr/bin/sandbox-exec")
+                tester.assertEqual(argv[3], self.binary)
+                tester.assertIn("(deny network*)", argv[2])
+                tester.assertIn('(subpath "/Users")', argv[2])
+                tester.assertEqual(env["HOME"], str(tester.home))
+                tester.assertEqual(env["AGENTDECK_TEST_HOME"], env["HOME"])
+                tester.assertNotEqual(env["AGENTDECK_ACCEPTANCE_ACCOUNT_HOME"], env["HOME"])
+                tester.assertEqual(cwd, tester.home)
+                self.pid += 1
+                pid = self.pid
+                executable = argv[-1]
+                tester.starts.append((self.phase, executable))
+                if log is None:
+                    tester.assertEqual(argv[4:], ["desktop-resident"])
+                    self.reader_pid = pid
+                    process = SimpleNamespace(pid=pid, stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.BytesIO(),
+                                              tree=self)
+                else:
+                    tester.assertEqual(argv[4:6], ["--state-dir", str(tester.state)])
+                    process = SimpleNamespace(pid=pid)
+                process.returncode = 0
+                observation = tester.exit_at(0, time.monotonic())
+                observation.process, observation.method = process, "fixture"
+                if log is None:
+                    observation.done.clear()
+                    process.returncode = None
+                self.exits[pid] = observation
+                self.launches.append(observation)
+                if log is None:
+                    return process
+                if executable == "bootstrap":
+                    measured = "AGENTDECK_PERF_OUT" in env
+                    self.cached = tester.snapshot(identifier=f"{pid:032x}", tokens=tester.TOKENS)
+                    persisted = (tester.snapshot("8" * 32, tester.TOKENS)
+                                 if measured and tester.behavior == "readback_mismatch" else self.cached)
+                    tester.write_cache_seed(persisted)
+                    terminal = tester.terminal(identifier=f"{pid:032x}")
+                    if tester.behavior == "failed_final":
+                        terminal["final_publication"]["state"] = "failed"
+                    if tester.behavior == "missing_callback":
+                        self.cached["payload"]["data"]["usage"]["tokens"] = {"input_tokens": 5}
+                    events = []
+                    if measured and tester.behavior == "extra_ready_publication":
+                        events.append(tester.emit_event("publication", tester.snapshot("7" * 32, tester.TOKENS)))
+                    events.extend((tester.emit_event("publication", self.cached), tester.emit_event("terminal", terminal)))
+                    log.write_text("\n".join(events) + "\n")
+                    if measured:
+                        spans = tester.traces()
+                        if args.scenario == "settlement" and self.phase == "first":
+                            with closing(sqlite3.connect(tester.state / HARNESS["COMPARE_DATABASES"][0])) as db:
+                                db.execute("INSERT INTO telemetry_contributions VALUES ('fixture','event')")
+                                db.execute("UPDATE telemetry_observations SET state='otel_owned'")
+                                db.execute("INSERT INTO usage_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                           ("codex", "thread", "request", tester.WINDOW[0], "fixture",
+                                            17, 0, 0, 0, 0, 0, 0, 0, "event"))
+                                db.execute("INSERT INTO telemetry_sessions VALUES (?,?,?,?,?,?)",
+                                           ("codex", "thread", "codex-otel-background", "fixture",
+                                            tester.WINDOW[0], tester.WINDOW[0]))
+                                db.commit()
+                            spans["collector/usage.settlement"][0]["n"]["owned"] = 1
+                        if self.phase == "repeat" and tester.behavior == "repeat_changes":
+                            spans["collector/usage.settlement"][0]["n"]["owned"] = 1
+                        if tester.behavior in ("corrupt_db", "missing_db", "missing_schema"):
+                            database = tester.state / HARNESS["COMPARE_DATABASES"][0]
+                            if tester.behavior == "missing_db":
+                                database.unlink()
+                            elif tester.behavior == "corrupt_db":
+                                database.write_bytes(b"corrupted fixture database" * 100)
+                            else:
+                                with closing(sqlite3.connect(database)) as db:
+                                    db.execute("DROP TABLE usage_events")
+                        if tester.behavior == "missing_trace":
+                            del spans["collector/usage.settlement"]
+                        path = Path(env["AGENTDECK_PERF_OUT"]) / "collector.jsonl"
+                        events = [{"role": "collector", "v": 1, "clock": "CLOCK_UPTIME_RAW"}] + [
+                            dict(event, stage=stage.split("/", 1)[1])
+                                                            for stage, events in spans.items() for event in events]
+                        path.write_text("".join(json.dumps(event) + "\n" for event in events))
+                    return process
+                if executable == "state-location":
+                    data = {"installed": tester.behavior == "wrong_root", "state_root": str(tester.state),
+                            "migration_required": self.migration}
+                    label = "desktop.state-location"
+                elif executable == "migrate":
+                    self.migration, data, label = False, {"migrated": True}, "state.migrate"
+                elif executable == "version":
+                    data, label = tester.BUILD, "version"
+                else:
+                    if (tester.state / "desktop-serving-snapshot.json").exists():
+                        data = self.cached
+                        if self.phase == "scan" and tester.behavior == "bad_ready_hit":
+                            data = tester.snapshot("6" * 32, tester.TOKENS)
+                    else:
+                        data = tester.snapshot()
+                        data["header"].update(session_prepared=False, publication_id="0" * 32)
+                        data["payload"]["warnings"] = list(HARNESS["TODAY_ONLY_WARNINGS"])
+                        data["payload"]["partial"] = True
+                    label = "desktop.serving"
+                log.write_text(json.dumps({"schema_version": 1, "command": label, "data": data,
+                                           "partial": bool(data.get("payload", {}).get("partial")),
+                                           "warnings": data.get("payload", {}).get("warnings", [])}))
+                return process
+
+            def start_sampling(self, _idle):
+                tester.actions.append("sample_start")
+                self.host_samples.append({"host_idle_percent": 100})
+
+            def sample(self, _idle, final=False):
+                if tester.behavior == "polluted":
+                    self.pollution.add("host_cpu_busy")
+
+            def snapshot(self, capture=False):
+                return {self.reader_pid: (1, 2, 3, 4, 5)} if self.reader_pid else {}
+
+            def check_sampler(self):
+                if not self.tree_samples and self.phase == "idle":
+                    start = time.monotonic()
+                    if self.reader_pid and tester.behavior == "early_resident_exit":
+                        observer = self.exits[self.reader_pid]
+                        observer.process.returncode = 9
+                        observer.done.set()
+                        self.reader_pid = None
+                    live = {} if tester.behavior == "idle_tree_unknown" else self.snapshot()
+                    self.tree_samples = [(start + 0.01, live), (start + 0.31, live)]
+
+            def stop_sampling(self):
+                pass
+
+            def close(self):
+                if self.reader_pid:
+                    self.exits[self.reader_pid].done.set()
+                    self.reader_pid = None
+                tester.actions.append("close")
+                if tester.behavior == "cleanup":
+                    raise HARNESS["Refusal"]("fixture cleanup unknown")
+
+            def cpu_coverage(self):
+                return {"wait4_children": len(self.launches)}
+
+        class Reader:
+            def __init__(self, process, observer, _timeout):
+                self.process = process
+                self.observer = observer
+
+            def hello(self, build, home, state, *, deadline=None):
+                tester.assertIsNotNone(deadline)
+                tester.assertEqual((build, home, state), (tester.BUILD, tester.home, tester.state))
+
+            def read(self, *, deadline=None):
+                tester.assertIsNotNone(deadline)
+                if tester.behavior == "miss":
+                    return None
+                return {"schema_version": 1, "command": "desktop.serving", "data": self.process.tree.cached}
+
+            def stop(self):
+                tester.actions.append("stop")
+                self.process.tree.reader_pid = None
+                self.observer.done.set()
+                return 1
+
+        def candidate(path, commit, digest, _build, target, require_clean):
+            self.assertTrue(require_clean)
+            self.assertEqual((path, commit, digest), (self.artifact, self.COMMIT, HARNESS["sha256"](self.artifact)))
+            target.write_bytes(path.read_bytes())
+            target.chmod(0o500)
+            return {"commit": commit, "sha256": digest}
+
+        def cancel(tree, _start, home, _args, **kwargs):
+            self.assertEqual(kwargs, {"state_name": ".agentdeck-dev", "resident_pid": tree.reader_pid, "usage_only": True})
+            self.assertEqual(home, self.home)
+            return {"blocker_overlap_ms": 1, "cancel_to_scan_lock_release_ms": 2, "cancel_to_cli_exit_ms": 3}
+
+        base_datetime = HARNESS["datetime"]
+        class ClockDate(base_datetime):
+            @classmethod
+            def now(cls, tz):
+                now = base_datetime.now(tz)
+                if tester.behavior == "day_rollover" and tester.starts:
+                    return base_datetime.fromordinal(now.date().toordinal() + 1).replace(tzinfo=tz)
+                return now
+
+        clocks = itertools.cycle(((100, 100), (101, 100.25)))
+        clock = (lambda: next(clocks)) if self.behavior == "host_sleep" else HARNESS["power_clock"]
+        output = io.StringIO()
+        old_umask = os.umask(0o077)
+        self.addCleanup(os.umask, old_umask)
+        with patch.dict(HARNESS, Tree=Tree, ComparisonReader=Reader, candidate=candidate,
+                        exclusive=nullcontext, power_state=lambda: self.power, power_clock=clock,
+                        datetime=ClockDate, Darwin=lambda: SimpleNamespace(cpu_count=2, energy_reason="fixture"),
+                        command=lambda *argv: "1", wait_for_scanner_quiet=lambda *_: {"status": "settled"},
+                        cancel_under_contention=cancel), redirect_stdout(output):
+            status = HARNESS["main"]([*self.argv(args)], SCRIPT, "compare")
+        return status, [json.loads(line) for line in output.getvalue().splitlines()]
+
+    @staticmethod
+    def argv(args):
+        for key in ("root", "binary", "commit", "sha256", "build", "scenario", "fixture_sha256",
+                    "pairs", "reads", "idle_seconds", "timeout"):
+            yield "--" + key.replace("_", "-")
+            yield str(getattr(args, key))
+
+    def test_full_paired_upgrade_uses_same_seed_and_measures_only_one_reader_for_burst(self):
+        args = self.arguments()
+        before = HARNESS["input_digest"](self.home)
+        code, records = self.run_fixture(args)
+        self.assertEqual(code, 0, records)
+        self.assertEqual(HARNESS["input_digest"](self.home), before)
+        self.assertEqual(list(self.root.glob("m.*")), [])
+        self.assertEqual(sum(item[1] == "desktop-resident" for item in self.starts), 2)
+        self.assertEqual(sum(item[1] == "migrate" for item in self.starts), 4)
+        summary = records[-1]
+        self.assertEqual(summary["eligible_pairs"], 2)
+        self.assertEqual(summary["distributions"]["finite"]["scan"]["read_starts"]["raw"], [2, 2])
+        self.assertEqual(summary["distributions"]["resident"]["scan"]["read_starts"]["raw"], [1, 1])
+        self.assertEqual(summary["d4_gate"]["status"], "thresholds_unset")
+
+    def write_cache_seed(self, value=None):
+        body = json.dumps(self.snapshot() if value is None else value).encode("utf-8")
+        (self.state / "desktop-serving-snapshot.json").write_text(json.dumps({
+            "body": HARNESS["base64"].b64encode(body).decode("ascii"),
+            "checksum": hashlib.sha256(body).hexdigest()}))
+
+    def edit_blob(self):
+        content = b"fixture input\n"
+        path = self.entry / "edits/new"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(content)
+        return {"blob": "new", "blob_sha256": hashlib.sha256(content).hexdigest(),
+                "mtime_ns": 1_800_000_000_000_000_000}
+
+    def test_ready_and_unready_zero_and_single_source_restore_the_identical_input(self):
+        original = self.home / ".codex/sessions/old.jsonl"
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b"base")
+        blob = self.edit_blob()
+        for scenario in ("ready-zero", "ready-change", "unready-zero", "unready-change"):
+            if scenario.startswith("ready-"):
+                self.write_cache_seed()
+            else:
+                (self.state / "desktop-serving-snapshot.json").unlink(missing_ok=True)
+            before = HARNESS["input_digest"](self.home)
+            step = {"operation": "scan", "today_tokens": self.TOKENS, "ledger_sha256": self.ledger}
+            if scenario.endswith("-change"):
+                step.update(blob, operation="append", source=".codex/sessions/old.jsonl")
+            fixture = {"version": 1, "scenario": scenario, "day_utc": self.DAY, "steps": [step]}
+            with self.subTest(scenario=scenario):
+                code, records = self.run_fixture(self.arguments(fixture))
+                self.assertEqual(code, 0, records)
+                self.assertEqual(records[-1]["eligible_pairs"], 2)
+                self.assertEqual(HARNESS["input_digest"](self.home), before)
+
+    def settlement_fixture(self):
+        directory = self.home / ".codex/sessions"
+        directory.mkdir(parents=True)
+        for name in ("removed.jsonl", "moved.jsonl"):
+            (directory / name).write_bytes(b"source")
+        blob = self.edit_blob()
+        with closing(sqlite3.connect(self.state / HARNESS["COMPARE_DATABASES"][0])) as db:
+            db.execute("INSERT INTO telemetry_observations VALUES ('fixture','thread','pending',17,0,NULL,NULL,'')")
+            db.commit()
+
+        def digest(row):
+            return hashlib.sha256(json.dumps(row, separators=(",", ":")).encode("ascii") + b"\n").hexdigest()
+
+        ledger = digest(["codex", "thread", "request", self.WINDOW[0], "fixture", 17, 0, 0, 0, 0, 0, 0, 0])
+        telemetry = digest(["fixture", "thread", "otel_owned", 17, 0, None, None, "", "event"])
+        sessions = digest(["codex", "thread", "codex-otel-background", "fixture", self.WINDOW[0], self.WINDOW[0]])
+        steps = []
+        for op in HARNESS["COMPARE_EDITS"]:
+            step = {"operation": op, "today_tokens": self.TOKENS, "ledger_sha256": ledger,
+                    "telemetry_sha256": telemetry, "telemetry_sessions_sha256": sessions,
+                    "active_threads_before": 1, "active_threads": 1, "sources": 1,
+                    "owned": int(op == "first"), "retracted": 0, "restored": 0,
+                    "contributions_before": int(op != "first"), "contributions_after": 1}
+            if op in ("add", "change"):
+                step.update(blob, source=".codex/sessions/new.jsonl")
+            if op == "remove":
+                step["source"] = ".codex/sessions/removed.jsonl"
+            if op in ("move", "restore"):
+                step["source"] = ".codex/sessions/moved.jsonl"
+            steps.append(step)
+        cases = {case: ["first", "repeat"] for case in HARNESS["COMPARE_CASES"]}
+        return {"version": 1, "scenario": "settlement", "day_utc": self.DAY, "steps": steps, "cases": cases}
+
+    def test_settlement_calls_every_ordered_step_and_keeps_case_bindings(self):
+        fixture = self.settlement_fixture()
+        before = HARNESS["input_digest"](self.home)
+        code, records = self.run_fixture(self.arguments(fixture))
+        self.assertEqual(code, 0, records)
+        first_arm = next(record for record in records if record["record"] == "comparison_arm")
+        self.assertEqual(first_arm["observations"]["repeat"]["fixture_cases"], sorted(fixture["cases"]))
+        self.assertEqual(first_arm["observations"]["repeat"]["metrics"]["settlement_owned"], 0)
+        self.assertEqual(first_arm["observations"]["repeat"]["metrics"]["contributions_after"], 1)
+        for scope in ("finite", "resident"):
+            self.assertTrue(set(HARNESS["COMPARE_EDITS"]) <= set(records[-1]["distributions"][scope]))
+        self.assertEqual(HARNESS["input_digest"](self.home), before)
+
+    def assert_observed(self, records, phase, classification, reason):
+        rows = (arm["observations"].get(phase) for arm in records if arm["record"] == "comparison_arm")
+        self.assertTrue(any(row and reason in row[classification] for row in rows), records)
+
+    def test_empty_today_token_object_runs_and_requires_complete_coverage(self):
+        self.TOKENS = {}
+        args = self.arguments()
+        try:
+            fixture = HARNESS["compare_fixture"](args, self.entry)
+        except HARNESS["Refusal"] as error:
+            self.fail(f"product-shaped zero-token fixture was rejected: {error}")
+        want = fixture["steps"][0]["today_tokens"]
+        self.assertEqual(want, {})
+        today = self.snapshot(tokens={})
+        self.assertIsNone(HARNESS["compare_today"](today, want, self.WINDOW, None))
+        today["header"]["usage_coverage"]["committed"] = 0
+        self.assertEqual(HARNESS["compare_today"](today, want, self.WINDOW, None), "unproven_zero")
+        del today["payload"]["data"]["usage"]["tokens"]
+        self.assertEqual(HARNESS["compare_today"](today, want, self.WINDOW, None), "wrong_tokens")
+        code, records = self.run_fixture(args)
+        self.assertEqual(code, 0, records)
+        self.assertEqual(records[-1]["eligible_pairs"], 2)
+
+    def test_ready_round_rejects_an_extra_publication_even_when_the_final_one_is_correct(self):
+        self.write_cache_seed()
+        self.behavior = "extra_ready_publication"
+        fixture = {"version": 1, "scenario": "ready-zero", "day_utc": self.DAY,
+                   "steps": [{"operation": "scan", "today_tokens": self.TOKENS, "ledger_sha256": self.ledger}]}
+        code, records = self.run_fixture(self.arguments(fixture))
+        self.assertEqual(code, 1, records)
+        self.assert_observed(records, "scan", "failures", "bootstrap:ready_not_final_only")
+
+    def test_ready_seed_requires_a_verified_hit_after_the_untimed_prewarm(self):
+        self.write_cache_seed()
+        self.behavior = "bad_ready_hit"
+        fixture = {"version": 1, "scenario": "ready-zero", "day_utc": self.DAY,
+                   "steps": [{"operation": "scan", "today_tokens": self.TOKENS, "ledger_sha256": self.ledger}]}
+        code, records = self.run_fixture(self.arguments(fixture))
+        self.assertEqual(code, 1, records)
+        self.assert_observed(records, "scan", "failures", "comparison: ready seed is not a verified serving hit")
+        self.assertNotIn("sample_start", self.actions)
+        self.assertNotIn(("scan", "bootstrap"), self.starts)
+
+    def test_settlement_rejects_wrong_initial_active_threads(self):
+        fixture = self.settlement_fixture()
+        fixture["steps"][0]["active_threads_before"] = 2
+        code, records = self.run_fixture(self.arguments(fixture))
+        self.assertEqual(code, 1, records)
+        self.assert_observed(records, "first", "failures", "audit:start_active_threads_mismatch")
+
+    def test_repeat_rejects_contribution_changes_even_when_final_ledger_is_unchanged(self):
+        self.behavior = "repeat_changes"
+        code, records = self.run_fixture(self.arguments(self.settlement_fixture()))
+        self.assertEqual(code, 1, records)
+        self.assert_observed(records, "repeat", "failures", "audit:repeat_changed_contributions")
+
+    def test_settlement_requires_all_six_case_bindings(self):
+        fixture = self.settlement_fixture()
+        del fixture["cases"]["null_tokens"]
+        with self.assertRaisesRegex(HARNESS["Refusal"], "required correctness cases"):
+            HARNESS["compare_fixture"](self.arguments(fixture), self.entry)
+
+    def test_settlement_requires_zero_repeat_and_retained_history(self):
+        fixture = self.settlement_fixture()
+        repeat = fixture["steps"][1]
+        for step, key, value in ((repeat, "owned", 1), (fixture["steps"][-1], "ledger_sha256", "0" * 64)):
+            original = step[key]
+            with self.subTest(operation=step["operation"]), self.assertRaisesRegex(HARNESS["Refusal"], "retained history"):
+                step[key] = value
+                try:
+                    HARNESS["compare_fixture"](self.arguments(fixture), self.entry)
+                finally:
+                    step[key] = original
+
+    def test_frozen_database_without_wal_is_refused_before_candidate_start(self):
+        with closing(sqlite3.connect(self.state / HARNESS["COMPARE_DATABASES"][0])) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+        code, records = self.run_fixture(self.arguments())
+        self.assertEqual(code, 1, records)
+        self.assertEqual(self.starts, [])
+        self.assertEqual(records[-1]["error"], "comparison fixture database is not in WAL mode")
+
+    def test_successful_terminal_does_not_replace_a_mismatching_durable_readback(self):
+        self.behavior = "readback_mismatch"
+        code, records = self.run_fixture(self.arguments())
+        self.assertEqual(code, 1, records)
+        self.assert_observed(records, "scan", "failures", "bootstrap:final_readback_mismatch")
+
+    def test_mismatching_idle_tree_without_an_exit_is_missing(self):
+        self.behavior = "idle_tree_unknown"
+        code, records = self.run_fixture(self.arguments())
+        self.assertEqual(code, 3, records)
+        self.assert_observed(records, "rest", "missing", "comparison:idle_tree_membership_unverified")
+        self.assertEqual(records[-1]["failed_pairs"], 0)
+
+    def test_observed_resident_exit_before_stop_fails_instead_of_becoming_missing(self):
+        self.behavior = "early_resident_exit"
+        code, records = self.run_fixture(self.arguments())
+        self.assertEqual(code, 1, records)
+        self.assert_observed(records, "rest", "failures", "resident:exited_before_stop")
+        self.assertNotIn("stop", self.actions)
+        self.assertEqual(records[-1]["failed_pairs"], 1)
+        self.assertEqual(records[-1]["missing_pairs"], 0)
+
+    def test_broken_database_and_missing_schema_are_failures_while_missing_file_is_missing(self):
+        for behavior in ("corrupt_db", "missing_schema", "missing_db"):
+            with self.subTest(behavior=behavior):
+                self.behavior = behavior
+                code, records = self.run_fixture(self.arguments())
+                if behavior == "missing_db":
+                    self.assertEqual(code, 3, records)
+                    self.assert_observed(records, "scan", "missing", "audit:database_missing")
+                    self.assertEqual(records[-1]["failed_pairs"], 0)
+                else:
+                    self.assertEqual(code, 1, records)
+                    self.assert_observed(records, "scan", "failures", "audit:database_error")
+                    self.assertEqual(records[-1]["failed_pairs"], 1)
+
+    def test_upgrade_can_verify_both_telemetry_digests_without_a_settlement_workload(self):
+        step = {"operation": "scan", "today_tokens": self.TOKENS, "ledger_sha256": self.ledger,
+                "telemetry_sha256": self.ledger}
+        fixture = {"version": 1, "scenario": "upgrade-first", "day_utc": self.DAY, "steps": [step]}
+        with self.assertRaisesRegex(HARNESS["Refusal"], "ledger or settlement digests"):
+            HARNESS["compare_fixture"](self.arguments(fixture), self.entry)
+        step["telemetry_sessions_sha256"] = self.ledger
+        code, records = self.run_fixture(self.arguments(fixture))
+        self.assertEqual(code, 0, records)
+        arm = next(record for record in records if record["record"] == "comparison_arm")
+        self.assertTrue(arm["observations"]["scan"]["audit"]["telemetry_matches"])
+        self.assertTrue(arm["observations"]["scan"]["audit"]["telemetry_sessions_match"])
+        step["telemetry_sessions_sha256"] = "0" * 64
+        code, records = self.run_fixture(self.arguments(fixture))
+        self.assertEqual(code, 1, records)
+        self.assert_observed(records, "scan", "failures", "audit:telemetry_sessions_mismatch")
+
+    def test_crossing_the_utc_day_invalidates_the_pair(self):
+        self.behavior = "day_rollover"
+        code, records = self.run_fixture(self.arguments())
+        self.assertEqual(code, 3, records)
+        self.assert_observed(records, "rest", "pollution", "business_day_changed")
+        self.assertEqual(records[-1]["distributions"], {})
+
+    def test_host_sleep_invalidates_the_pair(self):
+        self.behavior = "host_sleep"
+        code, records = self.run_fixture(self.arguments())
+        self.assertEqual(code, 3, records)
+        self.assert_observed(records, "rest", "pollution", "host_slept")
+        self.assertEqual(records[-1]["distributions"], {})
+
+    def test_wrong_root_refuses_before_migration_scan_or_resident_launch(self):
+        self.behavior = "wrong_root"
+        code, records = self.run_fixture(self.arguments())
+        self.assertEqual(code, 1, records)
+        self.assertTrue(self.starts)
+        self.assertTrue(all(label == "state-location" for _, label in self.starts))
+        self.assertIn("isolation: wrong state-location", records[1]["observations"]["preflight"]["failures"])
+
+    def test_polluted_or_missing_pair_cannot_yield_a_distribution(self):
+        for behavior, key in (("polluted", "polluted_pairs"), ("missing_trace", "missing_pairs"),
+                              ("miss", "missing_pairs")):
+            with self.subTest(behavior=behavior):
+                self.behavior = behavior
+                code, records = self.run_fixture(self.arguments())
+                self.assertEqual(code, 3, records)
+                self.assertEqual(records[-1][key], 2)
+                self.assertEqual(records[-1]["distributions"], {})
+
+    def test_refuses_battery_and_seed_with_a_different_root_before_launch(self):
+        args = self.arguments()
+        self.power = {"source": "Battery Power", "low_power_mode": "0"}
+        code, records = self.run_fixture(args)
+        self.assertEqual(code, 3, records)
+        self.assertEqual(records[-1]["pollution"], ["battery_power"])
+        self.assertEqual(self.starts, [])
+        self.power["source"] = "AC Power"
+        (self.home / ".agentdeck").mkdir(mode=0o700)
+        code, records = self.run_fixture(args)
+        self.assertEqual(code, 1, records)
+        self.assertIn("another state root", records[-1]["error"])
+        self.assertEqual(self.starts, [])
+
+    def test_late_read_error_leaves_the_first_successful_read_in_raw_record(self):
+        arm = object.__new__(HARNESS["CompareArm"])
+        arm.arm = "finite"
+        arm.tree = SimpleNamespace(phase="scan")
+        arm.args = SimpleNamespace(reads=2, timeout=120)
+        arm.window, arm.bursts = self.WINDOW, 0
+        good = {"schema_version": 1, "command": "desktop.serving", "data": self.snapshot()}
+        bad = dict(good, error={"code": "refused"})
+        answers = iter(((good, 1), (bad, 2)))
+        arm.finite = lambda *_args, **_kwargs: next(answers)
+        row = HARNESS["compare_row"]()
+        with self.assertRaisesRegex(HARNESS["Refusal"], "serving read"):
+            arm.reads({"today_tokens": self.TOKENS}, self.PUBLICATION, row)
+        self.assertEqual(row["metrics"]["finite_read_exit_ms"], [1, 2])
+        self.assertIn("cold_first_read_ms", row["metrics"])
+        self.assertEqual(row["metrics"]["repeat_reads_ms"], [])
+
+    def test_unverified_cleanup_keeps_frozen_state_and_blocks_next_arm(self):
+        self.behavior = "cleanup"
+        code, records = self.run_fixture(self.arguments())
+        self.assertEqual(code, 1, records)
+        self.assertEqual(len(list(self.root.glob("m.*/original-state"))), 1)
+        self.assertEqual(sum(row["record"] == "comparison_arm" for row in records), 1)
+        self.assertEqual(records[-1]["reason"], "cleanup_unverified")
+
+    def test_fixture_rejects_bad_digest_partial_clone_link_and_escaped_edit(self):
+        refusal = HARNESS["Refusal"]
+        inspect = HARNESS["compare_fixture"]
+        args = self.arguments()
+        with self.assertRaisesRegex(refusal, "pinned digest"):
+            inspect(SimpleNamespace(**dict(vars(args), fixture_sha256="0" * 64)), self.entry)
+        incomplete = self.entry / "PARTIAL"
+        incomplete.touch()
+        with self.assertRaisesRegex(refusal, "incomplete corpus"):
+            inspect(args, self.entry)
+        incomplete.unlink()
+        os.link(self.fixture_path, self.entry / "other")
+        with self.assertRaisesRegex(refusal, "unsafe comparison input"):
+            inspect(args, self.entry)
+        (self.entry / "other").unlink()
+        fixture = {"version": 1, "scenario": "ready-change", "day_utc": self.DAY,
+                   "steps": [{"operation": "append", "source": "../../secret", "today_tokens": self.TOKENS,
+                              "ledger_sha256": self.ledger}]}
+        with self.assertRaisesRegex(refusal, "not a Codex or Claude source"):
+            inspect(self.arguments(fixture), self.entry)
+
+    def test_audit_rejects_corrupt_history_independently_of_current_day(self):
+        row = HARNESS["compare_row"]()
+        step = {"ledger_sha256": "1" * 64, "telemetry_sha256": "2" * 64, "telemetry_sessions_sha256": "3" * 64,
+                "active_threads": 1}
+        with closing(sqlite3.connect(self.state / HARNESS["COMPARE_DATABASES"][0])) as db:
+            db.execute("INSERT INTO telemetry_contributions VALUES ('missing','missing')")
+            db.commit()
+        HARNESS["compare_audit"](self.state, step, row)
+        self.assertEqual(row["failures"], ["audit:history_mismatch", "audit:telemetry_mismatch",
+                                           "audit:telemetry_sessions_mismatch", "audit:orphaned_contributions",
+                                           "audit:active_threads_mismatch"])
+        self.assertEqual(row["metrics"]["observations"], 0)
+
+    def test_source_sequence_removes_moves_restores_and_undoes_on_interrupt(self):
+        parent = self.home / ".codex/sessions"
+        parent.mkdir(parents=True)
+        deleted, moved, added = (parent / f"{name}.jsonl" for name in ("deleted", "moved", "new"))
+        for path in (deleted, moved):
+            path.write_bytes(b"seed")
+        before = HARNESS["input_digest"](self.home)
+        work = self.root / "work"
+        work.mkdir()
+        with self.assertRaises(HARNESS["Interrupted"]), ExitStack() as undo:
+            parked = {}
+            for op, path in (("add", added), ("change", moved), ("remove", deleted),
+                             ("move", moved), ("restore", moved)):
+                step = {"operation": op, "source": path.relative_to(self.home), "content": b"changed",
+                        "mtime_ns": 1_800_000_000_000_000_000}
+                HARNESS["compare_source"](self.home, step, undo, parked, work)
+            self.assertFalse(deleted.exists())
+            self.assertEqual((added.read_bytes(), moved.read_bytes()), (b"changed", b"changed"))
+            raise HARNESS["Interrupted"]("fixture")
+        self.assertEqual(HARNESS["input_digest"](self.home), before)
+        self.assertEqual(list(work.iterdir()), [])
 
 
 if __name__ == "__main__":

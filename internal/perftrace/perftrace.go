@@ -63,6 +63,8 @@ const (
 	UsageSource          Stage = "usage.source"
 	UsagePrepare         Stage = "usage.prepare"
 	UsagePublicationWait Stage = "usage.publication_wait"
+	UsageSettlement      Stage = "usage.settlement"
+	UsageSettlementWait  Stage = "usage.settlement_wait"
 	UsagePublication     Stage = "usage.publication"
 	UsageSessionRebuild  Stage = "usage.session_rebuild"
 	UsageCommit          Stage = "usage.commit"
@@ -83,6 +85,7 @@ var goStages = map[Stage]bool{
 	ProjectionDone: true, PublicationAttempt: true, PublicationCommit: true, SourceWritten: true,
 	ScanBegin: true, ScanEnd: true, ResourceLifetime: true, OTelAck: true, OTelNormalized: true, OTelSend: true,
 	UsageSource: true, UsagePrepare: true, UsagePublicationWait: true, UsagePublication: true,
+	UsageSettlement: true, UsageSettlementWait: true,
 	UsageSessionRebuild: true, UsageCommit: true, UsageOrphanScan: true, UsageOrphanCleanup: true,
 	UsagePriceResolver: true, UsageEventsRange: true, UsageProjectedInputs: true, UsagePresentation: true,
 	ScanDiscovery: true, ScanUsage: true, ScanSession: true, ScanDerive: true,

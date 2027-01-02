@@ -378,7 +378,37 @@ App 退出与替换的信号沿用 `lifecycle`：命令失败、没有按时退�
 
 ### D4 基线与判定门
 
-先由 load-control 接收 T2/I3 已评审候选、A5 场景与 A6 原始对照，固定机器、电源、工具链、库版本、WAL、时钟与输入摘要，每次从匹配副本恢复。冷暖分列，报告重复次数、原始分布、中位数与 p95。记录全进程树空闲 CPU、RSS、能耗、唤醒率，连续读取启动数与延迟、整轮刷新、写锁等待、取消到释放和退出耗时。主控报告基线，由用户确定各指标阈值、统计口径和允许退化范围。数值栏待基线后填入，关联用户决定与基线标识。未填可测量，不得判达标或默认切换。load-comparison 同机交错仅切换复用，基线漂移则重建并重新确认适用性。错误、双写、权限提升和无法解释的计量差异直接失败。
+先由 load-control 接收 T2/I3 已评审候选、A5 场景与 A6 原始对照，固定机器、电源、工具链、库版本、WAL、时钟与输入摘要，每次从匹配副本恢复。冷暖分列，报告重复次数、原始分布、中位数与 p95。记录全进程树空闲 CPU、RSS、唤醒率，连续读取启动数与延迟、整轮刷新、用量域写锁等待、取消到释放和退出耗时。能耗和会话写等待按用户 2026-12-29 裁定免除。主控报告基线，由用户确定各指标阈值、统计口径和允许退化范围。数值栏待基线后填入，关联用户决定与基线标识。未填可测量，不得判达标或默认切换。load-comparison 同机交错仅切换复用，基线漂移则重建并重新确认适用性。错误、双写、权限提升和无法解释的计量差异直接失败。
+
+#### 运行 compare
+
+在安静、接通电源的 macOS 上，于私有目录中运行。正式采集沿用任务 1 的宿主约束，并独占重型测试槽。每个场景使用单独准备的冻结状态和输入。在最终私有路径上用对应旧版稳定升级种子，保留两库与 WAL，去掉 serving 文件后封存；稳态从已完成且未受当前场景变更影响的匹配起点封存。输入是合成夹具或已封存语料的完整克隆。克隆不全、路径不实、目录或文件归属不安全、两库不是 WAL，或留有活动状态时拒跑。
+
+```bash
+umask 077
+AGENTDECK_RESIDENT_PYTHON=/usr/local/bin/python3 \
+  "$HOME/.local/state/agentdeck-controller/bin/heavy" --all \
+  bash scripts/test-resident.sh compare \
+  --root "$run_root" --binary "$helper" --commit "$commit" --sha256 "$helper_sha256" \
+  --build "$build_command" --scenario "$scenario" --fixture-sha256 "$fixture_sha256" \
+  --pairs 11 --reads 6 > "$private_evidence"
+```
+
+`$run_root` 是模式为 0700 的 `/private/tmp/ad-r.XXXXXX`。`input/home/.agentdeck-dev` 放冻结状态，`input/home` 放客户端输入，`input/compare.json` 放清单，`input/edits` 放被清单固定摘要的变更字节。构建方在干净候选上加入 `agentdeck_acceptance` 标签，记录提交、helper 摘要和实际构建命令。限定系统工具与该 helper 的沙箱同时约束两组；在启动前核对私有 HOME、替身账号和映像，第一条候选命令 `desktop state-location` 须确认使用预期的未安装隔离根。常驻组再次用匿名管道握手验证同一映像的构建信息、根身份与会话。两臂每次 serving 读取使用同一时限，最长 30 秒。常驻组的握手、请求与 miss 回退共用该时限。临时 bundle 形状目录只含此 helper，无需构建、登记或运行 App。
+
+清单顶层包括 `version`（1）、`scenario`、`day_utc`（采集当日的 UTC 业务日）和有序 `steps`。`upgrade-first`、`ready-zero`、`unready-zero` 各使用一个 `scan` 步骤，`ready-change`、`unready-change` 各使用一个 `append` 步骤。跨级和直升分别准备并运行；`compare` 验证迁移确实待做，迁移用时及其后的扫描用时分列。稳态每次从冻结库恢复，在同一根预热，按场景保留或移除这次预热的 serving 文件，并在本轮变化后复查测量实际走的读取分支。
+
+每步均需要独立计算的 `today_tokens` 和 `ledger_sha256`。无当日事件时，`today_tokens` 使用产品输出的空对象 `{}`，回调还须证明用量覆盖完整。升级夹具可同时提供 `telemetry_sha256` 和 `telemetry_sessions_sha256`，核对迁移后的遥测、会话身份与贡献关联。只提供其中一个摘要时拒跑。变更用 `source` 指向 HOME 下现有的 Codex session 或 Claude project 树中的 JSONL；`append`、`add`、`change` 另需 `blob`（`input/edits` 下的文件名）、`blob_sha256` 与固定的 `mtime_ns`。每组按次与常驻交错换序，使用相同候选、路径、种子、变更字节、时间和预期；运行间恢复冻结库与输入。
+
+`settlement` 场景依次使用 `first`、`repeat`、`add`、`change`、`remove`、`move`、`restore` 七步。使用 I3 固定来源和活跃线程夹具，同一只读输入清单补入每步的 `sources`、`active_threads_before`、`active_threads`、`telemetry_sha256`、`telemetry_sessions_sha256`，以及独立预期的 `owned`、`retracted`、`restored`、`contributions_before`、`contributions_after`。`cases` 把 `duplicate_key`、`null_tokens`、`telemetry_only`、`same_id_across_clients`、`unfinished`、`proved_takeover_or_correction` 分别关联到其可核对的步骤。重复的账本及结算摘要须与首次一致，删除和移走须保留历史，恢复与移走使用同一路径。测试跑前从封存输入独立计算预期，保留期望来源。以这份独立预期核对两组账本。摘要用脚本中 `COMPARE_LEDGER` 、`COMPARE_TELEMETRY` 和 `COMPARE_TELEMETRY_SESSIONS` 的列与排序，每个结果行编码为英文字符转义的紧凑 JSON 数组，后接 LF，串联后取 SHA-256；空结果为零字节的摘要。输出只给核对结果和计数。
+
+每个臂的原始观察包括首个冷读（本臂第一次测量的读取，常驻组含握手）、后续首读和重复读、启动数、空闲进程树 CPU、RSS 和唤醒、扫描读量和分类批次、事务及回滚、经校验的发布、工作进程和有限命令 CPU、首个符合 T2 条件的今日回调，以及已完成结算并确认最终发布的终态时间。终态必须和本轮新发布及持久读回对应。确认退出后读完已经写入的流尾，迟到结果无法撤销超时。首次和重复结算分别记录贡献数、变更计数、事务耗时、用量发布等待和结算写者预留时间，并记录迁移、库与 WAL 的空间。争用阶段只占用用量库 WAL 写者，记录取消到实际扫描锁释放与命令退出；开始争用时观测到扫描锁和活跃进度仅表明两者重叠。退出采样分别记录有限读命令退出与常驻 stop 后进程退出。能耗和会话写等待按已有裁定免除。
+
+`comparison_arm` 记录原始观测，`comparison_pair` 给出该配对的失败、缺失与污染，`comparison_summary` 按有效配对列出两组的原值、样本数、中位数和 p95。单个样本的 p95 缺省。污染或证据不全时两臂一起排除，失败信号即使同时缺证也保留。常驻进程在脚本发出 stop 前退出、用量库损坏或模式错误记为失败；缺失用量库或无法确认空闲进程树成员时记为缺证。程序退出码 0 表示收齐了本次请求的原始配对，1 表示错误或拒绝，2 表示无效参数，3 表示污染或证据不足。中止会按已捕获的进程身份清理；若清理或源恢复无法确认，保留冻结种子和恢复位置，禁止用同一根开下一轮。待核实进程状态后，按夹具逆序恢复源文件；相应臂的目录保留 `source-append.backup`、`source-change.backup` 或本轮暂存的 `source-remove`、`source-move`。
+
+传入 `--baseline-id` 可和上次基线身份对照。身份绑定候选、输入、清单、电源、主机、工具版本、业务日及运行计划。每次重采按次对照；有漂移时标成重建或重建未完成，旧样本永远不参加新分布。判定门中保留决定来源、基线 ID、测量口径和门槛字段；本轮全为待填，输出 `thresholds_unset`。结论须等用户批准数值，再将该决定绑定这次对照。默认切换由任务 11 执行。
+
+本模式测量 Go helper 和它的实际扫描子进程、读取、发布协议与可核对账本。读指标限定用量的 `serving_v2`，`session-scope` 与 `session-scope-batch` 的按次与常驻性能对照需另行采证。A5 五格的扫描先于首个读突发，故该扫描期间没有常驻读进程，读突发报告冷首读及重复读。`settlement` 从第二步开始在常驻读进程存活期间扫描并报告暖首读。六个场景的空闲与争用均在常驻读进程已经启动后采集。两臂共用同一可执行副本，冷首读量的是进程冷启与首读，常驻臂还包含握手。独立新副本的系统安全扫描另在任务 1 中采集。整机 CPU 采样从第一步就绪核验和固定输入检查结束后开始。`settlement` 后续步骤之间连续采样，步骤间外部负载亦计入污染判定。升级夹具仅在提供两份独立遥测摘要时核对遥测迁移一致性。在 App 内从回调到 UI 真正显示的时间、完整 Swift 调度和退出、独立新可执行文件的系统冷缓存均需使用相应的实机证据。这里的「今日首显」是符合 T2 判据的首个可展示回调。bootstrap 仍按产品入口执行两域，工作进程 CPU 和整轮事务保留两域的原始计数，另列核心库事务和用量域写等待。产品当前没有单独的用量域进程 CPU 观测。SQL 写者预留计时包含开启事务和执行轻量写入的时间，空间记录为静止后的检查点。完整历史对账由独立预期判定；真实夹具的完整性仍由准备方和收集方核对。
 
 ## 稳定契约变更提案
 

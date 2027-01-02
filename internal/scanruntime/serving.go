@@ -189,7 +189,13 @@ func (r *round) finishUsage(ctx context.Context, core *store.Store, service *usa
 }
 
 func (r *round) settleUsage(ctx context.Context, core *store.Store) {
+	finish := perftrace.Span(perftrace.UsageSettlement)
 	result, err, coverageErr := core.SettleUsageInventory(ctx, r.settlement.seal, time.Now(), telemetry.SettleAfter)
+	finish(
+		perftrace.Count{Key: "owned", Value: int64(result.Owned)},
+		perftrace.Count{Key: "retracted", Value: int64(result.Retracted)},
+		perftrace.Count{Key: "restored", Value: int64(result.Restored)},
+	)
 	if err == nil || err == store.ErrTelemetrySourceIdentityPending {
 		r.settlement.committed = true
 		r.settlement.result = result

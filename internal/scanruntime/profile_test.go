@@ -294,7 +294,8 @@ func TestServingRoundRecordsEveryBatch(t *testing.T) {
 	// reconciliation and session pass. Today is published after its batch and
 	// everything at the end; the history batch adds nothing to today.
 	for stage, want := range map[perftrace.Stage]int{perftrace.ScanUsage: 3, perftrace.ScanSession: 3, perftrace.ScanDerive: 2,
-		perftrace.PublicationAttempt: 2, perftrace.PublicationCommit: 2, perftrace.IngestRead: 1, perftrace.ProjectionDone: 1} {
+		perftrace.PublicationAttempt: 2, perftrace.PublicationCommit: 2, perftrace.IngestRead: 1, perftrace.ProjectionDone: 1,
+		perftrace.UsageSettlement: 1, perftrace.UsageSettlementWait: 1} {
 		if got := len(stageRecords(records, string(stage))); got != want {
 			t.Fatalf("%s markers = %d, want %d", stage, got, want)
 		}

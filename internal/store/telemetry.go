@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/kitdine/agent-deck/internal/perftrace"
 )
 
 // TelemetrySourcePrefix marks usage facts and session-index sources that the
@@ -427,7 +429,9 @@ func (s *Store) SettleTelemetry(ctx context.Context, now time.Time, settleAfter 
 
 func (s *Store) settleTelemetry(ctx context.Context, now time.Time, settleAfter time.Duration, seal *UsageSettlement) (TelemetrySettleResult, error) {
 	var result TelemetrySettleResult
+	finishWait := perftrace.Span(perftrace.UsageSettlementWait)
 	tx, release, err := beginTelemetrySettlement(ctx, s.DB)
+	finishWait()
 	if err != nil {
 		return result, err
 	}

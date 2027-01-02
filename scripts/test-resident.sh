@@ -3,8 +3,7 @@ set -euo pipefail
 
 mode=${1:-}
 case "$mode" in
-  control|lifecycle|handoff) shift ;;
-  compare) printf '%s: 尚未实现\n' "$1" >&2; exit 2 ;;
+  control|lifecycle|handoff|compare) shift ;;
   *) printf 'usage: %s {control|lifecycle|handoff|compare} [options]\n' "$0" >&2; exit 2 ;;
 esac
 
@@ -248,8 +247,8 @@ def lock_state(path):
         os.close(fd)
 
 
-def no_runtime(home):
-    state = home / ".agentdeck"
+def no_runtime(home, state_name=".agentdeck"):
+    state = home / state_name
     for name in transient_state(state):
         raise Polluted(f"same_root_runtime_or_transient_state:{name}")
     if lock_state(state / "scan-maintenance.lock") == "held":
@@ -276,12 +275,12 @@ def exclusive():
         os.close(fd)
 
 
-def isolated_env(root, home, work, tz):
+def isolated_env(root, home, work, tz, state_name=".agentdeck"):
     paths = {
         "HOME": home,
         "CFFIXED_USER_HOME": home,
         "AGENTDECK_ACCEPTANCE_ACCOUNT_HOME": work / "account",
-        "AGENTDECK_STATE_DIR": home / ".agentdeck",
+        "AGENTDECK_STATE_DIR": home / state_name,
         "TMPDIR": work / "tmp",
         "CODEX_HOME": home / ".codex",
         "CLAUDE_CONFIG_DIR": home / ".claude",
@@ -322,8 +321,8 @@ def sandbox(env, binary, worker_dir, account_home):
 (deny file-write*)
 (allow file-write* (subpath {p(env["AGENTDECK_STATE_DIR"])})
   (subpath {p(env["TMPDIR"])}) (subpath {p(env["AGENTDECK_ACCEPTANCE_ACCOUNT_HOME"])})
-  (subpath {p(str(binary.parent / "traces"))}) (literal "/dev/null"))
-(deny file-read* (subpath {p(str(binary.parent / "original-state"))}))
+  (subpath {p(str(Path(env["TMPDIR"]).parent / "traces"))}) (literal "/dev/null"))
+(deny file-read* (subpath {p(str(Path(env["TMPDIR"]).parent / "original-state"))}))
 (deny file-read* (subpath {p(str(account_home))}) (subpath "/Users")
   (subpath "/Applications") (subpath "/Library/Group Containers")
   (subpath "/usr/local") (subpath "/opt/homebrew"))
@@ -802,11 +801,14 @@ class Tree:
         self.stop = threading.Event()
         self.sampling_error = None
 
-    def start(self, argv, env, cwd, log):
-        with defer_interrupts():
-            with log.open("wb") as output, log.with_suffix(".stderr").open("wb") as errors:
-                process = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
-                                           stdout=output, stderr=errors, start_new_session=True)
+    def start(self, argv, env, cwd, log=None):
+        with defer_interrupts(), ExitStack() as streams:
+            pipe = subprocess.PIPE
+            output = streams.enter_context(log.open("wb")) if log is not None else pipe
+            errors = streams.enter_context(log.with_suffix(".stderr").open("wb")) if log is not None else pipe
+            process = subprocess.Popen(argv, env=env, cwd=cwd,
+                                       stdin=subprocess.DEVNULL if log is not None else pipe,
+                                       stdout=output, stderr=errors, start_new_session=True)
             self.children[process.pid] = process
             observation = ExitObservation(process)
             self.exits[process.pid] = observation
@@ -1234,10 +1236,10 @@ def lock_owner(path):
 
 
 @contextmanager
-def sqlite_blockers(state):
+def sqlite_blockers(state, usage_only=False):
     with ExitStack() as scope:
         opened = []
-        for name in ("agentdeck.sqlite3", "sessions.sqlite3"):
+        for name in (("agentdeck.sqlite3",) if usage_only else ("agentdeck.sqlite3", "sessions.sqlite3")):
             path = state / name
             connection = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)
             scope.callback(connection.close)
@@ -1254,7 +1256,7 @@ def sqlite_blockers(state):
         yield opened
 
 
-def trace_metrics(directory):
+def trace_metrics(directory, comparison=False):
     spans = {}
     incomplete = 0
     files = 0
@@ -1267,19 +1269,29 @@ def trace_metrics(directory):
                 raise Refusal("T2 perftrace still owned by a running writer") from error
             header = stream.readline()
             if not header:
+                if comparison:
+                    raise MissingComparison("trace:empty_file")
                 if directory.name != "cancel":
                     raise Refusal(f"{directory.name}: missing perftrace header")
                 # Keep a missing trace distinct from a zero-event trace.
                 # Lock and client exit timings are observed externally.
                 incomplete += 1
                 continue
-            role = json.loads(header)["role"]
+            metadata = json.loads(header)
+            role = metadata["role"]
+            if comparison and (metadata.get("v") != 1 or metadata.get("clock") != "CLOCK_UPTIME_RAW"
+                               or role not in ("collector", "helper", "cli")):
+                raise Refusal("trace:unsupported_header")
             for line in stream:
                 event = json.loads(line)
                 if event["stage"] in {"usage.publication_wait", "publication.commit", "ingest.read",
-                                      "scan.end", "usage.publication", "scan.discovery"}:
+                                      "scan.end", "usage.publication", "scan.discovery"} or (comparison and
+                        (event["stage"] in {"usage.settlement", "usage.settlement_wait", "trace.invalid"}
+                         or event["stage"].startswith("tx.core."))):
                     spans.setdefault(role + "/" + event["stage"], []).append(event)
     if not files:
+        if comparison:
+            raise MissingComparison("trace:no_perftrace")
         raise Refusal(f"{directory.name}: no perftrace produced")
     return {"files": files, "incomplete": incomplete, "spans": spans}
 
@@ -1315,16 +1327,17 @@ def latest_progress(path):
     return None
 
 
-def quiesce(tree, args):
+def quiesce(tree, args, resident_pid=None):
     requested = time.monotonic()
     wait_for(lambda: tree.tree_samples and tree.tree_samples[-1][0] >= requested
-             and not tree.tree_samples[-1][1], tree, args, "owned CLI tree did not quiesce")
+             and not (set(tree.tree_samples[-1][1]) - {resident_pid}), tree, args, "owned CLI tree did not quiesce")
 
 
-def cancel_under_contention(tree, start_scan, home, args):
-    lock = home / ".agentdeck/scan.lock"
-    quiesce(tree, args)
-    with sqlite_blockers(lock.parent):
+def cancel_under_contention(tree, start_scan, home, args, *, state_name=".agentdeck",
+                            resident_pid=None, usage_only=False):
+    lock = home / state_name / "scan.lock"
+    quiesce(tree, args, resident_pid)
+    with (sqlite_blockers(lock.parent, usage_only=True) if usage_only else sqlite_blockers(lock.parent)):
         process, log, _ = start_scan("cancel")
         observation = tree.exits[process.pid]
 
@@ -1363,6 +1376,8 @@ def cancel_under_contention(tree, start_scan, home, args):
         unlocked = time.monotonic()
         remaining = max(0, args.timeout - (unlocked - cancelled))
         status = observation.wait(remaining)
+        if usage_only and observation.at > cancelled + args.timeout:
+            raise Refusal("cancel:deadline_exceeded")
         if status == 0:
             raise Refusal("cancel probe unexpectedly completed successfully")
         return {"blocker_overlap_ms": ms(cancelled - seen),
@@ -1374,8 +1389,8 @@ def cancel_under_contention(tree, start_scan, home, args):
 
 
 @contextmanager
-def restored_inputs(args, home, original):
-    state = home / ".agentdeck"
+def restored_inputs(args, home, original, state_name=".agentdeck"):
+    state = home / state_name
     if os.path.lexists(state):
         raise Refusal(f"isolation: {state} is not this run's; it was left alone")
     identity = None
@@ -1387,13 +1402,14 @@ def restored_inputs(args, home, original):
             shutil.copytree(original, state, copy_function=shutil.copy2, dirs_exist_ok=True)
         if input_digest(home) != args.input_identity:
             raise Refusal("restored input differs from the frozen input")
-        no_runtime(home)
+        no_runtime(home, state_name)
         yield
     finally:
         with defer_interrupts():
             # Without an original the candidate itself made it, in a home that
             # had none when this trial began.
-            if identity is not None or not original.exists() and os.path.lexists(state):
+            if not getattr(args, "compare_cleanup_unverified", False) and (
+                    identity is not None or not original.exists() and os.path.lexists(state)):
                 remove_made(state, identity or entry_id(state))
 
 
@@ -1828,15 +1844,17 @@ def summarize(samples):
 
 @contextmanager
 def private_work(root):
-    work = Path(tempfile.mkdtemp(prefix="m.", dir=root))
-    identity = entry_id(work)
+    work = None
     try:
+        with defer_interrupts():
+            work = Path(tempfile.mkdtemp(prefix="m.", dir=root))
+            identity = entry_id(work)
         yield work
     finally:
         # A restore error or uncatchable interruption must leave the original
         # at its recovery path. Never remove that last copy automatically.
         with defer_interrupts():
-            if not (work / "original-state").exists():
+            if work is not None and not (work / "original-state").exists():
                 remove_made(work, identity)
 
 
@@ -1967,6 +1985,1162 @@ def run(args, script):
                         if state.exists():
                             raise Refusal(f"isolation: original state retained for recovery at {original}")
                         rename_new(original, state)
+
+
+# compare runs the real private protocol against the same pinned helper used
+# for finite calls. The enclosing bundle-shaped directory has only the helper.
+COMPARE_STATE = ".agentdeck-dev"
+COMPARE_SCENARIOS = ("upgrade-first", "ready-zero", "ready-change", "unready-zero", "unready-change", "settlement")
+COMPARE_EDITS = ("first", "repeat", "add", "change", "remove", "move", "restore")
+COMPARE_CASES = {"duplicate_key", "null_tokens", "telemetry_only", "same_id_across_clients",
+                 "unfinished", "proved_takeover_or_correction"}
+COMPARE_TELEMETRY_DIGESTS = ("telemetry_sha256", "telemetry_sessions_sha256")
+COMPARE_SETTLEMENT_COUNTS = ("owned", "retracted", "restored", "contributions_before", "contributions_after")
+COMPARE_BUILD_FIELDS = {"version", "commit", "branch", "build_time", "go_version"}
+COMPARE_DATABASES = ("agentdeck.sqlite3", "sessions.sqlite3")
+HEX256 = re.compile(r"[a-f0-9]{64}")
+
+
+def parse_compare(argv):
+    parser = argparse.ArgumentParser(prog="test-resident.sh compare")
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--build", required=True)
+    parser.add_argument("--scenario", choices=COMPARE_SCENARIOS, required=True)
+    parser.add_argument("--fixture-sha256", required=True)
+    parser.add_argument("--baseline-id", help="previous reference identity; reference is always collected afresh")
+    parser.add_argument("--pairs", type=int, default=11)
+    parser.add_argument("--reads", type=int, default=5)
+    parser.add_argument("--idle-seconds", type=float, default=10)
+    parser.add_argument("--hold-ms", type=int, default=150)
+    parser.add_argument("--timeout", type=float, default=120)
+    parser.add_argument("--min-idle", type=float, default=85)
+    parser.add_argument("--max-foreign-cpu", type=float, default=75)
+    args = parser.parse_args(argv)
+    if (not re.fullmatch(r"[a-f0-9]{40}", args.commit) or not args.build.strip()
+            or any(not HEX256.fullmatch(value) for value in (args.sha256, args.fixture_sha256))
+            or args.baseline_id is not None and not HEX256.fullmatch(args.baseline_id)):
+        parser.error("invalid candidate, fixture or reference identity")
+    if (args.pairs < 1 or args.reads < 2 or not 0.25 <= args.idle_seconds <= 3600
+            or not 20 <= args.hold_ms <= 2000 or not 2 <= args.timeout <= 3600
+            or not 0 < args.min_idle < 100 or not 0 < args.max_foreign_cpu <= 100):
+        parser.error("invalid sample counts or timing options")
+    return args
+
+
+def canonical_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True,
+                                     separators=(",", ":"), allow_nan=False).encode("ascii")).hexdigest()
+
+
+def compare_input_file(path, limit):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022 or not 0 < info.st_size <= limit or path.resolve() != path):
+        raise Refusal("isolation: unsafe comparison input file")
+    return path.read_bytes()
+
+
+def compare_fixture(args, entry):
+    if os.path.lexists(entry / "PARTIAL"):
+        raise Refusal("isolation: incomplete corpus clone")
+    raw = compare_input_file(entry / "compare.json", 1024 * 1024)
+    if hashlib.sha256(raw).hexdigest() != args.fixture_sha256:
+        raise Refusal("comparison fixture differs from pinned digest")
+    fixture = object_fields(json.loads(raw))
+    day = datetime.now(timezone.utc).date().isoformat()
+    if (fixture.get("version") != 1 or fixture.get("scenario") != args.scenario
+            or fixture.get("day_utc") != day or not isinstance(fixture.get("steps"), list)):
+        raise Refusal("comparison fixture schema, scenario or UTC business day mismatch")
+    wanted = (COMPARE_EDITS if args.scenario == "settlement" else
+              ("append",) if args.scenario.endswith("-change") else ("scan",))
+    if tuple(object_fields(step).get("operation") for step in fixture["steps"]) != wanted:
+        raise Refusal("comparison fixture does not define the required ordered steps")
+    if args.scenario == "settlement":
+        cases = fixture.get("cases")
+        if (not isinstance(cases, dict) or set(cases) != COMPARE_CASES or
+                any(not isinstance(steps, list) or not steps or
+                    any(step not in wanted for step in steps) for steps in cases.values())):
+            raise Refusal("settlement fixture lacks the required correctness cases")
+    for step in fixture["steps"]:
+        tokens = step.get("today_tokens")
+        if (not isinstance(tokens, dict)
+                or any(not isinstance(key, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", key)
+                       or type(value) is not int or value < 0 for key, value in tokens.items())):
+            raise Refusal("comparison fixture lacks independent today token totals")
+        fields = ("ledger_sha256",)
+        if args.scenario == "settlement" or any(key in step for key in COMPARE_TELEMETRY_DIGESTS):
+            fields += COMPARE_TELEMETRY_DIGESTS
+        if any(not isinstance(step.get(key), str) or not HEX256.fullmatch(step[key]) for key in fields):
+            raise Refusal("comparison fixture lacks independent ledger or settlement digests")
+        if args.scenario == "settlement" and any(type(step.get(key)) is not int or step[key] < 0
+                for key in ("sources", "active_threads_before", "active_threads", *COMPARE_SETTLEMENT_COUNTS)):
+            raise Refusal("settlement fixture lacks fixed workload and contribution counts")
+        op = step["operation"]
+        if op in ("append", "add", "change", "remove", "move", "restore"):
+            source = step.get("source")
+            if (not isinstance(source, str) or Path(source).is_absolute()
+                    or ".." in Path(source).parts or len(Path(source).parts) < 3
+                    or Path(source).parts[:2] not in ((".codex", "sessions"), (".claude", "projects"))
+                    or Path(source).suffix != ".jsonl"):
+                raise Refusal("comparison edit is not a Codex or Claude source")
+            step["source"] = Path(source)
+        if op in ("append", "add", "change"):
+            if type(step.get("mtime_ns")) is not int or not 0 < step["mtime_ns"] < (1 << 63):
+                raise Refusal("comparison fixture lacks a fixed edit mtime")
+            blob = step.get("blob")
+            if not isinstance(blob, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}", blob):
+                raise Refusal("comparison fixture has an invalid edit blob")
+            if not isinstance(step.get("blob_sha256"), str) or not HEX256.fullmatch(step["blob_sha256"]):
+                raise Refusal("comparison fixture lacks the edit blob digest")
+            step["content"] = compare_input_file(entry / "edits" / blob, 16 * 1024 * 1024)
+            if hashlib.sha256(step["content"]).hexdigest() != step["blob_sha256"]:
+                raise Refusal("comparison edit differs from pinned digest")
+    if args.scenario == "settlement":
+        first, repeat, _, change, remove, move, restore = fixture["steps"]
+        if (first["sources"] != repeat["sources"] or first["ledger_sha256"] != repeat["ledger_sha256"]
+                or first["telemetry_sha256"] != repeat["telemetry_sha256"]
+                or first["telemetry_sessions_sha256"] != repeat["telemetry_sessions_sha256"]
+                or first["active_threads"] != repeat["active_threads_before"]
+                or first["owned"] + first["restored"] == 0
+                or first["contributions_after"] != repeat["contributions_before"]
+                or repeat["contributions_before"] != repeat["contributions_after"]
+                or any(repeat[key] for key in ("owned", "retracted", "restored"))
+                or move["source"] != restore["source"] or move["source"] == remove["source"]
+                or any(step["ledger_sha256"] != change["ledger_sha256"] for step in (remove, move, restore))):
+            raise Refusal("settlement fixture does not require zero repeat and retained history")
+    return fixture
+
+
+def compare_tuple(value):
+    return isinstance(value, str) and HEX256.fullmatch(value) is not None
+
+
+def compare_day(day):
+    end = datetime.fromisoformat(day).date().toordinal() + 1
+    return day + "T00:00:00Z", datetime.fromordinal(end).date().isoformat() + "T00:00:00Z"
+
+
+class MissingComparison(Refusal):
+    pass
+
+
+def compare_today(snapshot, tokens, window, cached):
+    header = object_fields(snapshot.get("header"))
+    generation = object_fields(header.get("generation"))
+    usage = object_fields(object_fields(object_fields(snapshot.get("payload")).get("data")).get("usage"))
+    identifier = publication_id(snapshot)
+    if not identifier or identifier == cached:
+        return "cached_or_missing_id"
+    if (header.get("freshness") != "current" or not compare_tuple(generation.get("state_identity"))
+            or any(type(generation.get(epoch)) is not int or generation[epoch] <= 0
+                   for epoch in ("core_epoch", "session_epoch"))):
+        return "unverified_generation"
+    if header.get("timezone") != "UTC" or (header.get("window_start"), header.get("window_end")) != window:
+        return "wrong_business_day"
+    if usage.get("available") is not True:
+        return "usage_unavailable"
+    measured = usage.get("tokens")
+    if not isinstance(measured, dict) or measured != tokens or any(type(value) is not int for value in measured.values()):
+        return "wrong_tokens"
+    if not any(tokens.values()) and not compare_usage_complete(snapshot):
+        return "unproven_zero"
+    return None
+
+
+def comparison_exit(observer, deadline, label):
+    remaining = max(0, deadline - time.monotonic())
+    if not observer.done.wait(remaining) or observer.at is not None and observer.at > deadline:
+        raise Refusal(f"{label}:deadline_exceeded")
+    status = observer.wait(0)
+    if status != 0:
+        raise Refusal(f"{label}:exit_{status}")
+    return observer.at
+
+
+def comparison_round(log, observer, started, timeout, step, window, cached, row):
+    failures, missing = row["failures"], row["missing"]
+    deadline = started + timeout
+    publications = {}
+    result, terminal_at = None, None
+    exited = False
+    with log.open("rb") as stream:
+        while True:
+            if not exited:
+                # Decide once, before reading. A child that exits during a
+                # read may have completed that line after our read saw EOF.
+                checked = time.monotonic()
+                exited = observer.done.is_set()
+                if exited:
+                    try:
+                        ended = comparison_exit(observer, deadline, "bootstrap")
+                        row["metrics"]["bootstrap_exit_ms"] = ms(ended - started)
+                    except Refusal as error:
+                        failures.append(str(error))
+                elif checked >= deadline:
+                    failures.append("bootstrap:deadline_exceeded")
+                    break
+            offset = stream.tell()
+            line = stream.readline(32 * 1024 * 1024)
+            observed = time.monotonic()
+            if not line.endswith(b"\n"):
+                if exited:
+                    if line:
+                        failures.append("bootstrap:truncated_event")
+                    break
+                stream.seek(offset)
+                observer.done.wait(max(0, min(0.002, deadline - observed)))
+                continue
+            event = object_fields(json.loads(line))
+            data = object_fields(event.get("data"))
+            if event.get("schema_version") != 2 or event.get("command") != "desktop.bootstrap":
+                failures.append("bootstrap:invalid_envelope")
+                continue
+            if event.get("type") == "terminal":
+                if result is not None:
+                    failures.append("bootstrap:duplicate_terminal")
+                else:
+                    result, terminal_at = data, observed
+                continue
+            if event.get("type") != "publication":
+                continue
+            identifier = publication_id(data)
+            if identifier and identifier in publications:
+                failures.append("bootstrap:duplicate_publication")
+                continue
+            rejection = compare_today(data, step["today_tokens"], window, cached)
+            elapsed = ms(observed - started)
+            row["publications"].append({"ms": elapsed, "today_rejection": rejection, **serving_shape(data)})
+            if result is not None:
+                failures.append("bootstrap:publication_after_terminal")
+            if identifier:
+                publications[identifier] = (data, rejection)
+            if rejection is None:
+                row["metrics"].setdefault("today_first_ms", elapsed)
+    if result is None:
+        missing.append("bootstrap:terminal")
+        return None
+    row["metrics"]["terminal_ms"] = ms(terminal_at - started)
+    if any(object_fields(result.get(domain)).get("state") != "completed" for domain in ("usage", "session")):
+        failures.append("bootstrap:domain_failed")
+    usage = object_fields(result.get("usage"))
+    if usage.get("source_issues"):
+        failures.append("bootstrap:usage_source_issues")
+    changes = object_fields(usage.get("changes"))
+    for key in ("imported", "updated", "removed", "replaced", "source_resets"):
+        if type(changes.get(key)) is int and changes[key] >= 0:
+            row["metrics"]["usage_changes_" + key] = changes[key]
+    stages = object_fields(result.get("stages"))
+    if type(stages.get("worker_cpu_time_ms")) is int and stages["worker_cpu_time_ms"] >= 0:
+        row["metrics"]["worker_cpu_ms"] = stages["worker_cpu_time_ms"]
+    else:
+        missing.append("bootstrap:worker_cpu")
+    if "today_first_ms" not in row["metrics"]:
+        missing.append("bootstrap:today_callback")
+    row["metrics"]["effective_today_publications"] = sum(item[1] is None for item in publications.values())
+    final = object_fields(result.get("final_publication"))
+    if final.get("state") in ("failed", "not_attempted"):
+        failures.append("bootstrap:final_publication_" + final["state"])
+    elif final.get("state") != "succeeded":
+        missing.append("bootstrap:final_publication_outcome")
+    else:
+        identifier = final.get("publication_id")
+        if not isinstance(identifier, str) or identifier not in publications:
+            missing.append("bootstrap:final_publication_callback")
+        else:
+            snapshot, rejection = publications[identifier]
+            if identifier != next(reversed(publications)) or rejection or not compare_usage_complete(snapshot):
+                failures.append("bootstrap:invalid_final_publication")
+            generation = object_fields(object_fields(snapshot.get("header")).get("generation"))
+            for key in ("core_schema", "session_schema"):
+                if type(generation.get(key)) is int and generation[key] > 0:
+                    row["metrics"][key] = generation[key]
+            return identifier
+    return None
+
+
+def compare_trace(trace, row):
+    spans = trace.get("spans", {})
+    ends = spans.get("collector/scan.end", [])
+    settlements = spans.get("collector/usage.settlement", [])
+    metrics, missing = row["metrics"], row["missing"]
+    if trace.get("incomplete") or any(stage.endswith("/trace.invalid") for stage in spans):
+        row["failures"].append("trace:invalid")
+    if len(ends) != 1:
+        missing.append("trace:unique_scan_end")
+    else:
+        counters = object_fields(ends[0].get("n"))
+        for key in ("read_bytes", "read_calls", "decoded_records", "transactions", "transaction_rollbacks",
+                    "plain_read_bytes", "compressed_read_bytes", "decompressed_bytes", "verification_read_bytes",
+                    "snapshot_read_bytes", "log_read_bytes", "usage_imported", "body_batches",
+                    "priority_body_batches", "confirmation_batches", "usage_coverage_batches"):
+            if type(counters.get(key)) is int and counters[key] >= 0:
+                metrics[key] = counters[key]
+            else:
+                missing.append("trace:" + key)
+        discovery = spans.get("collector/scan.discovery", [])
+        if len(discovery) == 1 and type(object_fields(discovery[0].get("n")).get("sources")) is int:
+            metrics["sources"] = discovery[0]["n"]["sources"]
+    writes = [event for stage, events in spans.items() if stage.startswith("collector/tx.core.") for event in events]
+    metrics["core_transactions"] = len(writes)
+    metrics["core_transaction_rollbacks"] = sum(event.get("err") == "rollback" for event in writes)
+    if not writes:
+        missing.append("trace:core_transactions")
+    if len(settlements) != 1:
+        missing.append("trace:unique_settlement")
+    else:
+        settled = settlements[0]
+        values = object_fields(settled.get("n"))
+        if type(settled.get("dur")) is int and settled["dur"] >= 0:
+            metrics["settlement_ms"] = settled["dur"] / 1_000_000
+        else:
+            missing.append("trace:settlement_duration")
+        for key in ("owned", "retracted", "restored"):
+            if type(values.get(key)) is int and values[key] >= 0:
+                metrics["settlement_" + key] = values[key]
+            else:
+                missing.append("trace:settlement_" + key)
+    waits = []
+    commits = spans.get("collector/publication.commit", [])
+    metrics["durable_publications"] = len(commits)
+    if not commits:
+        missing.append("trace:publication_commit")
+    for event in spans.get("collector/usage.publication_wait", []):
+        duration = event.get("dur")
+        if type(duration) is int and duration >= 0:
+            waits.append(duration / 1_000_000)
+        else:
+            missing.append("trace:invalid_write_wait")
+    metrics["usage_write_wait_ms"] = waits
+    settlement_wait = spans.get("collector/usage.settlement_wait", [])
+    if len(settlement_wait) == 1 and type(settlement_wait[0].get("dur")) is int and settlement_wait[0]["dur"] >= 0:
+        metrics["settlement_write_wait_ms"] = settlement_wait[0]["dur"] / 1_000_000
+    else:
+        missing.append("trace:settlement_writer_wait")
+
+
+def compare_usage_complete(snapshot):
+    coverage = object_fields(object_fields(snapshot.get("header")).get("usage_coverage"))
+    return (coverage.get("state") == "complete" and type(coverage.get("sources")) is int
+            and type(coverage.get("committed")) is int and coverage["sources"] == coverage["committed"] >= 0)
+
+
+def compare_cache(state):
+    path = state / "desktop-serving-snapshot.json"
+    if not os.path.lexists(path):
+        return None
+    document = object_fields(json.loads(compare_input_file(path, 16 * 1024 * 1024)))
+    body = base64.b64decode(document.get("body", ""), validate=True)
+    if hashlib.sha256(body).hexdigest() != document.get("checksum"):
+        raise Refusal("comparison: serving cache checksum mismatch")
+    snapshot = object_fields(json.loads(body))
+    identifier = publication_id(snapshot)
+    if not identifier:
+        raise Refusal("comparison: serving cache has no publication ID")
+    return {"id": identifier, "usage_complete": compare_usage_complete(snapshot)}
+
+
+def compare_db(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError as error:
+        raise MissingComparison("audit:database_missing") from error
+    if (path.resolve() != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise Refusal("audit:unsafe_database")
+    return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0))
+
+
+def compare_digest_rows(connection, query):
+    # One compact JSON array and LF per row, sorted by the fixed SQL key.
+    digest = hashlib.sha256()
+    count = 0
+    for record in connection.execute(query):
+        digest.update(json.dumps(record, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n")
+        count += 1
+    return digest.hexdigest(), count
+
+
+COMPARE_LEDGER = """
+SELECT client, session_id, event_id, event_at, model, input_tokens, cached_input_tokens,
+       output_tokens, cache_read_tokens, cache_creation_tokens, cache_write_tokens,
+       cache_write_5m_tokens, cache_write_1h_tokens
+FROM usage_events ORDER BY 1,2,3,4,5,6,7,8,9,10,11,12,13
+"""
+COMPARE_TELEMETRY = """
+SELECT o.observation_key, o.thread_id, o.state, o.input_tokens, o.output_tokens,
+       o.cached_tokens, o.cache_write_tokens, o.reason, c.event_key
+FROM telemetry_observations o LEFT JOIN telemetry_contributions c USING (observation_key)
+ORDER BY o.observation_key
+"""
+
+
+COMPARE_TELEMETRY_SESSIONS = """
+SELECT client, session_id, source_kind, model, first_at, last_at
+FROM telemetry_sessions ORDER BY client, session_id
+"""
+COMPARE_ORPHAN_CONTRIBUTIONS = """
+SELECT count(*) FROM telemetry_contributions c
+LEFT JOIN telemetry_observations o USING (observation_key)
+LEFT JOIN usage_events e USING (event_key)
+WHERE o.observation_key IS NULL OR e.event_key IS NULL OR o.state != 'otel_owned'
+"""
+
+
+def compare_active_threads(db):
+    count, = db.execute("SELECT count(DISTINCT thread_id) FROM telemetry_observations "
+                        "WHERE thread_id<>'' AND state IN ('pending','otel_owned')").fetchone()
+    return count
+
+
+def compare_audit(state, step, row):
+    with compare_db(state / COMPARE_DATABASES[0]) as db:
+        # Also reject a replaced database before Python opens any probe.
+        if db.execute("PRAGMA journal_mode").fetchone() != ("wal",):
+            raise Refusal("audit:database_not_wal")
+        ledger, rows = compare_digest_rows(db, COMPARE_LEDGER)
+        row["metrics"]["usage_rows"] = rows
+        row["audit"]["history_matches"] = ledger == step["ledger_sha256"]
+        if not row["audit"]["history_matches"]:
+            row["failures"].append("audit:history_mismatch")
+        if "telemetry_sha256" in step:
+            telemetry, count = compare_digest_rows(db, COMPARE_TELEMETRY)
+            sessions, session_count = compare_digest_rows(db, COMPARE_TELEMETRY_SESSIONS)
+            orphan, = db.execute(COMPARE_ORPHAN_CONTRIBUTIONS).fetchone()
+            row["metrics"].update(observations=count, telemetry_sessions=session_count)
+            row["audit"]["telemetry_matches"] = telemetry == step["telemetry_sha256"]
+            row["audit"]["telemetry_sessions_match"] = sessions == step["telemetry_sessions_sha256"]
+            if not row["audit"]["telemetry_matches"]:
+                row["failures"].append("audit:telemetry_mismatch")
+            if not row["audit"]["telemetry_sessions_match"]:
+                row["failures"].append("audit:telemetry_sessions_mismatch")
+            if orphan:
+                row["failures"].append("audit:orphaned_contributions")
+        if "active_threads" in step:
+            active = compare_active_threads(db)
+            row["metrics"]["active_threads"] = active
+            if active != step["active_threads"]:
+                row["failures"].append("audit:active_threads_mismatch")
+        pages, = db.execute("PRAGMA page_count").fetchone()
+        page_size, = db.execute("PRAGMA page_size").fetchone()
+        free, = db.execute("PRAGMA freelist_count").fetchone()
+        row["metrics"].update(core_allocated_bytes=pages * page_size, core_free_bytes=free * page_size)
+    for suffix, field in (("", "core_file_bytes"), ("-wal", "core_wal_bytes")):
+        path = state / (COMPARE_DATABASES[0] + suffix)
+        row["metrics"][field] = path.stat().st_size if path.exists() else 0
+
+
+def compare_source(home, step, undo, parked, work):
+    op = step["operation"]
+    if "source" not in step:
+        return
+    path = home / step["source"]
+    if not path.is_relative_to(home) or path.resolve() != path or not path.parent.is_dir():
+        raise Refusal("isolation: comparison source path escaped")
+    with defer_interrupts():
+        if op == "add":
+            with path.open("xb") as stream:
+                identity = entry_id(path)
+
+                def remove():
+                    if entry_id(path) != identity:
+                        raise Refusal("isolation: added source was replaced")
+                    path.unlink()
+                undo.callback(remove)
+                stream.write(step["content"])
+        elif op in ("append", "change"):
+            original = compare_input_file(path, 16 * 1024 * 1024)
+            info, identity = path.stat(), entry_id(path)
+            backup = work / ("source-" + op + ".backup")
+            with backup.open("xb") as saved:
+                saved.write(original)
+            os.utime(backup, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+            def restore():
+                if entry_id(path) != identity:
+                    raise Refusal("isolation: edited source was replaced")
+                path.write_bytes(backup.read_bytes())
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+                backup.unlink()
+
+            undo.callback(restore)
+            with path.open("ab" if op == "append" else "wb") as stream:
+                stream.write(step["content"])
+        elif op in ("remove", "move"):
+            if not path.is_file() or path.stat().st_nlink != 1:
+                raise Refusal("isolation: comparison source is not a physical file")
+            saved = work / ("source-" + op)
+            rename_new(path, saved)
+            parked[path] = saved
+
+            def restore():
+                if saved.exists():
+                    rename_new(saved, path)
+            undo.callback(restore)
+        elif op == "restore":
+            rename_new(parked.pop(path), path)
+        if op in ("append", "add", "change"):
+            os.utime(path, ns=(step["mtime_ns"], step["mtime_ns"]))
+
+
+def compare_root_identity(home, state):
+    info = state.stat()
+    value = "\0".join(("agentdeck-resident-root-v1", str(state), str(home),
+                       str(info.st_dev & ((1 << 64) - 1)), str(info.st_ino)))
+    return hashlib.sha256(os.fsencode(value)).hexdigest()
+
+
+def compare_pipe_io(stream, count, deadline, outgoing=None):
+    fd = stream.fileno()
+    result = bytearray() if outgoing is None else memoryview(outgoing)
+    written = 0
+    while (len(result) if outgoing is None else written) < count:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Refusal("resident:deadline_exceeded")
+        reads, writes, _ = select.select([fd] if outgoing is None else [],
+                                         [] if outgoing is None else [fd], [], remaining)
+        if not (reads or writes) or time.monotonic() > deadline:
+            raise Refusal("resident:deadline_exceeded")
+        try:
+            if outgoing is not None:
+                written += os.write(fd, result[written:])
+            else:
+                chunk = os.read(fd, count - len(result))
+                if not chunk:
+                    raise Refusal("resident:unexpected_eof")
+                result.extend(chunk)
+        except BlockingIOError:
+            continue
+        except BrokenPipeError as error:
+            raise Refusal("resident:broken_pipe") from error
+    return result
+
+
+def compare_unique_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise Refusal("resident:duplicate_field")
+    return value
+
+
+class ComparisonReader:
+    def __init__(self, process, observer, timeout):
+        self.process, self.observer = process, observer
+        self.timeout = min(timeout, 30)
+        self.session = uuid.uuid4().hex
+        self.request = 0
+        os.set_blocking(process.stdin.fileno(), False)
+        os.set_blocking(process.stdout.fileno(), False)
+
+    def exchange(self, frame, reply=True, *, deadline=None):
+        frame["session"] = self.session
+        if deadline is None:
+            deadline = time.monotonic() + self.timeout
+        body = json.dumps(frame).encode("ascii")
+        data = struct.pack(">I", len(body)) + body
+        compare_pipe_io(self.process.stdin, len(data), deadline, data)
+        if not reply:
+            return deadline
+        size, = struct.unpack(">I", compare_pipe_io(self.process.stdout, 4, deadline))
+        if not 0 < size <= (8 << 20):
+            raise Refusal("resident:invalid_reply_size")
+        raw = compare_pipe_io(self.process.stdout, size, deadline)
+        reply = object_fields(json.loads(raw, object_pairs_hook=compare_unique_object))
+        if reply.get("session") != self.session:
+            raise Refusal("resident:wrong_session")
+        return reply
+
+    def hello(self, build, home, state, *, deadline=None):
+        digest = compare_root_identity(home, state)
+        expected = {"type": "ack", "protocol": 1, "session": self.session, "build": build,
+                    "root_identity": digest}
+        response = self.exchange(dict(expected, type="hello"), deadline=deadline)
+        if response != expected:
+            raise Refusal("resident:wrong_ack")
+
+    def read(self, *, deadline=None):
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + self.timeout
+        remaining_ms = int(min(self.timeout, deadline - now) * 1000)
+        if remaining_ms < 1:
+            raise Refusal("resident:deadline_exceeded")
+        self.request += 1
+        reply = self.exchange({"type": "request", "id": self.request, "op": "serving",
+                               "remaining_ms": remaining_ms, "params": {"recent_limit": 6}}, deadline=deadline)
+        if type(reply.get("id")) is not int or reply["id"] != self.request or reply.get("type") != "result":
+            raise Refusal("resident:unexpected_reply")
+        payload = {"type", "id", "session"}
+        if set(reply) == payload | {"miss"} and reply["miss"] is True:
+            return None
+        if set(reply) != payload | {"data"} or not isinstance(reply["data"], dict):
+            raise Refusal("resident:invalid_result")
+        return reply["data"]
+
+    def stop(self):
+        started = time.monotonic()
+        deadline = self.exchange({"type": "stop"}, reply=False)
+        ended = comparison_exit(self.observer, deadline, "resident_stop")
+        if ended < started:
+            raise Refusal("resident_stop:already_exited")
+        return ms(ended - started)
+
+
+def compare_json_reply(log, label):
+    value = object_fields(json.loads(log.read_bytes()))
+    if (value.get("schema_version") != 1 or value.get("command") != label
+            or value.get("error") is not None or not isinstance(value.get("data"), dict)):
+        raise Refusal("finite:invalid_" + label + "_envelope")
+    return value
+
+
+def compare_state_location(value, state, migration):
+    if value.get("state_root") != str(state) or value.get("installed") is not False:
+        raise Refusal("isolation: wrong state-location")
+    if value.get("migration_required", False) is not migration:
+        raise Refusal("comparison: seed migration status differs from scenario")
+
+
+def compare_envelope(value, final, wanted, window):
+    snapshot = object_fields(value.get("data"))
+    if (value.get("schema_version") != 1 or value.get("command") != "desktop.serving"
+            or value.get("error") is not None
+            or publication_id(snapshot) != final or compare_today(snapshot, wanted, window, None)
+            or not compare_usage_complete(snapshot)):
+        raise Refusal("comparison: serving read does not match final usage publication")
+
+
+def compare_fingerprint(identity, fixture_hash, input_identity, host, plan):
+    return canonical_digest([identity, fixture_hash, input_identity, host, plan])
+
+
+def compare_stats(pairs):
+    distributions = {}
+    for pair in pairs:
+        if not pair["eligible"]:
+            continue
+        for arm, steps in pair["arms"].items():
+            for step, item in steps.items():
+                for label, value in item["metrics"].items():
+                    if isinstance(value, list):
+                        for index, reading in enumerate(value):
+                            series = distributions.setdefault((arm, step, label, index), [])
+                            series.append(reading)
+                    else:
+                        distributions.setdefault((arm, step, label, None), []).append(value)
+    result = {}
+    for (arm, step, label, index), values in distributions.items():
+        metric = label if index is None else f"{label}[{index}]"
+        sorted_values = sorted(values)
+        result.setdefault(arm, {}).setdefault(step, {})[metric] = {
+            "raw": values, "n": len(values), "median": statistics.median(values),
+            "p95": sorted_values[math.ceil(0.95 * len(values)) - 1] if len(values) > 1 else None,
+        }
+    return result
+
+
+def comparison_pair(index, steps, invoke):
+    order = ("finite", "resident") if index % 2 else ("resident", "finite")
+    pair = {"pair": index, "order": order, "arms": {}, "failures": [], "missing": [], "pollution": []}
+    for arm in order:
+        try:
+            pair["arms"][arm] = invoke(arm)
+        except Polluted as error:
+            pair["pollution"].append(str(error))
+            break
+        except Interrupted:
+            raise
+        except (Refusal, OSError, subprocess.SubprocessError):
+            pair["failures"].append(arm + ":input_or_runner_failed")
+            break
+    for arm in order:
+        observed = pair["arms"].get(arm, {})
+        for step in steps:
+            row = observed.get(step)
+            prefix = f"{arm}/{step}:"
+            if row is None:
+                pair["missing"].append(prefix + "not_observed")
+                continue
+            for key in ("failures", "missing", "pollution"):
+                pair[key].extend(prefix + item for item in row[key])
+    pair["eligible"] = not (pair["failures"] or pair["missing"] or pair["pollution"])
+    return pair
+
+
+def compare_report(pairs, requested, baseline, previous):
+    failures = sum(bool(pair["failures"]) for pair in pairs)
+    eligible = sum(pair["eligible"] for pair in pairs)
+    drift = previous is not None and previous != baseline
+    emit("comparison_summary", eligible_pairs=eligible, failed_pairs=failures,
+         missing_pairs=sum(bool(pair["missing"]) for pair in pairs),
+         polluted_pairs=sum(bool(pair["pollution"]) for pair in pairs),
+         baseline={"id": baseline, "previous": previous, "drift": drift, "source": "current_finite_arm",
+                   "status": "rebuilt" if drift and eligible == requested and not failures else
+                             "rebuild_incomplete" if drift else "collected" if eligible == requested else "incomplete"},
+         d4_gate={"status": "thresholds_unset", "decision_source": None, "baseline_id": baseline,
+                  "measurement_policy": None, "thresholds": None},
+         d4_write_wait=D4_WRITE_WAIT, d4_process_energy=D4_ENERGY, distributions=compare_stats(pairs))
+    return 1 if failures else 0 if eligible == requested else 3
+
+
+def compare_row():
+    return {"metrics": {}, "audit": {}, "publications": [], "failures": [], "missing": [], "pollution": []}
+
+
+class CompareArm:
+    def __init__(self, args, arm, fixture, trial, binary, home, work, env, kernel):
+        self.args, self.arm, self.fixture, self.trial = args, arm, fixture, trial
+        self.home, self.state = home, home / COMPARE_STATE
+        self.binary, self.work, self.env = binary, work, env
+        self.tree = Tree(kernel, binary, args.max_foreign_cpu)
+        self.reader = None
+        self.resident_process = None
+        self.bursts = 0
+        self.sampling = False
+        self.window = compare_day(fixture["day_utc"])
+        self.rows = {}
+        self.launch_number = 0
+        self.state_identity = entry_id(self.state)
+        self.image = entry_id(binary)
+        self.trace_root = work / "traces" / trial.name
+        self.trace_root.mkdir(mode=0o700)
+        account = Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+        profile = sandbox(env, binary, Path(env["TMPDIR"]) / "ad-s", account)
+        self.prefix = ["/usr/bin/sandbox-exec", "-p", profile, str(binary)]
+        self.foreground = self.prefix + ["--state-dir", str(self.state)]
+
+    def check_paths(self):
+        if (self.state.resolve() != self.state or self.binary.resolve() != self.binary
+                or self.home.resolve() != self.home or entry_id(self.state) != self.state_identity
+                or entry_id(self.binary) != self.image):
+            raise Refusal("isolation: comparison image or state root changed")
+
+    def launch(self, label, arguments, trace=None):
+        self.check_paths()
+        self.launch_number += 1
+        log = self.trial / f"{label}-{self.launch_number}.json"
+        env = self.env if trace is None else dict(self.env, AGENTDECK_PERF_OUT=str(trace))
+        started = time.monotonic()
+        child = self.tree.start(self.foreground + list(arguments), env, self.home, log)
+        return child, log, started
+
+    def finite(self, label, arguments, *, deadline=None):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise Refusal(label + ":deadline_exceeded")
+        child, log, started = self.launch(label, ("--format", "json", *arguments))
+        limit = started + self.args.timeout if deadline is None else deadline
+        elapsed = comparison_exit(self.tree.exits[child.pid], limit, label) - started
+        return compare_json_reply(log, label), ms(elapsed)
+
+    def location(self, migration):
+        value, _ = self.finite("desktop.state-location", ("desktop", "state-location"))
+        compare_state_location(value["data"], self.state, migration)
+
+    def preflight(self):
+        upgrade = self.args.scenario == "upgrade-first"
+        self.location(upgrade)
+        version, _ = self.finite("version", ("version",))
+        self.build = version["data"]
+        if set(self.build) != COMPARE_BUILD_FIELDS or any(not isinstance(v, str) for v in self.build.values()):
+            raise Refusal("comparison: version identity is malformed")
+        ready = self.args.scenario.startswith("ready-")
+        unready = self.args.scenario.startswith("unready-")
+        cached_file = self.state / "desktop-serving-snapshot.json"
+        if (ready or upgrade or unready) and cached_file.exists() != ready:
+            raise Refusal("comparison: seed cache presence differs from scenario")
+        if ready or unready:
+            # Serving identity includes the DB inodes. Verify a new publication
+            # at this exact root after restoring the seed for each arm.
+            child, log, started = self.launch("prewarm", ("--format", "ndjson", "desktop", "bootstrap"))
+            ids = []
+            observer = self.tree.exits[child.pid]
+            result = terminal(log, started, observer, self.args.timeout, ids)
+            comparison_exit(observer, started + self.args.timeout, "prewarm")
+            self.settled()
+            if not ids or not ids[-1] or not fully_prepared(result["publications"][-1]):
+                raise Refusal("comparison: prewarm did not publish a prepared generation")
+            if unready:
+                cached_file.unlink()
+        settled = wait_for_scanner_quiet(self.tree.kernel, self.args.max_foreign_cpu)
+        if settled["status"] != "settled":
+            raise Polluted("scanner_settle_timeout")
+        before = power_state()
+        power_pollution(self.tree.pollution, self.args.power, before, before)
+        if self.tree.pollution:
+            raise Polluted(",".join(sorted(self.tree.pollution)))
+        return upgrade
+
+    def start_measurement(self):
+        if self.sampling:
+            return
+        self.tree.start_sampling(self.args.min_idle)
+        wait_for(lambda: any("host_idle_percent" in sample for sample in self.tree.host_samples),
+                 self.tree, self.args, "comparison:host_cpu_unobserved", timeout=8)
+        if self.tree.pollution:
+            raise Polluted(",".join(sorted(self.tree.pollution)))
+        self.sampling = True
+
+    def readiness(self):
+        ready = self.args.scenario.startswith("ready-")
+        unready = self.args.scenario.startswith("unready-")
+        cached = compare_cache(self.state)
+        if ready:
+            value, _ = self.finite("desktop.serving", READS["serving_v2"])
+            snapshot = value["data"]
+            header = object_fields(snapshot.get("header"))
+            if (not cached or publication_id(snapshot) != cached["id"] or not fully_prepared(serving_shape(snapshot))
+                    or header.get("timezone") != "UTC"
+                    or (header.get("window_start"), header.get("window_end")) != self.window):
+                raise Refusal("comparison: ready seed is not a verified serving hit")
+        if unready:
+            value, _ = self.finite("desktop.serving", READS["serving_v2"])
+            observed = read_diagnostics("serving_v2", value, [])
+            if cached or value.get("partial") is not True or observed["observed_path"] != "today_only_fallback":
+                raise Refusal("comparison: unready seed did not take today's fallback")
+        return cached
+
+    def scan(self, step, row, upgrade):
+        self.tree.phase = step["operation"]
+        trace = self.trace_root / step["operation"]
+        trace.mkdir(mode=0o700)
+        cached = self.readiness()
+        if self.args.scenario == "settlement":
+            with compare_db(self.state / COMPARE_DATABASES[0]) as db:
+                before, = db.execute("SELECT count(*) FROM telemetry_contributions").fetchone()
+                row["metrics"]["contributions_before"] = before
+                active = compare_active_threads(db)
+                row["metrics"]["active_threads_before"] = active
+                if active != step["active_threads_before"]:
+                    row["failures"].append("audit:start_active_threads_mismatch")
+        self.start_measurement()
+        if upgrade:
+            response, elapsed = self.finite("state.migrate", ("state", "migrate"))
+            if response["data"].get("migrated") is not True:
+                raise Refusal("comparison: migration did not complete")
+            row["metrics"]["migration_ms"] = elapsed
+            self.location(False)
+        child, log, started = self.launch("bootstrap", ("--format", "ndjson", "desktop", "bootstrap"), trace)
+        observer = self.tree.exits[child.pid]
+        try:
+            final = comparison_round(log, observer, started, self.args.timeout, step, self.window,
+                                     cached["id"] if cached else None, row)
+        except (ValueError, TypeError):
+            row["failures"].append("bootstrap:malformed_stream")
+            final = None
+        if final is not None:
+            migration_ms = row["metrics"].get("migration_ms", 0)
+            row["metrics"]["round_with_settlement_ms"] = migration_ms + row["metrics"]["terminal_ms"]
+            if "today_first_ms" in row["metrics"]:
+                row["metrics"]["today_first_including_migration_ms"] = migration_ms + row["metrics"]["today_first_ms"]
+            if self.args.scenario.startswith("ready-") and len(row["publications"]) != 1:
+                row["failures"].append("bootstrap:ready_not_final_only")
+        if any(failure.endswith("deadline_exceeded") for failure in row["failures"]):
+            # Leave this stage before trying another wait for the same process.
+            return None
+        self.settled()
+        if observer.cpu_ns is not None:
+            row["metrics"]["finite_bootstrap_cpu_ms"] = observer.cpu_ns / 1_000_000
+        else:
+            row["missing"].append("bootstrap:client_cpu")
+        try:
+            compare_trace(trace_metrics(trace, comparison=True), row)
+        except MissingComparison as error:
+            row["missing"].append(str(error))
+        except OSError:
+            row["missing"].append("trace:unavailable")
+        except (ValueError, KeyError, Refusal):
+            row["failures"].append("trace:malformed_or_unfinished")
+        if "sources" in step and row["metrics"].get("sources") != step["sources"]:
+            if "sources" in row["metrics"]:
+                row["failures"].append("trace:unexpected_source_count")
+            else:
+                row["missing"].append("trace:source_count")
+        try:
+            compare_audit(self.state, step, row)
+            if self.args.scenario == "settlement":
+                with compare_db(self.state / COMPARE_DATABASES[0]) as db:
+                    after, = db.execute("SELECT count(*) FROM telemetry_contributions").fetchone()
+                row["metrics"]["contributions_after"] = after
+                for key in COMPARE_SETTLEMENT_COUNTS:
+                    metric = key if key.startswith("contributions_") else "settlement_" + key
+                    if metric in row["metrics"] and row["metrics"][metric] != step[key]:
+                        row["failures"].append("audit:unexpected_" + metric)
+                if step["operation"] == "repeat" and (
+                        after != row["metrics"]["contributions_before"]
+                        or any(row["metrics"].get("settlement_" + key, 0) for key in ("owned", "retracted", "restored"))):
+                    row["failures"].append("audit:repeat_changed_contributions")
+        except MissingComparison as error:
+            row["missing"].append(str(error))
+        except sqlite3.Error:
+            row["failures"].append("audit:database_error")
+        cache = compare_cache(self.state)
+        if final is not None and not cache:
+            row["missing"].append("bootstrap:final_readback_missing")
+        elif final is not None and (cache["id"] != final or not cache["usage_complete"]):
+            row["failures"].append("bootstrap:final_readback_mismatch")
+        return final
+
+    def require_reader_alive(self):
+        if self.reader is not None and self.reader.observer.done.is_set():
+            if self.reader.observer.error is not None:
+                raise Refusal("resident:exit_observation_failed")
+            raise Refusal("resident:exited_before_stop")
+
+    def settled(self):
+        pid = self.reader.process.pid if self.reader else None
+
+        def drained():
+            self.require_reader_alive()
+            return not transient_state(self.state) and not (set(self.tree.snapshot(capture=False)) - {pid})
+
+        wait_for(drained, self.tree, self.args, "comparison:worker_drain_deadline_exceeded")
+
+    def reads(self, step, final, row):
+        self.tree.phase = "reads"
+        metrics = row["metrics"]
+        metrics.update(read_starts=0, resident_misses=0, repeat_reads_ms=[], finite_read_exit_ms=[])
+        cold = self.bursts == 0
+        self.bursts += 1
+        for index in range(self.args.reads):
+            began = time.monotonic()
+            deadline = began + min(30, self.args.timeout)
+            value = None
+            if self.arm == "resident":
+                if self.reader is None:
+                    self.check_paths()
+                    process = self.tree.start(self.prefix + ["desktop-resident"], self.env, self.home)
+                    metrics["read_starts"] += 1
+                    self.resident_process = process
+                    self.reader = ComparisonReader(process, self.tree.exits[process.pid], self.args.timeout)
+                    self.reader.hello(self.build, self.home, self.state, deadline=deadline)
+                self.check_paths()
+                value = self.reader.read(deadline=deadline)
+                if value is None:
+                    metrics["resident_misses"] += 1
+                    if "resident:prepared_read_missed" not in row["missing"]:
+                        row["missing"].append("resident:prepared_read_missed")
+            if value is None:
+                metrics["read_starts"] += 1
+                value, elapsed = self.finite("desktop.serving", READS["serving_v2"], deadline=deadline)
+                metrics["finite_read_exit_ms"].append(elapsed)
+            compare_envelope(value, final, step["today_tokens"], self.window)
+            ended = time.monotonic()
+            if ended > deadline:
+                raise Refusal("comparison:read_deadline_exceeded")
+            duration = ms(ended - began)
+            if index == 0:
+                metrics["cold_first_read_ms" if cold else "warm_first_read_ms"] = duration
+            else:
+                metrics["repeat_reads_ms"].append(duration)
+
+    def rest(self, row):
+        self.tree.phase = "idle"
+        self.settled()
+        start = time.monotonic()
+
+        def idle_window():
+            self.require_reader_alive()
+            recent = [stamp for stamp, _ in self.tree.tree_samples if stamp >= start]
+            return len(recent) >= 2 and recent[-1] - recent[0] >= self.args.idle_seconds
+
+        wait_for(idle_window, self.tree, self.args, "comparison:idle_sampling_deadline_exceeded",
+                 timeout=self.args.idle_seconds + 8)
+        samples = self.tree.tree_samples.copy()
+        end = samples[-1][0]
+        self.require_reader_alive()
+        pid = self.reader.process.pid if self.reader else None
+        expected = {pid} if pid is not None else set()
+        if any(set(live) != expected for stamp, live in samples if start <= stamp <= end):
+            raise MissingComparison("comparison:idle_tree_membership_unverified")
+        idle = sample_idle(samples, start, end, self.tree.kernel.energy_reason)
+        for key in ("observations", "duration_ms", "cpu_ms", "peak_rss_bytes",
+                    "package_idle_wakeups_s", "interrupt_wakeups_s"):
+            row["metrics"]["idle_" + key] = idle[key]
+
+        self.tree.phase = "contention"
+        def start_scan(label):
+            return self.launch(label, ("--format", "ndjson", "desktop", "bootstrap"))
+
+        cancel = cancel_under_contention(self.tree, start_scan, self.home, self.args,
+                                        state_name=COMPARE_STATE, resident_pid=pid, usage_only=True)
+        for key in ("blocker_overlap_ms", "cancel_to_scan_lock_release_ms", "cancel_to_cli_exit_ms"):
+            row["metrics"][key] = cancel[key]
+        row["audit"]["cancel_wait_scope"] = "usage_wal_observed_scan_lock"
+        self.settled()
+        self.tree.phase = "exit"
+        if self.reader:
+            row["metrics"]["resident_stop_to_exit_ms"] = self.reader.stop()
+            self.reader = None
+        self.settled()
+        self.tree.stop_sampling()
+        self.tree.check_sampler()
+        self.tree.sample(self.args.min_idle, final=True)
+
+    def run(self):
+        row = self.rows["preflight"] = compare_row()
+        self.before_power = power_state()
+        clock_before = power_clock()
+        try:
+            upgrade = self.preflight()
+            undo = ExitStack()
+            parked = {}
+            try:
+                for step in self.fixture["steps"]:
+                    row = self.rows[step["operation"]] = compare_row()
+                    row["fixture_cases"] = sorted(case for case, operations in self.fixture.get("cases", {}).items()
+                                                   if step["operation"] in operations)
+                    compare_source(self.home, step, undo, parked, self.trial)
+                    final = self.scan(step, row, upgrade)
+                    if final is None or any(item.endswith("deadline_exceeded") for item in row["failures"]):
+                        return self.rows
+                    self.reads(step, final, row)
+                row = self.rows["rest"] = compare_row()
+                self.rest(row)
+            finally:
+                # Keep source undo and process cleanup in the same interrupt
+                # barrier. If either fails, retain the frozen material.
+                with defer_interrupts():
+                    self.args.compare_source_restore_unverified = True
+                    self.close(row)
+                    undo.close()
+                    self.args.compare_source_restore_unverified = False
+        except Interrupted:
+            row["missing"].append("comparison:interrupted")
+            raise
+        except Polluted as error:
+            row["pollution"].append(str(error))
+        except MissingComparison as error:
+            row["missing"].append(str(error))
+        except subprocess.TimeoutExpired:
+            row["failures"].append("comparison:command_deadline_exceeded")
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, subprocess.SubprocessError):
+            row["failures"].append("comparison:io_or_protocol_error")
+        except Refusal as error:
+            row["failures"].append(str(error))
+        finally:
+            try:
+                self.close(row)
+                power_pollution(self.tree.pollution, self.args.power, self.before_power, power_state())
+            except (OSError, Refusal, subprocess.SubprocessError):
+                row["failures"].append("comparison:final_observation_unavailable")
+            if datetime.now(timezone.utc).date().isoformat() != self.fixture["day_utc"]:
+                self.tree.pollution.add("business_day_changed")
+            slept = asleep_ms(clock_before, power_clock())
+            if slept >= 100:
+                self.tree.pollution.add("host_slept")
+            row["pollution"].extend(sorted(self.tree.pollution))
+            emit("comparison_arm", slept_ms=slept, arm=self.arm, trial=self.trial.name, observations=self.rows,
+                 host_samples=self.tree.host_samples, cpu_accounting=self.tree.cpu_coverage())
+        return self.rows
+
+    def close(self, row):
+        if getattr(self, "closed", False):
+            return
+        self.closed = True
+        self.args.compare_cleanup_unverified = True
+        with defer_interrupts():
+            try:
+                self.tree.close()
+                if any(not observer.done.is_set() for observer in self.tree.launches) or self.tree.snapshot(capture=False):
+                    raise Refusal("comparison:owned_processes_remain")
+                self.args.compare_cleanup_unverified = False
+            except (OSError, Refusal, subprocess.SubprocessError) as error:
+                row["failures"].append("comparison:process_cleanup_unverified")
+                raise Refusal("comparison:cannot_prove_owned_process_cleanup") from error
+            finally:
+                if self.resident_process is not None:
+                    for stream in (self.resident_process.stdin, self.resident_process.stdout, self.resident_process.stderr):
+                        stream.close()
+
+
+def run_compare(args, script):
+    if sys.platform != "darwin":
+        raise Refusal("macOS process accounting and sandbox required")
+    root = run_root(args.root)
+    entry = root / "input"
+    home = entry / "home"
+    state = home / COMPARE_STATE
+    check_directory(entry, "comparison input", root)
+    check_directory(home, "comparison HOME", root)
+    check_directory(state, "comparison seed", root)
+    if os.path.lexists(home / ".agentdeck"):
+        raise Refusal("isolation: comparison HOME contains another state root")
+    fixture = compare_fixture(args, entry)
+    with exclusive():
+        if any(root.glob("m.*/original-state")):
+            raise Polluted("previous_control_restore_pending")
+        no_runtime(home, COMPARE_STATE)
+        args.input_identity = input_digest(home)
+        for name in COMPARE_DATABASES:
+            path = state / name
+            if not path.is_file():
+                raise Refusal("comparison fixture lacks a frozen database pair")
+            with path.open("rb") as database:
+                header = database.read(20)
+                if header[:16] != b"SQLite format 3\0" or header[18:20] != b"\x02\x02":
+                    raise Refusal("comparison fixture database is not in WAL mode")
+        with private_work(root) as work:
+            binary = work / "Fixture.app/Contents/Helpers/agentdeck"
+            binary.parent.mkdir(mode=0o700, parents=True)
+            identity = candidate(args.binary, args.commit, args.sha256, args.build, binary, require_clean=True)
+            (work / "traces").mkdir(mode=0o700)
+            kernel = Darwin()
+            args.power = power_state()
+            host = {"machine": command("/usr/sbin/sysctl", "-n", "hw.model"),
+                    "os": command("/usr/bin/sw_vers", "-buildVersion"), "architecture": os.uname().machine,
+                    "memory_bytes": int(command("/usr/sbin/sysctl", "-n", "hw.memsize")),
+                    "logical_cpus": kernel.cpu_count, "power": args.power, "sqlite_probe": sqlite3.sqlite_version,
+                    "host_tag": canonical_digest(os.uname().nodename)}
+            plan = {key: getattr(args, key) for key in ("scenario", "pairs", "reads", "idle_seconds",
+                                                        "hold_ms", "timeout", "min_idle", "max_foreign_cpu")}
+            plan.update(day_utc=fixture["day_utc"], clock="monotonic", journal="WAL", script_sha256=sha256(script))
+            baseline = compare_fingerprint(identity, args.fixture_sha256, args.input_identity, host, plan)
+            emit("run", mode="compare", candidate=identity, fixture_sha256=args.fixture_sha256,
+                 input=args.input_identity, host=host, plan=plan, baseline_id=baseline)
+            initial_pollution = set()
+            power_pollution(initial_pollution, args.power, args.power, args.power)
+            if initial_pollution:
+                raise Polluted(",".join(sorted(initial_pollution)))
+            original = work / "original-state"
+            try:
+                with defer_interrupts():
+                    rename_new(state, original)
+                env = isolated_env(root, home, work, "UTC", COMPARE_STATE)
+                env["AGENTDECK_TEST_HOME"] = str(home)
+                env["GODEBUG"] = "containermaxprocs=0"
+                pairs = []
+
+                def invoke(arm):
+                    if (getattr(args, "compare_cleanup_unverified", False)
+                            or getattr(args, "compare_source_restore_unverified", False)):
+                        raise Polluted("comparison:process_cleanup_unverified")
+                    with restored_inputs(args, home, original, COMPARE_STATE):
+                        if sha256(binary) != args.sha256:
+                            raise Refusal("comparison: candidate copy changed")
+                        trial = work / f"pair-{index}-{arm}"
+                        trial.mkdir(mode=0o700)
+                        return CompareArm(args, arm, fixture, trial, binary, home, work, env, kernel).run()
+
+                steps = ("preflight", *(step["operation"] for step in fixture["steps"]), "rest")
+                for index in range(1, args.pairs + 1):
+                    pair = comparison_pair(index, steps, invoke)
+                    emit("comparison_pair", **{key: value for key, value in pair.items() if key != "arms"})
+                    pairs.append(pair)
+                    if pair["failures"] or getattr(args, "compare_cleanup_unverified", False):
+                        break
+                return compare_report(pairs, args.pairs, baseline, args.baseline_id)
+            finally:
+                with defer_interrupts():
+                    if original.exists():
+                        if getattr(args, "compare_cleanup_unverified", False) or getattr(args, "compare_source_restore_unverified", False):
+                            emit("comparison_recovery", reason="cleanup_unverified", directory=str(work))
+                        else:
+                            rename_new(original, state)
+                            if input_digest(home) != args.input_identity:
+                                raise Refusal("comparison: frozen input did not restore")
 
 
 # lifecycle: an isolated App on a real desktop, and the CLI beside it.
@@ -4355,6 +5529,8 @@ def main(argv, script, mode="control"):
             return run_lifecycle(parse_lifecycle(argv), script)
         if mode == "handoff":
             return run_lifecycle(parse_lifecycle(argv, mode), script, Handoff)
+        if mode == "compare":
+            return run_compare(parse_compare(argv), script)
         return run(parse(argv), script)
     except Polluted as error:
         emit("refused", reason="polluted", pollution=[str(error)])
