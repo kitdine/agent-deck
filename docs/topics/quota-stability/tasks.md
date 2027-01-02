@@ -18,7 +18,7 @@ updated: 2026-12-26
 | architecture.md | [x] | [x] |
 | tasks.md | [x] | [x] |
 
-CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX 修订者在复评前完成[菜单栏](ux/menubar.md)与 [Widget](ux/widget.md) 的 17 张[标本登记](ux/prototype/manifest.json)。共享原型使用 `cd prototype && npm run --offline build:single`，以 `T7_OUTPUT="$staging" node tools/quota-stability-specimens.mjs --generate` 输出至独立暂存目录，核对后只替换所选标本并登记指纹。用 `node tools/quota-stability-specimens.mjs --check` 校验选窗、准确文案、读时、轨道颜色、停运署名、控件、几何、文件哈希和复渲。7、8 使用已复评的标本。
+CLI 和设置没有新增交互，无对应 UX 文档。文档修订阶段由 UX 修订者在复评前完成[菜单栏](ux/menubar.md)与 [Widget](ux/widget.md) 的 29 张[标本登记](ux/prototype/manifest.json)。共享原型使用 `cd prototype && npm run --offline build:single`，以 `T7_OUTPUT="$staging" node tools/quota-stability-specimens.mjs --generate` 输出至独立暂存目录，核对后只替换所选标本并登记指纹。用 `node tools/quota-stability-specimens.mjs --check` 校验选窗、准确文案、读时、轨道颜色、停运署名、控件、几何、文件哈希和复渲。7、8 使用已复评的标本。
 
 ## Tasks
 

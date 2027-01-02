@@ -5,7 +5,7 @@ import { AuxiliarySessions, sessionCaseTotals } from "./AuxiliarySessions.jsx";
 import { ServingStatus, ServingEmptyPopover } from "./ServingSnapshot.jsx";
 import { Hint, HintProvider, useHintLayer } from "./Hint.jsx";
 import { ProviderSwitchPicker, useProviderSwitchSession } from "./ProviderSwitchPicker.jsx";
-import { quotaReadAge, quotaStabilityCopy, quotaUnavailable, quotaWindowStatus } from "./quotaStability.js";
+import { quotaEmptyState, quotaReadAge, quotaStabilityCopy, quotaUnavailable, quotaWindowStatus } from "./quotaStability.js";
 import { pickerClients, providerReadRoutes, providerSwitchTargetID } from "./providerSwitchPicker.js";
 import { AttributionPanel } from "./Attribution.jsx";
 import { BreakdownPanel } from "./Breakdown.jsx";
@@ -707,7 +707,9 @@ function QuotaIdentity({ entry, lang, now }) {
 
   const colon = lang === "zh" ? "：" : ": ";
   const detailItems = [];
-  if (orgDisplay) {
+  // 没有读数的卡片（T7）：登录区只留账号一行，不带组织与登录套餐。
+  const accountOnly = entry.stability && entry.windows.length === 0;
+  if (orgDisplay && !accountOnly) {
     detailItems.push({
       key: "org",
       node: (
@@ -718,7 +720,7 @@ function QuotaIdentity({ entry, lang, now }) {
       speech: orgDisplay,
     });
   }
-  if (showIdPlan) {
+  if (showIdPlan && !accountOnly) {
     detailItems.push({
       key: "plan",
       node: (
@@ -852,6 +854,8 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
   // 规则 1：标题右侧只写读取时间（过期时加 · 已过期，失效或无读取时间时为 —），
   // 来源名置于悬停提示与无障碍名称；未识别的来源只有时间。
   const headSource = entry.source ? dict.quota.sources[entry.source] ?? null : null;
+  // T7：没有窗口的卡片把状态词放在标题行的读取时间位置，不画缺失行。
+  const emptyState = entry.stability ? quotaEmptyState(entry, lang) : null;
   const headText = invalidatedReason || age == null ? "—" : entry.stale ? `${age} · ${dict.quota.stale}` : age;
   const headHelp =
     invalidatedReason || age == null
@@ -874,7 +878,7 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
   }
 
   return (
-    <div className="card quota-client" data-client={entry.client}>
+    <div className={`card quota-client${emptyState ? " is-empty-title" : ""}`} data-client={entry.client}>
       <div className="card-head">
         <strong>{dict.clients[entry.client]}</strong>
         {pill?.text ? (
@@ -886,9 +890,11 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
             {pill.text}
           </span>
         ) : null}
-        <small title={headHelp} aria-label={headHelp}>
-          {headText}
-        </small>
+        {emptyState ? <b data-quota-empty={emptyState.key}>{emptyState.text}</b> : (
+          <small title={headHelp} aria-label={headHelp}>
+            {headText}
+          </small>
+        )}
       </div>
 
       {/* 最近一次探测失败而此前的窗口仍保留：位于窗口之前。没有窗口的失败仍走下面的缺失行。 */}
@@ -899,7 +905,9 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
       {entry.stability && !entry.attribution_confirmed && (
         <p className="quota-failure" data-marker="attribution">{lang === "zh" ? "账号未确认" : "Account unconfirmed"}</p>
       )}
-      {notApplicable ? (
+      {emptyState ? emptyState.cause ? <p className="quota-failure">{emptyState.cause}</p>
+        // 原生在卡片内嵌一张 PanelNote，这里用同样的卡片与说明样式。
+        : emptyState.manualHint && <div className="card" data-quota-manual-hint><EmptyNote text={agyCopy[lang].policy} /></div> : notApplicable ? (
         <QuotaMissing label={dict.quota.noWindows} reason={entry.applicable_reason ?? "not_official"} dict={dict} />
       ) : invalidatedReason ? (
         <QuotaMissing
@@ -995,7 +1003,7 @@ function QuotaClient({ entry, lang, now, openCredits, closeCredits, creditsOpenF
 
       {planNotice && !nativeEmptyCard && <QuotaMissing label={dict.quota.plan} reason={planNotice} dict={dict} />}
 
-      {!notApplicable && !entry.stability && <QuotaIdentity entry={entry} lang={lang} now={now} />}
+      {!notApplicable && (!entry.stability || entry.attribution_confirmed) && <QuotaIdentity entry={entry} lang={lang} now={now} />}
     </div>
   );
 }
@@ -1074,7 +1082,7 @@ function QuotaPanel({ lang, variant, openCredits, closeCredits, creditsOpenFor, 
   const now = quotaMeta.now;
   const payload = presentation ?? (agy ? agyQuotaPayload(quota("unifiedReal"), agy, now) : quota(variant));
   if (payload.available === false && presentation) {
-    return <section className="panel" role="status"><p className="card" data-quota-unavailable>{quotaUnavailable(lang)}</p></section>;
+    return <section className="panel" role="status"><div className="card" data-quota-unavailable><EmptyNote text={quotaUnavailable(lang)} /></div></section>;
   }
   // 提示只出现一次。两张卡各挂一句「去设置里开」，读者会以为是两个开关。
   const readingOff = payload.clients.every((entry) => entry.failure === "probe_disabled");
@@ -2126,6 +2134,7 @@ function PopoverSurface({
             <span className="tab-label">{dict.tabs[key]}</span>
             {(schema || (!historyPanelPreparing(key) && (
               (state === "partial" && key === "attribution")
+              || (key === "quota" && quotaPresentation?.available === false)
               || (missingHistory && key !== "quota")
               || (missingUsageDomain && ["usage", "breakdown", "attribution"].includes(key))
             ))) && (

@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { agyCopy } from "../src/antigravity.js";
 
 const mode = process.argv[2];
 assert(["--generate", "--check"].includes(mode), "Choose --generate or --check");
@@ -23,7 +24,16 @@ const cases = [];
 for (const scenario of ["unavailable", "menubar"]) {
   for (const lang of ["zh", "en"]) for (const theme of ["light", "dark"]) {
     cases.push({ scenario, lang, theme, name: `menubar-${scenario === "menubar" ? "mixed" : scenario}-${lang}-${theme}-420`,
-      width: 420, statuses: scenario === "menubar" ? ["retained", "retained", "expired", "history"] : [] });
+      width: 420, statuses: scenario === "menubar" ? ["retained", "retained", "expired", "history"] : [],
+      // The sign-in areas make the Chinese cards 12 px taller than the panel.
+      scroll: scenario === "menubar" && lang === "zh" ? 16 : 0 });
+  }
+}
+// Cards without a window.
+for (const card of ["withdrawn", "no-reading", "client-unavailable", "non-subscription", "never-probed", "never-probed-antigravity"]) {
+  for (const [lang, theme] of [["zh", "light"], ["en", "dark"]]) {
+    cases.push({ scenario: `card-${card}`, lang, theme, name: `menubar-card-${card}-${lang}-${theme}-420`,
+      width: 420, statuses: [], manualHint: agyCopy[lang].policy });
   }
 }
 for (const [size, lang, theme, width, height, statuses] of [
@@ -98,7 +108,32 @@ function inspect(item) {
   if (item.scenario === "unavailable" && (
     root.querySelectorAll("[data-quota-unavailable]").length !== 1 || root.querySelector(".quota-client")))
     errors.push("whole-section failure rendered as a client card");
+  const marks = [...root.querySelectorAll(".tab-warn")].map((node) => node.closest("[data-tab]").dataset.tab).join();
+  if (!item.size && marks !== (item.scenario === "unavailable" ? "quota" : ""))
+    errors.push(`wrong tab marks: ${marks}`);
+  if (item.scenario === "unavailable") {
+    const line = root.querySelector("[data-quota-unavailable] > .empty-note");
+    const note = line ? getComputedStyle(line) : {};
+    if (note.fontSize !== "12px" || note.textAlign !== "center") errors.push("unavailable note lost the panel note style");
+  }
+  const cards = item.size ? [] : [...root.querySelectorAll(".quota-client")];
+  if (cards.length && cards.map((node) => node.dataset.client).join() !==
+      (item.scenario === "card-never-probed-antigravity" ? "codex,antigravity" : "codex,claude,antigravity"))
+    errors.push("wrong card order");
+  for (const card of cards) {
+    const style = getComputedStyle(card);
+    if (parseFloat(style.paddingTop) + parseFloat(style.borderTopWidth) !== 12 ||
+        parseFloat(style.paddingBottom) + parseFloat(style.borderBottomWidth) !== 12)
+      errors.push(`card padding differs from 12 pt: ${card.dataset.client}`);
+  }
   if (item.scenario === "menubar") {
+    const signedIn = cards.filter((node) => node.querySelector(".quota-identity-email")).map((node) => node.dataset.client).join();
+    const notes = [...cards[1].querySelectorAll(":scope > p")].map((node) => node.textContent).join();
+    if (notes !== (item.lang === "zh" ? "更新失败" : "Update failed")) errors.push(`the failure says more than it should: ${notes}`);
+    if (signedIn !== "codex,claude") errors.push(`wrong sign-in areas: ${signedIn}`);
+    const previous = root.querySelector(".quota-previous").getBoundingClientRect();
+    const line = root.querySelector(".quota-previous").closest(".quota-window-line").getBoundingClientRect();
+    if (Math.abs(previous.right - line.right) > 0.5) errors.push("last period is not flush right");
     const expected = [["five_hour", null], ["seven_day", "retained"], ["seven_day_model:long", "retained"]];
     for (const [key, mark] of expected) {
       const row = root.querySelector(`[data-quota-window="${key}"]`);
@@ -108,6 +143,43 @@ function inspect(item) {
     const model = root.querySelector('[data-quota-window="seven_day_model:long"] .quota-window-label');
     if (!model?.title || model.title.length < (item.lang === "en" ? 55 : 28))
       errors.push("long model name lost its full title");
+  }
+  if (item.scenario.startsWith("card-")) {
+    const words = item.lang === "zh"
+      ? { no_reading: "尚无读数", unavailable: "额度暂不可用", context_changed: "账号已切换", signed_out: "已退出", non_subscription: "非订阅", identity_key_reset: "等待重新确认" }
+      : { no_reading: "No reading yet", unavailable: "Quota temporarily unavailable", context_changed: "Account changed", signed_out: "Signed out", non_subscription: "No subscription", identity_key_reset: "Awaiting verification" };
+    const states = { "card-withdrawn": [null, "context_changed", "identity_key_reset"], "card-no-reading": [null, "no_reading", "no_reading"],
+      "card-client-unavailable": [null, "unavailable", null], "card-non-subscription": [null, "non_subscription", null],
+      "card-never-probed": [null, "no_reading", null], "card-never-probed-antigravity": [null, "no_reading"] }[item.scenario];
+    cards.forEach((card, index) => {
+      const word = card.querySelector("[data-quota-empty]");
+      if ((word?.dataset.quotaEmpty ?? null) !== states[index]) return errors.push(`wrong state on ${card.dataset.client}`);
+      if (!word) return;
+      if (word.textContent !== words[states[index]]) errors.push(`wrong word: ${word.textContent}`);
+      if (card.querySelector(".data-row, .bar-track, .quota-plan, .quota-credits-summary")) errors.push("a card without readings shows old figures");
+      if (!word.closest(".card-head") || card.querySelector(".card-head small, .quota-missing")) errors.push("the state is not in the title line");
+      // Only a failed update adds a line under the title; no state explains itself.
+      const notes = [...card.querySelectorAll(":scope > p")].map((node) => node.textContent).join();
+      const failed = item.scenario === "card-no-reading" && card.dataset.client === "antigravity";
+      if (notes !== (failed ? item.lang === "zh" ? "更新失败" : "Update failed" : "")) errors.push(`unexpected line under the title: ${notes}`);
+      if (card.querySelector(".quota-identity-org, .quota-identity-plan")) errors.push("a card without readings shows more than the account");
+      const hint = card.querySelector(":scope > [data-quota-manual-hint]");
+      if (!!hint !== (item.scenario === "card-never-probed-antigravity")) errors.push("wrong manual refresh hint");
+      if (hint && hint.textContent !== item.manualHint) errors.push("the hint is not the native sentence");
+      if (hint && hint.getBoundingClientRect().bottom > health.top) errors.push("the manual refresh hint is cut off");
+      // The specimens show some of the words. Every one must fit the same place.
+      const shown = word.textContent;
+      const label = card.querySelector(".card-head strong");
+      for (const candidate of Object.values(words)) {
+        word.textContent = candidate;
+        const box = word.getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(label);
+        if (box.left < range.getBoundingClientRect().right + 8 || box.right > card.getBoundingClientRect().right - 12 ||
+            box.height > 20 || word.scrollWidth > word.clientWidth + 1) errors.push(`no room for "${candidate}"`);
+      }
+      word.textContent = shown;
+    });
   }
   const windows = [...root.querySelectorAll("[data-window-key]")].map((node) => node.dataset.windowKey);
   const expected = { small: ["gemini-weekly"], medium: ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"] };
@@ -221,11 +293,14 @@ function inspect(item) {
       errors.push("invalid previous period");
   }
   if (["widget", "menubar", "history"].includes(item.scenario) &&
-      (!root.querySelector('[data-marker="attribution"]') || root.textContent.includes("@")))
+      (!root.querySelector('[data-marker="attribution"]') ||
+      (root.querySelector('[data-client="antigravity"]') ?? root).textContent.includes("@")))
     errors.push("unconfirmed attribution missing or named");
-  if (item.scenario === "menubar") {
+  if (cards.length) {
     const body = root.querySelector(".panel").getBoundingClientRect();
-    for (const node of root.querySelectorAll(".quota-window-values, .quota-window-meta, .quota-failure")) {
+    const top = root.querySelector(".scroll").getBoundingClientRect().top;
+    if (cards[0].querySelector(".card-head strong").getBoundingClientRect().top < top) errors.push("first card title scrolled away");
+    for (const node of root.querySelectorAll(".quota-window-values, .quota-window-meta, .quota-failure, .quota-missing, .quota-identity-row, [data-quota-empty]")) {
       const rect = node.getBoundingClientRect();
       if (rect.left < body.left || rect.right > body.right || rect.bottom > Math.min(body.bottom, health.top) + 1 ||
           node.scrollWidth > node.clientWidth + 1) errors.push("clipped menu item: " + node.textContent);
@@ -311,6 +386,7 @@ try {
   if (recorded) {
     assert.equal(recorded.surface, "quota-stability");
     assert.deepEqual(Object.keys(recorded.files).sort(), cases.map((item) => `${item.name}.png`).sort());
+    assert.deepEqual(recorded.pending_user_confirmation, []);
   }
   for (const item of selectedCases) {
     const url = new URL(preview);
@@ -326,6 +402,7 @@ try {
     }
     assert(loaded, `${item.name}: prototype never rendered (run npm run build:single)`);
     await evaluate(`document.fonts.ready.then(() => new Promise(resolve => setTimeout(resolve, 120, true)))`);
+    if (item.scroll) await evaluate(`(document.querySelector(".popover .scroll").scrollTop = ${item.scroll}, new Promise(resolve => setTimeout(resolve, 60, true)))`);
     const { errors, ...clip } = await evaluate(`(${inspect.toString()})(${JSON.stringify(item)})`);
     assert.equal(errors.length, 0, `${item.name}: ${errors.join("; ")}`);
     const { data } = await call("Page.captureScreenshot", { format: "png", clip: { ...clip, scale: 1 } });
@@ -348,7 +425,7 @@ try {
     console.log(`${item.name} ${clip.width}×${clip.height} OK`);
   }
   if (!check) {
-    const manifest = { surface: "quota-stability", files: { ...recorded?.files, ...assets } };
+    const manifest = { surface: "quota-stability", pending_user_confirmation: [], files: { ...recorded?.files, ...assets } };
     if (!selected) writeFileSync(join(output, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
   }
   console.log(`T7 specimens ${check ? "verified" : "rendered"}: ${selectedCases.length}`);

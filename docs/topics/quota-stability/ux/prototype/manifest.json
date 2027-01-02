@@ -1,45 +1,106 @@
 {
   "surface": "quota-stability",
+  "pending_user_confirmation": [],
   "files": {
     "menubar-unavailable-zh-light-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "a13f46068db192939eae35c6b50dc0a3522a3e3a0f8415b374eff8e8ce40b8c1"
+      "sha256": "556a368d36e91a7977c52f5aeef540fe305d58a515e7b1d738c1c35fcb8ba86b"
     },
     "menubar-unavailable-zh-dark-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "df64d0ce4e6b17de7f0e5cd5b887cc8c0a18cd1a0c06ca20cb161665645e95df"
+      "sha256": "2086a8a55d9d0120acba52f816b4fe9d2dbec4e01ac04484b746f3fb6da459d6"
     },
     "menubar-unavailable-en-light-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "e9b49c4676f3433ad0195daf38420e84eeb0eddc821a8e7afb372afc3b11b2f0"
+      "sha256": "589e1f756bb61d885a4737d7ed15da2776d2d38ff5ad4417dba5a65843985475"
     },
     "menubar-unavailable-en-dark-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "6f2588793122c0e75b016752c83a86a707b3595a8faf06b12f64639d271a4724"
+      "sha256": "c94edf9f6763b706589d7ca6f35f5b6534b4150cb2a34f740c0bc3f2b5d40c95"
     },
     "menubar-mixed-zh-light-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "d2153e65cbd4820da2f850563762755952f15d4000df7f0736cf7eabf8b6880c"
+      "sha256": "27080486dc0642a51bb37982d7bca6a19e406819567b2dd32d1804657a36a00b"
     },
     "menubar-mixed-zh-dark-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "dff7ea38c9cb0f6f7ca372e1fe73e6e9c681a07fabb10d6751f353c995ce9605"
+      "sha256": "7f0685ae2bd608e6d390157b3d4e61912b96a9d8f54f874d2744ef423a125647"
     },
     "menubar-mixed-en-light-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "3cec40c34460e459c6001275183766185c8d09d24ef67ceec39ec28e2d08ea31"
+      "sha256": "9cf13e2a93214b9106a0f028199c9078ed004503d59c76640a39300b2f279a6f"
     },
     "menubar-mixed-en-dark-420.png": {
       "width": 420,
       "height": 760,
-      "sha256": "0de8518eb7627ae95b001174ab22d189d650e326916b52be14945987b3a92f27"
+      "sha256": "e4c8afa77e1e445583ae44a9a433faea2432d360da2e08785b68ba23f65a9cf5"
+    },
+    "menubar-card-withdrawn-zh-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "095c09f2d07654b241e1a799af68c8f7711cb96e8cfb706cd34f6d52b0de1c14"
+    },
+    "menubar-card-withdrawn-en-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "c801ca44cd87e94ac7db914c58ea380bb9d7171b422993946ac02d0301d37f47"
+    },
+    "menubar-card-no-reading-zh-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "013e218fcd049cb859794922d2722f7d6aa723c9b26857aa707212673640e7d3"
+    },
+    "menubar-card-no-reading-en-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "5ab5125bd2d05a8658f23119d9e2e84546f1474009d6964aa164a042b6834f08"
+    },
+    "menubar-card-client-unavailable-zh-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "a50605b558856875b0e130ff278ff3b0dae83b2621e90fe2772bbebef4cd1a56"
+    },
+    "menubar-card-client-unavailable-en-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "4fd0ac4a562d1886e690b7fa1b6d8b70537d92ea076d12fc829c4d68be2b7a39"
+    },
+    "menubar-card-non-subscription-zh-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "cc1edd5123586df20c5c16e7442b928db71f28e90734ddf7dabece05c3815df9"
+    },
+    "menubar-card-non-subscription-en-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "5b09a05a2672c130cf751360608457490594d8682f800cbb56cada90208d8a30"
+    },
+    "menubar-card-never-probed-zh-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "3ccfb65bd6cbc50c4f7b7908f4b46b9d6930ac85997e3f1213f6b5477ae3de22"
+    },
+    "menubar-card-never-probed-en-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "12844963b3bd86dacd4b267b31a76d18d484afe793e624496716405da203635b"
+    },
+    "menubar-card-never-probed-antigravity-zh-light-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "1ab97f95a0d60f7cf38d675bd094747f219b88c9ff875b61b92b9e2c012cca6e"
+    },
+    "menubar-card-never-probed-antigravity-en-dark-420.png": {
+      "width": 420,
+      "height": 760,
+      "sha256": "f7d7d9030d18db2895d335dc2c7005aca59b1eb11bfda8ed34c4d4ad970b92a8"
     },
     "widget-small-en-dark.png": {
       "width": 148,
