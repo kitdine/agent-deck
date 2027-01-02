@@ -181,6 +181,8 @@ resident 与 routing 两组测试在 `scripts/resident-xcode-harness.py` 生成�
 
 依赖 1、8、9（脚本串行）。L3。scripts/test-resident.sh compare。运行 `bash scripts/test-resident.sh compare`，按 D4 对照。判定门数值待用户基于任务 1 报告填写，记录决定来源、基线和口径。未填写只报告分布，禁止判达标。A5 升级首扫及就绪/未就绪各零变更、单源变化，逐项记录读量、批次、有效发布、事务、CPU、今日首显与含收尾结算发布的终点，校验历史。A6 固定来源与活跃线程，比较首次和重复贡献、写等待、迁移、空间及增删改，核对重复键、空值、仅遥测、跨端同 ID、未完成、有证据的接管或更正，以及删除、移走不撤回、恢复不重复。基线漂移先重建对照，不沿用旧结论。
 
+实测待做：`compare` 模式与替身自测已通过评审和验证，见[评审记录](reviews/load-comparison.md)。真实对照要等任务 1 的正式测量和用户填写判定门数值，在装配候选上、机器安静的时段运行；在此之前本任务保持未完成。
+
 ### 11. `resident-default`
 
 依赖 9、10，D4 数值已由用户确定且对照达标、T2/I3 条件与 A7 达标，H1 普通退出交接稳定。L3。含工程注册。仅 Shared/EmbeddedHelperRunner.swift 切换默认，保留配对失败关闭和隔离对照入口。运行 `bash scripts/test-resident-xcode.sh AgentDeckSharedTests/ResidentReadRoutingTests` 与 `bash scripts/test-resident.sh lifecycle` 核实默认构建。未达标保持原路径并交版本决策。专题收口由主控按批准提案同步稳定契约，装配候选复核 A5–A7、A10 及 A7–A9 权限对照。
