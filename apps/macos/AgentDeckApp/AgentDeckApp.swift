@@ -712,6 +712,8 @@ final class AgentDeckApplicationDelegate: NSObject, NSApplicationDelegate {
 		window.setContentSize(hosting.view.fittingSize)
 		window.center()
 		acceptanceWindow = window
+		// Stands in for the open popover, whose controller reports its openings.
+		model.beginProviderPickerPresentation()
 		NSApp.setActivationPolicy(.regular)
 		NSApp.activate(ignoringOtherApps: true)
 		window.makeKeyAndOrderFront(nil)

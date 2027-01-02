@@ -388,8 +388,7 @@ final class ProviderSwitchPopoverTests: XCTestCase {
 					defer { popup.close() }
 					try popup.show()
 					let window = try XCTUnwrap(popup.hosting.window)
-					try await popup.waitForText(t(DesktopCopy.quotaNoWindows))
-					try await popup.waitForText(t(DesktopCopy.quotaReasonNeverProbed))
+					try await popup.waitForText(t(DesktopCopy.quotaNoReading))
 					try popup.assertWholeAge(try XCTUnwrap(model.freshnessText))
 					try capture("missing quota", popup, window, page: popup.pageScroll())
 					try popup.assertHealthEntry(attention: true)

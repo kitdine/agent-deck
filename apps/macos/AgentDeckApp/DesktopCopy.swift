@@ -789,9 +789,7 @@ enum DesktopCopy {
 	static let panelQuota = "Quota"
 	static let quotaTitle = "Subscription quota"
 	static let quotaNotRead = "Not read"
-	static let quotaNotApplicable = "Not applicable"
 	static let quotaUnavailable = "Unavailable"
-	static let quotaAttributionUnconfirmed = "account attribution unconfirmed"
 	static let quotaNoWindows = "No quota window to show"
 	static let quotaPlan = "Plan"
 	static let quotaOfficialResets = "Official resets"
@@ -802,23 +800,32 @@ enum DesktopCopy {
 	// Takes DesktopFormat.quotaCountdown's bare span, never a relative phrase
 	// that carries its own preposition.
 	static let quotaResetsIn = "resets in %@"
-	static let quotaResetsNow = "resetting now"
 	static let quotaObservedAt = "read %@"
 	static let quotaJustRead = "just read"
-	static let quotaStale = "Stale"
+	// quota-stability ux/menubar.md: what a card says about its readings.
+	static let quotaUpdateFailed = "Update failed"
+	static let quotaUnconfirmed = "Account unconfirmed"
+	static let quotaLastReading = "Last reading"
+	static let quotaReadingExpired = "Reading expired"
+	static let quotaPending = "Pending"
+	static let quotaLastPeriod = "Last period %@"
+	static let quotaNoPercentage = "No percentage"
+	static let quotaResetUnknown = "Reset unknown"
+	static let quotaNoReading = "No reading yet"
+	static let quotaAccountChanged = "Account changed"
+	static let quotaSignedOut = "Signed out"
+	static let quotaNoSubscription = "No subscription"
+	static let quotaAwaitingVerification = "Awaiting verification"
+	static let quotaTemporarilyUnavailable = "Quota temporarily unavailable"
+	static let quotaAgeNow = "Just now"
+	static let quotaAgeMinutes = "%lld min ago"
+	static let quotaAgeHours = "%lld h ago"
+	static let quotaAgeDays = "%lld d ago"
 	static let quotaReasonNotReported = "This client does not report it"
-	static let quotaReasonNotOfficial = "Provider is not official; not probed"
-	static let quotaReasonNeverProbed = "Never probed successfully"
-	static let quotaReasonProbeFailed = "Probe failed"
-	static let quotaReasonParseFailed = "Output shape not recognized"
 	static let quotaReasonNotConsented = "Status-line route not enabled"
 	static let quotaReasonProbeDisabled = "Quota reading is off"
-	static let quotaAntigravityNeverObserved = "Quota not observed yet"
 	static let quotaAntigravityManualHint =
 		"The status line can supply readings during use. When quota reading is on, Antigravity is selected, the route is eligible, and the response format of agy 1.5.22 or later is supported, quota is queried at the read interval unless a recent reading exists. Manual Refresh also requires an eligible route and a supported version and response format."
-	static let quotaAntigravityAPIRoute = "Subscription quota unavailable in Gemini API key mode"
-	static let quotaAntigravityConflictingRoute = "Personal subscription quota is unavailable for this route"
-	static let quotaAntigravityUnknownRoute = "Personal subscription route could not be verified"
 	static let quotaCreditGranted = "granted %@"
 	static let quotaCreditExpires = "expires in %@"
 	static let quotaCreditUsed = "Used"
@@ -860,14 +867,6 @@ enum DesktopCopy {
 	// claude-local-quota A3: an unmapped claude_local_config plan names both raw values.
 	static let quotaPlanDisplayRawList = "raw values %@"
 	static let quotaReasonPlanUnsafe = "plan value cannot be safely displayed"
-	static let quotaDiscarded = "Discarded"
-	static let quotaContextChanged = "Sign-in context changed; earlier quota discarded"
-	static let quotaContextSignedOut = "Signed out of the subscription; earlier quota discarded"
-	static let quotaContextNonSubscription = "Switched to a non-subscription sign-in; earlier quota discarded"
-	static let quotaContextKeyReset = "Cannot compare with the earlier sign-in; earlier quota discarded"
-	static let quotaParseDetailMissingLine = "expected usage line missing"
-	static let quotaParseDetailShapeInvalid = "usage line shape or value invalid"
-	static let quotaParseDetailTimezoneUnresolved = "reset time or time zone unresolved"
 
 	/// The inventory the localization test walks. Every key above appears here.
 	static let allKeys: [String] = [
@@ -987,16 +986,18 @@ enum DesktopCopy {
 		pricingUnknownTier,
 		sourceCoveragePartial, sourceCoverageUnknown, sourceUpdatePending,
 		panelQuota, panelUsage, panelBreakdown, panelAttribution, panelSessions,
-		quotaNotRead, quotaNotApplicable, quotaUnavailable,
-		quotaAttributionUnconfirmed, quotaNoWindows, quotaPlan, quotaOfficialResets,
+		quotaNotRead, quotaUnavailable,
+		quotaNoWindows, quotaPlan, quotaOfficialResets,
 		quotaLocallyObservedReset, quotaLeft, quotaWindowDays, quotaWindowHours,
-		quotaResetsIn, quotaResetsNow, quotaObservedAt, quotaJustRead, quotaStale, quotaReasonNotReported, quotaReasonNotOfficial,
-		quotaReasonNeverProbed, quotaReasonProbeFailed, quotaReasonParseFailed,
+		quotaResetsIn, quotaObservedAt, quotaJustRead, quotaReasonNotReported,
+		quotaUpdateFailed, quotaUnconfirmed, quotaLastReading, quotaReadingExpired, quotaPending,
+		quotaLastPeriod, quotaNoPercentage, quotaResetUnknown, quotaNoReading, quotaAccountChanged,
+		quotaSignedOut, quotaNoSubscription, quotaAwaitingVerification, quotaTemporarilyUnavailable, quotaAgeNow,
+		quotaAgeMinutes, quotaAgeHours, quotaAgeDays,
 		quotaReasonNotConsented, quotaReasonProbeDisabled, quotaCreditGranted, quotaCreditExpires, quotaCreditUsed, quotaCreditExpired,
 		quotaSourceCodexAppServer, quotaSourceClaudeStatusLine, quotaSourceClaudeUsageProse, quotaSourceClaudeLocalCache,
 		quotaSourceAntigravityStatusline, quotaSourceAntigravityQuota, quotaSourceAntigravityCredits, quotaCredits, quotaCreditsReported,
-		quotaAntigravityNeverObserved, quotaAntigravityManualHint, quotaAntigravityAPIRoute,
-		quotaAntigravityConflictingRoute, quotaAntigravityUnknownRoute,
+		quotaAntigravityManualHint,
 		quotaIdentityTitle, quotaIdentityLastKnown, quotaIdentityPastStatus, quotaIdentityUnknown,
 		quotaIdentitySignedOut, quotaIdentityNonSubscription, quotaIdentityLastRead,
 		quotaIdentityOrganization, quotaIdentityPlanPrefix,
@@ -1004,8 +1005,6 @@ enum DesktopCopy {
 		quotaIdentityReasonNeverProbed, quotaIdentityReasonProbeFailed, quotaIdentityReasonParseFailed,
 		quotaIdentityReasonIncomparable, quotaIdentityMaskedSpoken,
 		quotaPlanDisplayConflict, quotaPlanDisplayRaw, quotaPlanDisplayRawList, quotaReasonPlanUnsafe,
-		quotaDiscarded, quotaContextChanged, quotaContextSignedOut, quotaContextNonSubscription, quotaContextKeyReset,
-		quotaParseDetailMissingLine, quotaParseDetailShapeInvalid, quotaParseDetailTimezoneUnresolved,
 		panelUnavailableMark, sectionUnavailable,
 		modelsTitle, modelsEmpty, tokenMixTitle, tokenInput,
 		tokenOutput, tokenCacheRead, tokenCacheWrite, perClientTitle,
@@ -1412,6 +1411,18 @@ enum DesktopFormat {
 		if minutes < 60 { return "\(minutes)m" }
 		if hours < 24 { return minutes % 60 == 0 ? "\(hours)h" : "\(hours)h\(minutes % 60)m" }
 		return hours % 24 == 0 ? "\(hours / 24)d" : "\(hours / 24)d\(hours % 24)h"
+	}
+
+	/// How long ago a quota reading was taken, in its largest whole unit.
+	static func readingAge(_ observedAt: String, now: Date) -> String {
+		guard let observed = timestamp(observedAt) else { return "—" }
+		let minutes = Int64(max(0, now.timeIntervalSince(observed)) / 60)
+		switch minutes {
+		case 0: return t(DesktopCopy.quotaAgeNow)
+		case ..<60: return t(DesktopCopy.quotaAgeMinutes, minutes)
+		case ..<1440: return t(DesktopCopy.quotaAgeHours, minutes / 60)
+		default: return t(DesktopCopy.quotaAgeDays, minutes / 1440)
+		}
 	}
 
 	/// Time passed in minutes, hours or days, never weeks or months.

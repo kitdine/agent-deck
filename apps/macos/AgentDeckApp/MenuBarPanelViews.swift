@@ -1646,26 +1646,130 @@ struct RhythmBlockView: View {
 	}
 }
 
+/// What a window's row says about its reading, in the order the row prefers
+/// (quota-stability ux/menubar.md).
+enum QuotaReadingState: Equatable {
+	/// Its reset has passed: the figure belongs to the last period.
+	case pending
+	/// The rest of the client recovered from a failure, this window did not.
+	case last
+	case expired
+	case unreported
+
+	var text: String {
+		switch self {
+		case .pending: t(DesktopCopy.quotaPending)
+		case .last: t(DesktopCopy.quotaLastReading)
+		case .expired: t(DesktopCopy.quotaReadingExpired)
+		case .unreported: t(DesktopCopy.quotaNoPercentage)
+		}
+	}
+}
+
+extension DesktopSubscriptionWindowV1 {
+	fileprivate var resetDate: Date? { resetsAt.flatMap(DesktopFormat.timestamp) }
+
+	/// The planned update plus the whole round allowed for it.
+	fileprivate var missedRoundAt: Date? {
+		let display = displayFacts
+		guard let interval = display.effectiveIntervalSeconds, interval > 0 else { return nil }
+		return display.expectedUpdateAt.flatMap(DesktopFormat.timestamp)?.addingTimeInterval(TimeInterval(interval))
+	}
+}
+
+extension DesktopSubscriptionClientV1 {
+	/// The card already says the update failed, so its rows do not also expire.
+	/// Once part of the client recovered, each row is marked by itself. The
+	/// producer says so even when the row that did not recover has passed its
+	/// reset and is no longer a last reading.
+	private var wholeUpdateFailed: Bool { failure != nil && delivery?.partial != true }
+
+	func readingState(of window: DesktopSubscriptionWindowV1, now: Date) -> QuotaReadingState? {
+		if window.displayFacts.previousPeriod || window.resetDate.map({ $0 <= now }) == true { return .pending }
+		if window.displayFacts.lastReading { return .last }
+		if window.displayFacts.expired || !wholeUpdateFailed && window.missedRoundAt.map({ $0 <= now }) == true { return .expired }
+		return window.usedPercent == nil ? .unreported : nil
+	}
+
+	/// The first moment after `now` at which a row's state changes by itself. A
+	/// missed round changes nothing in a row that already has a stronger state.
+	func nextReadingStateChange(after now: Date) -> Date? {
+		windows.flatMap { window -> [Date] in
+			let state = readingState(of: window, now: now)
+			return [window.resetDate, window.missedRoundAt].compactMap { $0 }
+				.filter { $0 > now && readingState(of: window, now: $0) != state }
+		}.min()
+	}
+
+	/// The first moment after `now` at which anything on the card reads
+	/// differently. An age and a countdown turn over a whole number of minutes
+	/// from the time they are measured against.
+	func nextChange(after now: Date) -> Date? {
+		let times = [observedAt] + windows.flatMap { [$0.observedAt, $0.resetsAt] }
+		let minutes = times.compactMap { $0.flatMap(DesktopFormat.timestamp) }.map { time in
+			time.addingTimeInterval(((now.timeIntervalSince(time) / 60).rounded(.down) + 1) * 60)
+		}
+		return (minutes + [nextReadingStateChange(after: now)].compactMap { $0 }).min()
+	}
+
+	/// The figures stand under the client's name alone. The sign-in counts as
+	/// theirs only while it is confirmed and still current.
+	func quotaIsUnconfirmed(now: Date, expiredDeadline: Date? = nil) -> Bool {
+		guard !windows.isEmpty else { return false }
+		return !attributionConfirmed
+			|| identity.value != nil && !quotaAssociationConfirmed(now: now, expiredDeadline: expiredDeadline)
+	}
+}
+
 struct QuotaPanelView: View {
 	let clients: [DesktopSubscriptionClientV1]
+	/// Selected clients whose record could not be verified.
+	let withheldClients: [String]
+	/// Nothing in the section could be verified, so no card is shown.
+	let isUnavailable: Bool
+	/// Whether the popover around the panel is open. Read while drawing, so an
+	/// opening draws the panel again at the current time.
+	var isOpen: () -> Bool = { true }
 	var clock: () -> Date = { Date() }
 	@State private var credits: CreditsFlyoutController
 	/// The sign-in deadline each open card has already passed, by client. The
 	/// pill and the identity area withdraw together.
 	@State private var expiredDeadlines: [String: Date] = [:]
+	/// Counts the redraws for the clock alone, which tells nobody that it moved.
+	@State private var clockRedraws = 0
 
-	init(clients: [DesktopSubscriptionClientV1], clock: @escaping () -> Date = { Date() }, credits: CreditsFlyoutController? = nil) {
+	init(clients: [DesktopSubscriptionClientV1], withheldClients: [String] = [], isUnavailable: Bool = false,
+	     isOpen: @escaping () -> Bool = { true }, clock: @escaping () -> Date = { Date() }, credits: CreditsFlyoutController? = nil) {
 		self.clients = clients
+		self.withheldClients = withheldClients
+		self.isUnavailable = isUnavailable
+		self.isOpen = isOpen
 		self.clock = clock
 		_credits = State(initialValue: credits ?? CreditsFlyoutController())
 	}
 
+	private struct ClockKey: Equatable {
+		let clients: [DesktopSubscriptionClientV1]
+		let isOpen: Bool
+	}
+
+	private var drawnTime: Date {
+		_ = clockRedraws
+		return clock()
+	}
+
 	var body: some View {
+		let now = drawnTime
+		let isOpen = self.isOpen()
 		VStack(alignment: .leading, spacing: 8) {
-			if clients.isEmpty {
+			if isUnavailable {
+				PanelNote(text: t(DesktopCopy.quotaTemporarilyUnavailable))
+			} else if clients.isEmpty, withheldClients.isEmpty {
 				PanelNote(text: t(DesktopCopy.quotaNoWindows))
 			} else {
-				ForEach(clients, id: \.client) { client in clientCard(client) }
+				ForEach(cardOrder, id: \.self) { name in
+					if let client = clients.first(where: { $0.client == name }) { clientCard(client, now: now) } else { withheldCard(name) }
+				}
 			}
 		}
 		.onChange(of: clients) { previous, current in
@@ -1674,44 +1778,105 @@ struct QuotaPanelView: View {
 			else { return }
 			credits.close()
 		}
+		// An open panel follows the clock: ages, countdowns, and a row's words
+		// and colours at its reset or missed round. Nothing is queried for it.
+		// The popover keeps this view while it is closed and SwiftUI need not
+		// report that as disappearing, so the popover's own state stops it.
+		.task(id: ClockKey(clients: clients, isOpen: isOpen)) {
+			guard isOpen else { return }
+			while true {
+				let now = clock()
+				guard let next = clients.compactMap({ $0.nextChange(after: now) }).min() else { return }
+				do { try await Task.sleep(for: .seconds(max(1, next.timeIntervalSince(now)))) } catch { return }
+				clockRedraws += 1
+			}
+		}
 		.onDisappear(perform: credits.close)
 	}
 
-	enum CardRow: Hashable {
-		case discarded, empty, failure, window(Int), officialResets, observedReset, credits, planNotice, signIn
+	private var cardOrder: [String] {
+		let names = clients.map(\.client)
+		guard !withheldClients.isEmpty else { return names }
+		return DesktopSubscriptionClientV1.supportedClients.filter { names.contains($0) || withheldClients.contains($0) }
 	}
 
-	func cardRows(_ client: DesktopSubscriptionClientV1) -> [CardRow] {
-		guard client.applicable, client.failure != .probeDisabled else { return [.empty] }
+	enum CardRow: Hashable {
+		case empty, failure, manualHint, unconfirmed, window(Int), officialResets, observedReset, credits, planNotice, signIn
+	}
+
+	func cardRows(_ client: DesktopSubscriptionClientV1, now: Date = Date(), expiredDeadline: Date? = nil) -> [CardRow] {
+		guard !readingIsOff(client) else { return [.empty] }
 		let showsCredits = client.client == "antigravity" && client.creditsReported == true && client.creditsSource == "antigravity_credits"
-		if quotaDiscardedLabel(client) != nil {
-			return showsCredits ? [.discarded, .credits, .signIn] : [.discarded, .signIn]
+		// The title line already says why there are no figures. What belongs to
+		// figures or to their account is not shown beside that.
+		if titleWord(client) != nil {
+			guard client.applicable else { return [] }
+			guard withdrawnLabel(client) == nil else { return [.signIn] }
+			guard primaryReason(client) == .neverProbed else { return client.failure == nil ? [.signIn] : [.failure, .signIn] }
+			return client.client == "antigravity" ? [.manualHint, .signIn] : [.signIn]
 		}
+		// The name, the plan and Credits belong to an account; unconfirmed
+		// figures are not shown beside them.
+		let unconfirmed = client.quotaIsUnconfirmed(now: now, expiredDeadline: expiredDeadline)
 		var rows: [CardRow] = []
 		if primaryReason(client) != nil {
 			rows.append(.empty)
 		} else {
 			if client.failure != nil { rows.append(.failure) }
+			if unconfirmed { rows.append(.unconfirmed) }
 			rows.append(contentsOf: client.windows.indices.map(CardRow.window))
 		}
 		if client.resetAllowance?.remaining != nil { rows.append(.officialResets) }
 		if client.observedResetAt != nil { rows.append(.observedReset) }
+		guard !unconfirmed else { return rows }
 		if showsCredits { rows.append(.credits) }
 		if primaryReason(client) == nil, planUnavailableLabel(client) != nil { rows.append(.planNotice) }
 		rows.append(.signIn)
 		return rows
 	}
 
-	private func clientCard(_ client: DesktopSubscriptionClientV1) -> some View {
-		let now = clock()
+	/// A selected client without a verifiable record keeps its card and says so
+	/// there; the other cards are not affected.
+	private func withheldCard(_ name: String) -> some View {
+		VStack(alignment: .leading, spacing: 9) {
+			HStack(alignment: .center, spacing: 8) {
+				clientName(name)
+				Spacer(minLength: 4)
+				titleState(t(DesktopCopy.quotaTemporarilyUnavailable))
+			}
+			.frame(minHeight: MenuBarGeometry.line(16))
+		}
+		.panelCard()
+	}
+
+	/// Stands in the title line where a card with figures shows their age.
+	private func titleState(_ word: String) -> some View {
+		Text(word).font(.system(size: 12, weight: .medium)).foregroundStyle(DesktopVisualTheme.muted)
+			.lineLimit(1).fixedSize()
+			.accessibilityElement(children: .ignore)
+			.accessibilityLabel(word)
+	}
+
+	private func clientName(_ name: String) -> some View {
+		Text(DesktopPresentationModelV1.clientDisplayLabel(name))
+			.font(.system(size: 12, weight: .bold)).foregroundStyle(DesktopVisualTheme.muted)
+			.lineLimit(1).fixedSize().layoutPriority(3)
+	}
+
+	private func noteLine(_ text: String) -> some View {
+		Text(text).font(.system(size: 10)).foregroundStyle(DesktopVisualTheme.dim)
+			.accessibilityElement(children: .ignore)
+			.accessibilityLabel(text)
+	}
+
+	private func clientCard(_ client: DesktopSubscriptionClientV1, now: Date) -> some View {
 		let header = headerCaption(client, now: now)
-		let rows = cardRows(client)
+		let expiredDeadline = expiredDeadlines[client.client]
+		let rows = cardRows(client, now: now, expiredDeadline: expiredDeadline)
 		return VStack(alignment: .leading, spacing: 9) {
 			HStack(alignment: .center, spacing: 8) {
-				Text(DesktopPresentationModelV1.clientDisplayLabel(client.client))
-					.font(.system(size: 12, weight: .bold)).foregroundStyle(DesktopVisualTheme.muted)
-					.lineLimit(1).fixedSize().layoutPriority(3)
-				if let pill = planPill(client, now: now, expiredDeadline: expiredDeadlines[client.client]) {
+				clientName(client.client)
+				if let pill = planPill(client, now: now, expiredDeadline: expiredDeadline) {
 					Text(verbatim: pill.text ?? "")
 						.font(.system(size: 10, weight: .medium)).foregroundStyle(DesktopVisualTheme.muted)
 						.lineLimit(1).truncationMode(.tail)
@@ -1722,39 +1887,36 @@ struct QuotaPanelView: View {
 						.hint("plan-\(client.client)", pill.help == pill.text ? [] : [pill.help])
 				}
 				Spacer(minLength: 4).layoutPriority(-1)
-				readingCaption(header, hintID: "read-\(client.client)").font(.system(size: 10, weight: .semibold))
-					.multilineTextAlignment(.trailing).layoutPriority(2)
+				if let word = titleWord(client) {
+					titleState(word)
+				} else {
+					readingCaption(header, hintID: "read-\(client.client)").font(.system(size: 10, weight: .semibold))
+						.multilineTextAlignment(.trailing).layoutPriority(2)
+				}
 			}
 			.frame(minHeight: MenuBarGeometry.line(16))
 			ForEach(rows, id: \.self) { row in
 				switch row {
-				case .discarded:
-					if let discarded = quotaDiscardedLabel(client) {
-						QuotaMissingRow(label: t(DesktopCopy.quotaTitle), value: t(DesktopCopy.quotaDiscarded), reason: discarded)
-					}
 				case .empty:
-					if let reason = primaryReason(client) {
-						QuotaMissingRow(label: t(reason == .probeDisabled ? DesktopCopy.quotaTitle : DesktopCopy.quotaNoWindows),
-							value: missingWord(reason), reason: reasonLabel(reason, client: client.client), detail: parseDetailLabel(client))
-						if client.client == "antigravity", reason == .neverProbed {
-							PanelNote(text: t(DesktopCopy.quotaAntigravityManualHint))
-						}
+					if primaryReason(client) == .probeDisabled {
+						QuotaMissingRow(label: t(DesktopCopy.quotaTitle), value: t(DesktopCopy.quotaNotRead),
+							reason: t(DesktopCopy.quotaReasonProbeDisabled))
+					} else {
+						QuotaMissingRow(label: t(DesktopCopy.quotaNoWindows), value: t(DesktopCopy.quotaUnavailable),
+							reason: t(DesktopCopy.quotaReasonNotReported))
 					}
 				case .failure:
-					if let failure = client.failure {
-						Text(reasonLabel(failure)).font(.system(size: 10)).foregroundStyle(DesktopVisualTheme.dim)
-							.accessibilityElement(children: .ignore)
-							.accessibilityLabel(reasonLabel(failure))
-						if let detail = parseDetailLabel(client) {
-							Text(detail).font(.system(size: 10)).foregroundStyle(DesktopVisualTheme.dim)
-						}
-					}
+					noteLine(t(DesktopCopy.quotaUpdateFailed))
+				case .manualHint:
+					PanelNote(text: t(DesktopCopy.quotaAntigravityManualHint))
+				case .unconfirmed:
+					noteLine(t(DesktopCopy.quotaUnconfirmed))
 				case .planNotice:
 					if let notice = planUnavailableLabel(client) {
 						QuotaMissingRow(label: t(DesktopCopy.quotaPlan), value: t(DesktopCopy.quotaUnavailable), reason: notice)
 					}
 				case let .window(index):
-					windowRow(client, at: index, header: header, now: now)
+					windowRow(client, at: index, now: now)
 				case .officialResets:
 					if let allowance = client.resetAllowance, let remaining = allowance.remaining {
 						QuotaSeparatedSection {
@@ -1779,7 +1941,7 @@ struct QuotaPanelView: View {
 							.hint("credits-\(client.client)", [source])
 					}
 				case .signIn:
-					QuotaIdentitySection(client: client, clock: clock, expiredDeadline: Binding(
+					QuotaIdentitySection(client: client, accountOnly: titleWord(client) != nil, now: now, clock: clock, expiredDeadline: Binding(
 						get: { expiredDeadlines[client.client] }, set: { expiredDeadlines[client.client] = $0 }
 					))
 				}
@@ -1788,23 +1950,16 @@ struct QuotaPanelView: View {
 		.panelCard()
 	}
 
-	// Codex PR #5 eleventh review, P2: a missing reset time was silently
-	// omitted from windowRow instead of rendering unavailable with a reason,
-	// unlike every other absent field on this card. Extracted so the
-	// resetsAtReason branch is directly testable without rendering.
+	/// The countdown, or the word for a reset the source did not report. Past
+	/// its reset a window has none: its row shows the last period instead.
 	func windowResetLabel(_ window: DesktopSubscriptionWindowV1, now: Date = Date(), spoken: Bool = false) -> String? {
-		if let resets = window.resetsAt {
-			guard let remaining = DesktopFormat.timestamp(resets)?.timeIntervalSince(now) else { return t(DesktopCopy.quotaUnavailable) }
-			if remaining <= 0 { return t(DesktopCopy.quotaResetsNow) }
-			return t(DesktopCopy.quotaResetsIn, DesktopFormat.quotaCountdown(seconds: remaining, spoken: spoken))
-		}
-		if let reason = window.resetsAtReason {
-			return reasonLabel(reason)
-		}
-		return nil
+		guard let reset = window.resetDate else { return t(DesktopCopy.quotaResetUnknown) }
+		let remaining = reset.timeIntervalSince(now)
+		guard remaining > 0 else { return nil }
+		return t(DesktopCopy.quotaResetsIn, DesktopFormat.quotaCountdown(seconds: remaining, spoken: spoken))
 	}
 
-	private func windowRow(_ client: DesktopSubscriptionClientV1, at index: Int, header: ReadingCaption, now: Date) -> some View {
+	private func windowRow(_ client: DesktopSubscriptionClientV1, at index: Int, now: Date) -> some View {
 		let windows = client.windows
 		let window = windows[index]
 		// Equal spans can have model names that truncate to the same prefix.
@@ -1812,33 +1967,32 @@ struct QuotaPanelView: View {
 		// the model must be truncated beside the span.
 		let ordinal = windowOrdinal(windows, at: index)
 		let fullLabel = QuotaWindowName.distinct(windows, at: index, span: windowSpan, translate: { t($0) })
-		let countdown = windowResetLabel(window, now: now) ?? (client.client == "antigravity" ? "—" : nil)
-		let spoken = windowResetLabel(window, now: now, spoken: true)
+		let state = client.readingState(of: window, now: now)
 		let value = quotaPercentText(window.usedPercent)
 		return VStack(alignment: .leading, spacing: 3) {
 			VStack(alignment: .leading, spacing: 5) {
+				// A long name gives way first; the figures keep their line.
 				ViewThatFits(in: .horizontal) {
 					HStack(alignment: .firstTextBaseline, spacing: 0) {
 						fullWindowLabel(fullLabel).fixedSize(horizontal: true, vertical: false)
 						Spacer(minLength: 8)
-						windowValues(countdown: countdown, spoken: spoken, percent: value).fixedSize(horizontal: true, vertical: false)
+						windowValues(window, state: state, percent: value, now: now).fixedSize(horizontal: true, vertical: false)
 					}
-					VStack(alignment: .leading, spacing: 2) {
-						ViewThatFits(in: .horizontal) {
-							fullWindowLabel(fullLabel).fixedSize(horizontal: true, vertical: false)
-							truncatedWindowLabel(window, fullLabel: fullLabel, suffix: ordinal, hintID: "window-\(client.client)-\(index)")
-						}
-						windowValues(countdown: countdown, spoken: spoken, percent: value)
-							.frame(maxWidth: .infinity, alignment: .trailing)
+					HStack(alignment: .firstTextBaseline, spacing: 8) {
+						truncatedWindowLabel(window, fullLabel: fullLabel, suffix: ordinal, hintID: "window-\(client.client)-\(index)")
+							.frame(maxWidth: .infinity, alignment: .leading)
+						windowValues(window, state: state, percent: value, now: now).fixedSize(horizontal: true, vertical: false)
 					}
 				}
 				.font(.system(size: 12))
 				.frame(minHeight: MenuBarGeometry.line(15))
-				QuotaWindowBar(usedPercent: window.usedPercent)
-					.accessibilityLabel(fullLabel)
-					.accessibilityValue(value)
+				if state != .pending {
+					QuotaWindowBar(usedPercent: window.usedPercent, isExpired: state == .expired)
+						.accessibilityLabel(fullLabel)
+						.accessibilityValue(value)
+				}
 			}
-			if let caption = windowProvenanceCaption(window, header: header, now: now) {
+			if let caption = windowCaption(client, window, now: now) {
 				readingCaption(caption, hintID: "window-read-\(client.client)-\(index)").font(.system(size: 10))
 			}
 		}
@@ -1868,30 +2022,41 @@ struct QuotaPanelView: View {
 		.hint(hintID, [fullLabel])
 	}
 
-	private func windowValues(countdown: String?, spoken: String?, percent: String) -> some View {
-		HStack(alignment: .firstTextBaseline, spacing: 8) {
-			if let countdown {
-				Text(countdown).fontWeight(.medium).foregroundStyle(DesktopVisualTheme.muted)
-					.monospacedDigit().lineLimit(1)
-					.accessibilityElement(children: .ignore)
-					.accessibilityLabel(spoken ?? countdown)
-			}
-			Text(verbatim: percent)
+	@ViewBuilder
+	private func windowValues(_ window: DesktopSubscriptionWindowV1, state: QuotaReadingState?, percent: String, now: Date) -> some View {
+		if state == .pending {
+			Text(verbatim: t(DesktopCopy.quotaLastPeriod, percent))
 				.font(.system(size: 12, weight: .semibold, design: .default).monospacedDigit())
-				.foregroundStyle(DesktopVisualTheme.text)
+				.foregroundStyle(DesktopVisualTheme.muted)
 				.lineLimit(1)
-				.truncationMode(.head)
-				.frame(width: 52, alignment: .trailing)
+		} else {
+			HStack(alignment: .firstTextBaseline, spacing: 8) {
+				if let countdown = windowResetLabel(window, now: now) {
+					Text(countdown).fontWeight(.medium).foregroundStyle(DesktopVisualTheme.muted)
+						.monospacedDigit().lineLimit(1)
+						.accessibilityElement(children: .ignore)
+						.accessibilityLabel(windowResetLabel(window, now: now, spoken: true) ?? countdown)
+				}
+				Text(verbatim: percent)
+					.font(.system(size: 12, weight: .semibold, design: .default).monospacedDigit())
+					.foregroundStyle(DesktopVisualTheme.text)
+					.lineLimit(1)
+					.truncationMode(.head)
+					.frame(width: 52, alignment: .trailing)
+			}
 		}
 	}
 
-	func windowProvenanceCaption(_ window: DesktopSubscriptionWindowV1, header: ReadingCaption, now: Date = Date()) -> ReadingCaption? {
-		guard let observedAt = window.observedAt else { return nil }
-		let time = Self.readingTime(observedAt, now: now)
-		guard time != header.time else { return nil }
-		return ReadingCaption(time: time, source: window.source.flatMap(sourceLabel))
+	/// Under every row: its state, when it has one, and its own reading time. A
+	/// producer without times for each window gave them all the client's.
+	func windowCaption(_ client: DesktopSubscriptionClientV1, _ window: DesktopSubscriptionWindowV1, now: Date = Date()) -> ReadingCaption? {
+		let state = client.readingState(of: window, now: now)?.text
+		guard let observedAt = window.observedAt ?? client.observedAt else {
+			return state.map { ReadingCaption(time: $0, source: nil) }
+		}
+		let source = window.observedAt == nil ? window.source ?? client.source : window.source
+		return ReadingCaption(time: DesktopFormat.readingAge(observedAt, now: now), source: source.flatMap(sourceLabel), state: state)
 	}
-
 
 	func allowanceSummary(_ remaining: Int) -> String {
 		t(DesktopCopy.quotaLeft, Int64(remaining))
@@ -1915,35 +2080,59 @@ struct QuotaPanelView: View {
 
 	/// The header pill (ux/menubar.md 「套餐的位置」): the quota side's compact
 	/// plan name, else the signed-in account's while it is known to be the
-	/// account behind this quota.
+	/// account behind this quota. Unconfirmed figures have none.
 	func planPill(_ client: DesktopSubscriptionClientV1, now: Date = Date(), expiredDeadline: Date? = nil) -> QuotaPlanPresentation? {
-		QuotaPlanPresentation.pill(client, now: now, expiredDeadline: expiredDeadline)
+		guard titleWord(client) == nil, !client.quotaIsUnconfirmed(now: now, expiredDeadline: expiredDeadline) else { return nil }
+		return QuotaPlanPresentation.pill(client, now: now, expiredDeadline: expiredDeadline)
 	}
 
-	/// ux/menubar.md §4: the discarded row's sentence, chosen by
-	/// `quota_context.reason`. Reading off and a non-applicable client keep
-	/// their own collapsed rows.
-	func quotaDiscardedLabel(_ client: DesktopSubscriptionClientV1) -> String? {
-		guard client.applicable, client.failure != .probeDisabled, let context = client.quotaContext.value else { return nil }
-		switch context.reason {
-		case .signedOut: return t(DesktopCopy.quotaContextSignedOut)
-		case .nonSubscription: return t(DesktopCopy.quotaContextNonSubscription)
-		case .identityKeyReset: return t(DesktopCopy.quotaContextKeyReset)
-		case .contextChanged: return t(DesktopCopy.quotaContextChanged)
-		case .unrecognized: return t(DesktopCopy.quotaUnavailable)
+	private func readingIsOff(_ client: DesktopSubscriptionClientV1) -> Bool {
+		client.failure == .probeDisabled || withdrawalReason(client) == .probeDisabled
+	}
+
+	private func withdrawalReason(_ client: DesktopSubscriptionClientV1) -> DesktopQuotaWithdrawalV1.Reason? {
+		client.delivery?.kind == .withdrawal ? client.delivery?.reason : nil
+	}
+
+	/// Why the client's figures were taken away. Nil when none were: reading is
+	/// off, the route cannot be read, or nothing has been read yet.
+	func withdrawnLabel(_ client: DesktopSubscriptionClientV1) -> String? {
+		guard !readingIsOff(client) else { return nil }
+		switch withdrawalReason(client) {
+		case .contextChanged: return t(DesktopCopy.quotaAccountChanged)
+		case .signedOut: return t(DesktopCopy.quotaSignedOut)
+		case .identityKeyReset: return t(DesktopCopy.quotaAwaitingVerification)
+		case .nonSubscription, .notOfficial, .routeConflict: return t(DesktopCopy.quotaNoSubscription)
+		case .routeUnknown, .probeDisabled, .notSelected, .unrecognized, nil: break
+		}
+		if let context = client.quotaContext.value {
+			switch context.reason {
+			case .contextChanged: return t(DesktopCopy.quotaAccountChanged)
+			case .signedOut: return t(DesktopCopy.quotaSignedOut)
+			case .identityKeyReset: return t(DesktopCopy.quotaAwaitingVerification)
+			case .nonSubscription: return t(DesktopCopy.quotaNoSubscription)
+			case .unrecognized: return t(DesktopCopy.quotaTemporarilyUnavailable)
+			}
+		}
+		if client.applicable {
+			return client.windows.isEmpty && client.failure == .signedOut ? t(DesktopCopy.quotaSignedOut) : nil
+		}
+		switch client.applicableReason {
+		case .routeUnknown: return nil
+		case .signedOut: return t(DesktopCopy.quotaSignedOut)
+		default: return t(DesktopCopy.quotaNoSubscription)
 		}
 	}
 
-	/// ux/menubar.md §5: the second, smaller line under `Output shape not
-	/// recognized`. A legacy producer without `failure_detail` shows only the
-	/// original wording.
-	func parseDetailLabel(_ client: DesktopSubscriptionClientV1) -> String? {
-		guard client.failure == .parseFailed, client.quotaContext.value == nil else { return nil }
-		switch client.failureDetail.value {
-		case .missingLine: return t(DesktopCopy.quotaParseDetailMissingLine)
-		case .shapeInvalid: return t(DesktopCopy.quotaParseDetailShapeInvalid)
-		case .timezoneUnresolved: return t(DesktopCopy.quotaParseDetailTimezoneUnresolved)
-		case .unrecognized, nil: return nil
+	/// What a card without figures says in its title line: why they were taken
+	/// away, or that there are none yet. Nil with figures, and for the two cards
+	/// that keep a row of their own instead: reading is off, and a successful
+	/// answer without windows.
+	func titleWord(_ client: DesktopSubscriptionClientV1) -> String? {
+		if let withdrawn = withdrawnLabel(client) { return withdrawn }
+		switch primaryReason(client) {
+		case nil, .probeDisabled, .notReported: return nil
+		default: return t(withdrawalReason(client) == nil ? DesktopCopy.quotaNoReading : DesktopCopy.quotaTemporarilyUnavailable)
 		}
 	}
 
@@ -1953,33 +2142,22 @@ struct QuotaPanelView: View {
 	// `.neverProbed` would contradict that successful observation and hide
 	// the intended `.notReported` state. `observedAt` distinguishes the two.
 	func primaryReason(_ client: DesktopSubscriptionClientV1) -> DesktopQuotaReasonV1? {
+		if readingIsOff(client) { return .probeDisabled }
 		if !client.applicable { return client.applicableReason ?? .notOfficial }
-		if client.failure == .probeDisabled { return .probeDisabled }
 		if client.windows.isEmpty {
+			if client.failure == nil, client.applicableReason == .routeUnknown || withdrawalReason(client) == .routeUnknown { return .routeUnknown }
 			return client.failure ?? (client.observedAt != nil ? .notReported : .neverProbed)
 		}
 		return nil
 	}
-	private func missingWord(_ reason: DesktopQuotaReasonV1) -> String {
-		switch reason {
-		case .notOfficial, .nonSubscription, .routeConflict: t(DesktopCopy.quotaNotApplicable)
-		case .probeDisabled: t(DesktopCopy.quotaNotRead)
-		default: t(DesktopCopy.quotaUnavailable)
-		}
-	}
-
-	private func reasonLabel(_ reason: DesktopQuotaReasonV1, client: String? = nil) -> String {
+	/// Why a plan is missing. Nil where the card's own word already says it.
+	private func reasonLabel(_ reason: DesktopQuotaReasonV1) -> String? {
 		switch reason {
 		case .notReported: t(DesktopCopy.quotaReasonNotReported)
-		case .notOfficial: t(DesktopCopy.quotaReasonNotOfficial)
-		case .neverProbed: t(client == "antigravity" ? DesktopCopy.quotaAntigravityNeverObserved : DesktopCopy.quotaReasonNeverProbed)
-		case .probeFailed: t(DesktopCopy.quotaReasonProbeFailed)
-		case .parseFailed: t(DesktopCopy.quotaReasonParseFailed)
+		case .notOfficial, .neverProbed, .nonSubscription, .routeConflict, .routeUnknown: nil
+		case .probeFailed, .parseFailed: t(DesktopCopy.quotaUpdateFailed)
 		case .notConsented: t(DesktopCopy.quotaReasonNotConsented)
 		case .probeDisabled: t(DesktopCopy.quotaReasonProbeDisabled)
-		case .nonSubscription: t(DesktopCopy.quotaAntigravityAPIRoute)
-		case .routeConflict: t(DesktopCopy.quotaAntigravityConflictingRoute)
-		case .routeUnknown: t(DesktopCopy.quotaAntigravityUnknownRoute)
 		case .signedOut: t(DesktopCopy.quotaIdentitySignedOut)
 		case .unrecognized: t(DesktopCopy.quotaUnavailable)
 		}
@@ -2017,32 +2195,24 @@ struct QuotaPanelView: View {
 	struct ReadingCaption: Equatable {
 		let time: String
 		let source: String?
-		var stale = false
+		var state: String?
 
-		var text: String { stale ? time + " · " + t(DesktopCopy.quotaStale) : time }
-		var help: String { [source, text].compactMap { $0 }.joined(separator: " · ") }
+		var text: String { [state, time].compactMap { $0 }.joined(separator: " · ") }
+		var help: String { [state, source, time].compactMap { $0 }.joined(separator: " · ") }
 	}
 
-	/// The title line's right side: `—` when discarded, reading is off, or
-	/// nothing has been read yet.
+	/// The title line's right side: the newest reading's age, or `—` without
+	/// one. A failed attempt's own time is not a reading time.
 	func headerCaption(_ client: DesktopSubscriptionClientV1, now: Date = Date()) -> ReadingCaption {
-		guard client.applicable, quotaDiscardedLabel(client) == nil, client.failure != .probeDisabled,
-			client.client != "antigravity" || !client.windows.isEmpty, let observedAt = client.observedAt else {
+		guard client.applicable, !readingIsOff(client), withdrawnLabel(client) == nil, let observedAt = client.observedAt,
+			!client.windows.isEmpty || client.client != "antigravity" && client.failure == nil else {
 			return ReadingCaption(time: "—", source: nil)
 		}
-		return ReadingCaption(time: Self.readingTime(observedAt, now: now),
-			source: client.source.flatMap(sourceLabel), stale: client.stale)
-	}
-
-	nonisolated static func readingTime(_ observedAt: String, now: Date) -> String {
-		if let observed = DesktopFormat.timestamp(observedAt), now.timeIntervalSince(observed) < 60 {
-			return t(DesktopCopy.quotaJustRead)
-		}
-		return t(DesktopCopy.quotaObservedAt, DesktopFormat.ago(observedAt, now: now))
+		return ReadingCaption(time: DesktopFormat.readingAge(observedAt, now: now), source: client.source.flatMap(sourceLabel))
 	}
 
 	private func readingCaption(_ caption: ReadingCaption, hintID: String) -> some View {
-		Text(verbatim: caption.text).foregroundStyle(DesktopVisualTheme.dim)
+		Text(verbatim: caption.text).foregroundStyle(caption.state == nil ? DesktopVisualTheme.dim : DesktopVisualTheme.muted)
 			.accessibilityElement(children: .ignore)
 			.accessibilityLabel(caption.help)
 			.hint(hintID, caption.help == caption.text ? [] : [caption.help])
@@ -2095,6 +2265,8 @@ private struct AllowanceRow: View {
 /// The thin quota meter, with a genuinely empty track at zero.
 struct QuotaWindowBar: View {
 	let usedPercent: Double?
+	/// An expired figure keeps its length but raises no live alert.
+	var isExpired = false
 
 	var body: some View {
 		GeometryReader { track in
@@ -2107,6 +2279,7 @@ struct QuotaWindowBar: View {
 		}
 		.frame(height: 4)
 		.clipShape(Capsule())
+		.opacity(isExpired ? 0.65 : 1)
 		.accessibilityRepresentation {
 			if let usedPercent { ProgressView(value: usedPercent, total: 100) }
 			else { Text("—") }
@@ -2114,7 +2287,7 @@ struct QuotaWindowBar: View {
 	}
 
 	private var fillColor: Color {
-		switch QuotaTone(usedPercent: usedPercent) {
+		switch isExpired ? QuotaTone.neutral : QuotaTone(usedPercent: usedPercent) {
 		case .neutral: DesktopVisualTheme.series[0]
 		case .elevated: DesktopVisualTheme.series[1]
 		case .warning: DesktopVisualTheme.warning
@@ -2168,7 +2341,6 @@ struct QuotaMissingRow: View {
 	let label: String
 	let value: String
 	let reason: String
-	var detail: String?
 
 	var body: some View {
 		QuotaSeparatedSection {
@@ -2180,16 +2352,13 @@ struct QuotaMissingRow: View {
 				}
 				.font(.system(size: 12))
 				.frame(minHeight: MenuBarGeometry.line(15))
-				Group {
-					Text(reason)
-					if let detail { Text(detail) }
-				}
-				.font(.system(size: 10))
-				.foregroundStyle(DesktopVisualTheme.dim)
-				.fixedSize(horizontal: false, vertical: true)
+				Text(reason)
+					.font(.system(size: 10))
+					.foregroundStyle(DesktopVisualTheme.dim)
+					.fixedSize(horizontal: false, vertical: true)
 			}
 			.accessibilityElement(children: .ignore)
-			.accessibilityLabel([label, value, reason, detail].compactMap { $0 }.joined(separator: QuotaIdentityPunctuation.comma))
+			.accessibilityLabel([label, value, reason].joined(separator: QuotaIdentityPunctuation.comma))
 		}
 	}
 }
@@ -2305,7 +2474,6 @@ struct QuotaIdentityPresentation: Equatable {
 	/// Shown as a mark beside the mailbox; the words are its explanation.
 	let association: String?
 	let associationConfirmed: Bool
-	let attribution: String?
 
 	struct Detail: Equatable {
 		let text: String
@@ -2319,22 +2487,18 @@ struct QuotaIdentityPresentation: Equatable {
 		[
 			organization.map { Detail(text: $0, help: $0) },
 			plan.map { Detail(text: $0, help: planHelp, warning: planWarning, wraps: planRawPair) },
-			attribution.map { Detail(text: $0, dim: true) },
 			meta.map { Detail(text: $0, dim: true) },
 		].compactMap { $0 }
 	}
 
-	static func attributionFallback(_ client: DesktopSubscriptionClientV1) -> String? {
-		guard client.applicable, client.failure != .probeDisabled, !client.attributionConfirmed else { return nil }
-		if client.client == "antigravity", client.windows.isEmpty { return nil }
-		return t(DesktopCopy.quotaAttributionUnconfirmed)
-	}
 	/// Deadline for the current presentation, if applicable.
 	let currentUntil: Date?
 	var isCurrent: Bool { currentUntil != nil }
 	let accessibilityLabel: String
 
-	static func make(_ client: DesktopSubscriptionClientV1, now: Date, expiredDeadline: Date? = nil) -> Self? {
+	/// `accountOnly` is for a card whose title line says why it has no figures:
+	/// its sign-in is the account's one line, without organization, plan or time.
+	static func make(_ client: DesktopSubscriptionClientV1, now: Date, expiredDeadline: Date? = nil, accountOnly: Bool = false) -> Self? {
 		// Reading off, a non-official provider and the gate keep the area away
 		// entirely, including any retained identity (ux/menubar.md §3).
 		guard client.applicable, client.failure != .probeDisabled, let identity = client.identity.value else { return nil }
@@ -2358,7 +2522,7 @@ struct QuotaIdentityPresentation: Equatable {
 		}
 		let statusLabel = pastStatus ? t(DesktopCopy.quotaIdentityPastStatus, statusWord) : statusWord
 
-		let organization = hasEmail ? identity.organizationName.value.flatMap { name in
+		let organization = hasEmail && !accountOnly ? identity.organizationName.value.flatMap { name in
 			name.isEmpty ? nil : t(DesktopCopy.quotaIdentityOrganization, name)
 		} : nil
 		let identifiedCurrent = state == .identified && isCurrent
@@ -2366,10 +2530,9 @@ struct QuotaIdentityPresentation: Equatable {
 		let association: String? = state == .identified && hasEmail
 			? t(associationConfirmed ? DesktopCopy.quotaIdentityAssociationConfirmed : DesktopCopy.quotaIdentityAssociationUnconfirmed)
 			: nil
-		let attribution = association == nil ? attributionFallback(client) : nil
 
 		let pill = QuotaPlanPresentation.pill(client, now: now, expiredDeadline: expiredDeadline)
-		let identityPlan = hasEmail ? QuotaPlanPresentation.make(identity.planDisplay, legacyPlan: nil) : nil
+		let identityPlan = hasEmail && !accountOnly ? QuotaPlanPresentation.make(identity.planDisplay, legacyPlan: nil) : nil
 		let plan = identityPlan.flatMap { plan -> QuotaPlanPresentation? in
 			let duplicatesPill = !plan.conflict && (pill.map { plan.sameName(as: $0) } ?? false)
 			guard !plan.missing, !duplicatesPill else { return nil }
@@ -2383,7 +2546,7 @@ struct QuotaIdentityPresentation: Equatable {
 		let time = identifiedCurrent ? nil : identity.observedAt.value.map {
 			lastKnown || pastStatus
 				? t(DesktopCopy.quotaIdentityLastRead, DesktopFormat.ago($0, now: now))
-				: QuotaPanelView.readingTime($0, now: now)
+				: readingTime($0, now: now)
 		}
 		var reason: String?
 		if state == .unknown {
@@ -2395,13 +2558,13 @@ struct QuotaIdentityPresentation: Equatable {
 			case .unrecognized, nil: reason = nil
 			}
 		}
-		let meta = [time, reason].compactMap { $0 }.joined(separator: " · ")
+		let meta = accountOnly ? "" : [time, reason].compactMap { $0 }.joined(separator: " · ")
 
 		let lead: Lead = if hasEmail, let masked { .email(label: rowALabel, masked: masked, lastKnown: lastKnown) } else { .status(statusLabel) }
 		let spokenName: String = if case let .email(label, value, _) = lead { label + " " + spokenMaskedEmail(value) } else { statusLabel }
 		let head = DesktopPresentationModelV1.clientDisplayLabel(client.client) + " " + spokenName
 		let timeSummary = meta.isEmpty ? nil : meta
-		let spoken = ([head] + [organization, planSpeech, association ?? attribution, timeSummary].compactMap { $0 })
+		let spoken = ([head] + [organization, planSpeech, association, timeSummary].compactMap { $0 })
 			.joined(separator: QuotaIdentityPunctuation.comma)
 
 		return Self(
@@ -2414,10 +2577,16 @@ struct QuotaIdentityPresentation: Equatable {
 			meta: timeSummary,
 			association: association,
 			associationConfirmed: associationConfirmed,
-			attribution: attribution,
 			currentUntil: isCurrent ? currentUntil : nil,
 			accessibilityLabel: spoken
 		)
+	}
+
+	private static func readingTime(_ observedAt: String, now: Date) -> String {
+		if let observed = DesktopFormat.timestamp(observedAt), now.timeIntervalSince(observed) < 60 {
+			return t(DesktopCopy.quotaJustRead)
+		}
+		return t(DesktopCopy.quotaObservedAt, DesktopFormat.ago(observedAt, now: now))
 	}
 
 	/// `***` is read as the reviewed "partly hidden" phrase rather than as
@@ -2430,11 +2599,13 @@ struct QuotaIdentityPresentation: Equatable {
 
 private struct QuotaIdentitySection: View {
 	let client: DesktopSubscriptionClientV1
+	let accountOnly: Bool
+	let now: Date
 	let clock: () -> Date
 	@Binding var expiredDeadline: Date?
 
 	var body: some View {
-		if let identity = QuotaIdentityPresentation.make(client, now: clock(), expiredDeadline: expiredDeadline) {
+		if let identity = QuotaIdentityPresentation.make(client, now: now, expiredDeadline: expiredDeadline, accountOnly: accountOnly) {
 			QuotaIdentityView(identity: identity, client: client.client)
 				.task(id: identity.currentUntil) {
 					guard let deadline = identity.currentUntil else { return }
@@ -2444,11 +2615,6 @@ private struct QuotaIdentitySection: View {
 					} catch { return }
 					expiredDeadline = deadline
 				}
-		} else if let attribution = QuotaIdentityPresentation.attributionFallback(client) {
-			QuotaSeparatedSection {
-				Text(attribution).font(.system(size: 10)).foregroundStyle(DesktopVisualTheme.dim)
-					.fixedSize(horizontal: false, vertical: true)
-			}
 		}
 	}
 }

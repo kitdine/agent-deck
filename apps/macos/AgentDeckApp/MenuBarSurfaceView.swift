@@ -694,7 +694,8 @@ struct MenuBarSurfaceView: View {
 	private var panel: some View {
 		switch model.presentedPanel {
 		case .quota:
-			QuotaPanelView(clients: model.quotaClients, clock: { model.currentDate })
+			QuotaPanelView(clients: model.quotaClients, withheldClients: model.withheldQuotaClients,
+				isUnavailable: model.quotaIsUnavailable, isOpen: { model.popoverPresented }, clock: { model.currentDate })
 		case .usage:
 			UsagePanelView(panel: model.usagePanel)
 		case .breakdown:

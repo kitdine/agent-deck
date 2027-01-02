@@ -573,7 +573,8 @@ final class MenuBarViewModel {
 		}
 	}
 
-	@ObservationIgnored private var popoverPresented = false
+	/// Set by the controller at each open and close of the popover.
+	private(set) var popoverPresented = false
 	@ObservationIgnored private var announcedRefreshGeneration: Int?
 
 	func takeRefreshAnnouncement() -> String? {
@@ -880,6 +881,19 @@ final class MenuBarViewModel {
 		return DesktopSubscriptionClientV1.supportedClients.compactMap { client in
 			guard subscription.selectedClients?.contains(client) != false else { return nil }
 			return subscription.clients.first { $0.client == client }
+		}
+	}
+
+	/// The quota section has no trustworthy source, or its root could not be
+	/// verified: no client can be shown.
+	var quotaIsUnavailable: Bool { snapshot.map { !$0.subscription.available } ?? false }
+
+	/// Selected clients the section carries no record for. Theirs was not
+	/// verified, so each says so in its own card.
+	var withheldQuotaClients: [String] {
+		guard let subscription = snapshot?.subscription, subscription.available, let selected = subscription.selectedClients else { return [] }
+		return DesktopSubscriptionClientV1.supportedClients.filter { client in
+			selected.contains(client) && !subscription.clients.contains { $0.client == client }
 		}
 	}
 

@@ -3036,29 +3036,33 @@ final class MenuBarChromeTests: XCTestCase {
 		return attachment
 	}
 
-	func testQuotaCardHeaderSeparatesVisibleTimeFromSourceAndKeepsStale() throws {
+	func testQuotaCardHeaderShowsOnlyTheNewestReadingsAge() throws {
 		let panel = QuotaPanelView(clients: [])
 		let now = Date()
-		for (language, justRead, staleWord) in [("en", "just read", "Stale"), ("zh-Hans", "刚刚读取", "已过期")] {
+		for (language, justNow, hourAgo) in [("en", "Just now", "1 h ago"), ("zh-Hans", "刚刚", "1 小时前")] {
 			try withQuotaLocale(language) {
 				for (client, source) in [("codex", "codex_app_server"), ("claude", "claude_statusline")] {
 					let name = t(client == "codex" ? DesktopCopy.quotaSourceCodexAppServer : DesktopCopy.quotaSourceClaudeStatusLine)
 					let fresh = try quotaClient(client, extra: ["source": source, "observed_at": quotaStamp(-10, from: now)])
 					let freshCaption = panel.headerCaption(fresh, now: now)
-					XCTAssertEqual(freshCaption.text, justRead)
-					XCTAssertEqual(freshCaption.help, name + " · " + justRead)
+					XCTAssertEqual(freshCaption.text, justNow)
+					XCTAssertEqual(freshCaption.help, name + " · " + justNow)
 
-					let stale = try quotaClient(client, extra: ["source": source, "observed_at": quotaStamp(-3800, from: now), "stale": true, "failure": "probe_failed"])
-					let staleCaption = panel.headerCaption(stale, now: now)
-					XCTAssertEqual(staleCaption.text, staleCaption.time + " · " + staleWord)
-					XCTAssertEqual(staleCaption.help, name + " · " + staleCaption.text)
+					// Each row says whether it expired; the title keeps the plain age.
+					let old = try quotaClient(client, extra: ["source": source, "observed_at": quotaStamp(-3800, from: now), "stale": true, "failure": "probe_failed"])
+					let oldCaption = panel.headerCaption(old, now: now)
+					XCTAssertEqual(oldCaption.text, hourAgo)
+					XCTAssertEqual(oldCaption.help, name + " · " + hourAgo)
 
 					let never = try quotaClient(client, extra: ["source": source, "observed_at": NSNull()])
 					XCTAssertEqual(panel.headerCaption(never, now: now), .init(time: "—", source: nil), "a title has no standalone source name")
 					let off = try quotaClient(client, extra: ["source": source, "observed_at": quotaStamp(-10, from: now), "stale": true, "failure": "probe_disabled"])
 					XCTAssertEqual(panel.headerCaption(off, now: now), .init(time: "—", source: nil), "reading off shows no time")
+					let failed = try quotaClient(client, extra: ["source": source, "observed_at": quotaStamp(-10, from: now), "failure": "probe_failed",
+						"windows": [[String: Any]](), "tightest_window_key": NSNull()])
+					XCTAssertEqual(panel.headerCaption(failed, now: now), .init(time: "—", source: nil), "a failed attempt is no reading")
 					let unknown = try quotaClient(client, extra: ["source": "future_source", "observed_at": quotaStamp(-3800, from: now), "stale": true])
-					XCTAssertEqual(panel.headerCaption(unknown, now: now).help, staleCaption.text)
+					XCTAssertEqual(panel.headerCaption(unknown, now: now).help, hourAgo)
 				}
 			}
 		}
@@ -3088,7 +3092,7 @@ final class MenuBarChromeTests: XCTestCase {
 		XCTAssertEqual(panel.windowLabel(unlabeled), t(DesktopCopy.quotaWindowHours, Int64(5)))
 	}
 
-	func testWindowCaptionAppearsOnlyWhenReadingTimeDiffers() throws {
+	func testEveryWindowRowShowsItsOwnReadingTime() throws {
 		let panel = QuotaPanelView(clients: [])
 		let now = Date()
 		func window(source: String?, observedAt: String?) throws -> DesktopSubscriptionWindowV1 {
@@ -3104,18 +3108,17 @@ final class MenuBarChromeTests: XCTestCase {
 
 		for client in ["codex", "claude"] {
 			let card = try quotaClient(client, extra: ["observed_at": quotaStamp(-130, from: now)])
-			let header = panel.headerCaption(card, now: now)
 			let sameAge = try window(source: "claude_statusline", observedAt: quotaStamp(-131, from: now))
-			XCTAssertNil(panel.windowProvenanceCaption(sameAge, header: header, now: now),
-				"different timestamps and sources still have the same visible reading time")
+			XCTAssertEqual(panel.windowCaption(card, sameAge, now: now)?.text, panel.headerCaption(card, now: now).text,
+				"a row repeats the title's age rather than leaving its own out")
 			let older = try window(source: "claude_statusline", observedAt: quotaStamp(-190, from: now))
-			let caption = try XCTUnwrap(panel.windowProvenanceCaption(older, header: header, now: now))
-			XCTAssertEqual(caption.text, t(DesktopCopy.quotaObservedAt, DesktopFormat.ago(quotaStamp(-190, from: now), now: now)))
+			let caption = try XCTUnwrap(panel.windowCaption(card, older, now: now))
+			XCTAssertEqual(caption.text, t(DesktopCopy.quotaAgeMinutes, Int64(3)))
 			XCTAssertEqual(caption.help, t(DesktopCopy.quotaSourceClaudeStatusLine) + " · " + caption.text)
 			let unknown = try window(source: "future_source", observedAt: quotaStamp(-190, from: now))
-			XCTAssertEqual(panel.windowProvenanceCaption(unknown, header: header, now: now)?.help, caption.text)
+			XCTAssertEqual(panel.windowCaption(card, unknown, now: now)?.help, caption.text)
 			let noTime = try window(source: "claude_statusline", observedAt: nil)
-			XCTAssertNil(panel.windowProvenanceCaption(noTime, header: header, now: now))
+			XCTAssertEqual(panel.windowCaption(card, noTime, now: now)?.time, t(DesktopCopy.quotaAgeMinutes, Int64(2)), "the client's own time covers it")
 		}
 	}
 
@@ -3133,7 +3136,7 @@ final class MenuBarChromeTests: XCTestCase {
 
 	// Codex PR #5 eleventh review, P2: a window with no resets_at used to
 	// render nothing for it, unlike every other absent field on the card.
-	func testWindowResetLabelRendersTheReasonWhenResetsAtIsAbsent() throws {
+	func testWindowResetLabelSaysWhenTheResetIsUnknown() throws {
 		let panel = QuotaPanelView(clients: [])
 		func window(resetsAt: Any, reason: Any) throws -> DesktopSubscriptionWindowV1 {
 			try JSONDecoder().decode(
@@ -3147,7 +3150,9 @@ final class MenuBarChromeTests: XCTestCase {
 		}
 
 		let missing = try window(resetsAt: NSNull(), reason: "not_reported")
-		XCTAssertEqual(panel.windowResetLabel(missing), t(DesktopCopy.quotaReasonNotReported))
+		for (language, unknown) in [("en", "Reset unknown"), ("zh-Hans", "重置时间未知")] {
+			try withQuotaLocale(language) { XCTAssertEqual(panel.windowResetLabel(missing), unknown) }
+		}
 
 		// The prototype's countdown: whole minutes, and whole hours past a day,
 		// rounded down, beside a spoken form that names its units.
@@ -3157,11 +3162,15 @@ final class MenuBarChromeTests: XCTestCase {
 			("en", [(6 * day + 18 * hour, "resets in 6d18h", "resets in 6 days, 18 hours"), (6 * day + 59 * minute, "resets in 6d", "resets in 6 days"),
 				(22 * hour, "resets in 22h", "resets in 22 hours"), (2 * hour + 40 * minute + 59, "resets in 2h40m", "resets in 2 hours, 40 minutes"),
 				(day - 1, "resets in 23h59m", "resets in 23 hours, 59 minutes"), (59 * minute, "resets in 59m", "resets in 59 minutes"),
-				(30, "resets in 0m", "resets in 0 minutes"), (0, "resetting now", "resetting now"), (-90, "resetting now", "resetting now")]),
+				(30, "resets in 0m", "resets in 0 minutes")]),
 			("zh-Hans", [(6 * day + 18 * hour, "6d18h后重置", "6天18小时后重置"), (22 * hour, "22h后重置", "22小时后重置"),
-				(2 * hour + 40 * minute, "2h40m后重置", "2小时40分钟后重置"), (0, "即将重置", "即将重置")]),
+				(2 * hour + 40 * minute, "2h40m后重置", "2小时40分钟后重置")]),
 		] {
 			try withQuotaLocale(language) {
+				for passed in [0.0, -90] {
+					let gone = try window(resetsAt: Self.quotaISO.string(from: now.addingTimeInterval(passed)), reason: NSNull())
+					XCTAssertNil(panel.windowResetLabel(gone, now: now), "the last period has no countdown")
+				}
 				for (seconds, text, spoken) in rows {
 					let present = try window(resetsAt: Self.quotaISO.string(from: now.addingTimeInterval(seconds)), reason: NSNull())
 					XCTAssertEqual(panel.windowResetLabel(present, now: now), text, language)
@@ -3576,14 +3585,14 @@ extension MenuBarChromeTests {
 		return lines.map { $0.applyingTransform(simplified, reverse: false) ?? $0 }
 	}
 
-	/// Shared expiry: the same open card relabels a current sign-in as the
-	/// last known one at `current_until`, in visible text and in the spoken
-	/// identity element, without a new snapshot.
+	/// Shared expiry: an open card without figures relabels a current sign-in
+	/// as the last known one at `current_until`, in visible text and in the
+	/// spoken identity element, without a new snapshot.
 	func testOpenQuotaCardRelabelsExpiredSignIn() async throws {
 		let now = Date()
 		let stamp = quotaStamp(4, from: now)
 		let deadline = try XCTUnwrap(DesktopFormat.timestamp(stamp))
-		let client = try quotaClient("claude", extra: ["identity": identityJSON(
+		let client = try quotaClient("claude", extra: ["windows": [[String: Any]](), "tightest_window_key": NSNull(), "identity": identityJSON(
 			state: "identified", freshness: "current", currentUntil: stamp,
 			observedAt: quotaStamp(-60, from: now), email: "c***e@expiry.example.test",
 			source: "claude_auth_status"
@@ -3623,7 +3632,7 @@ extension MenuBarChromeTests {
 		XCTAssertFalse(text.contains(t(DesktopCopy.quotaIdentityTitle)), text)
 	}
 
-	func testOpenQuotaCardWithdrawsExpiredAssociation() async throws {
+	func testOpenQuotaCardWithdrawsTheExpiredNameAndKeepsTheFigures() async throws {
 		let now = Date()
 		let stamp = quotaStamp(4, from: now)
 		let deadline = try XCTUnwrap(DesktopFormat.timestamp(stamp))
@@ -3634,8 +3643,7 @@ extension MenuBarChromeTests {
 		)])
 		let language = QuotaIdentityPunctuation.isChinese ? "zh-Hans" : "en"
 		let confirmed = t(DesktopCopy.quotaIdentityAssociationConfirmed)
-		let lastKnown = t(DesktopCopy.quotaIdentityLastKnown)
-		let unconfirmed = t(DesktopCopy.quotaIdentityAssociationUnconfirmed)
+		let unconfirmed = t(DesktopCopy.quotaUnconfirmed)
 		let hosting = NSHostingView(rootView: QuotaPanelView(clients: [client])
 			.frame(width: 396)
 			.frame(width: 420, height: 440, alignment: .top)
@@ -3656,22 +3664,22 @@ extension MenuBarChromeTests {
 
 		let limit = deadline.addingTimeInterval(2)
 		var labels = quotaAccessibilityLabels(hosting)
-		while Date() < limit && !labels.contains(where: { $0.contains(lastKnown) && $0.contains(unconfirmed) }) {
+		while Date() < limit && !labels.contains(unconfirmed) {
 			try await Task.sleep(for: .milliseconds(50))
 			labels = quotaAccessibilityLabels(hosting)
 		}
 		XCTAssertGreaterThanOrEqual(Date(), deadline)
-		XCTAssertTrue(labels.contains { $0.contains(lastKnown) && $0.contains(unconfirmed) }, "\(labels)")
-		XCTAssertFalse(labels.contains { $0.contains(confirmed) }, "\(labels)")
-		let text = try renderedQuotaText(hosting, language: language).joined(separator: " ")
-		XCTAssertTrue(text.contains(lastKnown), text)
+		XCTAssertTrue(labels.contains(unconfirmed), "\(labels)")
+		XCTAssertFalse(labels.contains { $0.contains(confirmed) || $0.contains("expiry.example.test") }, "\(labels)")
+		XCTAssertEqual(client.windows.first?.usedPercent, 89)
+		XCTAssertEqual(QuotaPanelView(clients: []).cardRows(client, now: Date(), expiredDeadline: deadline), [.unconfirmed, .window(0)])
 	}
 
 	func testWideRawQuotaPlanTruncatesWithoutClippingReadTimeAt420Points() throws {
 		try withQuotaLocale("en") {
 			let now = Date()
 			let observedAt = quotaStamp(-320, from: now)
-			let caption = t(DesktopCopy.quotaObservedAt, DesktopFormat.ago(observedAt, now: now))
+			let caption = DesktopFormat.readingAge(observedAt, now: now)
 			let raw = "Enterprise " + String(repeating: "W", count: 48) + " Tail"
 			let client = try quotaClient("codex", extra: [
 				"observed_at": observedAt,
@@ -3780,7 +3788,6 @@ extension MenuBarChromeTests {
 			let out = try XCTUnwrap(QuotaIdentityPresentation.make(signedOut, now: now))
 			XCTAssertEqual(out.lead, .status("Not signed in to a subscription"), "a signed-out state never shows a mailbox")
 			XCTAssertNil(out.association, "signed out has no account association")
-			XCTAssertEqual(out.attribution, t(DesktopCopy.quotaAttributionUnconfirmed))
 			XCTAssertNotNil(out.meta)
 			XCTAssertNil(out.organization)
 			XCTAssertTrue(out.accessibilityLabel.hasPrefix("Claude Not signed in to a subscription"), out.accessibilityLabel)
@@ -3800,7 +3807,7 @@ extension MenuBarChromeTests {
 			let codexOut = try XCTUnwrap(QuotaIdentityPresentation.make(codexSignedOut, now: now))
 			XCTAssertEqual(codexOut.lead, .status("Not signed in to a subscription"))
 			XCTAssertNil(codexOut.association, "no mailbox, no association row")
-			XCTAssertNil(QuotaPanelView(clients: []).quotaDiscardedLabel(codexSignedOut), "Codex sign-out never discards quota (D3)")
+			XCTAssertNil(QuotaPanelView(clients: []).withdrawnLabel(codexSignedOut), "Codex sign-out never discards quota (D3)")
 
 			let never = try quotaClient("codex", extra: ["identity": identityJSON(
 				state: "unknown", freshness: "last_read", unknownReason: "never_probed", source: "codex_account_read"
@@ -3915,56 +3922,46 @@ extension MenuBarChromeTests {
 		}
 	}
 
-	func testQuotaDiscardedRowAndParseDetailSelection() throws {
+	func testQuotaWithdrawnWordsInBothLanguages() throws {
 		let panel = QuotaPanelView(clients: [])
 		let emptied: [String: Any] = ["windows": [], "tightest_window_key": NSNull(), "source": NSNull(), "observed_at": NSNull()]
 		let expected: [String: [String: String]] = [
 			"en": [
-				"context_changed": "Sign-in context changed; earlier quota discarded",
-				"signed_out": "Signed out of the subscription; earlier quota discarded",
-				"non_subscription": "Switched to a non-subscription sign-in; earlier quota discarded",
-				"identity_key_reset": "Cannot compare with the earlier sign-in; earlier quota discarded",
-				"from_a_newer_producer": "Unavailable",
+				"context_changed": "Account changed",
+				"signed_out": "Signed out",
+				"non_subscription": "No subscription",
+				"identity_key_reset": "Awaiting verification",
+				"from_a_newer_producer": "Quota temporarily unavailable",
 			],
 			"zh-Hans": [
-				"context_changed": "登录上下文已变化，旧额度已失效",
-				"signed_out": "已退出订阅登录，旧额度已失效",
-				"non_subscription": "已切换为非订阅登录，旧额度已失效",
-				"identity_key_reset": "无法与之前的登录比较，旧额度已失效",
+				"context_changed": "账号已切换",
+				"signed_out": "已退出",
+				"non_subscription": "非订阅",
+				"identity_key_reset": "等待重新确认",
+				"from_a_newer_producer": "额度暂不可用",
 			],
 		]
 		for (language, reasons) in expected {
 			try withQuotaLocale(language) {
-				XCTAssertEqual(t(DesktopCopy.quotaDiscarded), language == "en" ? "Discarded" : "已失效")
-				for (reason, sentence) in reasons {
+				for (reason, word) in reasons {
 					var extra = emptied
 					extra["quota_context"] = ["invalidated_at": "2026-11-19T10:00:00Z", "reason": reason]
 					let client = try quotaClient("claude", extra: extra)
-					XCTAssertEqual(panel.quotaDiscardedLabel(client), sentence, "\(language) \(reason)")
-					XCTAssertNil(panel.parseDetailLabel(client))
+					XCTAssertEqual(panel.withdrawnLabel(client), word, "\(language) \(reason)")
 				}
 			}
 		}
 		// The first new usage after invalidation clears quota_context: windows
 		// return and Claude's attribution stays unconfirmed.
 		let recovered = try quotaClient("claude")
-		XCTAssertNil(panel.quotaDiscardedLabel(recovered))
+		XCTAssertNil(panel.withdrawnLabel(recovered))
 		XCTAssertFalse(recovered.attributionConfirmed)
 
-		try withQuotaLocale("en") {
-			for (detail, text) in [("missing_line", "expected usage line missing"), ("shape_invalid", "usage line shape or value invalid"), ("timezone_unresolved", "reset time or time zone unresolved")] {
-				var extra = emptied
-				extra["failure"] = "parse_failed"
-				extra["failure_detail"] = detail
-				XCTAssertEqual(panel.parseDetailLabel(try quotaClient("claude", extra: extra)), text)
-			}
-			var legacy = emptied
-			legacy["failure"] = "parse_failed"
-			XCTAssertNil(panel.parseDetailLabel(try quotaClient("claude", extra: legacy, omit: ["failure_detail"])), "an old producer shows only the original wording")
-			var probe = emptied
-			probe["failure"] = "probe_failed"
-			probe["failure_detail"] = "missing_line"
-			XCTAssertNil(panel.parseDetailLabel(try quotaClient("claude", extra: probe)))
+		// What the unreadable answer lacked is not said: both failures look alike.
+		for detail in ["missing_line", "shape_invalid", "timezone_unresolved"] {
+			let unreadable = try quotaClient("claude", extra: emptied.merging(["failure": "parse_failed", "failure_detail": detail]) { $1 })
+			XCTAssertEqual(panel.cardRows(unreadable), [.failure, .signIn], detail)
+			XCTAssertEqual(panel.titleWord(unreadable), t(DesktopCopy.quotaNoReading), detail)
 		}
 	}
 
@@ -3985,7 +3982,7 @@ extension MenuBarChromeTests {
 				),
 			])
 			let caption = QuotaPanelView(clients: []).headerCaption(client, now: now)
-			XCTAssertEqual(caption.text, t(DesktopCopy.quotaObservedAt, DesktopFormat.ago(quotaObserved, now: now)))
+			XCTAssertEqual(caption.text, t(DesktopCopy.quotaAgeMinutes, Int64(5)))
 			let identity = try XCTUnwrap(QuotaIdentityPresentation.make(client, now: now))
 			XCTAssertEqual(identity.meta, t(DesktopCopy.quotaIdentityLastRead, DesktopFormat.ago(identityObserved, now: now)))
 			XCTAssertNotEqual(identity.meta, t(DesktopCopy.quotaIdentityLastRead, DesktopFormat.ago(identityAttempted, now: now)))
@@ -3994,10 +3991,11 @@ extension MenuBarChromeTests {
 	}
 
 	/// Hosted rendering at 420 pt, in both languages and
-	/// themes. Panel A carries the long plan, long mailbox and organization
-	/// (M3/M11) beside Claude's discarded window with a plan conflict (M4/M6);
-	/// panel B carries `Pro 100` with a current, confirmed Codex sign-in (M2)
-	/// beside a recovered Claude card (M9). The laid-out panel width proves no
+	/// themes. Panel A carries the long plan, long mailbox and organization of a
+	/// Codex card without figures (M3/M11) beside Claude's withdrawn quota with a
+	/// plan conflict (M4/M6); panel B carries `Pro 100` with a current, confirmed
+	/// Codex sign-in (M2) beside a recovered Claude card whose sign-in is not
+	/// confirmed (M9) and so is not named. The laid-out panel width proves no
 	/// long value widens the card, OCR proves `Pro 100` stays one token and the
 	/// long values are truncated, and the AX tree proves each identity area is
 	/// one element named by the presentation's spoken text.
@@ -4013,6 +4011,7 @@ extension MenuBarChromeTests {
 			return [
 				("long-and-discarded", [
 					try quotaClient("codex", extra: [
+						"windows": [], "tightest_window_key": NSNull(),
 						"plan_display": planJSON("known", name: long, short: long, source: "codex_rate_limits", raw: [("planType", "w")]),
 						"identity": identityJSON(
 							state: "unknown", freshness: "last_read", observedAt: quotaStamp(-3 * 3600, from: now), unknownReason: "probe_failed",
@@ -4088,13 +4087,16 @@ extension MenuBarChromeTests {
 						},
 							"\(label): middle truncation keeps the same mailbox's start and top-level domain: \(lines)")
 						XCTAssertFalse(joined.contains(long), "\(label): the 64-character plan must be truncated")
-						XCTAssertTrue(joined.contains(language == "en" ? "Discarded" : "已失效"), "\(label): \(lines)")
 					}
 
 					let labels = quotaAccessibilityLabels(hosting)
+					XCTAssertEqual(labels.filter { $0 == (language == "en" ? "Account changed" : "账号已切换") }.count, panel.name == "long-and-discarded" ? 1 : 0, "\(label): \(labels)")
 					for card in panel.cards {
-						guard let spoken = QuotaIdentityPresentation.make(card, now: Date())?.accessibilityLabel else { continue }
-						XCTAssertTrue(labels.contains(spoken), "\(label): identity area is one AX element named \(spoken); found \(labels)")
+						let accountOnly = QuotaPanelView(clients: []).titleWord(card) != nil
+						guard let spoken = QuotaIdentityPresentation.make(card, now: Date(), accountOnly: accountOnly)?.accessibilityLabel else { continue }
+						let isShown = QuotaPanelView(clients: []).cardRows(card).contains(.signIn)
+						XCTAssertEqual(isShown, !(panel.name == "pro100-and-recovered" && card.client == "claude"), label)
+						XCTAssertEqual(labels.contains(spoken), isShown, "\(label): a shown identity area is one AX element named \(spoken); found \(labels)")
 						XCTAssertFalse(labels.contains { $0 != spoken && $0.contains("***") }, "\(label): no AX element reads the mask as asterisks")
 					}
 				}
@@ -4266,29 +4268,32 @@ extension MenuBarChromeTests {
 		}
 	}
 
-	/// The rendered card: no not-reported plan row, the pill beside
-	/// the read time, and the plan returning to the sign-in details on expiry.
+	/// The rendered card: no not-reported plan row, the pill beside the read
+	/// time, no plan at all beside unconfirmed figures, and none after expiry.
 	func testPlanPositionOnTheRenderedCard() async throws {
-		func seen(_ card: DesktopSubscriptionClientV1, _ language: String, width: CGFloat = 420) throws -> String {
+		func seen(_ card: DesktopSubscriptionClientV1, _ language: String, width: CGFloat = 420) throws -> (text: String, labels: [String]) {
 			let hosting = NSHostingView(rootView: QuotaPanelView(clients: [card]).frame(width: width - 24).frame(width: width, height: 700, alignment: .top)
 				.background(Color.white).environment(\.colorScheme, .light))
 			hosting.frame = NSRect(x: 0, y: 0, width: width, height: 700)
 			hosting.layoutSubtreeIfNeeded()
 			hosting.displayIfNeeded()
-			return try renderedQuotaText(hosting, language: language).joined(separator: " ").lowercased().filter { !$0.isWhitespace }
+			let text = try renderedQuotaText(hosting, language: language).joined(separator: " ").lowercased().filter { !$0.isWhitespace }
+			return (text, quotaAccessibilityLabels(hosting))
 		}
-		for (language, notReported, rowPrefix, source, age) in [
-			("en", "notreported", "sign-inplan", "localcache", "2minutesago"), ("zh-Hans", "不提供套餐", "登录套餐", "本地缓存", "2分钟前"),
+		for (language, notReported, rowPrefix, source, caption) in [
+			("en", "notreported", "Sign-in plan", "localcache", "Claude local cache · 2 min ago"),
+			("zh-Hans", "不提供套餐", "登录套餐", "本地缓存", "Claude 本地缓存 · 2 分钟前"),
 		] {
 			try withQuotaLocale(language) {
 				for state in ["L1", "L2", "L3", "L4", "L5", "L6"] {
-					let text = try seen(claudeLocalCard(state, now: Date()), language)
+					let (text, labels) = try seen(claudeLocalCard(state, now: Date()), language)
 					XCTAssertFalse(text.contains(notReported), "\(language) \(state): no unreported plan row: \(text)")
 					XCTAssertFalse(text.contains("plan·") || text.contains("套餐·"), "\(language) \(state): \(text)")
-					XCTAssertEqual(text.contains(rowPrefix), ["L2", "L3", "L4", "L5"].contains(state), "\(language) \(state): \(text)")
-					XCTAssertEqual(text.contains("max5x"), state != "L4", "\(language) \(state): the plan is said once: \(text)")
+					XCTAssertEqual(labels.filter { $0.contains(rowPrefix) }.count, state == "L4" ? 1 : 0, "\(language) \(state): \(labels)")
+					XCTAssertEqual(labels.filter { $0.contains("Max 5x") }.count, ["L1", "L6"].contains(state) ? 1 : 0, "\(language) \(state): \(labels)")
 					if state == "L1" {
-						XCTAssertTrue(!text.contains(source) && text.contains(age), "\(language): \(text)")
+						XCTAssertFalse(text.contains(source), "\(language): \(text)")
+						XCTAssertEqual(labels.filter { $0 == caption }.count, 4, "\(language): the title and each of the three rows: \(labels)")
 					}
 				}
 			}
@@ -4301,8 +4306,6 @@ extension MenuBarChromeTests {
 			plan: maxPlan, association: "confirmed", source: "claude_local_config")
 		identity["email_masked"] = "c***e@example.test"
 		let card = try quotaClient("claude", extra: ["source": "claude_local_cache", "attribution_confirmed": true, "identity": identity])
-		let language = QuotaIdentityPunctuation.isChinese ? "zh-Hans" : "en"
-		let prefix = language == "en" ? "sign-inplan" : "登录套餐"
 		let hosting = NSHostingView(rootView: QuotaPanelView(clients: [card]).frame(width: 396).frame(width: 420, height: 440, alignment: .top)
 			.background(Color.white).environment(\.colorScheme, .light))
 		let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 440), styleMask: [.titled], backing: .buffered, defer: false)
@@ -4312,16 +4315,13 @@ extension MenuBarChromeTests {
 		defer { window.close() }
 		hosting.layoutSubtreeIfNeeded()
 		try await Task.sleep(for: .milliseconds(100))
-		func text() throws -> String { try renderedQuotaText(hosting, language: language).joined(separator: " ").lowercased().filter { !$0.isWhitespace } }
+		func namesPlan() -> Bool { quotaAccessibilityLabels(hosting).contains { $0.contains("Max 5x") } }
 		XCTAssertLessThan(Date(), deadline)
-		XCTAssertFalse(try text().contains(prefix), "confirmed: the plan is in the pill")
+		XCTAssertTrue(namesPlan(), "confirmed: the plan is in the pill")
 		let limit = deadline.addingTimeInterval(3)
-		var last = try text()
-		while Date() < limit, !last.contains(prefix) {
-			try await Task.sleep(for: .milliseconds(100))
-			last = try text()
-		}
-		XCTAssertTrue(last.contains(prefix), "after current_until the plan returns to the identity area: \(last)")
+		while Date() < limit, namesPlan() { try await Task.sleep(for: .milliseconds(100)) }
+		XCTAssertFalse(namesPlan(), "after current_until no plan stands beside the figures: \(quotaAccessibilityLabels(hosting))")
+		XCTAssertTrue(quotaAccessibilityLabels(hosting).contains(t(DesktopCopy.quotaUnconfirmed)))
 	}
 
 	/// The row is shown only when the count could be read: no reset_allowance,
@@ -4372,11 +4372,11 @@ extension MenuBarChromeTests {
 		}
 	}
 
-	/// The real card: an unknown source keeps its reading time and stale mark
-	/// and shows no source name, whichever client it is.
-	func testUnknownQuotaSourceCardKeepsItsTimeAndStaleMark() throws {
-		for (language, stale, names) in [("en", "stale", ["local cache", "status line", "app-server", "/usage", "unrecognized"]),
-			("zh-Hans", "过期", ["本地缓存", "状态栏", "应用服务器", "/usage", "unrecognized"])] {
+	/// The real card: an unknown source keeps its reading time and shows no
+	/// source name, whichever client it is.
+	func testUnknownQuotaSourceCardKeepsItsTime() throws {
+		for (language, age, names) in [("en", "3 h ago", ["local cache", "status line", "app-server", "/usage", "unrecognized"]),
+			("zh-Hans", "3 小时前", ["本地缓存", "状态栏", "应用服务器", "/usage", "unrecognized"])] {
 			try withQuotaLocale(language) {
 				let now = Date()
 				let card = try quotaClient("claude", extra: [
@@ -4390,8 +4390,8 @@ extension MenuBarChromeTests {
 				hosting.layoutSubtreeIfNeeded()
 				hosting.displayIfNeeded()
 				let seen = try renderedQuotaText(hosting, language: language).joined(separator: " ").lowercased()
-				XCTAssertTrue(seen.contains(language == "en" ? "3 hours ago" : "3小时前") || seen.filter { !$0.isWhitespace }.contains("3小时前"), seen)
-				XCTAssertTrue(seen.contains(stale), seen)
+				let labels = quotaAccessibilityLabels(hosting)
+				XCTAssertEqual(labels.filter { $0 == age }.count, 2, "the title and the row, both without a source: \(labels)")
 				for name in names { XCTAssertFalse(seen.contains(name), "\(name): \(seen)") }
 			}
 		}
@@ -4424,14 +4424,12 @@ extension MenuBarChromeTests {
 				email: "c***e@example.test", source: "claude_local_config"
 			)])
 			XCTAssertNil(QuotaIdentityPresentation.make(lastKnown, now: now)?.association)
-			XCTAssertEqual(QuotaIdentityPresentation.make(lastKnown, now: now)?.attribution, t(DesktopCopy.quotaAttributionUnconfirmed))
 			// Both clients hide the association when identity is unknown, even with a retained mailbox.
 			let codex = try quotaClient("codex", extra: ["identity": identityJSON(
 				state: "unknown", freshness: "last_read", observedAt: quotaStamp(-3600, from: now), unknownReason: "probe_failed",
 				email: "a***e@example.test", source: "codex_account_read"
 			)])
 			XCTAssertNil(QuotaIdentityPresentation.make(codex, now: now)?.association)
-			XCTAssertNil(QuotaIdentityPresentation.make(codex, now: now)?.attribution, "the wire has confirmed attribution")
 		}
 	}
 
@@ -4486,12 +4484,13 @@ extension MenuBarChromeTests {
 			"tightest_window_key": "five_hour",
 		]
 		let conflict = planJSON("conflict", source: "codex_rate_limits", raw: [("a", "x"), ("b", "y")])
-		let expected: [QuotaPanelView.CardRow] = [.failure, .window(0), .window(1), .window(2), .officialResets, .observedReset, .signIn]
-		for client in ["codex", "claude"] {
+		let figures: [QuotaPanelView.CardRow] = [.window(0), .window(1), .window(2), .officialResets, .observedReset]
+		// The wire confirms Codex here and not Claude, whose card then names no account.
+		for (client, expected) in [("codex", [.failure] + figures + [.signIn]), ("claude", [.failure, .unconfirmed] + figures)] as [(String, [QuotaPanelView.CardRow])] {
 			XCTAssertEqual(panel.cardRows(try quotaClient(client, extra: shared)), expected, client)
 			for notice in [conflict, planJSON("missing", source: "codex_rate_limits", reason: "unsafe_value")] {
 				XCTAssertEqual(panel.cardRows(try quotaClient(client, extra: shared.merging(["plan_display": notice]) { _, new in new })),
-					expected.dropLast() + [.planNotice, .signIn], "\(client): the plan notice follows the reset rows")
+					client == "claude" ? expected : Array(expected.dropLast()) + [.planNotice, .signIn], "\(client): the plan notice follows the reset rows")
 			}
 			var overrides = shared
 			var unreadable = allowance
@@ -4502,20 +4501,19 @@ extension MenuBarChromeTests {
 			let off = try quotaClient(client, extra: overrides)
 			XCTAssertEqual(panel.cardRows(off), [.empty], client)
 			XCTAssertNil(panel.planPill(off))
-			XCTAssertNil(QuotaIdentityPresentation.attributionFallback(off))
 			overrides = shared
 			overrides["applicable"] = false
-			XCTAssertEqual(panel.cardRows(try quotaClient(client, extra: overrides)), [.empty], client)
+			XCTAssertEqual(panel.cardRows(try quotaClient(client, extra: overrides)), [], client)
 		}
 		var discarded = shared
 		discarded["quota_context"] = ["invalidated_at": quotaStamp(-30, from: now), "reason": "context_changed"]
 		let card = try quotaClient("claude", extra: discarded)
-		XCTAssertEqual(panel.cardRows(card), [.discarded, .signIn])
-		XCTAssertEqual(panel.headerCaption(card, now: now).text, "—")
-		XCTAssertEqual(panel.headerCaption(card, now: now).help, "—")
+		XCTAssertEqual(panel.cardRows(card), [.signIn])
+		XCTAssertEqual(panel.titleWord(card), t(DesktopCopy.quotaAccountChanged))
+		XCTAssertNil(panel.planPill(card))
 	}
 
-	func testFreshAntigravityCreditsStayVisibleWithDiscardedWindows() throws {
+	func testAntigravityCreditsAreNotShownBesideWithdrawnWindows() throws {
 		let panel = QuotaPanelView(clients: [])
 		var fields: [String: Any] = [
 			"observed_at": NSNull(), "windows": [] as [[String: Any]],
@@ -4523,10 +4521,10 @@ extension MenuBarChromeTests {
 			"quota_context": ["invalidated_at": "2026-11-19T10:00:00Z", "reason": "non_subscription"],
 			"credits_reported": true, "credits_source": "antigravity_credits",
 		]
-		XCTAssertEqual(panel.cardRows(try quotaClient("antigravity", extra: fields)), [.discarded, .credits, .signIn])
+		XCTAssertEqual(panel.cardRows(try quotaClient("antigravity", extra: fields)), [.signIn])
 
 		fields["credits_source"] = NSNull()
-		XCTAssertEqual(panel.cardRows(try quotaClient("antigravity", extra: fields)), [.discarded, .signIn])
+		XCTAssertEqual(panel.cardRows(try quotaClient("antigravity", extra: fields)), [.signIn])
 	}
 
 	func testAntigravityProducerWindowsKeepTheirAgeAndSourceInTheQuotaCard() throws {
@@ -4537,18 +4535,18 @@ extension MenuBarChromeTests {
 		let panel = QuotaPanelView(clients: snapshot.clients)
 		let now = try XCTUnwrap(DesktopTimestamp.date(from: "2026-08-13T10:00:00Z"))
 		XCTAssertEqual(client.windows.map(\.key), ["fixture-unknown-percent", "fixture-known-zero"])
-		for (language, manual, statusLine, justRead, unknownReset) in [
-			("en", "Antigravity /quota", "Antigravity status line", "just read", "This client does not report it"),
-			("zh-Hans", "Antigravity /quota", "Antigravity 状态栏", "刚刚读取", "该客户端不提供此字段"),
+		for (language, manual, statusLine, justNow, unknownReset, unreported) in [
+			("en", "Antigravity /quota", "Antigravity status line", "Just now", "Reset unknown", "No percentage · 2 min ago"),
+			("zh-Hans", "Antigravity /quota", "Antigravity 状态栏", "刚刚", "重置时间未知", "未报告百分比 · 2 分钟前"),
 		] {
 			try withQuotaLocale(language) {
 				let header = panel.headerCaption(client, now: now)
 				XCTAssertEqual(header.source, manual)
-				XCTAssertEqual(header.text, justRead)
-				let older = try XCTUnwrap(panel.windowProvenanceCaption(client.windows[0], header: header, now: now))
+				XCTAssertEqual(header.text, justNow)
+				let older = try XCTUnwrap(panel.windowCaption(client, client.windows[0], now: now))
 				XCTAssertEqual(older.source, statusLine)
-				XCTAssertEqual(older.time, QuotaPanelView.readingTime("2026-08-13T09:58:00Z", now: now))
-				XCTAssertNil(panel.windowProvenanceCaption(client.windows[1], header: header, now: now))
+				XCTAssertEqual(older.text, unreported)
+				XCTAssertEqual(panel.windowCaption(client, client.windows[1], now: now)?.text, justNow, "a real zero is a reading")
 				XCTAssertEqual(panel.windowResetLabel(client.windows[0], now: now), unknownReset)
 			}
 		}
@@ -4556,10 +4554,10 @@ extension MenuBarChromeTests {
 
 	func testUnifiedSignInDetailsForBothClients() throws {
 		let now = Date()
-		for (language, org, plan, confirmed, unconfirmed, fallback) in [
+		for (language, org, plan, confirmed, unconfirmed) in [
 			("en", "Organization: Acme", "Sign-in plan: Plus", "Same account as quota",
-				"Not confirmed as the quota account", "account attribution unconfirmed"),
-			("zh-Hans", "组织: Acme", "登录套餐: Plus", "与额度同一账号", "与额度的账号关联未确认", "无法确认账号归属"),
+				"Not confirmed as the quota account"),
+			("zh-Hans", "组织: Acme", "登录套餐: Plus", "与额度同一账号", "与额度的账号关联未确认"),
 		] {
 			try withQuotaLocale(language) {
 				for (client, kind, source) in [("codex", "workspace", "codex_account_read"), ("claude", "organization", "claude_local_config")] {
@@ -4590,12 +4588,10 @@ extension MenuBarChromeTests {
 						let noEmail = try identity(NSNull(), ["state": state, "email_masked": NSNull(), "unknown_reason": "probe_failed"])
 						let presentation = try XCTUnwrap(QuotaIdentityPresentation.make(noEmail, now: now))
 						XCTAssertNil(presentation.association)
-						XCTAssertEqual(presentation.details.first?.text, fallback)
-						XCTAssertNotNil(presentation.meta)
+						XCTAssertEqual(presentation.details.map(\.text), [try XCTUnwrap(presentation.meta)])
 					}
 					let noIdentity = try quotaClient(client, extra: ["identity": NSNull(), "attribution_confirmed": false])
 					XCTAssertNil(QuotaIdentityPresentation.make(noIdentity, now: now))
-					XCTAssertEqual(QuotaIdentityPresentation.attributionFallback(noIdentity), fallback)
 
 					let unsafe = try identity("confirmed", ["plan_display": planJSON("missing", source: source, reason: "unsafe_value")])
 					XCTAssertNil(QuotaPanelView(clients: []).planPill(unsafe, now: now))
@@ -4658,30 +4654,31 @@ extension MenuBarChromeTests {
 		}
 	}
 
-	/// Everything missing from a card is one quiet row: a rule, a label and the
-	/// word for why, then the reason, in the card's muted and dim tones.
+	/// What is missing from a card is said quietly, in its muted and dim tones:
+	/// in the title line, under it, or in one row with a rule, a label, the word
+	/// for why and the reason.
 	func testMissingFailureAndAttributionRowsAreQuietInBothClients() throws {
 		let directory = ProcessInfo.processInfo.environment["AGENTDECK_QUOTA_RENDER_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
 		if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
 		let now = Date()
 		func states(_ client: String) -> [(name: String, extra: [String: Any], parts: [String])] {
 			let none: [String: Any] = ["windows": [[String: Any]](), "tightest_window_key": NSNull(), "attribution_confirmed": true]
-			let noWindows = t(DesktopCopy.quotaNoWindows), unavailable = t(DesktopCopy.quotaUnavailable)
+			let title = t(DesktopCopy.quotaTitle), noReading = t(DesktopCopy.quotaNoReading), failed = t(DesktopCopy.quotaUpdateFailed)
 			return [
-				("discarded", none.merging(["observed_at": NSNull(), "quota_context": ["invalidated_at": quotaStamp(-60, from: now), "reason": "context_changed"]]) { $1 },
-					[t(DesktopCopy.quotaTitle), t(DesktopCopy.quotaDiscarded), t(DesktopCopy.quotaContextChanged)]),
-				("never-probed", none.merging(["observed_at": NSNull()]) { $1 }, [noWindows, unavailable, t(DesktopCopy.quotaReasonNeverProbed)]),
+				("withdrawn", none.merging(["observed_at": NSNull(), "quota_context": ["invalidated_at": quotaStamp(-60, from: now), "reason": "context_changed"]]) { $1 },
+					[t(DesktopCopy.quotaAccountChanged)]),
+				("never-probed", none.merging(["observed_at": NSNull(), "failure": "never_probed"]) { $1 }, [noReading]),
 				("parse-failed", none.merging(["failure": "parse_failed", "failure_detail": "missing_line"]) { $1 },
-					[noWindows, unavailable, t(DesktopCopy.quotaReasonParseFailed), t(DesktopCopy.quotaParseDetailMissingLine)]),
+					[failed]),
 				("not-official", none.merging(["applicable": false, "applicable_reason": "not_official"]) { $1 },
-					[noWindows, t(DesktopCopy.quotaNotApplicable), t(DesktopCopy.quotaReasonNotOfficial)]),
+					[t(DesktopCopy.quotaNoSubscription)]),
 				("reading-off", none.merging(["failure": "probe_disabled"]) { $1 },
-					[t(DesktopCopy.quotaTitle), t(DesktopCopy.quotaNotRead), t(DesktopCopy.quotaReasonProbeDisabled)]),
+					[title, t(DesktopCopy.quotaNotRead), t(DesktopCopy.quotaReasonProbeDisabled)]),
 				("plan-notice", ["plan_display": planJSON("missing", source: "codex_rate_limits", reason: "unsafe_value"), "attribution_confirmed": true],
-					[t(DesktopCopy.quotaPlan), unavailable, t(DesktopCopy.quotaReasonPlanUnsafe)]),
-				("probe-failed", ["failure": "probe_failed", "attribution_confirmed": false], []),
+					[t(DesktopCopy.quotaPlan), t(DesktopCopy.quotaUnavailable), t(DesktopCopy.quotaReasonPlanUnsafe)]),
+				("probe-failed", ["failure": "probe_failed", "attribution_confirmed": false], [failed]),
 				("signed-out", ["attribution_confirmed": false, "identity": identityJSON(state: "signed_out", freshness: "current",
-					currentUntil: quotaStamp(600, from: now), observedAt: quotaStamp(-60, from: now), source: "codex_account_read")], []),
+					currentUntil: quotaStamp(600, from: now), observedAt: quotaStamp(-60, from: now), source: "codex_account_read")], [t(DesktopCopy.quotaUnconfirmed)]),
 			]
 		}
 		for language in ["en", "zh-Hans"] {
@@ -4703,6 +4700,10 @@ extension MenuBarChromeTests {
 							if !state.parts.isEmpty {
 								let labels = quotaAccessibilityLabels(hosting)
 								XCTAssertTrue(labels.contains { label in state.parts.allSatisfy(label.contains) }, "\(name): \(labels)")
+								if let word = QuotaPanelView(clients: []).titleWord(card) {
+									XCTAssertTrue(labels.contains(word), "\(name): \(labels)")
+									XCTAssertFalse(labels.contains { $0.contains(t(DesktopCopy.quotaTitle)) }, "\(name): \(labels)")
+								}
 							}
 						}
 						// The light card: no warning tone, and no body-text ink in a card without windows.
@@ -4717,7 +4718,7 @@ extension MenuBarChromeTests {
 							}
 						}
 						XCTAssertEqual(warm, 0, "\(name): nothing here is a warning")
-						if panel.cardRows(card).contains(.discarded) || panel.cardRows(card).contains(.empty) {
+						if panel.titleWord(card) != nil || panel.cardRows(card).contains(.empty) {
 							XCTAssertEqual(dark, 0, "\(name): the row is muted and dim")
 						}
 					}
@@ -4730,24 +4731,6 @@ extension MenuBarChromeTests {
 			let rule = try XCTUnwrap(row.colorAt(x: x, y: 2)?.usingColorSpace(.sRGB))
 			XCTAssertLessThan(rule.redComponent, 0.95, "x \(x)")
 			XCTAssertGreaterThan(try XCTUnwrap(row.colorAt(x: x, y: 8)?.usingColorSpace(.sRGB)).redComponent, 0.99, "x \(x)")
-		}
-	}
-
-	/// The second line under a reason is as quiet as the reason itself.
-	func testReasonDetailSharesTheReasonTone() throws {
-		for scheme in [ColorScheme.light, .dark] {
-			// The same words on both lines: the same ink must come out.
-			let row = try quotaGlyphBitmap(QuotaMissingRow(label: "", value: "", reason: "HHHHHHHH", detail: "HHHHHHHH").frame(width: 200)
-				.background(DesktopVisualTheme.surface).environment(\.colorScheme, scheme))
-			var extremes = [CGFloat](), inInk = false, best: CGFloat = 0
-			let paper = try XCTUnwrap(row.colorAt(x: row.pixelsWide - 4, y: row.pixelsHigh - 2)?.usingColorSpace(.sRGB)).redComponent
-			for y in 24 ..< row.pixelsHigh {
-				let ink = (0 ..< row.pixelsWide / 2).compactMap { row.colorAt(x: $0, y: y)?.usingColorSpace(.sRGB)?.redComponent }.map { abs($0 - paper) }.max() ?? 0
-				if ink > 0.1 { inInk = true; best = max(best, ink) } else if inInk { extremes.append(best); inInk = false; best = 0 }
-			}
-			if inInk { extremes.append(best) }
-			XCTAssertEqual(extremes.count, 2, "\(scheme): \(extremes)")
-			XCTAssertEqual(try XCTUnwrap(extremes.first), try XCTUnwrap(extremes.last), accuracy: 0.02, "\(scheme)")
 		}
 	}
 
@@ -4818,10 +4801,10 @@ extension MenuBarChromeTests {
 		let panel = QuotaPanelView(clients: [])
 		let now = Date()
 		for (language, samples) in [
-			("en", [(0.0, "just read"), (30, "just read"), (-59, "just read"), (-120, "read 2 minutes ago"), (-3 * 3600, "read 3 hours ago"),
-				(-86400, "read yesterday"), (-14 * 86400, "read 14 days ago"), (-75 * 86400, "read 75 days ago")]),
-			("zh-Hans", [(0, "刚刚读取"), (-59, "刚刚读取"), (-120, "2分钟前读取"), (-3 * 3600, "3小时前读取"),
-				(-86400, "昨天读取"), (-14 * 86400, "14天前读取"), (-75 * 86400, "75天前读取")]),
+			("en", [(0.0, "Just now"), (30, "Just now"), (-58, "Just now"), (-120, "2 min ago"), (-119 * 60, "1 h ago"), (-3 * 3600, "3 h ago"),
+				(-86400, "1 d ago"), (-14 * 86400, "14 d ago"), (-75 * 86400, "75 d ago")]),
+			("zh-Hans", [(0, "刚刚"), (-58, "刚刚"), (-120, "2 分钟前"), (-119 * 60, "1 小时前"), (-3 * 3600, "3 小时前"),
+				(-86400, "1 天前"), (-14 * 86400, "14 天前"), (-75 * 86400, "75 天前")]),
 		] as [(String, [(Double, String)])] {
 			try withQuotaLocale(language) {
 				func loose(_ text: String) -> String { text.filter { !$0.isWhitespace } }
@@ -4829,7 +4812,7 @@ extension MenuBarChromeTests {
 					let stamp = quotaStamp(offset, from: now)
 					let card = try quotaClient("claude", extra: ["observed_at": stamp, "source": "claude_statusline"])
 					let caption = panel.headerCaption(card, now: now)
-					XCTAssertEqual(loose(caption.text), loose(expected), language)
+					XCTAssertEqual(caption.text, expected, language)
 					XCTAssertTrue(loose(caption.help).hasSuffix(loose(expected)), "\(language): \(caption.help)")
 				}
 				// Locally observed reset and the sign-in's last read share the rule.
@@ -4920,7 +4903,7 @@ extension MenuBarChromeTests {
 		}
 	}
 
-	func testQuotaTwoLineFallbackKeepsTheCompleteLabelAndAlignedPercentColumn() throws {
+	func testQuotaLongNamesGiveWayBesideTheFiguresAndKeepTheAlignedPercentColumn() throws {
 		try withQuotaLocale("en") {
 			let now = Date()
 			let names = ["Sample model limit for extended requests", "Opus 5.5 (1M context) extended requests"]
@@ -4949,10 +4932,13 @@ extension MenuBarChromeTests {
 			let firstPercent = try bounds(of: "5%")
 			let secondPercent = try bounds(of: "89%")
 			XCTAssertEqual(firstPercent.maxX, secondPercent.maxX, accuracy: 2.0 / 420)
-			XCTAssertGreaterThan(try bounds(of: names[0]).midY, firstPercent.midY + 5.0 / 420)
-			XCTAssertGreaterThan(try bounds(of: names[1]).midY, secondPercent.midY + 5.0 / 420)
-			XCTAssertNoThrow(try bounds(of: "5h window"))
-			XCTAssertNoThrow(try bounds(of: "7d window"))
+			XCTAssertEqual(try bounds(of: "5h window").midY, firstPercent.midY, accuracy: 4.0 / 420)
+			XCTAssertEqual(try bounds(of: "7d window").midY, secondPercent.midY, accuracy: 4.0 / 420)
+			let seen = texts.map(\.string).joined(separator: " ")
+			XCTAssertTrue(seen.contains("Sample") && seen.contains("Opus"), seen)
+			for name in names { XCTAssertFalse(seen.contains(name), seen) }
+			let labels = quotaAccessibilityLabels(host)
+			for label in [names[0] + " · 5h window", names[1] + " · 7d window"] { XCTAssertTrue(labels.contains(label), "\(labels)") }
 		}
 	}
 
@@ -5090,8 +5076,6 @@ extension MenuBarChromeTests {
 							let identity = try XCTUnwrap(QuotaIdentityPresentation.make(card, now: now))
 							let context = "\(language) \(client) \(state) attributionConfirmed=\(attributionConfirmed)"
 							XCTAssertEqual(identity.association, state == "identified" ? t(DesktopCopy.quotaIdentityAssociationUnconfirmed) : nil, context)
-							XCTAssertEqual(identity.attribution, state != "identified" && !attributionConfirmed
-								? t(DesktopCopy.quotaAttributionUnconfirmed) : nil, context)
 						}
 					}
 				}
@@ -5177,9 +5161,9 @@ extension MenuBarChromeTests {
 	func testUnifiedQuotaCardsRenderConfirmedCodexAndClaude() throws {
 		let directory = ProcessInfo.processInfo.environment["AGENTDECK_QUOTA_RENDER_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
 		if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
-		for (language, justRead, resets, association, sameAccount, cache, span, countdowns) in [
-			("zh-Hans", "刚刚读取", "官方重置", "同一账号", "与额度同一账号", "Claude 本地缓存", "Fable · 7 天窗", ["22小时后重置", "6天18小时后重置"]),
-			("en", "just read", "Official resets", "Same account", "Same account as quota", "Claude local cache", "Fable · 7d window",
+		for (language, justNow, resets, association, sameAccount, cache, span, countdowns) in [
+			("zh-Hans", "刚刚", "官方重置", "同一账号", "与额度同一账号", "Claude 本地缓存", "Fable · 7 天窗", ["22小时后重置", "6天18小时后重置"]),
+			("en", "Just now", "Official resets", "Same account", "Same account as quota", "Claude local cache", "Fable · 7d window",
 				["resets in 22 hours", "resets in 6 days, 18 hours"]),
 		] { try withQuotaLocale(language) {
 			let width = 420
@@ -5220,7 +5204,7 @@ extension MenuBarChromeTests {
 				func loose(_ text: String) -> String { text.filter { !$0.isWhitespace } }
 				let visible = loose(lines.joined())
 				XCTAssertTrue(visible.contains("Pro100") && visible.contains("Max5x"), "\(name): \(lines)")
-				XCTAssertTrue(visible.contains(loose(justRead)) && visible.contains(loose(resets)), "\(name): \(lines)")
+				XCTAssertTrue(visible.contains(loose(justNow)) && visible.contains(loose(resets)), "\(name): \(lines)")
 				// The association is a mark; its text is spoken and shown on hover.
 				XCTAssertFalse(visible.contains(loose(association)), "\(name): \(lines)")
 				XCTAssertFalse(visible.contains("app-server") || visible.contains(loose(t(DesktopCopy.quotaSourceClaudeLocalCache))), "\(name): \(lines)")
@@ -5230,7 +5214,7 @@ extension MenuBarChromeTests {
 					XCTAssertTrue(labels.contains { $0.hasPrefix(client + " ") && $0.contains(sameAccount) },
 						"\(name): \(labels)")
 				}
-				XCTAssertTrue(labels.contains("Codex app-server · " + justRead), "\(name): \(labels)")
+				XCTAssertTrue(labels.contains("Codex app-server · " + justNow), "\(name): \(labels)")
 				XCTAssertTrue(labels.contains { $0.hasPrefix(cache + " · ") }, "\(name): \(labels)")
 				XCTAssertTrue(labels.contains { $0.contains(span) }, "\(name): \(labels)")
 				for countdown in countdowns {
@@ -5252,7 +5236,8 @@ extension MenuBarChromeTests {
 					let card = try claudeLocalCard(state, now: now)
 					let inner = CGFloat(width - 24)
 					let measured = QuotaPanelWidthCapture()
-					let view = QuotaPanelView(clients: [try quotaClient("codex"), card])
+					let clients = [try quotaClient("codex"), card]
+					let view = QuotaPanelView(clients: clients)
 						.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { measured.width = $0 }
 						.frame(width: inner)
 						.padding(.horizontal, 12)
@@ -5276,32 +5261,69 @@ extension MenuBarChromeTests {
 					let seen = loose(joined)
 					func has(_ text: String) -> Bool { seen.contains(loose(text)) }
 					// Distinctive fragments that Vision reads reliably at caption size.
-					let attribution = language == "en" ? "attribution" : "无法确认账号"
+					let unconfirmed = t(DesktopCopy.quotaUnconfirmed)
 					let confirmedRow = language == "en" ? "Same account as quota" : "同一账号"
 					let unconfirmedRow = language == "en" ? "as the quota account" : "账号关联"
 					let spoken = quotaAccessibilityLabels(hosting)
 					XCTAssertFalse(has(t(DesktopCopy.quotaSourceClaudeLocalCache)), "\(label): provenance is hover and accessibility only: \(joined)")
 					switch state {
 					case "L1", "L4", "L6":
-						XCTAssertFalse(has(attribution), "\(label): confirmed hides the attribution line: \(joined)")
+						XCTAssertFalse(spoken.contains(unconfirmed), "\(label): \(spoken)")
 						XCTAssertFalse(has(confirmedRow), "\(label): \(joined)")
 						XCTAssertTrue(spoken.contains { $0.contains(t(DesktopCopy.quotaIdentityAssociationConfirmed)) }, label)
 					case "L2", "L5":
 						XCTAssertFalse(has(unconfirmedRow), "\(label): \(joined)")
-						XCTAssertTrue(spoken.contains { $0.contains(t(DesktopCopy.quotaIdentityAssociationUnconfirmed)) }, label)
-						XCTAssertFalse(has(attribution), "\(label): the association replaces the fallback")
+						XCTAssertTrue(spoken.contains(unconfirmed), "\(label): \(spoken)")
+						XCTAssertFalse(spoken.contains { $0.contains("example.test") }, "\(label): unconfirmed figures name no account: \(spoken)")
+						XCTAssertFalse(has("example.test") || has("Max 5x"), "\(label): \(joined)")
 					default:
-						XCTAssertTrue(has(t(DesktopCopy.quotaDiscarded)), "\(label): \(joined)")
+						XCTAssertEqual(spoken.filter { $0 == t(DesktopCopy.quotaAccountChanged) }.count, 1, "\(label): \(spoken)")
 					}
 					if state == "L4" {
+						// Every row's reading time moves this line down the panel, and Vision
+						// skips a line at some heights of a whole page although its pixels are
+						// the same. The panel's last 80 pt are the sign-in area at a fixed place.
+						let signIn = NSHostingView(rootView: QuotaPanelView(clients: clients)
+							.frame(width: inner)
+							.padding(.horizontal, 12)
+							.fixedSize(horizontal: false, vertical: true)
+							.frame(width: CGFloat(width), height: 80, alignment: .bottom)
+							.clipped()
+							.background(scheme == .dark ? Color.black : Color.white)
+							.environment(\.colorScheme, scheme))
+						signIn.frame = NSRect(x: 0, y: 0, width: width, height: 80)
+						signIn.layoutSubtreeIfNeeded()
+						signIn.displayIfNeeded()
+						let area = loose(try renderedQuotaText(signIn, language: language).joined(separator: "\n"))
 						// Vision sometimes reads "team" as "toam", or "default" as "detault".
-						XCTAssertTrue(has("default") || has("detault"), "\(label): the second raw value is visible: \(joined)")
+						XCTAssertTrue(area.contains("default") || area.contains("detault"), "\(label): the second raw value is visible: \(area)")
+
+						// The same without reading pixels. Both values are one item that may
+						// wrap; every item fits the card whole, and the area takes the height
+						// of the lines they need.
+						let identity = try XCTUnwrap(QuotaIdentityPresentation.make(card, now: now), label)
+						XCTAssertTrue(identity.planRawPair, label)
+						let pair = try XCTUnwrap(identity.details.first { $0.text.hasSuffix("claude_team · default_claude_team") }, label)
+						XCTAssertTrue(pair.wraps, label)
+						let cardWidth = inner - 26
+						@MainActor func size(_ details: [QuotaIdentityPresentation.Detail], width: CGFloat? = nil) -> CGSize {
+							NSHostingView(rootView: QuotaIdentityDetails(details: details, client: "claude").frame(width: width).fixedSize()).fittingSize
+						}
+						var sizes: [CGSize] = []
+						for detail in identity.details {
+							if !sizes.isEmpty { sizes.append(CGSize(width: 12, height: 12)) }
+							sizes.append(size([detail]))
+						}
+						let lines = QuotaIdentityDetailLayout().arrangement(width: cardWidth, sizes: sizes)
+						XCTAssertEqual(lines.items.filter { $0.index.isMultiple(of: 2) }.count, identity.details.count, label)
+						for item in lines.items { XCTAssertLessThanOrEqual(item.frame.maxX, cardWidth, "\(label): \(item.index)") }
+						XCTAssertEqual(size(identity.details, width: cardWidth).height, lines.size.height, accuracy: 1, label)
 						XCTAssertTrue(spoken.contains { $0.contains("claude_team · default_claude_team") }, label)
 					}
 					if state == "L6" {
-						XCTAssertTrue(spoken.contains(t(DesktopCopy.quotaReasonProbeFailed)), "\(label): \(spoken)")
+						XCTAssertTrue(spoken.contains(t(DesktopCopy.quotaUpdateFailed)), "\(label): \(spoken)")
 						// Vision reads the light 10 pt "failed" as "talled" or "tailed"; its tail is stable.
-						XCTAssertTrue(has(language == "en" ? "Probe" : "探测失") && (language != "en" || seen.contains(/probe.{0,2}a[il1]+led/)), "\(label): \(joined)")
+						XCTAssertTrue(has(language == "en" ? "Update" : "更新失") && (language != "en" || seen.contains(/update.{0,2}a[il1]+led/)), "\(label): \(joined)")
 					}
 				}
 			}

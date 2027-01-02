@@ -1683,3 +1683,953 @@ final class MenuBarPanelTests: XCTestCase {
 
 	private func compact(_ value: String) -> String { value.filter { !$0.isWhitespace } }
 }
+
+// MARK: Quota readings
+
+/// Counts the quota authority behind each refresh and answers with one section.
+private actor PanelQuotaSource: DesktopQuotaRefreshing {
+	private let section: DesktopSubscriptionSnapshotV1
+	private(set) var modes: [String] = []
+
+	init(_ section: DesktopSubscriptionSnapshotV1) { self.section = section }
+
+	func refreshQuota(manual: Bool) async -> [DesktopQuotaAlertV1] {
+		modes.append(manual ? "legacy" : "periodic")
+		return []
+	}
+
+	func refreshExplicitQuota() async -> [DesktopQuotaAlertV1] {
+		modes.append("explicit")
+		return []
+	}
+
+	func acknowledgeQuotaAlerts(ids: [String]) async {}
+	func fetchSubscription() async -> DesktopSubscriptionSnapshotV1? { section }
+}
+
+/// quota-stability ux/menubar.md. Every section is one the Go producer wrote
+/// to desktop/fixtures/v1. A state without a fixture changes values of the
+/// fields such a section carries and never adds or removes one.
+extension MenuBarPanelTests {
+	private typealias Object = [String: Any]
+
+	/// A clock the test moves.
+	private final class MovableClock {
+		var now: Date
+		init(_ now: Date) { self.now = now }
+	}
+
+	private static let readings = "quota-presentation.json"
+	private static let accounts = "quota-key-reset.json"
+
+	private func instant(_ time: String) throws -> Date { try XCTUnwrap(DesktopFormat.timestamp("2026-10-12T\(time)Z")) }
+
+	private func section(_ state: String, in file: String, _ edit: (inout Object) throws -> Void = { _ in }) throws -> DesktopSubscriptionSnapshotV1 {
+		let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+			.deletingLastPathComponent().appendingPathComponent("desktop/fixtures/v1")
+		let states = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fixtures.appendingPathComponent(file))) as? [String: Object])
+		var section = try XCTUnwrap(states[state], state)
+		var presentation = try XCTUnwrap(section["presentation"] as? Object)
+		let before = Set(presentation.keys)
+		try edit(&presentation)
+		XCTAssertEqual(Set(presentation.keys), before, "\(state): the producer's own fields")
+		section["presentation"] = presentation
+		return try JSONDecoder().decode(DesktopSubscriptionSnapshotV1.self, from: JSONSerialization.data(withJSONObject: section))
+	}
+
+	/// Changes one client's record. Credits are the only fields the producer
+	/// leaves out when it has nothing to report.
+	private func change(_ name: String, in presentation: inout Object, _ edit: (inout Object) throws -> Void) throws {
+		var clients = try XCTUnwrap(presentation["clients"] as? [Object])
+		let index = try XCTUnwrap(clients.firstIndex { $0["client"] as? String == name })
+		let before = Set(clients[index].keys)
+		try edit(&clients[index])
+		XCTAssertEqual(Set(clients[index].keys).subtracting(["credits_reported", "credits_source"]), before, "\(name): the producer's own fields")
+		presentation["clients"] = clients
+	}
+
+	private func changeWindow(_ index: Int, of record: inout Object, _ values: Object = [:], display: Object = [:]) throws {
+		var windows = try XCTUnwrap(record["windows"] as? [Object])
+		var facts = try XCTUnwrap(windows[index]["display"] as? Object)
+		XCTAssertTrue(Set(values.keys).isSubset(of: windows[index].keys) && Set(display.keys).isSubset(of: facts.keys))
+		facts.merge(display) { $1 }
+		windows[index].merge(values) { $1 }
+		windows[index]["display"] = facts
+		record["windows"] = windows
+	}
+
+	private func changeDelivery(of record: inout Object, _ values: Object) throws {
+		var delivery = try XCTUnwrap(record["delivery"] as? Object)
+		XCTAssertTrue(Set(values.keys).isSubset(of: delivery.keys))
+		delivery.merge(values) { $1 }
+		record["delivery"] = delivery
+	}
+
+	private func client(_ name: String, _ section: DesktopSubscriptionSnapshotV1) throws -> DesktopSubscriptionClientV1 {
+		try XCTUnwrap(section.clients.first { $0.client == name }, name)
+	}
+
+	private func inBothLanguages(_ body: (_ isEnglish: Bool) throws -> Void) rethrows {
+		for (language, isEnglish) in [("en", true), ("zh-Hans", false)] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			try body(isEnglish)
+		}
+	}
+
+	private func captions(_ client: DesktopSubscriptionClientV1, _ now: Date) -> [String] {
+		client.windows.map { QuotaPanelView(clients: []).windowCaption(client, $0, now: now)?.text ?? "" }
+	}
+
+	private func labels(of element: Any) -> [String] { elements(of: element).map(\.text) }
+
+	/// What each element says and where it is drawn, in screen coordinates.
+	private func elements(of element: Any, depth: Int = 0) -> [(text: String, frame: CGRect)] {
+		guard depth < 40, let object = element as? NSObject else { return [] }
+		func value(_ selector: Selector) -> Any? { object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil }
+		func string(_ selector: Selector) -> String {
+			let raw = value(selector)
+			return raw as? String ?? (raw as? NSAttributedString)?.string ?? ""
+		}
+		// SwiftUI puts plain text in an element's value or its description.
+		var own = [String]()
+		for selector in [#selector(NSAccessibilityProtocol.accessibilityLabel), #selector(NSAccessibilityProtocol.accessibilityValue),
+			#selector(NSAccessibilityProtocol.accessibilityValueDescription)] {
+			let text = string(selector)
+			if !text.isEmpty, !own.contains(text) { own.append(text) }
+		}
+		let frame: CGRect = own.isEmpty ? .zero : (object.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue ?? .zero
+		let children = value(#selector(NSAccessibilityProtocol.accessibilityChildren)) as? [Any] ?? []
+		return own.map { (text: $0, frame: frame) } + children.flatMap { elements(of: $0, depth: depth + 1) }
+	}
+
+	private func frame(_ text: String, in window: HostedWindow) throws -> CGRect {
+		let found = elements(of: window.hosting)
+		return try XCTUnwrap(found.first { $0.text == text }?.frame, "\(text): \(found.map(\.text))")
+	}
+
+	private func hosted(_ view: some View, height: CGFloat = 760) async throws -> HostedWindow {
+		let window = HostedWindow(rootView: AnyView(view.environment(\.colorScheme, .light)), size: NSSize(width: 420, height: height), title: "quota readings")
+		try await window.settle()
+		return window
+	}
+
+	/// The cards alone, as the panel shows them at 420 pt.
+	private func cards(_ clients: [DesktopSubscriptionClientV1], now: Date) async throws -> HostedWindow {
+		try await hosted(QuotaPanelView(clients: clients, clock: { now }).padding(.horizontal, 12)
+			.frame(width: 420, height: 760, alignment: .top).background(Color.white))
+	}
+
+	private func model(_ host: StubDesktopHost, _ clock: MovableClock, quota: (any DesktopQuotaRefreshing)? = nil) async -> MenuBarViewModel {
+		let model = await makeModel(host: host, quotaRefresher: quota, now: { clock.now })
+		model.selectPanel(.quota)
+		return model
+	}
+
+	private func envelope(_ section: DesktopSubscriptionSnapshotV1) -> DesktopWireEnvelopeV1 {
+		WireFixture.envelope(generatedAt: "2026-10-12T11:50:00Z").replacingSubscription(section)
+	}
+
+	private func deliver(_ section: DesktopSubscriptionSnapshotV1, _ host: StubDesktopHost, _ model: MenuBarViewModel) async {
+		host.behavior = .envelope(envelope(section))
+		await model.coordinator.refresh()
+	}
+
+	// MARK: Reading times
+
+	func testReadingAgesUseOneShortWholeUnit() throws {
+		let now = try instant("12:00:00")
+		let seconds: [TimeInterval] = [-30, 0, 59, 60, 3_599, 3_600, 86_399, 86_400, 75 * 86_400]
+		inBothLanguages { isEnglish in
+			XCTAssertEqual(seconds.map { DesktopFormat.readingAge(now.addingTimeInterval(-$0).formatted(.iso8601), now: now) }, isEnglish
+				? ["Just now", "Just now", "Just now", "1 min ago", "59 min ago", "1 h ago", "23 h ago", "1 d ago", "75 d ago"]
+				: ["刚刚", "刚刚", "刚刚", "1 分钟前", "59 分钟前", "1 小时前", "23 小时前", "1 天前", "75 天前"])
+		}
+	}
+
+	func testAllThreeClientsShowTheShortAgeOfEveryReading() async throws {
+		let shown = try section("carry successor", in: Self.accounts)
+		let now = try instant("12:00:00")
+		let panel = QuotaPanelView(clients: [])
+		try inBothLanguages { isEnglish in
+			let age = isEnglish ? "4 min ago" : "4 分钟前"
+			for name in ["codex", "claude", "antigravity"] {
+				let client = try self.client(name, shown)
+				XCTAssertEqual(panel.headerCaption(client, now: now).text, age, name)
+				XCTAssertEqual(captions(client, now).last, age, name)
+			}
+		}
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let window = try await cards(shown.clients, now: now)
+		defer { window.close() }
+		let spoken = labels(of: window.hosting)
+		XCTAssertEqual(spoken.filter { $0.hasSuffix("4 min ago") }.count, 6, "three titles and three rows: \(spoken)")
+		XCTAssertEqual(spoken.filter { $0.hasSuffix("8 min ago") }.count, 1, "\(spoken)")
+	}
+
+	// MARK: One row at a time
+
+	func testAHealthyPartialUpdateOnlySetsTheReadingTimesApart() throws {
+		let claude = try client("claude", section("carry successor", in: Self.accounts))
+		XCTAssertEqual(claude.delivery?.partial, false)
+		XCTAssertNotEqual(claude.windows[0].observedAt, claude.windows[1].observedAt)
+		let now = try instant("12:00:00")
+		XCTAssertEqual(claude.windows.map { claude.readingState(of: $0, now: now) }, [nil, nil])
+		XCTAssertFalse(QuotaPanelView(clients: []).cardRows(claude, now: now).contains(.failure))
+		inBothLanguages { isEnglish in
+			XCTAssertEqual(captions(claude, now), isEnglish ? ["8 min ago", "4 min ago"] : ["8 分钟前", "4 分钟前"])
+		}
+	}
+
+	func testAPartialRecoveryMarksOnlyTheRowThatDidNotRecover() async throws {
+		let claude = try client("claude", section("carry successor", in: Self.accounts) { presentation in
+			try change("claude", in: &presentation) { record in
+				record["failure"] = "probe_failed"
+				try changeDelivery(of: &record, ["partial": true, "failure_at": "2026-10-12T11:54:00Z"])
+				try changeWindow(0, of: &record, display: ["last_reading": true])
+			}
+		})
+		let now = try instant("12:00:00")
+		XCTAssertEqual(claude.windows.map { claude.readingState(of: $0, now: now) }, [.last, nil])
+		XCTAssertEqual(QuotaPanelView(clients: []).cardRows(claude, now: now), [.failure, .unconfirmed, .window(0), .window(1)])
+		// The recovered row has a plan of its own again; the other stays as marked.
+		XCTAssertEqual(claude.windows.map { claude.readingState(of: $0, now: now.addingTimeInterval(3_600)) }, [.last, .expired])
+		inBothLanguages { isEnglish in
+			XCTAssertEqual(captions(claude, now), isEnglish ? ["Last reading · 8 min ago", "4 min ago"] : ["上次读数 · 8 分钟前", "4 分钟前"])
+		}
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		let window = try await cards([claude], now: now)
+		defer { window.close() }
+		let spoken = labels(of: window.hosting)
+		XCTAssertEqual(spoken.filter { $0.contains("更新失败") }.count, 1, "\(spoken)")
+		XCTAssertEqual(spoken.filter { $0.contains("上次读数") }.count, 1, "\(spoken)")
+		XCTAssertTrue(spoken.contains("46%") && spoken.contains("27%"), "\(spoken)")
+	}
+
+	/// The row that did not recover passes its reset and is no longer a last
+	/// reading; the producer still calls the recovery partial, and the other row
+	/// expires on its own plan.
+	func testARecoveredRowStillExpiresOnceTheOtherPassedItsReset() throws {
+		let claude = try client("claude", section("carry successor", in: Self.accounts) { presentation in
+			try change("claude", in: &presentation) { record in
+				record["failure"] = "probe_failed"
+				record["tightest_window_key"] = "seven_day"
+				try changeDelivery(of: &record, ["partial": true, "failure_at": "2026-10-12T11:54:01Z"])
+				try changeWindow(0, of: &record, ["resets_at": "2026-10-12T11:59:00Z", "resets_at_reason": NSNull()], display: ["previous_period": true])
+			}
+		})
+		XCTAssertFalse(claude.windows.contains { $0.displayFacts.lastReading })
+		for (time, recovered) in [("12:00:00", nil), ("12:05:59", nil), ("12:06:00", .expired)] as [(String, QuotaReadingState?)] {
+			let now = try instant(time)
+			XCTAssertEqual(claude.windows.map { claude.readingState(of: $0, now: now) }, [.pending, recovered], time)
+		}
+		XCTAssertEqual(claude.nextReadingStateChange(after: try instant("12:00:00")), try instant("12:06:00"))
+	}
+
+	func testAWholeFailureIsSaidOnceAndKeepsEveryFigure() async throws {
+		for reason in ["probe_failed", "parse_failed"] {
+			let claude = try client("claude", section("carry successor", in: Self.accounts) { presentation in
+				try change("claude", in: &presentation) { record in
+					record["failure"] = reason
+					if reason == "parse_failed" { record["failure_detail"] = "missing_line" }
+					try changeDelivery(of: &record, ["failure_at": "2026-10-12T11:58:00Z"])
+				}
+			})
+			// A round has passed for both rows; the card's own line already covers it.
+			let now = try instant("12:30:00")
+			XCTAssertEqual(claude.windows.map { claude.readingState(of: $0, now: now) }, [nil, nil])
+			XCTAssertNil(claude.nextReadingStateChange(after: now))
+			setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+			let window = try await cards([claude], now: now)
+			defer { window.close() }
+			let spoken = labels(of: window.hosting)
+			XCTAssertEqual(spoken.filter { $0.contains("Update failed") }.count, 1, "\(spoken)")
+			XCTAssertFalse(spoken.contains { $0.contains("expired") || $0.contains("Last reading") }, "\(spoken)")
+			XCTAssertTrue(spoken.contains("46%") && spoken.contains("27%"), "\(spoken)")
+			XCTAssertEqual(captions(claude, now), ["38 min ago", "34 min ago"])
+			let name = try frame("Claude", in: window), row = try frame("5h window", in: window)
+			let between = elements(of: window.hosting).filter { $0.frame.height > 0 && $0.frame.midY < name.minY && $0.frame.midY > row.maxY }
+			XCTAssertEqual(between.sorted { $0.frame.midY > $1.frame.midY }.map(\.text), ["Update failed", "Account unconfirmed"],
+				"\(reason): no cause under the failure")
+		}
+	}
+
+	func testAnOverdueReadingKeepsItsFigureWithoutALiveAlert() throws {
+		let claude = try client("claude", section("readings", in: Self.readings))
+		let now = try instant("12:00:00")
+		XCTAssertEqual(claude.windows[0].usedPercent, 32)
+		XCTAssertEqual(claude.readingState(of: claude.windows[0], now: now), .expired)
+		inBothLanguages { isEnglish in
+			XCTAssertEqual(captions(claude, now)[0], isEnglish ? "Reading expired · 1 h ago" : "读数已过期 · 1 小时前")
+		}
+		// Only a whole missed round counts: the planned moment itself does not.
+		let codex = try client("codex", section("readings", in: Self.readings))
+		for (time, state) in [("12:05:00", nil), ("12:09:59", nil), ("12:10:00", .expired)] as [(String, QuotaReadingState?)] {
+			XCTAssertEqual(codex.readingState(of: codex.windows[0], now: try instant(time)), state, time)
+		}
+		XCTAssertEqual(codex.nextReadingStateChange(after: now), try instant("12:10:00"))
+		XCTAssertNil(codex.readingState(of: codex.windows[1], now: now.addingTimeInterval(30 * 86_400)), "without a plan only the age shows")
+
+		func ink(_ bar: QuotaWindowBar) throws -> NSColor {
+			let hosting = NSHostingView(rootView: bar.frame(width: 120).background(Color.white).environment(\.colorScheme, .light))
+			hosting.frame = NSRect(x: 0, y: 0, width: 120, height: 4)
+			return try XCTUnwrap(bitmap(hosting).colorAt(x: 40, y: 4)?.usingColorSpace(.deviceRGB))
+		}
+		let live = try ink(QuotaWindowBar(usedPercent: 95)), expired = try ink(QuotaWindowBar(usedPercent: 95, isExpired: true))
+		XCTAssertGreaterThan(live.redComponent, live.blueComponent, "a live 95 % warns")
+		XCTAssertGreaterThan(expired.blueComponent, expired.redComponent, "an expired one does not")
+	}
+
+	func testAPassedResetMovesTheFigureToTheLastPeriod() async throws {
+		let shown = try section("readings", in: Self.readings)
+		let claude = try client("claude", shown)
+		let now = try instant("12:00:00")
+		let panel = QuotaPanelView(clients: [])
+		XCTAssertEqual(claude.readingState(of: claude.windows[1], now: now), .pending)
+		XCTAssertNil(panel.windowResetLabel(claude.windows[1], now: now), "no countdown of the last period")
+		// The clock alone moves the other row on at its own reset, past its expiry.
+		XCTAssertEqual(claude.readingState(of: claude.windows[0], now: try instant("12:59:59")), .expired)
+		XCTAssertEqual(claude.readingState(of: claude.windows[0], now: try instant("13:00:00")), .pending)
+		XCTAssertEqual(claude.nextReadingStateChange(after: now), try instant("13:00:00"))
+		inBothLanguages { isEnglish in
+			XCTAssertEqual(captions(claude, now)[1], isEnglish ? "Pending · 1 h ago" : "本期待更新 · 1 小时前")
+		}
+
+		for (language, previous, pending) in [("en", "Last period 64%", "Pending · 1 h ago"), ("zh-Hans", "上期 64%", "本期待更新 · 1 小时前")] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let window = try await cards([claude], now: now)
+			defer { window.close() }
+			let spoken = labels(of: window.hosting)
+			XCTAssertTrue(spoken.contains(previous), "\(spoken)")
+			XCTAssertFalse(spoken.contains("64%"), "the last period's figure is never shown as this one's: \(spoken)")
+			XCTAssertEqual(spoken.filter { $0.hasPrefix(pending.components(separatedBy: " · ")[0]) && $0.hasSuffix(pending.components(separatedBy: " · ")[1]) }.count, 1, "\(spoken)")
+			// Two lines: the figure above at the right, its state and reading time below at the left.
+			let name = try frame("Claude", in: window), figure = try frame(previous, in: window)
+			let state = try XCTUnwrap(elements(of: window.hosting).first { $0.text.hasPrefix(pending.components(separatedBy: " · ")[0]) }).frame
+			XCTAssertGreaterThanOrEqual(figure.minY, state.maxY - 1, "\(figure) \(state)")
+			XCTAssertEqual(state.minX, name.minX, accuracy: 1)
+			XCTAssertGreaterThan(figure.minX, state.maxX)
+		}
+
+		let unknown = try client("antigravity", section("readings", in: Self.readings) { presentation in
+			try change("antigravity", in: &presentation) {
+				try changeWindow(0, of: &$0, ["resets_at": "2026-10-12T11:59:00Z", "resets_at_reason": NSNull()], display: ["previous_period": true])
+			}
+		})
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		let window = try await cards([unknown], now: now)
+		defer { window.close() }
+		XCTAssertTrue(labels(of: window.hosting).contains("上期 —"))
+	}
+
+	/// An open panel moves on at the reset by itself, without a new snapshot.
+	/// The panel's clock stands still until the test moves it past the reset.
+	func testAnOpenPanelMovesToTheLastPeriodAtTheReset() async throws {
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let clock = MovableClock(try instant("12:59:59"))
+		let claude = try client("claude", section("readings", in: Self.readings) { presentation in
+			try change("claude", in: &presentation) { record in
+				try changeWindow(1, of: &record, ["resets_at": "2026-10-13T12:00:00Z"], display: ["previous_period": false])
+			}
+		})
+		let window = try await hosted(QuotaPanelView(clients: [claude], clock: { clock.now }).frame(width: 396))
+		defer { window.close() }
+		XCTAssertTrue(labels(of: window.hosting).contains("32%"))
+		clock.now = try instant("13:00:00")
+		let end = ContinuousClock.now + .seconds(30)
+		while !labels(of: window.hosting).contains("Last period 32%"), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(50)) }
+		let spoken = labels(of: window.hosting)
+		XCTAssertTrue(spoken.contains("Last period 32%") && spoken.contains("64%"), "\(spoken)")
+	}
+
+	/// Claude alone, as read at 12:00: due again by 12:10, its first window reset at 13:00.
+	private func freshSection() throws -> DesktopSubscriptionSnapshotV1 {
+		try section("carry warm", in: Self.accounts) { presentation in
+			try change("claude", in: &presentation) { record in
+				record["observed_at"] = "2026-10-12T12:00:00Z"
+				try changeWindow(0, of: &record, ["used_percent": 32, "observed_at": "2026-10-12T12:00:00Z", "resets_at": "2026-10-12T13:00:00Z", "resets_at_reason": NSNull()],
+					display: ["expected_update_at": "2026-10-12T12:05:00Z"])
+				try changeWindow(1, of: &record, ["observed_at": "2026-10-12T12:00:00Z", "resets_at": "2026-10-13T12:00:00Z", "resets_at_reason": NSNull()],
+					display: ["expected_update_at": NSNull(), "effective_interval_seconds": NSNull()])
+			}
+			presentation["clients"] = try XCTUnwrap(presentation["clients"] as? [Object]).filter { $0["client"] as? String == "claude" }
+			presentation["selected_clients"] = ["claude"]
+		}
+	}
+
+	private func freshClaude() throws -> DesktopSubscriptionClientV1 { try client("claude", freshSection()) }
+
+	/// What the view says once `text` is in it, or after 10 s without it.
+	private func spoken(with text: String, in view: NSView) async throws -> [String] {
+		let end = ContinuousClock.now + .seconds(10)
+		while !labels(of: view).contains(where: { $0.contains(text) }), ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(50)) }
+		return labels(of: view)
+	}
+
+	/// The menu-bar item's own popover keeps one hosting view. What passed while
+	/// it was closed is shown when it opens again, without a new snapshot. After
+	/// each opening the next minute is 60 s away, past the wait below.
+	func testAReopenedPopoverShowsWhatPassedWhileItWasClosed() async throws {
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let clock = MovableClock(try instant("12:01:00"))
+		let host = StubDesktopHost(behavior: .envelope(envelope(try freshSection())))
+		let model = await self.model(host, clock)
+		await model.coordinator.refresh()
+		XCTAssertEqual(model.quotaClients.map { $0.windows.map(\.usedPercent) }, [[32, 27]])
+		let popover = try ProviderSwitchPopoverTests.Fixture(model: model)
+		defer { popover.close() }
+		TestAccessibilityTree.acquire()
+		defer { TestAccessibilityTree.release() }
+		for (time, word, age) in [("12:01:00", "32%", "1 min ago"), ("12:30:00", "Reading expired", "30 min ago"), ("13:00:00", "Last period 32%", "1 h ago")] {
+			clock.now = try instant(time)
+			try popover.show()
+			let spoken = try await self.spoken(with: word, in: popover.hosting)
+			XCTAssertTrue(spoken.contains { $0.contains(word) }, "\(time): \(spoken)")
+			XCTAssertEqual(spoken.filter { $0.hasSuffix(age) }.count, 3, "\(time): the title and both rows: \(spoken)")
+			popover.controller.closePopover()
+			XCTAssertFalse(popover.controller.popoverIsShown, time)
+			try await Task.sleep(for: .milliseconds(100))
+		}
+		XCTAssertEqual(host.refreshCount, 1, "no new snapshot arrived")
+	}
+
+	/// The opening alone redraws the panel: here nothing else around it changes,
+	/// and the next minute is out of reach. Closed, it stops following the clock.
+	func testThePanelFollowsTheClockOnlyWhileThePopoverIsOpen() async throws {
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let claude = try freshClaude(), clock = MovableClock(try instant("12:00:59"))
+		let model = await self.model(StubDesktopHost(behavior: .envelope(envelope(try freshSection()))), clock)
+		model.beginProviderPickerPresentation()
+		var reads = 0
+		let window = try await hosted(QuotaPanelView(clients: [claude], isOpen: { model.popoverPresented }, clock: {
+			reads += 1
+			return clock.now
+		}).frame(width: 396))
+		defer { window.close() }
+		XCTAssertEqual(labels(of: window.hosting).filter { $0.hasSuffix("Just now") }.count, 3)
+
+		// At this instant an open panel reads the clock every second.
+		model.endProviderPickerPresentation()
+		let quiet = Duration.seconds(3), end = ContinuousClock.now + .seconds(20)
+		var last = reads, since = ContinuousClock.now
+		while ContinuousClock.now - since < quiet, ContinuousClock.now < end {
+			try await Task.sleep(for: .milliseconds(100))
+			if reads != last { last = reads; since = ContinuousClock.now }
+		}
+		XCTAssertGreaterThanOrEqual(ContinuousClock.now - since, quiet, "a closed panel does not follow the clock")
+
+		clock.now = try instant("12:30:00")
+		XCTAssertEqual(labels(of: window.hosting).filter { $0.hasSuffix("Just now") }.count, 3, "moving the clock draws nothing by itself")
+		model.beginProviderPickerPresentation()
+		let spoken = try await self.spoken(with: "Reading expired", in: window.hosting)
+		XCTAssertTrue(spoken.contains { $0.contains("Reading expired") }, "\(spoken)")
+		XCTAssertEqual(spoken.filter { $0.hasSuffix("30 min ago") }.count, 3, "\(spoken)")
+	}
+
+	/// While the panel stays open its ages follow the clock, minute by minute.
+	func testAnOpenPanelKeepsItsAgesCurrent() async throws {
+		let claude = try freshClaude()
+		for (now, next) in [("12:00:00", "12:01:00"), ("12:00:59", "12:01:00"), ("12:01:00", "12:02:00"), ("12:09:30", "12:10:00"), ("12:59:30", "13:00:00")] {
+			XCTAssertEqual(claude.nextChange(after: try instant(now)), try instant(next), now)
+		}
+		// Codex here has no reset and no plan for its second window; its age still moves.
+		XCTAssertEqual(try client("codex", section("readings", in: Self.readings)).nextChange(after: try instant("15:20:10")), try instant("15:21:00"))
+
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let clock = MovableClock(try instant("12:00:59"))
+		let window = try await hosted(QuotaPanelView(clients: [claude], clock: { clock.now }).frame(width: 396))
+		defer { window.close() }
+		XCTAssertEqual(labels(of: window.hosting).filter { $0.hasSuffix("Just now") }.count, 3)
+		clock.now = try instant("12:01:00")
+		let spoken = try await self.spoken(with: "1 min ago", in: window.hosting)
+		XCTAssertEqual(spoken.filter { $0.hasSuffix("1 min ago") }.count, 3, "\(spoken)")
+		XCTAssertFalse(spoken.contains { $0.hasSuffix("Just now") }, "\(spoken)")
+	}
+
+	func testARealZeroIsNotAMissingPercentage() async throws {
+		let shown = try section("readings", in: Self.readings)
+		let codex = try client("codex", shown), antigravity = try client("antigravity", shown)
+		let now = try instant("12:00:00")
+		let panel = QuotaPanelView(clients: [])
+		XCTAssertEqual(panel.quotaPercentText(codex.windows[0].usedPercent), "0%")
+		XCTAssertNil(codex.readingState(of: codex.windows[0], now: now))
+		XCTAssertEqual(panel.quotaPercentText(antigravity.windows[0].usedPercent), "—")
+		XCTAssertEqual(antigravity.readingState(of: antigravity.windows[0], now: now), .unreported)
+		inBothLanguages { isEnglish in
+			XCTAssertEqual(captions(codex, now)[0], isEnglish ? "Just now" : "刚刚")
+			XCTAssertEqual(captions(antigravity, now), [isEnglish ? "No percentage · Just now" : "未报告百分比 · 刚刚"])
+			XCTAssertEqual(panel.windowResetLabel(antigravity.windows[0], now: now), isEnglish ? "Reset unknown" : "重置时间未知")
+		}
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let window = try await cards(shown.clients, now: now)
+		defer { window.close() }
+		let spoken = labels(of: window.hosting)
+		XCTAssertTrue(spoken.contains("0%") && spoken.contains("—"), "\(spoken)")
+		XCTAssertEqual(spoken.filter { $0 == "Reset unknown" }.count, 3, "\(spoken)")
+	}
+
+	// MARK: Whose figures
+
+	func testUnconfirmedFiguresStandWithoutNamePlanOrCredits() async throws {
+		let now = try instant("11:54:00")
+		let named = try client("antigravity", section("carry warm", in: Self.accounts) { presentation in
+			try change("antigravity", in: &presentation) {
+				$0["credits_reported"] = true
+				$0["credits_source"] = "antigravity_credits"
+			}
+		})
+		let panel = QuotaPanelView(clients: [])
+		XCTAssertEqual(panel.cardRows(named, now: now), [.window(0), .credits, .signIn])
+		XCTAssertEqual(panel.planPill(named, now: now)?.text, "Google AI Ultra")
+
+		// The sign-in's own deadline passes: everything tied to the account goes, the figure stays.
+		let late = try instant("12:01:00")
+		XCTAssertEqual(panel.cardRows(named, now: late), [.unconfirmed, .window(0)])
+		XCTAssertNil(panel.planPill(named, now: late))
+		// What the producer sends once the account cannot be compared.
+		let unnamed = try client("antigravity", section("carry resumed", in: Self.accounts))
+		XCTAssertEqual(panel.cardRows(unnamed, now: now), [.unconfirmed, .window(0)])
+
+		for (client, time, isNamed) in [(named, now, true), (named, late, false), (unnamed, now, false)] {
+			for (language, mark) in [("en", "Account unconfirmed"), ("zh-Hans", "账号未确认")] {
+				setenv("AGENTDECK_TEST_LOCALE", language, 1)
+				let window = try await cards([client], now: time)
+				defer { window.close() }
+				let spoken = labels(of: window.hosting)
+				XCTAssertTrue(spoken.contains("Antigravity") && spoken.contains("38%"), "\(spoken)")
+				XCTAssertEqual(spoken.contains(mark), !isNamed, "\(spoken)")
+				XCTAssertEqual(spoken.contains { $0.contains("example.test") }, isNamed, "\(spoken)")
+				XCTAssertEqual(spoken.contains { $0.contains("Google AI Ultra") }, isNamed, "\(spoken)")
+				XCTAssertEqual(spoken.contains { $0.contains(t(DesktopCopy.quotaCreditsReported)) }, isNamed, "\(spoken)")
+			}
+		}
+	}
+
+	func testCodexNamesTheAccountOfOneRoundAndNotOfAOneSidedUpdate() throws {
+		func codex(newer: String?) throws -> DesktopSubscriptionClientV1 {
+			let login = try client("antigravity", section("carry warm", in: Self.accounts))
+			var identity = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(XCTUnwrap(login.identity.value))) as? Object)
+			identity["source"] = "codex_account_read"
+			identity["observed_at"] = "2026-10-12T12:00:00Z"
+			identity["current_until"] = "2026-10-12T12:10:00Z"
+			return try client("codex", section("readings", in: Self.readings) { presentation in
+				try change("codex", in: &presentation) { record in
+					if let newer {
+						// The quota side alone moved on: another round than the sign-in's.
+						try changeWindow(0, of: &record, ["observed_at": newer])
+						record["observed_at"] = newer
+					} else {
+						record["identity"] = identity
+						record["attribution_confirmed"] = true
+						for index in 0 ... 1 { try changeWindow(index, of: &record, display: ["attributed": true]) }
+					}
+				}
+			})
+		}
+		let now = try instant("12:04:00")
+		let panel = QuotaPanelView(clients: [])
+		let sameRound = try codex(newer: nil), oneSided = try codex(newer: "2026-10-12T12:03:00Z")
+		XCTAssertEqual(panel.cardRows(sameRound, now: now), [.window(0), .window(1), .signIn])
+		XCTAssertEqual(QuotaIdentityPresentation.make(sameRound, now: now)?.associationConfirmed, true)
+		XCTAssertEqual(panel.cardRows(oneSided, now: now), [.unconfirmed, .window(0), .window(1)])
+		XCTAssertNil(QuotaIdentityPresentation.make(oneSided, now: now))
+		XCTAssertEqual(oneSided.windows.map(\.usedPercent), sameRound.windows.map(\.usedPercent))
+		inBothLanguages { isEnglish in
+			XCTAssertEqual(captions(sameRound, now), isEnglish ? ["4 min ago", "4 min ago"] : ["4 分钟前", "4 分钟前"])
+			XCTAssertEqual(captions(oneSided, now), isEnglish ? ["1 min ago", "4 min ago"] : ["1 分钟前", "4 分钟前"])
+		}
+	}
+
+	// MARK: Withdrawn and unavailable
+
+	func testAWithdrawalTakesTheFiguresAwayAndSaysWhy() async throws {
+		let panel = QuotaPanelView(clients: [])
+		let now = try instant("12:00:00")
+		let rejected = try section("rejections", in: Self.readings)
+		for (reason, english, chinese) in [("identity_key_reset", "Awaiting verification", "等待重新确认"),
+			("context_changed", "Account changed", "账号已切换"), ("signed_out", "Signed out", "已退出")] {
+			let claude = try client("claude", section("rejections", in: Self.readings) { presentation in
+				try change("claude", in: &presentation) { record in
+					try changeDelivery(of: &record, ["reason": reason])
+					var context = try XCTUnwrap(record["quota_context"] as? Object)
+					context["reason"] = reason
+					record["quota_context"] = context
+				}
+			})
+			XCTAssertEqual(panel.cardRows(claude, now: now), [.signIn], reason)
+			inBothLanguages { XCTAssertEqual(panel.titleWord(claude), $0 ? english : chinese, reason) }
+		}
+		let paused = try client("antigravity", rejected)
+		XCTAssertEqual(panel.cardRows(paused, now: now), [])
+		inBothLanguages { XCTAssertEqual(panel.titleWord(paused), $0 ? "No subscription" : "非订阅") }
+
+		// A refusal this App decided itself carries its reason in the delivery alone.
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		let host = StubDesktopHost(behavior: .envelope(envelope(try section("codex before fence", in: Self.accounts))))
+		let model = await self.model(host, MovableClock(now))
+		await model.coordinator.refresh()
+		XCTAssertEqual(model.quotaClients.first { $0.client == "codex" }?.windows.first?.usedPercent, 26)
+		await deliver(try section("codex first fence", in: Self.accounts), host, model)
+		let codex = try XCTUnwrap(model.quotaClients.first { $0.client == "codex" })
+		XCTAssertTrue(codex.windows.isEmpty)
+		XCTAssertNil(codex.quotaContext.value)
+		let window = try await cards(model.quotaClients, now: now)
+		defer { window.close() }
+		let spoken = labels(of: window.hosting)
+		XCTAssertEqual(spoken.filter { $0.contains("账号已切换") }.count, 1, "\(spoken)")
+		XCTAssertFalse(spoken.contains("26%"), "\(spoken)")
+		XCTAssertTrue(spoken.contains("46%"), "the other clients keep theirs: \(spoken)")
+	}
+
+	func testAClientWithoutHistorySaysSoAfterAFailure() throws {
+		let panel = QuotaPanelView(clients: [])
+		let now = try instant("12:00:00")
+		let failed = try client("claude", section("readings", in: Self.readings) { presentation in
+			try change("claude", in: &presentation) { record in
+				record["windows"] = [Object]()
+				record["tightest_window_key"] = NSNull()
+				record["failure"] = "probe_failed"
+			}
+		})
+		XCTAssertEqual(panel.cardRows(failed, now: now), [.failure, .signIn])
+		inBothLanguages { XCTAssertEqual(panel.titleWord(failed), $0 ? "No reading yet" : "尚无读数") }
+	}
+
+	/// The word stands at the right of the title line, where a card with
+	/// figures shows their age, and nothing repeats or explains it below.
+	func testCardsWithoutFiguresSayWhyInTheTitleLine() async throws {
+		struct Case {
+			let name: String
+			/// Nil for a selected client whose record could not be verified.
+			let client: DesktopSubscriptionClientV1?
+			let english: String
+			let chinese: String
+			var failed = false
+			var signedIn = false
+			var hint = false
+		}
+		let now = try instant("11:54:00")
+		let login = try client("antigravity", section("carry warm", in: Self.accounts))
+		var identity = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(XCTUnwrap(login.identity.value))) as? Object)
+		identity["source"] = "claude_local_config"
+		identity["quota_association"] = "unconfirmed"
+		identity["organization_kind"] = "organization"
+		identity["organization_name"] = "Kitdine Labs"
+		XCTAssertFalse(identity["plan_display"] is NSNull, "the sign-in has a plan that the card must not name")
+		func withdrawn(_ edit: (inout Object) throws -> Void) throws -> DesktopSubscriptionClientV1 {
+			try client("claude", section("rejections", in: Self.readings) { try change("claude", in: &$0, edit) })
+		}
+		func failed(_ failure: String, detail: String? = nil, client name: String = "claude") throws -> DesktopSubscriptionClientV1 {
+			try client(name, section("readings", in: Self.readings) { presentation in
+				try change(name, in: &presentation) { record in
+					record["windows"] = [Object]()
+					record["tightest_window_key"] = NSNull()
+					record["applicable_reason"] = NSNull()
+					record["failure"] = failure
+					if let detail { record["failure_detail"] = detail }
+					if failure == "never_probed" { record["observed_at"] = NSNull() }
+				}
+			})
+		}
+		let cases = [
+			Case(name: "key reset", client: try withdrawn { _ in }, english: "Awaiting verification", chinese: "等待重新确认"),
+			Case(name: "account changed, signed in", client: try withdrawn { record in
+				try changeDelivery(of: &record, ["reason": "context_changed"])
+				record["quota_context"] = ["invalidated_at": "2026-10-12T11:50:00Z", "reason": "context_changed"]
+				record["identity"] = identity
+			}, english: "Account changed", chinese: "账号已切换", signedIn: true),
+			Case(name: "new sign-in", client: try withdrawn { record in
+				try changeDelivery(of: &record, ["kind": "snapshot", "reason": NSNull(), "permanent": false])
+				record["quota_context"] = NSNull()
+				record["identity"] = identity
+			}, english: "No reading yet", chinese: "尚无读数", signedIn: true),
+			Case(name: "failed", client: try failed("probe_failed"), english: "No reading yet", chinese: "尚无读数", failed: true),
+			Case(name: "unreadable answer", client: try failed("parse_failed", detail: "missing_line"), english: "No reading yet", chinese: "尚无读数", failed: true),
+			Case(name: "never probed", client: try failed("never_probed"), english: "No reading yet", chinese: "尚无读数"),
+			Case(name: "never probed, manual", client: try failed("never_probed", client: "antigravity"), english: "No reading yet", chinese: "尚无读数", hint: true),
+			Case(name: "no record", client: nil, english: "Quota temporarily unavailable", chinese: "额度暂不可用"),
+			Case(name: "API key", client: try client("antigravity", section("rejections", in: Self.readings)), english: "No subscription", chinese: "非订阅"),
+			Case(name: "other provider", client: try withdrawn { record in
+				try changeDelivery(of: &record, ["reason": "not_official"])
+				record["quota_context"] = NSNull()
+				record["applicable"] = false
+				record["applicable_reason"] = "not_official"
+			}, english: "No subscription", chinese: "非订阅"),
+		]
+		for language in ["en", "zh-Hans"] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let note = t(DesktopCopy.quotaUpdateFailed)
+			// Where a card with figures says that its update failed.
+			let figures = try await cards([try client("claude", section("readings", in: Self.readings) { presentation in
+				try change("claude", in: &presentation) { $0["failure"] = "probe_failed" }
+			})], now: now)
+			defer { figures.close() }
+			let referenceName = try frame("Claude", in: figures), referenceNote = try frame(note, in: figures)
+			for item in cases {
+				let label = "\(item.name) \(language)"
+				let word = language == "en" ? item.english : item.chinese
+				let window = try await hosted(QuotaPanelView(clients: [item.client].compactMap { $0 }, withheldClients: item.client == nil ? ["claude"] : [], clock: { now })
+					.padding(.horizontal, 12).frame(width: 420, height: 760, alignment: .top).background(Color.white))
+				defer { window.close() }
+				let spoken = labels(of: window.hosting)
+				XCTAssertEqual(spoken.filter { $0 == word }.count, 1, "\(label): \(spoken)")
+				XCTAssertFalse(spoken.contains { $0.contains(t(DesktopCopy.quotaTitle)) || $0 == "—" || $0.contains("%") }, "\(label): \(spoken)")
+				XCTAssertEqual(spoken.filter { $0.contains(note) }, item.failed ? [note] : [], "\(label): nothing explains the failure: \(spoken)")
+				XCTAssertEqual(spoken.contains(t(DesktopCopy.quotaAntigravityManualHint)), item.hint, "\(label): \(spoken)")
+				XCTAssertEqual(spoken.contains { $0.contains("example.test") }, item.signedIn, "\(label): \(spoken)")
+				XCTAssertEqual(spoken.contains { $0.contains(t(DesktopCopy.quotaIdentityAssociationUnconfirmed)) }, item.signedIn, "\(label): \(spoken)")
+				XCTAssertFalse(spoken.contains { $0.contains(t(DesktopCopy.quotaIdentityAssociationConfirmed)) }, "\(label): \(spoken)")
+				XCTAssertFalse(spoken.contains { $0.contains("Google AI Ultra") || $0.contains("Kitdine") }, "\(label): the account alone: \(spoken)")
+
+				let name = try frame(item.client?.client == "antigravity" ? "Antigravity" : "Claude", in: window), state = try frame(word, in: window)
+				let bounds = window.window.convertToScreen(window.hosting.convert(window.hosting.bounds, to: nil))
+				XCTAssertEqual(state.midY, name.midY, accuracy: 2, label)
+				XCTAssertEqual(bounds.maxX - state.maxX, name.minX - bounds.minX, accuracy: 2, "\(label): flush with the card's other side")
+				if item.failed {
+					let failure = try frame(note, in: window)
+					XCTAssertEqual(name.minY - failure.maxY, referenceName.minY - referenceNote.maxY, accuracy: 1, label)
+					XCTAssertEqual(failure.minX, referenceNote.minX - referenceName.minX + name.minX, accuracy: 1, label)
+				}
+				let below = elements(of: window.hosting).filter { $0.frame.height > 0 && $0.frame.maxY < name.midY }.map(\.text)
+				XCTAssertEqual(below.isEmpty, !item.failed && !item.signedIn && !item.hint, "\(label): nothing else under the title: \(below)")
+				if item.failed { XCTAssertEqual(below, [note], "\(label): no cause under the failure") }
+			}
+		}
+	}
+
+	/// Such a card shows and speaks the account's one line and nothing of its
+	/// plan, organization or time. A card with figures is unchanged.
+	func testTheSignInOfACardWithoutFiguresIsTheAccountAlone() throws {
+		let login = try client("antigravity", section("carry warm", in: Self.accounts))
+		var identity = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(XCTUnwrap(login.identity.value))) as? Object)
+		identity["source"] = "claude_local_config"
+		identity["quota_association"] = "unconfirmed"
+		identity["organization_kind"] = "organization"
+		identity["organization_name"] = "Kitdine Labs"
+		let now = try instant("11:54:00")
+		for isCurrent in [true, false] {
+			if !isCurrent {
+				identity["freshness"] = "last_read"
+				identity["current_until"] = NSNull()
+			}
+			let card = try client("claude", section("rejections", in: Self.readings) { presentation in
+				try change("claude", in: &presentation) { $0["identity"] = identity }
+			})
+			try inBothLanguages { _ in
+				let plan = t(DesktopCopy.quotaIdentityPlanPrefix, "Google AI Ultra")
+				let organization = t(DesktopCopy.quotaIdentityOrganization, "Kitdine Labs")
+				let whole = try XCTUnwrap(QuotaIdentityPresentation.make(card, now: now))
+				XCTAssertEqual([whole.organization, whole.plan], [organization, plan], "what a card with figures shows")
+				XCTAssertEqual(whole.meta == nil, isCurrent)
+				let shown = try XCTUnwrap(QuotaIdentityPresentation.make(card, now: now, accountOnly: true))
+				XCTAssertTrue(shown.details.isEmpty, "\(shown.details)")
+				XCTAssertEqual(shown.lead, whole.lead)
+				XCTAssertEqual(shown.lead, .email(label: t(isCurrent ? DesktopCopy.quotaIdentityTitle : DesktopCopy.quotaIdentityLastKnown),
+					masked: "f***y@example.test", lastKnown: !isCurrent))
+				XCTAssertEqual(shown.association, t(DesktopCopy.quotaIdentityAssociationUnconfirmed))
+				for text in [plan, organization, whole.meta].compactMap({ $0 }) {
+					XCTAssertFalse(shown.accessibilityLabel.contains(text), shown.accessibilityLabel)
+				}
+			}
+		}
+	}
+
+	/// Two cards without figures are no such state and keep their own row.
+	func testReadingOffAndAnEmptyAnswerKeepTheirRow() async throws {
+		let off = try client("claude", section("reading off", in: Self.readings))
+		let empty = try client("claude", section("readings", in: Self.readings) { presentation in
+			try change("claude", in: &presentation) { record in
+				record["windows"] = [Object]()
+				record["tightest_window_key"] = NSNull()
+			}
+		})
+		let now = try instant("12:00:00")
+		let panel = QuotaPanelView(clients: [])
+		for (name, client, texts) in [
+			("off", off, [DesktopCopy.quotaTitle, DesktopCopy.quotaNotRead, DesktopCopy.quotaReasonProbeDisabled]),
+			("empty answer", empty, [DesktopCopy.quotaNoWindows, DesktopCopy.quotaUnavailable, DesktopCopy.quotaReasonNotReported]),
+		] {
+			XCTAssertNil(panel.titleWord(client), name)
+			XCTAssertEqual(panel.cardRows(client, now: now).first, .empty, name)
+			for language in ["en", "zh-Hans"] {
+				setenv("AGENTDECK_TEST_LOCALE", language, 1)
+				let window = try await cards([client], now: now)
+				defer { window.close() }
+				let spoken = labels(of: window.hosting)
+				XCTAssertTrue(spoken.contains { row in texts.allSatisfy { row.contains(t($0)) } }, "\(name) \(language): \(spoken)")
+				XCTAssertFalse(spoken.contains(t(DesktopCopy.quotaNoReading)), "\(name) \(language): \(spoken)")
+			}
+		}
+	}
+
+	func testARouteReturnRestoresTheFigureAndItsOwnTime() async throws {
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		let clock = MovableClock(try instant("11:52:00"))
+		let host = StubDesktopHost(behavior: .envelope(envelope(try section("carry warm", in: Self.accounts))))
+		let model = await self.model(host, clock)
+		func antigravity() throws -> DesktopSubscriptionClientV1 { try XCTUnwrap(model.quotaClients.first { $0.client == "antigravity" }) }
+		func spoken() async throws -> [String] {
+			let window = try await cards([try antigravity()], now: clock.now)
+			defer { window.close() }
+			return labels(of: window.hosting)
+		}
+		await model.coordinator.refresh()
+		let before = try antigravity()
+		XCTAssertEqual(QuotaPanelView(clients: []).cardRows(before, now: clock.now), [.window(0), .signIn])
+
+		clock.now = try instant("11:53:00")
+		await deliver(try section("carry pause", in: Self.accounts), host, model)
+		let paused = try await spoken()
+		XCTAssertTrue(paused.contains { $0.contains("非订阅") }, "\(paused)")
+		XCTAssertFalse(paused.contains("38%") || paused.contains { $0.contains("example.test") }, "\(paused)")
+
+		clock.now = try instant("11:55:00")
+		await deliver(try section("carry resumed", in: Self.accounts), host, model)
+		let after = try antigravity()
+		XCTAssertEqual(after.windows.map(\.usedPercent), before.windows.map(\.usedPercent))
+		XCTAssertEqual(after.windows.map(\.observedAt), before.windows.map(\.observedAt))
+		let resumed = try await spoken()
+		XCTAssertTrue(resumed.contains("38%") && resumed.contains("账号未确认"), "\(resumed)")
+		XCTAssertTrue(resumed.contains { $0.hasSuffix("4 分钟前") }, "the reading's own time, not the return's: \(resumed)")
+		XCTAssertFalse(resumed.contains { $0.contains("example.test") || $0.contains("非订阅") }, "\(resumed)")
+	}
+
+	/// A section that cannot be read keeps an open session's figures without
+	/// their account. Started cold, the same answer leaves one note.
+	func testAnUnreadableSectionKeepsWarmFiguresAndLeavesOneNoteWhenCold() async throws {
+		func unreadable(revision: Int) throws -> DesktopSubscriptionSnapshotV1 {
+			var source: Object = [:]
+			_ = try section("carry warm", in: Self.accounts) { source = $0 }
+			var transaction = try XCTUnwrap(source["transaction"] as? Object)
+			transaction["revision"] = revision
+			return try section("unreadable settings", in: Self.readings) {
+				$0["root"] = source["root"]
+				$0["transaction"] = transaction
+			}
+		}
+		let clock = MovableClock(try instant("11:52:00"))
+		setenv("AGENTDECK_TEST_LOCALE", "zh-Hans", 1)
+		let host = StubDesktopHost(behavior: .envelope(envelope(try section("carry warm", in: Self.accounts))))
+		let warm = await model(host, clock)
+		await warm.coordinator.refresh()
+		let before = warm.quotaClients
+		XCTAssertEqual(before.map(\.client), ["codex", "claude", "antigravity"])
+		await deliver(try unreadable(revision: 30), host, warm)
+		XCTAssertFalse(warm.quotaIsUnavailable)
+		XCTAssertEqual(warm.quotaClients.map { $0.windows.map(\.usedPercent) }, before.map { $0.windows.map(\.usedPercent) })
+		XCTAssertEqual(warm.quotaClients.map { $0.windows.map(\.observedAt) }, before.map { $0.windows.map(\.observedAt) })
+		let kept = try await cards(warm.quotaClients, now: clock.now)
+		defer { kept.close() }
+		let spoken = labels(of: kept.hosting)
+		XCTAssertTrue(spoken.contains("38%"), "\(spoken)")
+		XCTAssertEqual(spoken.filter { $0 == "账号未确认" }.count, 3, "\(spoken)")
+		XCTAssertFalse(spoken.contains { $0.contains("example.test") || $0.contains("Google AI Ultra") }, "\(spoken)")
+
+		// The root can no longer be verified, then is the same one again.
+		await deliver(try section("unverified root", in: Self.readings), host, warm)
+		XCTAssertTrue(warm.quotaIsUnavailable)
+		XCTAssertTrue(warm.quotaClients.isEmpty && warm.withheldQuotaClients.isEmpty)
+		await deliver(try section("carry warm", in: Self.accounts) { presentation in
+			var transaction = try XCTUnwrap(presentation["transaction"] as? Object)
+			transaction["revision"] = 31
+			presentation["transaction"] = transaction
+		}, host, warm)
+		XCTAssertEqual(warm.quotaClients, before)
+
+		for (language, note) in [("en", "Quota temporarily unavailable"), ("zh-Hans", "额度暂不可用")] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			for answer in try [unreadable(revision: 30), section("unverified root", in: Self.readings)] {
+				let cold = await model(StubDesktopHost(behavior: .envelope(envelope(answer))), clock)
+				await cold.coordinator.refresh()
+				XCTAssertTrue(cold.quotaIsUnavailable)
+				XCTAssertEqual(cold.presentedPanel, .quota)
+				let window = try await hosted(MenuBarSurfaceView(model: cold))
+				defer { window.close() }
+				let whole = labels(of: window.hosting)
+				XCTAssertEqual(whole.filter { $0 == note }.count, 1, "\(whole)")
+				for other in [DesktopCopy.quotaNoWindows, DesktopCopy.quotaNoReading, DesktopCopy.quotaUnconfirmed, DesktopCopy.quotaTitle] {
+					XCTAssertFalse(whole.contains { $0.contains(t(other)) }, "\(t(other)): \(whole)")
+				}
+			}
+		}
+	}
+
+	func testAClientWithoutAVerifiedRecordSaysSoInItsOwnCard() async throws {
+		let clock = MovableClock(try instant("11:52:00"))
+		let partial = try section("carry warm", in: Self.accounts) { presentation in
+			presentation["clients"] = try XCTUnwrap(presentation["clients"] as? [Object]).filter { $0["client"] as? String != "claude" }
+		}
+		let model = await self.model(StubDesktopHost(behavior: .envelope(envelope(partial))), clock)
+		await model.coordinator.refresh()
+		XCTAssertFalse(model.quotaIsUnavailable)
+		XCTAssertEqual(model.quotaClients.map(\.client), ["codex", "antigravity"])
+		XCTAssertEqual(model.withheldQuotaClients, ["claude"])
+		for (language, note) in [("en", "Quota temporarily unavailable"), ("zh-Hans", "额度暂不可用")] {
+			setenv("AGENTDECK_TEST_LOCALE", language, 1)
+			let window = try await hosted(QuotaPanelView(clients: model.quotaClients, withheldClients: model.withheldQuotaClients, clock: { clock.now })
+				.frame(width: 396))
+			defer { window.close() }
+			let spoken = labels(of: window.hosting)
+			XCTAssertEqual(spoken.filter { $0.contains(note) }.count, 1, "\(spoken)")
+			let order = ["Codex", "Claude", "Antigravity"].compactMap { spoken.firstIndex(of: $0) }
+			XCTAssertEqual(order.count, 3, "\(spoken)")
+			XCTAssertEqual(order, order.sorted(), "\(spoken)")
+			XCTAssertTrue(spoken.contains("26%") && spoken.contains("38%"), "\(spoken)")
+		}
+	}
+
+	// MARK: Refreshing
+
+	/// A synthesized click is the button's own authority; the shortcut keeps
+	/// the older one. Neither empties the figures while it runs.
+	func testAClickAndTheShortcutKeepTheirQuotaAuthorityAndTheFigures() async throws {
+		setenv("AGENTDECK_TEST_LOCALE", "en", 1)
+		let shown = try section("carry warm", in: Self.accounts)
+		let quota = PanelQuotaSource(shown)
+		let host = StubDesktopHost(behavior: .envelope(envelope(shown)))
+		let model = await self.model(host, MovableClock(try instant("11:52:00")), quota: quota)
+		await model.coordinator.refresh(manualQuota: false)
+		let figures = model.quotaClients
+		XCTAssertEqual(figures.count, 3)
+		let popover = try ProviderSwitchPopoverTests.Fixture(model: model)
+		defer { popover.close() }
+		try popover.show()
+		func refreshButton(in view: NSView) -> NSButton? {
+			if let button = view as? NSButton, button.identifier?.rawValue.hasPrefix("menubar.refresh.") == true { return button }
+			return view.subviews.lazy.compactMap { refreshButton(in: $0) }.first
+		}
+		popover.hosting.layoutSubtreeIfNeeded()
+		let button = try XCTUnwrap(refreshButton(in: popover.hosting))
+		func wait(_ what: String, _ condition: () -> Bool) async throws {
+			let end = ContinuousClock.now + .seconds(10)
+			while !condition() {
+				guard ContinuousClock.now < end else { return XCTFail("timed out waiting for \(what)") }
+				try await Task.sleep(for: .milliseconds(10))
+			}
+		}
+		func click() throws {
+			let window = try XCTUnwrap(button.window)
+			let point = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+			func event(_ type: NSEvent.EventType) throws -> NSEvent {
+				try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+					timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+					context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+			}
+			NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+			button.mouseDown(with: try event(.leftMouseDown))
+		}
+		func shortcut() throws { XCTAssertTrue(NSApp.sendAction(NSSelectorFromString("keyboardRefresh"), to: model, from: nil)) }
+		for (name, act) in [("click", click), ("shortcut", shortcut)] as [(String, @MainActor () throws -> Void)] {
+			let before = host.refreshCount
+			host.behavior = .suspendedEnvelope(envelope(shown))
+			try act()
+			try await wait("\(name) to start") { host.refreshCount > before }
+			XCTAssertTrue(model.isRefreshing, name)
+			XCTAssertEqual(model.quotaClients, figures, "\(name): the figures stay while it runs")
+			host.resume()
+			try await wait("\(name) to end") { !model.isRefreshing && button.isEnabled }
+			XCTAssertEqual(model.quotaClients, figures, name)
+		}
+		let modes = await quota.modes
+		XCTAssertEqual(modes, ["periodic", "explicit", "legacy"])
+	}
+}
